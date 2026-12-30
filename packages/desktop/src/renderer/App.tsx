@@ -2535,6 +2535,17 @@ export function App({ client: injectedClient }: AppProps = {}) {
         onClose={() => {
           void client.window.close();
         }}
+        updaterState={updaterState}
+        workingSessions={sessions.filter((s) => s.status === "working")}
+        onDownloadUpdate={() => {
+          void client
+            .invoke("updater.download", {})
+            .then((next) => setUpdaterState(next))
+            .catch(() => undefined);
+        }}
+        onInstallUpdate={() => {
+          void client.invoke("updater.install", {}).catch(() => undefined);
+        }}
       />
 
       {/* Resizable Workbench Body: Seamless Outer Shell + Inset Rounded Primary Canvas Card */}
@@ -2606,16 +2617,6 @@ export function App({ client: injectedClient }: AppProps = {}) {
             onOpenSettingsTab={(tab) => {
               handleOpenSettings(tab);
               if (isCompactSidebar) setSidebarOpen(false);
-            }}
-            updaterState={updaterState}
-            onDownloadUpdate={() => {
-              void client
-                .invoke("updater.download", {})
-                .then((next) => setUpdaterState(next))
-                .catch(() => undefined);
-            }}
-            onInstallUpdate={() => {
-              void client.invoke("updater.install", {}).catch(() => undefined);
             }}
           />
         </div>

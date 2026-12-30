@@ -10,7 +10,6 @@ import {
   Clock,
   Columns2,
   Copy,
-  Download,
   GitFork,
   MessageSquare,
   MessageSquareDot,
@@ -19,7 +18,6 @@ import {
   Pin,
   PinOff,
   Plus,
-  RotateCcw,
   Settings,
   ShieldAlert,
   SlidersHorizontal,
@@ -27,7 +25,6 @@ import {
 } from "lucide-react";
 import type {
   ApprovalDecisionType,
-  AppUpdaterState,
   PendingToolApprovalItem,
   ProjectWorkspace,
   SessionSearchHit,
@@ -94,9 +91,6 @@ export interface SidebarProps {
   readonly onSearchSessions?: (query: string) => Promise<readonly SessionSearchHit[]>;
   readonly onSelectSection: (section: SidebarSectionId) => void;
   readonly onOpenSettingsTab: (tab: SettingsTabId) => void;
-  readonly updaterState?: AppUpdaterState | null;
-  readonly onDownloadUpdate?: () => void;
-  readonly onInstallUpdate?: () => void;
 }
 
 function formatRelativeTime(timestamp: number): string {
@@ -138,9 +132,6 @@ export function Sidebar({
   onExportSession,
   onDeleteSession,
   onSelectSection,
-  updaterState,
-  onDownloadUpdate,
-  onInstallUpdate,
 }: SidebarProps) {
   const { t, locale } = useI18n();
   const isZh = locale.startsWith("zh");
@@ -1209,58 +1200,8 @@ export function Sidebar({
         );
       })() : null}
 
-      {/* Bottom Footer: Quiet Update Pill (only when available/downloading/ready) + Settings */}
-      <div className="space-y-1.5 px-2.5 py-2">
-        {updaterState?.status === "downloaded" && updaterState.availableRelease ? (
-          <button
-            type="button"
-            data-testid="sidebar-update-restart-btn"
-            onClick={() => onInstallUpdate?.()}
-            className="flex min-h-8 w-full items-center gap-2 rounded-lg bg-zenshi-primary px-2.5 py-1.5 text-left text-xs font-medium text-zenshi-primary-fg transition-opacity duration-150 hover:opacity-90 motion-reduce:transition-none"
-          >
-            <RotateCcw className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-            <span className="truncate">
-              {t("updater.restartToUpdate", {
-                version: updaterState.availableRelease.version,
-              })}
-            </span>
-          </button>
-        ) : updaterState?.status === "downloading" ? (
-          <div
-            data-testid="sidebar-update-downloading"
-            className="space-y-1 rounded-lg bg-[var(--zenshi-fill-subtle)] px-2.5 py-2 text-xs text-zenshi-fg-secondary"
-          >
-            <div className="flex items-center gap-1.5">
-              <Download className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-              <span className="truncate">
-                {t("updater.downloading", {
-                  pct: Math.round(updaterState.downloadProgressPct),
-                })}
-              </span>
-            </div>
-            <div className="h-1 w-full overflow-hidden rounded-full bg-[var(--zenshi-fill-muted)]">
-              <div
-                className="h-full rounded-full bg-zenshi-fg transition-all duration-150"
-                style={{ width: `${Math.max(8, Math.min(100, updaterState.downloadProgressPct))}%` }}
-              />
-            </div>
-          </div>
-        ) : updaterState?.status === "available" && updaterState.availableRelease ? (
-          <button
-            type="button"
-            data-testid="sidebar-update-available-btn"
-            onClick={() => onDownloadUpdate?.()}
-            className="flex min-h-8 w-full items-center gap-2 rounded-lg border border-zenshi-border bg-[var(--zenshi-fill-subtle)] px-2.5 py-1.5 text-left text-xs font-medium text-zenshi-fg transition-colors duration-150 hover:bg-[var(--zenshi-hover)] motion-reduce:transition-none"
-          >
-            <Download className="h-3.5 w-3.5 shrink-0 text-zenshi-success" aria-hidden="true" />
-            <span className="truncate">
-              {t("updater.available", {
-                version: updaterState.availableRelease.version,
-              })}
-            </span>
-          </button>
-        ) : null}
-
+      {/* Bottom Footer: Clean Single Settings Anchor */}
+      <div className="px-2.5 py-2">
         <button
           type="button"
           onClick={() => onSelectSection("settings")}

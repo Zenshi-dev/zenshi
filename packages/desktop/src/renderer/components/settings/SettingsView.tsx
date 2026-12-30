@@ -831,18 +831,18 @@ export function SettingsView({
   );
 
   const [updaterState, setUpdaterState] = useState<AppUpdaterState>(() => ({
-    currentVersion: "0.1.3",
+    currentVersion: "0.1.4",
     channel: "stable",
     feedUrl: "https://github.com/koko2376/zenshi/releases/latest/download/latest.yml",
     status: "idle",
     isPackaged: false,
     downloadProgressPct: 0,
     runtime: {
-      activeVersion: "0.1.3",
+      activeVersion: "0.1.4",
       activeEntryPath: null,
       lastKnownGoodVersion: null,
       lastKnownGoodEntryPath: null,
-      installedVersions: ["0.1.3"],
+      installedVersions: ["0.1.4"],
       updatedAt: Date.now(),
     },
   }));

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
 import {
+  AlertTriangle,
   ArrowLeft,
   ArrowRight,
   Check,
@@ -20,8 +21,10 @@ import {
 } from "lucide-react";
 import type {
   AppIconId,
+  AppUpdaterState,
   LocaleMode,
   ResolvedTheme,
+  SessionSummary,
   SidebarSectionId,
   SurfacePaletteId,
   ThemeMode,
@@ -76,6 +79,10 @@ export interface TitleBarProps {
   readonly onSelectLanguage?: (locale: LocaleMode) => void;
   readonly onOpenCommandPalette: () => void;
   readonly onClickActiveAgents: () => void;
+  readonly updaterState?: AppUpdaterState | null;
+  readonly workingSessions?: readonly SessionSummary[];
+  readonly onDownloadUpdate?: () => void;
+  readonly onInstallUpdate?: () => void;
   readonly onMinimize: () => void;
   readonly onToggleMaximize: () => void;
   readonly onClose: () => void;
@@ -206,6 +213,10 @@ export function TitleBar({
   onSelectLanguage,
   onOpenCommandPalette,
   onClickActiveAgents,
+  updaterState,
+  workingSessions = [],
+  onDownloadUpdate,
+  onInstallUpdate,
   onMinimize,
   onToggleMaximize,
   onClose,
@@ -215,6 +226,8 @@ export function TitleBar({
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const [allLocalesOpen, setAllLocalesOpen] = useState(false);
   const [langFilter, setLangFilter] = useState("");
+  const [updateTooltipOpen, setUpdateTooltipOpen] = useState(false);
+  const [updateConfirmOpen, setUpdateConfirmOpen] = useState(false);
   const brandMenuRef = useRef<HTMLDivElement | null>(null);
   const moreMenuRef = useRef<HTMLDivElement | null>(null);
   const activeDesc = getLocaleDescriptor(locale);
@@ -437,6 +450,114 @@ export function TitleBar({
 
       {/* Right Cluster: [Active Agents] [⋮ Quick Menu] [Aux Pane] [Window Controls] */}
       <div className="zenshi-no-drag flex shrink-0 items-center gap-1">
+        {updaterState &&
+        (updaterState.status === "available" ||
+          updaterState.status === "downloading" ||
+          updaterState.status === "downloaded") ? (() => {
+          const isUpdating = updaterState.status === "downloading";
+          const isDownloaded = updaterState.status === "downloaded";
+          const targetVer = updaterState.availableRelease?.version;
+          const label = isUpdating
+            ? isZh
+              ? "更新中…"
+              : "Updating…"
+            : isZh
+              ? "发现更新"
+              : "Update Available";
+          const verDiff =
+            targetVer && updaterState.currentVersion && targetVer !== updaterState.currentVersion
+              ? `v${updaterState.currentVersion} → v${targetVer}`
+              : targetVer
+                ? `v${targetVer}`
+                : null;
+          const handleUpdateTrigger = () => {
+            if (isUpdating) return;
+            if (isDownloaded) {
+              if (workingSessions.length > 0) {
+                setUpdateConfirmOpen(true);
+                return;
+              }
+              onInstallUpdate?.();
+              return;
+            }
+            onDownloadUpdate?.();
+          };
+          return (
+            <div
+              className="relative"
+              onMouseEnter={() => setUpdateTooltipOpen(true)}
+              onMouseLeave={() => setUpdateTooltipOpen(false)}
+            >
+              <div
+                role="button"
+                tabIndex={isUpdating ? -1 : 0}
+                aria-label={label}
+                data-testid="manual-update-button"
+                onClick={handleUpdateTrigger}
+                onKeyDown={(ev) => {
+                  if (ev.key === "Enter" || ev.key === " ") {
+                    ev.preventDefault();
+                    handleUpdateTrigger();
+                  }
+                }}
+                className={`ml-1 inline-flex h-6 items-center justify-center gap-1.5 whitespace-nowrap rounded-full px-2.5 text-[11px] font-medium outline-none focus-visible:ring-2 focus-visible:ring-zenshi-fg/40 transition-colors duration-150 motion-reduce:transition-none ${
+                  isUpdating
+                    ? "cursor-default bg-[var(--zenshi-fill-muted)] text-zenshi-fg-secondary"
+                    : "cursor-pointer bg-zenshi-primary text-zenshi-primary-fg hover:opacity-90"
+                }`}
+              >
+                <span>{label}</span>
+                <span className="inline-flex h-4 w-4 shrink-0 items-center justify-center">
+                  {isUpdating ? (
+                    <span
+                      aria-hidden="true"
+                      className="h-2.5 w-2.5 animate-spin rounded-full border-2 border-current border-t-transparent motion-reduce:animate-none"
+                    />
+                  ) : (
+                    <svg
+                      viewBox="0 0 24 24"
+                      className="h-3.5 w-3.5"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="2"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      aria-hidden="true"
+                    >
+                      <path d="M12 3v12" />
+                      <path d="m7 10 5 5 5-5" />
+                      <path d="M5 20h14" />
+                    </svg>
+                  )}
+                </span>
+              </div>
+
+              {updateTooltipOpen ? (
+                <div
+                  role="tooltip"
+                  className="pointer-events-none absolute top-full right-0 z-50 mt-1.5 whitespace-nowrap rounded-md border border-zenshi-border-strong bg-zenshi-card px-2.5 py-1.5 text-[11px]"
+                  style={{ boxShadow: "var(--zenshi-shadow-md)" }}
+                >
+                  <div className="font-medium text-zenshi-fg">
+                    {isUpdating
+                      ? `${label} ${Math.round(updaterState.downloadProgressPct)}%`
+                      : isDownloaded
+                        ? isZh
+                          ? "已就绪，点击重启更新"
+                          : "Ready — click to restart & update"
+                        : label}
+                  </div>
+                  {verDiff ? (
+                    <div className="mt-0.5 font-mono text-[11px] tabular-nums text-zenshi-muted">
+                      {verDiff}
+                    </div>
+                  ) : null}
+                </div>
+              ) : null}
+            </div>
+          );
+        })() : null}
+
         {activeAgentCount > 0 ? (
           <button
             type="button"
@@ -873,6 +994,70 @@ export function TitleBar({
           </div>
         ) : null}
       </div>
+
+      {/* Active-conversation guard modal before restarting to apply update */}
+      {updateConfirmOpen ? (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-[var(--zenshi-overlay)] p-4"
+          data-testid="update-confirm-modal"
+          role="dialog"
+          aria-modal="true"
+          aria-label={isZh ? "发现更新" : "Update Available"}
+        >
+          <div className="w-full max-w-md rounded-xl border border-zenshi-border-strong bg-zenshi-card p-5 text-xs">
+            <div className="flex items-start gap-3">
+              <AlertTriangle
+                className="mt-0.5 h-5 w-5 shrink-0 text-zenshi-warning"
+                aria-hidden="true"
+              />
+              <div className="min-w-0 flex-1 space-y-2">
+                <h3 className="text-sm font-semibold text-zenshi-fg">
+                  {isZh ? "发现更新" : "Update Available"}
+                </h3>
+                <p className="max-w-[60ch] leading-relaxed text-zenshi-fg-secondary">
+                  {isZh
+                    ? `您当前有 ${workingSessions.length} 个正在进行的对话。更新会中断这些任务并重启应用。`
+                    : workingSessions.length === 1
+                      ? "You have a conversation in progress. Updating will cancel it and restart the app."
+                      : `You have ${workingSessions.length} conversations in progress. Updating will cancel them and restart the app.`}
+                </p>
+                {workingSessions.length > 0 ? (
+                  <div className="space-y-1 border-t border-zenshi-border pt-2">
+                    <div className="text-[11px] font-medium text-zenshi-muted">
+                      {isZh ? "运行中的对话：" : "Active Tasks & Conversations:"}
+                    </div>
+                    {workingSessions.slice(0, 4).map((s) => (
+                      <div key={s.id} className="truncate text-zenshi-fg">
+                        {s.title}
+                      </div>
+                    ))}
+                  </div>
+                ) : null}
+              </div>
+            </div>
+            <div className="mt-4 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setUpdateConfirmOpen(false)}
+                className="inline-flex h-8 items-center rounded-md border border-zenshi-border-strong px-3 text-xs text-zenshi-fg-secondary hover:bg-[var(--zenshi-hover)]"
+              >
+                {isZh ? "取消" : "Cancel"}
+              </button>
+              <button
+                type="button"
+                data-testid="update-confirm-modal-confirm"
+                onClick={() => {
+                  setUpdateConfirmOpen(false);
+                  onInstallUpdate?.();
+                }}
+                className="inline-flex h-8 items-center rounded-md bg-zenshi-primary px-3 text-xs font-medium text-zenshi-primary-fg hover:opacity-90"
+              >
+                {isZh ? "仍然更新" : "Update Anyway"}
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
     </header>
   );
 }

@@ -161,9 +161,11 @@ jobs:
           pnpm build
           pnpm --filter @zenshi/desktop build:electron
 
-      - name: Ensure optional native resource directory exists
-        shell: bash
-        run: mkdir -p crates/zenshi-native/target/release
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build native Rust engine (zenshi-native)
+        run: cargo build --release --manifest-path crates/zenshi-native/Cargo.toml
 
       - name: Package Electron installers and differential .blockmap
         working-directory: packages/desktop

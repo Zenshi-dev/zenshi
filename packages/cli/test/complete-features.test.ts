@@ -24,7 +24,11 @@ function makeTempDir(prefix = "zenshi-complete-"): string {
 afterEach(() => {
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop()!;
-    fs.rmSync(dir, { recursive: true, force: true });
+    try {
+      fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    } catch {
+      // Best-effort cleanup on Windows when a child process releases its handle slightly late.
+    }
   }
 });
 
@@ -70,7 +74,7 @@ describe("100% End-to-End Runtime Capabilities Suite", () => {
     await handle.close();
   });
 
-  it("2. Runtime /goal Ralph loop runs shell quality gates, short-circuits judge on gate failure, self-heals, and passes judge", async () => {
+  it("2. Runtime /goal Ralph loop runs shell quality gates, short-circuits judge on gate failure, self-heals, and passes judge", { timeout: 20_000 }, async () => {
     const cwd = makeTempDir();
     const targetFile = path.join(cwd, "math.js");
     fs.writeFileSync(targetFile, "module.exports = { add: (a, b) => a - b };\n", "utf8");

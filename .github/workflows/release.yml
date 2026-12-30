@@ -161,6 +161,10 @@ jobs:
           pnpm build
           pnpm --filter @zenshi/desktop build:electron
 
+      - name: Ensure optional native resource directory exists
+        shell: bash
+        run: mkdir -p crates/zenshi-native/target/release
+
       - name: Package Electron installers and differential .blockmap
         working-directory: packages/desktop
         run: pnpm exec electron-builder ${{ matrix.builder_args }} --publish never

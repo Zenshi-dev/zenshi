@@ -1,0 +1,30 @@
+{
+  "name": "@zenshi/plugin-sdk",
+  "version": "0.1.0",
+  "description": "Zenshi frozen versioned public ABI facade for plugins and extensions",
+  "author": "koko <kokozenshii0308@gmail.com>",
+  "license": "Apache-2.0",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "@zenshi/source": "./src/index.ts",
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./test-kit": {
+      "@zenshi/source": "./src/test-kit.ts",
+      "types": "./dist/test-kit.d.ts",
+      "import": "./dist/test-kit.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc -b tsconfig.json",
+    "typecheck": "tsc -b tsconfig.json && tsc -p tsconfig.json --noEmit",
+    "test": "vitest run --config ../../vitest.config.ts --root ."
+  }
+}

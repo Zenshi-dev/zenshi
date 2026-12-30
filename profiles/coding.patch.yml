@@ -1,0 +1,66 @@
+# Zenshi Coding Profile
+# Balanced daily engineering preset layered over minimal (< 1,000 base prompt tokens)
+schemaVersion: 1
+profile: coding
+
+kernel:
+  maxBaseTokens: 1000
+  prefixCacheStability: strict
+  trustMode: local-trust
+  tools:
+    - read
+    - write
+    - edit
+    - bash
+  outputBudget:
+    maxLines: 250
+    maxBytes: 24576
+
+session:
+  format: jsonl-tree
+  schemaVersion: 1
+  compaction:
+    reserveTokens: 16384
+    keepRecentTokens: 24000
+
+router:
+  defaultStrategy: smart
+  failover:
+    enabled: true
+    maxRetries: 2
+    cooldownMs: 30000
+  privacy:
+    secretMasking: false
+
+plugins:
+  allowJsTags: false
+  isolationDefault: in-process-guarded
+  enabled:
+    - zenshi.skills
+    - zenshi.search
+    - zenshi.mcp-client
+  patches:
+    - insert:
+        id: zenshi.search
+        disabled: false
+        config:
+          respectGitignore: true
+          maxMatches: 200
+    - insert:
+        id: zenshi.sandbox
+        disabled: false
+        when:
+          platform: win32
+        config:
+          mode: workspace-restricted
+          shellBackend: powershell
+    - insert:
+        id: zenshi.sandbox
+        disabled: false
+        when:
+          platform:
+            - darwin
+            - linux
+        config:
+          mode: workspace-restricted
+          shellBackend: posix

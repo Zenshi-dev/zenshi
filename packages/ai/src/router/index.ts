@@ -1,0 +1,55 @@
+/**
+ * Public exports for `@zenshi/ai` routing, account pool, and failover engine.
+ */
+
+export type {
+  BillingMode,
+  ComplexityLevel,
+  EndpointHealthSnapshot,
+  EndpointHealthStatus,
+  EndpointTier,
+  ModelEndpoint,
+  RequestComplexityAssessment,
+  RoutingConditionRule,
+  RoutingGroup,
+  RoutingRuleConditionKind,
+  RoutingStrategy,
+  StrategySelection,
+} from "./types.js";
+export {
+  AccountPool,
+  parseRetryAfterMs,
+  type AccountPoolOptions,
+  type FailureRecordInput,
+  type SuccessRecordMetrics,
+} from "./pool.js";
+export { classifyRequestComplexity, StrategyPlanner } from "./strategies.js";
+export {
+  classifyHttpFailure,
+  classifyThrownFailure,
+  executeWithFailover,
+  RequestTimeoutError,
+  sanitizeRequestForDialect,
+  TtftTimeoutError,
+  type FailoverExecutionOptions,
+} from "./failover.js";
+export {
+  SmartRouter,
+  type RouterStreamOptions,
+  type SmartRouterOptions,
+} from "./client.js";
+export {
+  createLocalAwareFetch,
+  directNodeFetch,
+  hasActiveEnvProxy,
+  isSpecialLocalOrVirtualHost,
+} from "./transport.js";
+export {
+  clearCopilotSessionCache,
+  extractQuotaWindowHeaders,
+  isAnthropicOAuthToken,
+  isGeminiOAuthToken,
+  parseResetDurationMs,
+  resolveEndpointRuntimeAuth,
+  type QuotaWindowTelemetry,
+} from "./subscription-auth.js";

@@ -1,0 +1,37 @@
+# Zenshi Minimal Profile
+# Low-token coding agent preset (< 1,000 base prompt tokens)
+schemaVersion: 1
+profile: minimal
+
+kernel:
+  maxBaseTokens: 1000
+  prefixCacheStability: strict
+  trustMode: local-trust
+  tools:
+    - read
+    - write
+    - edit
+    - bash
+  outputBudget:
+    maxLines: 200
+    maxBytes: 16384
+
+session:
+  format: jsonl-tree
+  schemaVersion: 1
+  compaction:
+    reserveTokens: 16384
+    keepRecentTokens: 20000
+
+router:
+  defaultStrategy: smart
+  failover:
+    enabled: true
+    maxRetries: 2
+    cooldownMs: 30000
+  privacy:
+    secretMasking: false
+
+plugins:
+  allowJsTags: false
+  enabled: []

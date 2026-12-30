@@ -1,0 +1,29 @@
+{
+  "name": "zenshi-monorepo",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Zenshi open-source coding agent and multi-protocol smart routing monorepo",
+  "author": "koko <kokozenshii0308@gmail.com>",
+  "license": "Apache-2.0",
+  "type": "module",
+  "engines": {
+    "node": ">=22.0.0",
+    "pnpm": ">=9.0.0"
+  },
+  "scripts": {
+    "build": "node scripts/run-workspace-tsc.mjs --mode build",
+    "build:native": "cargo build --release --manifest-path crates/zenshi-native/Cargo.toml",
+    "typecheck": "node scripts/run-workspace-tsc.mjs --mode typecheck",
+    "test": "vitest run",
+    "check:brand": "node scripts/check-brand-hygiene.mjs",
+    "check:budget": "node scripts/check-token-budget.mjs",
+    "check:licenses": "node scripts/check-licenses.mjs",
+    "check:all": "node scripts/check-brand-hygiene.mjs && node scripts/check-token-budget.mjs && node scripts/run-workspace-tsc.mjs --mode typecheck && vitest run"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.3",
+    "vitest": "^3.1.3"
+  }
+}

@@ -1,0 +1,80 @@
+# Zenshi Desktop Profile
+# Full multi-pane desktop shell preset with sandboxed UI views and smart-routing settings
+schemaVersion: 1
+profile: desktop
+
+kernel:
+  maxBaseTokens: 1000
+  prefixCacheStability: strict
+  trustMode: workspace-restricted
+  tools:
+    - read
+    - write
+    - edit
+    - bash
+  outputBudget:
+    maxLines: 250
+    maxBytes: 24576
+
+session:
+  format: jsonl-tree
+  schemaVersion: 1
+  compaction:
+    reserveTokens: 16384
+    keepRecentTokens: 24000
+
+router:
+  defaultStrategy: smart
+  settingsRouteGraph: true
+  failover:
+    enabled: true
+    maxRetries: 3
+    cooldownMs: 30000
+  privacy:
+    secretMasking: true
+
+desktop:
+  uiSandbox:
+    enabled: true
+    maxMessageBytes: 16777216
+    requestTtlMs: 60000
+  panes:
+    - chat
+    - aux-diff
+    - swarm-overview
+    - plugins-manager
+    - settings-routing
+
+plugins:
+  allowJsTags: false
+  isolationDefault: worker-isolated
+  enabled:
+    - zenshi.skills
+    - zenshi.search
+    - zenshi.mcp-client
+    - zenshi.swarm
+    - zenshi.scheduler
+    - zenshi.ui-slop-linter
+  patches:
+    - insert:
+        id: zenshi.desktop-shell
+        disabled: false
+        config:
+          sidecarMode: rpc
+          routeGraphLocation: settings
+    - insert:
+        id: zenshi.swarm
+        disabled: false
+        config:
+          worktreeIsolation: true
+          stallMonitor: true
+    - insert:
+        id: zenshi.scheduler
+        disabled: false
+        config:
+          jitterEnabled: true
+    - id: zenshi.desktop-terminal
+      disabled: true
+      when:
+        env:
+          ZENSHI_HEADLESS: "1"

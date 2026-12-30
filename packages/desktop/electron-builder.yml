@@ -1,0 +1,140 @@
+appId: dev.zenshi.desktop
+productName: Zenshi
+copyright: Copyright © 2026 koko
+asar: true
+
+extraMetadata:
+  main: ./out/main/index.js
+
+directories:
+  buildResources: build
+  output: release
+
+files:
+  - out/**
+  - package.json
+  - "!src/**"
+  - "!test/**"
+  - "!dist/**"
+  - "!*.tsbuildinfo"
+
+extraResources:
+  - from: ../cli/dist
+    to: sidecar/cli/dist
+    filter:
+      - "**/*"
+      - "!**/*.map"
+      - "!**/*.tsbuildinfo"
+  - from: ../ai/dist
+    to: sidecar/ai/dist
+    filter:
+      - "**/*"
+      - "!**/*.map"
+      - "!**/*.tsbuildinfo"
+  - from: ../skills/dist
+    to: sidecar/skills/dist
+    filter:
+      - "**/*"
+      - "!**/*.map"
+      - "!**/*.tsbuildinfo"
+  - from: ../plugin-host/dist
+    to: sidecar/plugin-host/dist
+    filter:
+      - "**/*"
+      - "!**/*.map"
+      - "!**/*.tsbuildinfo"
+  - from: ../../bundles/swarm/dist
+    to: bundles/swarm/dist
+    filter:
+      - "**/*"
+      - "!**/*.map"
+  - from: ../../bundles/search/dist
+    to: bundles/search/dist
+    filter:
+      - "**/*"
+      - "!**/*.map"
+  - from: ../../bundles/mcp-client/dist
+    to: bundles/mcp-client/dist
+    filter:
+      - "**/*"
+      - "!**/*.map"
+  - from: ../../bundles/scheduler/dist
+    to: bundles/scheduler/dist
+    filter:
+      - "**/*"
+      - "!**/*.map"
+  - from: ../../bundles/sandbox/dist
+    to: bundles/sandbox/dist
+    filter:
+      - "**/*"
+      - "!**/*.map"
+  - from: ../../crates/zenshi-native/target/release
+    to: native
+    filter:
+      - "zenshi-native*"
+      - "!**/*.d"
+      - "!**/*.pdb"
+  - from: ../../skills
+    to: skills
+    filter:
+      - "**/*"
+  - from: build/tray.png
+    to: icons/tray.png
+  - from: build/icons
+    to: icons
+    filter:
+      - "**/*"
+
+publish:
+  - provider: generic
+    url: https://releases.zenshi.dev/desktop
+
+win:
+  icon: build/icon.ico
+  target:
+    - target: nsis
+      arch:
+        - x64
+    - target: portable
+      arch:
+        - x64
+    - target: dir
+      arch:
+        - x64
+
+nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  differentialPackage: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: Zenshi
+
+portable:
+  artifactName: Zenshi-${version}-portable-${arch}.${ext}
+
+mac:
+  icon: build/icon.png
+  category: public.app-category.developer-tools
+  target:
+    - target: dmg
+      arch:
+        - arm64
+        - x64
+    - target: zip
+      arch:
+        - arm64
+        - x64
+
+linux:
+  icon: build/icon.png
+  category: Development
+  maintainer: koko <kokozenshii0308@gmail.com>
+  target:
+    - target: AppImage
+      arch:
+        - x64
+    - target: deb
+      arch:
+        - x64

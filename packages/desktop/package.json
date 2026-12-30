@@ -1,0 +1,44 @@
+{
+  "name": "@zenshi/desktop",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Zenshi clean-room Electron desktop workbench shell and renderer runtime",
+  "author": "koko <kokozenshii0308@gmail.com>",
+  "license": "Apache-2.0",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "@zenshi/source": "./src/index.ts",
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "dev": "electron-vite dev",
+    "build": "tsc -b tsconfig.json",
+    "build:electron": "electron-vite build",
+    "pack:dir": "pnpm build:electron && electron-builder --dir",
+    "dist:win": "pnpm build:electron && electron-builder --win",
+    "typecheck": "tsc -b tsconfig.json && tsc -p tsconfig.json --noEmit",
+    "test": "vitest run --config ../../vitest.config.ts --root .",
+    "start": "electron ./out/main/index.js"
+  },
+  "dependencies": {
+    "lucide-react": "^0.511.0",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.1.0",
+    "@types/react": "^19.1.0",
+    "@types/react-dom": "^19.1.0",
+    "@vitejs/plugin-react": "^5.0.0",
+    "electron": "^35.2.0",
+    "electron-builder": "^26.18.0",
+    "electron-vite": "^5.0.0",
+    "tailwindcss": "^4.1.0",
+    "vite": "^7.3.0"
+  }
+}

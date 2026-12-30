@@ -1,0 +1,191 @@
+/**
+ * Frozen v1 host facade (`PluginContext`) and plugin authoring helper (`definePlugin`).
+ */
+
+import type { Disposable, DisposeFn, EffectScope } from "./disposable.js";
+import type { PluginCapabilitiesDecl } from "./manifest.js";
+import type { SeamToken } from "./seam.js";
+import type { ApiVersionString, CapabilityId } from "./version.js";
+
+export type LogLevel = "debug" | "info" | "warn" | "error";
+
+export interface PluginLogger {
+  debug(message: string, meta?: Readonly<Record<string, unknown>>): void;
+  info(message: string, meta?: Readonly<Record<string, unknown>>): void;
+  warn(message: string, meta?: Readonly<Record<string, unknown>>): void;
+  error(message: string, meta?: Readonly<Record<string, unknown>>): void;
+}
+
+export interface PluginJsonSchema {
+  readonly type?: string;
+  readonly description?: string;
+  readonly properties?: Readonly<Record<string, PluginJsonSchema>>;
+  readonly required?: readonly string[];
+  readonly items?: PluginJsonSchema;
+  readonly enum?: readonly (string | number | boolean)[];
+  readonly additionalProperties?: boolean | PluginJsonSchema;
+}
+
+export interface PluginToolExecutionContext {
+  readonly cwd: string;
+  readonly signal: AbortSignal;
+  readonly sessionId?: string;
+}
+
+export interface PluginToolResult {
+  readonly content: string;
+  readonly isError?: boolean;
+  readonly metadata?: Readonly<Record<string, unknown>>;
+}
+
+export interface PluginToolDefinition {
+  readonly name: string;
+  readonly description: string;
+  readonly inputSchema: PluginJsonSchema;
+  execute(
+    args: Readonly<Record<string, unknown>>,
+    context: PluginToolExecutionContext,
+  ): Promise<PluginToolResult> | PluginToolResult;
+}
+
+export interface PluginCommandContext {
+  readonly args: readonly string[];
+  readonly rawInput: string;
+  readonly cwd: string;
+  readonly signal: AbortSignal;
+}
+
+export interface PluginCommandResult {
+  readonly output?: string;
+  readonly handled?: boolean;
+  readonly metadata?: Readonly<Record<string, unknown>>;
+}
+
+export interface PluginCommandDefinition {
+  readonly name: string;
+  readonly description: string;
+  readonly usage?: string;
+  readonly aliases?: readonly string[];
+  execute(
+    context: PluginCommandContext,
+  ): Promise<PluginCommandResult | void> | PluginCommandResult | void;
+}
+
+export type PluginHookEvent =
+  | "session:start"
+  | "session:end"
+  | "turn:before"
+  | "turn:after"
+  | "tool:before"
+  | "tool:after"
+  | "context:transform"
+  | "plugin:reload"
+  | (string & {});
+
+export interface PluginHookPayload {
+  readonly event: string;
+  readonly data: Readonly<Record<string, unknown>>;
+  readonly signal?: AbortSignal;
+}
+
+export interface PluginHookResult {
+  readonly cancel?: boolean;
+  readonly reason?: string;
+  readonly patch?: Readonly<Record<string, unknown>>;
+}
+
+export type PluginHookHandler = (
+  payload: PluginHookPayload,
+) => Promise<PluginHookResult | void> | PluginHookResult | void;
+
+export interface PluginStorage {
+  get<T = unknown>(key: string): Promise<T | undefined>;
+  set<T = unknown>(key: string, value: T): Promise<void>;
+  delete(key: string): Promise<boolean>;
+  keys(): Promise<readonly string[]>;
+  clear(): Promise<void>;
+}
+
+export interface PluginCapabilitiesFacade {
+  has(capability: CapabilityId): boolean;
+  list(): readonly string[];
+}
+
+export type SeamConsumerHandler<T> = (
+  impl: T,
+  consumerScope: EffectScope,
+) => void | DisposeFn | Disposable | Promise<void | DisposeFn | Disposable>;
+
+export interface PluginContext {
+  readonly pluginId: string;
+  readonly apiVersion: ApiVersionString;
+  readonly hostVersion: string;
+  readonly logger: PluginLogger;
+  readonly capabilities: PluginCapabilitiesFacade;
+  readonly storage: PluginStorage;
+  readonly invalidated: boolean;
+  onDispose(fn: DisposeFn): Disposable;
+  provide<T>(seam: SeamToken<T>, impl: T): Disposable;
+  consume<T>(seam: SeamToken<T>, handler: SeamConsumerHandler<T>): Disposable;
+  registerTool(tool: PluginToolDefinition): Disposable;
+  registerCommand(cmd: PluginCommandDefinition): Disposable;
+  registerHook(event: PluginHookEvent, handler: PluginHookHandler): Disposable;
+}
+
+export type PluginActivateReturn =
+  | void
+  | DisposeFn
+  | Disposable
+  | Promise<void | DisposeFn | Disposable>;
+
+export type PluginActivateFn = (ctx: PluginContext) => PluginActivateReturn;
+
+export interface PluginDefinition {
+  readonly id?: string;
+  readonly apiVersion?: ApiVersionString;
+  readonly capabilities?: PluginCapabilitiesDecl;
+  readonly activate: PluginActivateFn;
+}
+
+export type PluginModuleExport = PluginActivateFn | PluginDefinition;
+
+/**
+ * Define a Zenshi plugin from an activation factory or structured definition object.
+ */
+export function definePlugin(
+  factoryOrDefinition: PluginActivateFn | PluginDefinition,
+): PluginDefinition {
+  if (typeof factoryOrDefinition === "function") {
+    return Object.freeze({
+      activate: factoryOrDefinition,
+    });
+  }
+  if (
+    typeof factoryOrDefinition !== "object" ||
+    factoryOrDefinition === null ||
+    typeof factoryOrDefinition.activate !== "function"
+  ) {
+    throw new TypeError("definePlugin() expects an activation function or an object with an activate(ctx) method.");
+  }
+  return Object.freeze({ ...factoryOrDefinition });
+}
+
+/**
+ * Normalize a raw plugin module export (function or PluginDefinition) into a PluginDefinition.
+ */
+export function normalizePluginExport(value: unknown): PluginDefinition {
+  if (typeof value === "function") {
+    return definePlugin(value as PluginActivateFn);
+  }
+  if (
+    typeof value === "object" &&
+    value !== null &&
+    "activate" in value &&
+    typeof (value as { activate?: unknown }).activate === "function"
+  ) {
+    return definePlugin(value as PluginDefinition);
+  }
+  throw new TypeError(
+    "Plugin module must export an activation function or a PluginDefinition created with definePlugin().",
+  );
+}

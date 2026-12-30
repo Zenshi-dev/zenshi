@@ -1,0 +1,175 @@
+/**
+ * `@zenshi/ai` — Unified multi-protocol streaming IR, 4-dialect bidirectional
+ * translators, smart 6-strategy model router with auto-failover, real-time
+ * route telemetry, opt-in stream-safe secret masking, and local loopback HTTP
+ * gateway.
+ */
+
+// Unified Internal Streaming IR
+export {
+  assistantMessage,
+  collectStreamResponse,
+  createTokenUsage,
+  EMPTY_USAGE,
+  estimateUsageCostUsd,
+  extractMessageText,
+  getConversationMessages,
+  normalizeSystemParts,
+  safeParseToolArguments,
+  textPart,
+  toolResultMessage,
+  userMessage,
+  type CacheControl,
+  type CollectedResponse,
+  type ContentPart,
+  type DoneEvent,
+  type ErrorEvent,
+  type GenerationRequest,
+  type ImagePart,
+  type ImageSource,
+  type JsonSchema,
+  type Message,
+  type MessageRole,
+  type ModelPricing,
+  type ProtocolDialect,
+  type ReasoningEffort,
+  type RouteSelectedEvent,
+  type StopReason,
+  type StreamErrorInfo,
+  type StreamEvent,
+  type TextDeltaEvent,
+  type TextPart,
+  type ThinkingDeltaEvent,
+  type ThinkingPart,
+  type TokenUsage,
+  type ToolArgumentParseResult,
+  type ToolCallDeltaEvent,
+  type ToolCallEndEvent,
+  type ToolCallPart,
+  type ToolCallStartEvent,
+  type ToolChoice,
+  type ToolDefinition,
+  type ToolResultPart,
+  type UsageEvent,
+} from "./ir.js";
+
+// Zero-dep SSE Parser & Encoder
+export {
+  formatSseEvent,
+  parseSseStream,
+  SseDecoder,
+  type ParseSseOptions,
+  type SseEvent,
+  type SseSource,
+} from "./sse.js";
+
+// Bidirectional 4-Dialect Translators
+export {
+  anthropicMessagesTranslator,
+  geminiTranslator,
+  getTranslator,
+  openaiChatTranslator,
+  openaiResponsesTranslator,
+  SUPPORTED_DIALECTS,
+  type DecodeStreamContext,
+  type EndpointAuthContext,
+  type InboundDecodeMeta,
+  type OutboundEncodeMeta,
+  type OutboundHttpRequest,
+  type ProtocolTranslator,
+} from "./translators/index.js";
+export {
+  createThinkTagStreamSplitter,
+  type ThinkTagSplitChunk,
+} from "./translators/openai-chat.js";
+
+// Real-Time Route Telemetry
+export {
+  RouteTelemetryBus,
+  type RouteCompleteEvent,
+  type RouteDispatchEvent,
+  type RouteErrorEvent,
+  type RouteFailoverEvent,
+  type RouteHopEvent,
+  type RouteTelemetryAnyListener,
+  type RouteTelemetryBusOptions,
+  type RouteTelemetryEventMap,
+  type RouteTelemetryEventName,
+  type RouteTelemetryListener,
+  type RouteTelemetryRecord,
+} from "./telemetry.js";
+
+// Smart Router, Account Pool & Auto-Failover
+export {
+  AccountPool,
+  classifyHttpFailure,
+  classifyRequestComplexity,
+  classifyThrownFailure,
+  createLocalAwareFetch,
+  directNodeFetch,
+  executeWithFailover,
+  hasActiveEnvProxy,
+  isSpecialLocalOrVirtualHost,
+  parseRetryAfterMs,
+  RequestTimeoutError,
+  sanitizeRequestForDialect,
+  clearCopilotSessionCache,
+  extractQuotaWindowHeaders,
+  isAnthropicOAuthToken,
+  isGeminiOAuthToken,
+  parseResetDurationMs,
+  resolveEndpointRuntimeAuth,
+  SmartRouter,
+  StrategyPlanner,
+  TtftTimeoutError,
+  type AccountPoolOptions,
+  type BillingMode,
+  type QuotaWindowTelemetry,
+  type ComplexityLevel,
+  type EndpointHealthSnapshot,
+  type EndpointHealthStatus,
+  type EndpointTier,
+  type FailoverExecutionOptions,
+  type FailureRecordInput,
+  type ModelEndpoint,
+  type RequestComplexityAssessment,
+  type RouterStreamOptions,
+  type RoutingConditionRule,
+  type RoutingGroup,
+  type RoutingRuleConditionKind,
+  type RoutingStrategy,
+  type SmartRouterOptions,
+  type StrategySelection,
+  type SuccessRecordMetrics,
+} from "./router/index.js";
+
+// Opt-In Local Secret Masker
+export {
+  computeShannonEntropy,
+  restoreStreamEvents,
+  SecretMasker,
+  type SecretMaskerOptions,
+  type SecretMaskResult,
+  type SecretPatternRule,
+  type StreamRestorer,
+  type StreamRestorerOptions,
+} from "./privacy/secret-masker.js";
+
+// Optional Local Loopback HTTP Gateway
+export {
+  createLocalGateway,
+  LocalGateway,
+  type LocalGatewayAddress,
+  type LocalGatewayOptions,
+} from "./gateway/http-server.js";
+
+// Production Model Capability & Provider Parameter Compatibility Matrix
+export {
+  clampMaxTokensToContextWindow,
+  inferModelCapabilities,
+  isProviderContextOverflowError,
+  resolveGemini25ThinkingBudget,
+  toGeminiThinkingLevel,
+  type GeminiThinkingWireMode,
+  type ResolvedModelCapabilities,
+} from "./model-capabilities.js";

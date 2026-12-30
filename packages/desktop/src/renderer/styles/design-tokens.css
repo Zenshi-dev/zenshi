@@ -1,0 +1,1997 @@
+@import "tailwindcss";
+
+/*
+ * Zenshi Desktop — Single Centralized Design Token Sheet (`--zenshi-*`)
+ *
+ * Clean-room cool-stone / obsidian developer instrument system with WCAG 2.2 AA
+ * contrast (>= 4.5:1 text, >= 3:1 UI controls), native Windows 11 Variable +
+ * CJK precision typography, 4px modular spacing, 3 non-zero radius tiers
+ * (6px / 12px / 16px), onboarding velocity-matched brand rise choreography,
+ * thinking shimmer alpha mask, and reduced-motion + focus-visible guarantees.
+ */
+
+@theme {
+  --color-zenshi-bg: var(--zenshi-bg);
+  --color-zenshi-surface: var(--zenshi-surface);
+  --color-zenshi-card: var(--zenshi-card);
+  --color-zenshi-sidebar: var(--zenshi-sidebar);
+  --color-zenshi-fg: var(--zenshi-fg);
+  --color-zenshi-fg-secondary: var(--zenshi-fg-secondary);
+  --color-zenshi-muted: var(--zenshi-muted);
+  --color-zenshi-primary: var(--zenshi-primary);
+  --color-zenshi-primary-fg: var(--zenshi-primary-fg);
+  --color-zenshi-border: var(--zenshi-border);
+  --color-zenshi-border-strong: var(--zenshi-border-strong);
+  --color-zenshi-success: var(--zenshi-success);
+  --color-zenshi-warning: var(--zenshi-warning);
+  --color-zenshi-danger: var(--zenshi-danger);
+  --color-zenshi-mascot-body: var(--zenshi-mascot-body);
+  --color-zenshi-mascot-highlight: var(--zenshi-mascot-highlight);
+  --color-zenshi-mascot-shade: var(--zenshi-mascot-shade);
+  --color-zenshi-mascot-eye: var(--zenshi-mascot-eye);
+
+  --font-display: var(--zenshi-font-display);
+  --font-sans: var(--zenshi-font-sans);
+  --font-mono: var(--zenshi-font-mono);
+
+  --radius-sm: 4px;
+  --radius-md: var(--zenshi-radius-sm);
+  --radius-lg: 8px;
+  --radius-xl: var(--zenshi-radius-md);
+  --radius-2xl: var(--zenshi-radius-lg);
+
+  --ease-craft: var(--zenshi-ease-expo-out);
+  --duration-micro: var(--zenshi-dur-micro);
+  --duration-standard: var(--zenshi-dur-base);
+  --duration-overlay: var(--zenshi-dur-overlay);
+}
+
+:root,
+:root.light,
+[data-theme="light"] {
+  color-scheme: light;
+
+  /* Surfaces (unified warm-neutral alabaster outer shell + inset floating white sheet) */
+  --zenshi-bg: #F8F8F9;
+  --zenshi-surface: #F2F3F5;
+  --zenshi-card: #FFFFFF;
+  --zenshi-sidebar: #F8F8F9;
+  --zenshi-viewport: #EFF1F4;
+  --zenshi-composer-tray: #F3F3F5;
+  --zenshi-scrim: rgb(15 18 24 / 0.24);
+
+  /* Ink & Hierarchy (all >= 4.5:1 on --zenshi-bg, --zenshi-surface, and --zenshi-card) */
+  --zenshi-fg: #101114;
+  --zenshi-fg-secondary: #3F424B;
+  --zenshi-muted: #585C66;
+  --zenshi-placeholder: #686D78;
+  --zenshi-code-fg: #1B4B72;
+
+  /* Primary Accent & Semantic Status (crisp non-violet cobalt, WCAG AA verified) */
+  --zenshi-primary: #2563C9;
+  --zenshi-primary-fg: #FFFFFF;
+  --zenshi-link: #1D57C4;
+  --zenshi-success: #236B3B;
+  --zenshi-warning: #8A5A00;
+  --zenshi-danger: #B82828;
+  --zenshi-error: #B82828;
+
+  /* Window Controls */
+  --zenshi-window-close-hover: #E81123;
+  --zenshi-window-close-hover-fg: #FFFFFF;
+
+  /* Telemetry Sprite Palette (Signal Cobalt-Cyan) */
+  --zenshi-mascot-body: #1E6AE1;
+  --zenshi-mascot-wing: #1550B0;
+  --zenshi-mascot-highlight: #7CC8FF;
+  --zenshi-mascot-shade: #103980;
+  --zenshi-mascot-eye: #0E131D;
+  --zenshi-mascot-glow: #58B9FF;
+
+  /* Composer-Roof Starflower Ink Spirit Mascot Tokens (Light) */
+  --zenshi-spirit-body: #1E222B;
+  --zenshi-spirit-highlight: #384152;
+  --zenshi-spirit-shade: #12151C;
+  --zenshi-spirit-eye: #E8F5FF;
+  --zenshi-spirit-pupil: #58B9FF;
+  --zenshi-spirit-crest: #1E6AE1;
+  --zenshi-spirit-crest-core: #58B9FF;
+  --zenshi-spirit-blush: #E07A5F;
+  --zenshi-spirit-shadow: rgb(15 18 24 / 0.14);
+  --zenshi-spirit-cobalt-body: #1E6AE1;
+  --zenshi-spirit-cobalt-highlight: #6EC1FF;
+  --zenshi-spirit-cobalt-shade: #13469E;
+  --zenshi-spirit-cobalt-eye: #0E131D;
+  --zenshi-spirit-cobalt-pupil: #F8FAFC;
+  --zenshi-spirit-cobalt-crest: #D49A2A;
+  --zenshi-spirit-prop-wood: #8C6239;
+  --zenshi-spirit-prop-leaf: #2A8C55;
+  --zenshi-spirit-prop-warm: #E09F3E;
+  --zenshi-spirit-aurora-1: #2563EB;
+  --zenshi-spirit-aurora-2: #0EA5E9;
+  --zenshi-spirit-aurora-3: #10B981;
+  --zenshi-spirit-aurora-4: #F59E0B;
+  --zenshi-spirit-aurora-5: #E07A5F;
+
+  /* Optical Stream Ink Ramp, Smooth Caret, Specular Rim & Semantic Horizon */
+  --zenshi-stream-ink-0: color-mix(in srgb, var(--zenshi-fg) 26%, transparent);
+  --zenshi-stream-ink-1: color-mix(in srgb, var(--zenshi-fg) 52%, transparent);
+  --zenshi-stream-ink-2: color-mix(in srgb, var(--zenshi-fg) 76%, transparent);
+  --zenshi-stream-ink-3: color-mix(in srgb, var(--zenshi-fg) 91%, transparent);
+  --zenshi-caret-bg: var(--zenshi-primary);
+  --zenshi-caret-glow: color-mix(in srgb, var(--zenshi-primary) 28%, transparent);
+  --zenshi-rim-highlight: color-mix(in srgb, var(--zenshi-primary) 36%, var(--zenshi-border-strong));
+  --zenshi-aura-working: radial-gradient(75% 100% at 50% 100%, color-mix(in srgb, var(--zenshi-primary) 11%, transparent), transparent 76%);
+  --zenshi-aura-attention: radial-gradient(75% 100% at 50% 100%, color-mix(in srgb, var(--zenshi-warning) 13%, transparent), transparent 76%);
+  --zenshi-aura-error: radial-gradient(75% 100% at 50% 100%, color-mix(in srgb, var(--zenshi-danger) 12%, transparent), transparent 76%);
+
+  /* Monochrome Derived Surfaces & Hairline Borders */
+  --zenshi-hover: color-mix(in srgb, var(--zenshi-fg) 4.5%, transparent);
+  --zenshi-press: color-mix(in srgb, var(--zenshi-fg) 8%, transparent);
+  --zenshi-border: color-mix(in srgb, var(--zenshi-fg) 6.5%, transparent);
+  --zenshi-border-strong: color-mix(in srgb, var(--zenshi-fg) 13%, transparent);
+  --zenshi-card-border: color-mix(in srgb, var(--zenshi-fg) 6.5%, transparent);
+  --zenshi-fill-subtle: color-mix(in srgb, var(--zenshi-fg) 3.5%, transparent);
+  --zenshi-fill-muted: color-mix(in srgb, var(--zenshi-fg) 6%, transparent);
+  --zenshi-accent-soft: color-mix(in srgb, var(--zenshi-primary) 10%, transparent);
+  --zenshi-success-soft: color-mix(in srgb, var(--zenshi-success) 11%, transparent);
+  --zenshi-warning-soft: color-mix(in srgb, var(--zenshi-warning) 13%, transparent);
+  --zenshi-danger-soft: color-mix(in srgb, var(--zenshi-danger) 11%, transparent);
+  --zenshi-switch-off-bg: #8C93A0;
+  --zenshi-focus-ring: color-mix(in srgb, var(--zenshi-primary) 65%, transparent);
+
+  /* Elevation */
+  --zenshi-shadow-sm: 0 1px 3px 0 rgb(15 18 24 / 0.04), 0 1px 2px -1px rgb(15 18 24 / 0.03);
+  --zenshi-shadow-md: 0 16px 36px -12px rgb(15 18 24 / 0.12), 0 4px 12px -4px rgb(15 18 24 / 0.06);
+  --zenshi-shadow-modal: 0 24px 64px -16px rgb(15 18 24 / 0.22), 0 6px 20px -6px rgb(15 18 24 / 0.08);
+  --zenshi-onboarding-glow: radial-gradient(120% 70% at 50% 100%, rgb(49 134 255 / 0.48), rgb(92 198 252 / 0.22) 45%, transparent 75%);
+
+  /* Onboarding Theme Miniature Preview Palette */
+  --zenshi-preview-light-frame: #CCCED3;
+  --zenshi-preview-light-sidebar: #F4F5F7;
+  --zenshi-preview-light-canvas: #FFFFFF;
+  --zenshi-preview-light-pill: #7D818A;
+  --zenshi-preview-light-c1: #2563EB;
+  --zenshi-preview-light-c2: #60C5F8;
+  --zenshi-preview-light-c3: #D4B475;
+  --zenshi-preview-light-c4: #9E7CD8;
+  --zenshi-preview-light-c5: #A62626;
+  --zenshi-preview-dark-frame: #3D4047;
+  --zenshi-preview-dark-sidebar: #18191C;
+  --zenshi-preview-dark-canvas: #202226;
+  --zenshi-preview-dark-pill: #454850;
+  --zenshi-preview-dark-c1: #3B82F6;
+  --zenshi-preview-dark-c2: #7DD3FC;
+  --zenshi-preview-dark-c3: #D4B87A;
+  --zenshi-preview-dark-c4: #B18CE8;
+  --zenshi-preview-dark-c5: #E5484D;
+
+  /* Diff Viewer & Editorial Bubble Tokens (Light — Syntax-Preserving 16% Alpha Tints) */
+  --zenshi-user-bubble-bg: color-mix(in srgb, var(--zenshi-fg) 5.5%, var(--zenshi-bg));
+  --zenshi-user-queued-bg: color-mix(in srgb, var(--zenshi-primary) 9%, var(--zenshi-bg));
+  --zenshi-composer-ring: color-mix(in srgb, var(--zenshi-fg) 10%, transparent);
+  --zenshi-composer-ring-focus: color-mix(in srgb, var(--zenshi-fg) 22%, transparent);
+  --zenshi-diff-add-bg: color-mix(in srgb, #1E9E3C 15%, transparent);
+  --zenshi-diff-add-text: #1B5A31;
+  --zenshi-diff-del-bg: color-mix(in srgb, #CD2054 13%, transparent);
+  --zenshi-diff-del-text: #991F1F;
+
+  /* 20 Code Syntax Highlighting Tokens (Light) */
+  --zenshi-syntax-default-fg: #1E1F24;
+  --zenshi-syntax-comment: #5C6370;
+  --zenshi-syntax-punctuation: #545A66;
+  --zenshi-syntax-property: #9A3B12;
+  --zenshi-syntax-deleted: #B82828;
+  --zenshi-syntax-inserted: #236B3B;
+  --zenshi-syntax-tag: #B02A4A;
+  --zenshi-syntax-constant: #964B00;
+  --zenshi-syntax-number: #9E3D0F;
+  --zenshi-syntax-string: #2D6A2E;
+  --zenshi-syntax-attr-name: #8A5A00;
+  --zenshi-syntax-builtin: #0F6A82;
+  --zenshi-syntax-operator: #7D5422;
+  --zenshi-syntax-variable: #B04A14;
+  --zenshi-syntax-attr-value: #2D6A2E;
+  --zenshi-syntax-keyword: #1D57C4;
+  --zenshi-syntax-function: #0E6684;
+  --zenshi-syntax-class-name: #8C510A;
+  --zenshi-syntax-regex: #A63616;
+  --zenshi-syntax-important: #B82828;
+
+  /* Precision Native Variable + CJK Typography Roles */
+  --zenshi-font-display: "Segoe UI Variable Display", "Segoe UI", -apple-system, BlinkMacSystemFont, "PingFang SC", "HarmonyOS Sans SC", "Microsoft YaHei UI", system-ui, sans-serif;
+  --zenshi-font-sans: "Segoe UI Variable Text", "Segoe UI", -apple-system, BlinkMacSystemFont, "PingFang SC", "HarmonyOS Sans SC", "Microsoft YaHei UI", system-ui, sans-serif;
+  --zenshi-font-mono: "JetBrains Mono", "Cascadia Mono", "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  /* Type Scale (>= 11px floor) */
+  --zenshi-text-2xs: 11px;
+  --zenshi-text-xs: 12px;
+  --zenshi-text-sm: 13px;
+  --zenshi-text-base: 14px;
+  --zenshi-text-lg: 16px;
+  --zenshi-text-xl: 20px;
+
+  /* Spacing & Layout Geometry (4px modular grid + 760px centered reading column) */
+  --zenshi-space-1: 4px;
+  --zenshi-space-2: 8px;
+  --zenshi-space-3: 12px;
+  --zenshi-space-4: 16px;
+  --zenshi-space-6: 24px;
+  --zenshi-space-8: 32px;
+  --zenshi-pad-x: 16px;
+  --zenshi-col-max: 720px;
+  --zenshi-measure-max: 68ch;
+  --zenshi-inline-pad: max(var(--zenshi-pad-x), calc((100% - var(--zenshi-col-max)) / 2));
+  --zenshi-titlebar-h: 40px;
+  --zenshi-sidebar-w: 260px;
+  --zenshi-aux-w: 440px;
+  --zenshi-card-gap: 8px;
+
+  /* Radius Scale (strictly 3 non-zero tiers: 6px, 12px, 16px) */
+  --zenshi-radius-none: 0px;
+  --zenshi-radius-sm: 6px;
+  --zenshi-radius-md: 12px;
+  --zenshi-radius-lg: 16px;
+  --zenshi-radius-full: 9999px;
+
+  /* Motion & Ergonomics */
+  --zenshi-ease-expo-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --zenshi-dur-micro: 120ms;
+  --zenshi-dur-fast: 160ms;
+  --zenshi-dur-base: 220ms;
+  --zenshi-dur-overlay: 320ms;
+}
+
+:root.dark,
+[data-theme="dark"] {
+  color-scheme: dark;
+
+  /* Surfaces (tinted obsidian outer shell + inset floating charcoal sheet) */
+  --zenshi-bg: #111215;
+  --zenshi-surface: #1C1E23;
+  --zenshi-card: #17181C;
+  --zenshi-sidebar: #111215;
+  --zenshi-viewport: #0D0E11;
+  --zenshi-composer-tray: #1E2026;
+  --zenshi-scrim: rgb(0 0 0 / 0.56);
+
+  /* Ink & Hierarchy (all >= 4.5:1 on --zenshi-bg and --zenshi-card) */
+  --zenshi-fg: #F2F3F6;
+  --zenshi-fg-secondary: #D4D7DF;
+  --zenshi-muted: #969BA7;
+  --zenshi-placeholder: #858A96;
+  --zenshi-code-fg: #8CC8F2;
+
+  /* Primary Accent & Semantic Status (crisp cobalt, WCAG AA verified) */
+  --zenshi-primary: #4F8FF7;
+  --zenshi-primary-fg: #0F141E;
+  --zenshi-link: #6CA4FA;
+  --zenshi-success: #5CB874;
+  --zenshi-warning: #DFB342;
+  --zenshi-danger: #EF6B6B;
+  --zenshi-error: #EF6B6B;
+
+  /* Window Controls */
+  --zenshi-window-close-hover: #E81123;
+  --zenshi-window-close-hover-fg: #FFFFFF;
+
+  /* Telemetry Sprite Palette */
+  --zenshi-mascot-body: #4F8FF7;
+  --zenshi-mascot-wing: #2B6ED9;
+  --zenshi-mascot-highlight: #9AD4FF;
+  --zenshi-mascot-shade: #1A4B9C;
+  --zenshi-mascot-eye: #0E131D;
+  --zenshi-mascot-glow: #7CC8FF;
+
+  /* Composer-Roof Starflower Ink Spirit Mascot Tokens (Dark) */
+  --zenshi-spirit-body: #252B38;
+  --zenshi-spirit-highlight: #414B61;
+  --zenshi-spirit-shade: #161A22;
+  --zenshi-spirit-eye: #F0F8FF;
+  --zenshi-spirit-pupil: #7CC8FF;
+  --zenshi-spirit-crest: #EBF5FF;
+  --zenshi-spirit-crest-core: #64C2FF;
+  --zenshi-spirit-blush: #EB8A70;
+  --zenshi-spirit-shadow: rgb(4 6 10 / 0.42);
+  --zenshi-spirit-cobalt-body: #4F8FF7;
+  --zenshi-spirit-cobalt-highlight: #9AD4FF;
+  --zenshi-spirit-cobalt-shade: #1F57B8;
+  --zenshi-spirit-cobalt-eye: #0E131D;
+  --zenshi-spirit-cobalt-pupil: #F8FAFC;
+  --zenshi-spirit-cobalt-crest: #F3C35A;
+  --zenshi-spirit-prop-wood: #B07D4F;
+  --zenshi-spirit-prop-leaf: #4CC37A;
+  --zenshi-spirit-prop-warm: #F5B84E;
+  --zenshi-spirit-aurora-1: #4F8FF7;
+  --zenshi-spirit-aurora-2: #38BDF8;
+  --zenshi-spirit-aurora-3: #34D399;
+  --zenshi-spirit-aurora-4: #FBBF24;
+  --zenshi-spirit-aurora-5: #F08A6C;
+
+  /* Optical Stream Ink Ramp, Smooth Caret, Specular Rim & Semantic Horizon (Dark) */
+  --zenshi-stream-ink-0: color-mix(in srgb, var(--zenshi-fg) 26%, transparent);
+  --zenshi-stream-ink-1: color-mix(in srgb, var(--zenshi-fg) 52%, transparent);
+  --zenshi-stream-ink-2: color-mix(in srgb, var(--zenshi-fg) 76%, transparent);
+  --zenshi-stream-ink-3: color-mix(in srgb, var(--zenshi-fg) 91%, transparent);
+  --zenshi-caret-bg: var(--zenshi-primary);
+  --zenshi-caret-glow: color-mix(in srgb, var(--zenshi-primary) 38%, transparent);
+  --zenshi-rim-highlight: color-mix(in srgb, var(--zenshi-mascot-highlight) 42%, var(--zenshi-border-strong));
+  --zenshi-aura-working: radial-gradient(75% 100% at 50% 100%, color-mix(in srgb, var(--zenshi-primary) 15%, transparent), transparent 76%);
+  --zenshi-aura-attention: radial-gradient(75% 100% at 50% 100%, color-mix(in srgb, var(--zenshi-warning) 16%, transparent), transparent 76%);
+  --zenshi-aura-error: radial-gradient(75% 100% at 50% 100%, color-mix(in srgb, var(--zenshi-danger) 15%, transparent), transparent 76%);
+
+  /* Monochrome Derived Surfaces & Borders */
+  --zenshi-hover: color-mix(in srgb, var(--zenshi-fg) 5.5%, transparent);
+  --zenshi-press: color-mix(in srgb, var(--zenshi-fg) 9.5%, transparent);
+  --zenshi-border: color-mix(in srgb, var(--zenshi-fg) 8%, transparent);
+  --zenshi-border-strong: color-mix(in srgb, var(--zenshi-fg) 15%, transparent);
+  --zenshi-card-border: color-mix(in srgb, var(--zenshi-fg) 8%, transparent);
+  --zenshi-fill-subtle: color-mix(in srgb, var(--zenshi-fg) 4.5%, transparent);
+  --zenshi-fill-muted: color-mix(in srgb, var(--zenshi-fg) 7.5%, transparent);
+  --zenshi-accent-soft: color-mix(in srgb, var(--zenshi-primary) 15%, transparent);
+  --zenshi-success-soft: color-mix(in srgb, var(--zenshi-success) 15%, transparent);
+  --zenshi-warning-soft: color-mix(in srgb, var(--zenshi-warning) 15%, transparent);
+  --zenshi-danger-soft: color-mix(in srgb, var(--zenshi-danger) 15%, transparent);
+  --zenshi-switch-off-bg: #3D424D;
+  --zenshi-focus-ring: color-mix(in srgb, var(--zenshi-primary) 70%, transparent);
+
+  /* Elevation */
+  --zenshi-shadow-sm: 0 1px 4px 0 rgb(0 0 0 / 0.35);
+  --zenshi-shadow-md: 0 18px 40px -12px rgb(0 0 0 / 0.65), 0 4px 12px -4px rgb(0 0 0 / 0.45);
+  --zenshi-shadow-modal: 0 28px 72px -16px rgb(0 0 0 / 0.78), 0 8px 24px -8px rgb(0 0 0 / 0.55);
+  --zenshi-onboarding-glow: radial-gradient(120% 70% at 50% 100%, rgb(49 134 255 / 0.42), rgb(92 198 252 / 0.18) 45%, transparent 75%);
+
+  /* Diff Viewer & Editorial Bubble Tokens (Dark — Syntax-Preserving 17% Alpha Tints) */
+  --zenshi-user-bubble-bg: color-mix(in srgb, var(--zenshi-fg) 8%, var(--zenshi-card));
+  --zenshi-user-queued-bg: color-mix(in srgb, var(--zenshi-primary) 13%, var(--zenshi-card));
+  --zenshi-composer-ring: color-mix(in srgb, var(--zenshi-fg) 12%, transparent);
+  --zenshi-composer-ring-focus: color-mix(in srgb, var(--zenshi-fg) 26%, transparent);
+  --zenshi-diff-add-bg: color-mix(in srgb, #32D74B 17%, transparent);
+  --zenshi-diff-add-text: #8AE0A0;
+  --zenshi-diff-del-bg: color-mix(in srgb, #FF2C56 16%, transparent);
+  --zenshi-diff-del-text: #F79D9D;
+
+  /* 20 Code Syntax Highlighting Tokens (Dark) */
+  --zenshi-syntax-default-fg: #E6E7EB;
+  --zenshi-syntax-comment: #8D94A2;
+  --zenshi-syntax-punctuation: #A3A9B6;
+  --zenshi-syntax-property: #F09D67;
+  --zenshi-syntax-deleted: #EF6B6B;
+  --zenshi-syntax-inserted: #6BCB84;
+  --zenshi-syntax-tag: #F2798F;
+  --zenshi-syntax-constant: #F0B866;
+  --zenshi-syntax-number: #F0A36B;
+  --zenshi-syntax-string: #8BD48A;
+  --zenshi-syntax-attr-name: #E5C07B;
+  --zenshi-syntax-builtin: #6CC4DC;
+  --zenshi-syntax-operator: #D9AD7C;
+  --zenshi-syntax-variable: #F2A56B;
+  --zenshi-syntax-attr-value: #8BD48A;
+  --zenshi-syntax-keyword: #6CA4FA;
+  --zenshi-syntax-function: #76C7E2;
+  --zenshi-syntax-class-name: #E5C07B;
+  --zenshi-syntax-regex: #F09070;
+  --zenshi-syntax-important: #EF6B6B;
+}
+
+/* Curated Optical Surface Palettes (WCAG 2.2 AA Contrast Verified) */
+:root[data-palette="crystal"]:not(.dark),
+[data-theme="light"][data-palette="crystal"] {
+  --zenshi-bg: #EBF0F7;
+  --zenshi-surface: #E5ECF5;
+  --zenshi-card: #F9FBFE;
+  --zenshi-sidebar: #EBF0F7;
+  --zenshi-viewport: #E2EAF4;
+  --zenshi-composer-tray: #E6EDF6;
+  --zenshi-fg: #111827;
+  --zenshi-fg-secondary: #334155;
+  --zenshi-muted: #526075;
+}
+
+:root[data-palette="alabaster"]:not(.dark),
+[data-theme="light"][data-palette="alabaster"] {
+  --zenshi-bg: #ECE7DF;
+  --zenshi-surface: #E6E0D6;
+  --zenshi-card: #F8F6F0;
+  --zenshi-sidebar: #ECE7DF;
+  --zenshi-viewport: #E3DDD2;
+  --zenshi-composer-tray: #EAE4DA;
+  --zenshi-fg: #1C1A17;
+  --zenshi-fg-secondary: #3D3933;
+  --zenshi-muted: #5E5950;
+  --zenshi-primary: #1F5AC0;
+}
+
+:root[data-palette="sakura"]:not(.dark),
+[data-theme="light"][data-palette="sakura"] {
+  --zenshi-bg: #FDF5F8;
+  --zenshi-surface: #FAEBF1;
+  --zenshi-card: #FFFCFD;
+  --zenshi-sidebar: #FDF5F8;
+  --zenshi-viewport: #F8E5ED;
+  --zenshi-composer-tray: #FCECF3;
+  --zenshi-fg: #24121B;
+  --zenshi-fg-secondary: #4E2C3C;
+  --zenshi-muted: #73475B;
+  --zenshi-placeholder: #84596D;
+  --zenshi-primary: #C2255C;
+  --zenshi-primary-fg: #FFFFFF;
+  --zenshi-link: #B51D53;
+  --zenshi-border: color-mix(in srgb, #8C2D56 12%, transparent);
+  --zenshi-border-strong: color-mix(in srgb, #8C2D56 21%, transparent);
+}
+
+:root[data-palette="sakura"]:not(.dark) body,
+[data-theme="light"][data-palette="sakura"] body {
+  background-image:
+    radial-gradient(64% 48% at 86% 6%, rgb(244 114 182 / 0.11), transparent 72%),
+    radial-gradient(54% 44% at 12% 94%, rgb(251 168 205 / 0.09), transparent 70%);
+}
+
+:root.dark[data-palette="obsidian"],
+[data-theme="dark"][data-palette="obsidian"] {
+  --zenshi-bg: #0A0B0E;
+  --zenshi-surface: #14161B;
+  --zenshi-card: #0F1115;
+  --zenshi-sidebar: #0A0B0E;
+  --zenshi-viewport: #08090C;
+  --zenshi-composer-tray: #16181E;
+  --zenshi-fg: #F3F4F7;
+  --zenshi-fg-secondary: #D5D8E0;
+  --zenshi-muted: #989DA9;
+}
+
+:root.dark[data-palette="warm"],
+[data-theme="dark"][data-palette="warm"] {
+  --zenshi-bg: #111110;
+  --zenshi-surface: #1B1A18;
+  --zenshi-card: #151513;
+  --zenshi-sidebar: #111110;
+  --zenshi-viewport: #0D0D0C;
+  --zenshi-composer-tray: #1D1C1A;
+  --zenshi-fg: #F2EFE9;
+  --zenshi-fg-secondary: #D6D2C9;
+  --zenshi-muted: #9E998E;
+}
+
+:root.dark[data-palette="sakura"],
+[data-theme="dark"][data-palette="sakura"] {
+  --zenshi-bg: #130E12;
+  --zenshi-surface: #1E171D;
+  --zenshi-card: #181217;
+  --zenshi-sidebar: #130E12;
+  --zenshi-viewport: #0F0B0E;
+  --zenshi-composer-tray: #211920;
+  --zenshi-fg: #F5EDF1;
+  --zenshi-fg-secondary: #D8CBD2;
+  --zenshi-muted: #A4939D;
+  --zenshi-placeholder: #8C7884;
+  --zenshi-primary: #EC5C94;
+  --zenshi-primary-fg: #14090E;
+  --zenshi-link: #F472B6;
+  --zenshi-border: color-mix(in srgb, #F472B6 12%, transparent);
+  --zenshi-border-strong: color-mix(in srgb, #F472B6 22%, transparent);
+}
+
+/* Zero-Reflow W3C Custom Highlight Streaming Token Ink Ramp */
+::highlight(zenshi-stream-0) {
+  color: var(--zenshi-stream-ink-0);
+}
+::highlight(zenshi-stream-1) {
+  color: var(--zenshi-stream-ink-1);
+}
+::highlight(zenshi-stream-2) {
+  color: var(--zenshi-stream-ink-2);
+}
+::highlight(zenshi-stream-3) {
+  color: var(--zenshi-stream-ink-3);
+}
+
+/* Proximity-Reactive Optical Specular Rim on Composer Card */
+.zenshi-composer-optical-rim {
+  position: relative;
+}
+.zenshi-composer-optical-rim::before {
+  content: "";
+  position: absolute;
+  inset: -1px;
+  border-radius: inherit;
+  padding: 1px;
+  pointer-events: none;
+  opacity: var(--zenshi-rim-alpha, 0);
+  background: radial-gradient(
+    180px circle at var(--zenshi-rim-x, 50%) 0%,
+    var(--zenshi-rim-highlight),
+    transparent 78%
+  );
+  -webkit-mask:
+    linear-gradient(var(--zenshi-fg) 0 0) content-box,
+    linear-gradient(var(--zenshi-fg) 0 0);
+  -webkit-mask-composite: xor;
+  mask-composite: exclude;
+  transition: opacity var(--zenshi-dur-fast) var(--zenshi-ease-expo-out);
+}
+
+/* Base Surface & Precision Typography Defaults (16px rem root so Tailwind rem scale stays 1:1; 14px body base) */
+html {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  font-size: 16px;
+  background-color: var(--zenshi-bg);
+  color: var(--zenshi-fg);
+}
+
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  background-color: var(--zenshi-bg);
+  color: var(--zenshi-fg);
+  font-family: var(--zenshi-font-sans);
+  font-size: var(--zenshi-text-base);
+  font-weight: 400;
+  line-height: 1.45;
+  letter-spacing: 0;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  font-synthesis: none;
+}
+
+code,
+pre,
+kbd,
+samp,
+.zenshi-mono {
+  font-family: var(--zenshi-font-mono);
+  text-autospace: no-autospace;
+}
+
+h1,
+h2,
+h3 {
+  text-wrap: balance;
+}
+
+.zenshi-prose p,
+.zenshi-prose li,
+.zenshi-prose blockquote {
+  text-wrap: pretty;
+  text-autospace: normal;
+}
+
+.zenshi-tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Frameless Window Drag Regions */
+.zenshi-drag-region {
+  -webkit-app-region: drag;
+}
+
+.zenshi-no-drag {
+  -webkit-app-region: no-drag;
+}
+
+/* Centered Ergonomic Reading Column */
+.zenshi-reading-col {
+  width: 100%;
+  max-width: var(--zenshi-col-max);
+  margin-inline: auto;
+  padding-inline: var(--zenshi-pad-x);
+}
+
+/* Keyboard Keycap Badge */
+.zenshi-kbd {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 22px;
+  padding: 0 6px;
+  border: 1px solid var(--zenshi-border-strong);
+  border-radius: var(--zenshi-radius-sm);
+  background-color: var(--zenshi-fill-subtle);
+  color: var(--zenshi-muted);
+  font-family: var(--zenshi-font-mono);
+  font-size: var(--zenshi-text-2xs);
+  line-height: 20px;
+}
+
+/* Quiet Overlay-Style Hairline Scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--zenshi-fg) 14%, transparent);
+  border-radius: var(--zenshi-radius-full);
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: color-mix(in srgb, var(--zenshi-fg) 28%, transparent);
+}
+
+/* Inset Shell, Raised Sidebar Button, Soft Watermark & Concentric Composer */
+.zenshi-inset-shell {
+  background-color: var(--zenshi-card);
+  border: 1px solid color-mix(in srgb, var(--zenshi-fg) 4.5%, transparent);
+  border-radius: var(--zenshi-radius-lg);
+  box-shadow: 0 1px 3px 0 rgb(15 18 24 / 0.025);
+}
+
+:root.dark .zenshi-inset-shell,
+[data-theme="dark"] .zenshi-inset-shell {
+  border-color: color-mix(in srgb, var(--zenshi-fg) 7.5%, transparent);
+  box-shadow: 0 1px 4px 0 rgb(0 0 0 / 0.35);
+}
+
+.zenshi-sidebar-raised {
+  background-color: var(--zenshi-card);
+  border: 1px solid color-mix(in srgb, var(--zenshi-fg) 5.5%, transparent);
+  box-shadow: 0 1px 2px 0 rgb(15 18 24 / 0.03);
+  transition: border-color var(--zenshi-dur-fast) var(--zenshi-ease-expo-out),
+    background-color var(--zenshi-dur-fast) var(--zenshi-ease-expo-out);
+}
+
+.zenshi-sidebar-raised:hover {
+  border-color: var(--zenshi-border-strong);
+  background-color: var(--zenshi-card);
+}
+
+.zenshi-surface-composer {
+  background-color: var(--zenshi-composer-tray);
+  border: 1px solid color-mix(in srgb, var(--zenshi-fg) 4.5%, transparent);
+  box-shadow:
+    0 12px 32px -12px rgb(16 24 40 / 0.07),
+    0 2px 6px -2px rgb(16 24 40 / 0.025);
+  transition: border-color var(--zenshi-dur-base) var(--zenshi-ease-expo-out);
+}
+
+:root.dark .zenshi-surface-composer,
+[data-theme="dark"] .zenshi-surface-composer {
+  box-shadow:
+    0 16px 36px -12px rgb(0 0 0 / 0.48),
+    0 2px 8px -2px rgb(0 0 0 / 0.3);
+}
+
+.zenshi-surface-composer-card {
+  background-color: var(--zenshi-card);
+  border: 1px solid color-mix(in srgb, var(--zenshi-fg) 6%, transparent);
+  box-shadow: 0 1px 2px 0 rgb(15 18 24 / 0.02);
+  transition: border-color var(--zenshi-dur-base) var(--zenshi-ease-expo-out);
+}
+
+.zenshi-surface-composer:focus-within > .zenshi-surface-composer-card {
+  border-color: var(--zenshi-border-strong);
+}
+
+.zenshi-home-watermark {
+  opacity: 0.2;
+  -webkit-mask-image: linear-gradient(rgb(0 0 0) 35%, transparent 100%);
+  mask-image: linear-gradient(rgb(0 0 0) 35%, transparent 100%);
+}
+
+:root.dark .zenshi-home-watermark,
+[data-theme="dark"] .zenshi-home-watermark {
+  opacity: 0.15;
+}
+
+@keyframes zenshi-stage-enter {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.zenshi-stage-enter {
+  animation: zenshi-stage-enter 240ms var(--zenshi-ease-expo-out) both;
+}
+
+/* First-Run Velocity-Matched Brand Unblur & Rise Choreography */
+@keyframes onboardingIntroFadeIn {
+  from {
+    opacity: 0;
+  }
+}
+
+@keyframes onboardingIntroUnblur {
+  from {
+    opacity: 1;
+  }
+  to {
+    opacity: 0;
+  }
+}
+
+@keyframes onboardingIntroRise {
+  from {
+    transform: translate(var(--intro-dx, 0px), var(--intro-dy, 0px)) scale(var(--intro-scale-from, 2.25));
+  }
+}
+
+@keyframes onboardingIntroWait {
+  from,
+  to {
+    opacity: 0;
+  }
+}
+
+@keyframes onboardingContentEnter {
+  from {
+    opacity: 0;
+    transform: translateY(var(--intro-content-dy, 12px));
+  }
+}
+
+@keyframes onboardingContentExit {
+  to {
+    opacity: 0;
+    transform: translateY(-12px);
+    filter: blur(3px);
+  }
+}
+
+.onboarding-intro-mark {
+  animation:
+    onboardingIntroFadeIn var(--intro-in, 1400ms) var(--intro-in-ease, cubic-bezier(0.5, 1, 0.89, 1)) var(--intro-in-at, 500ms) both,
+    onboardingIntroRise var(--intro-rise, 1750ms) var(--intro-rise-ease, cubic-bezier(0.55, 0, 0.24, 1)) var(--intro-rise-at, 1750ms) both;
+}
+
+.onboarding-intro-mark .onboarding-intro-mark-sharp {
+  animation: onboardingIntroFadeIn var(--intro-in, 1400ms) var(--intro-sharp-ease, cubic-bezier(0.5, 1, 0.89, 1)) var(--intro-in-at, 500ms) both;
+}
+
+.onboarding-intro-mark-blur {
+  opacity: 0;
+  filter: blur(4px);
+  animation: onboardingIntroUnblur var(--intro-in, 1400ms) var(--intro-unblur-ease, cubic-bezier(0.25, 1, 0.5, 1)) var(--intro-in-at, 500ms) both;
+}
+
+.onboarding-shell[data-intro="logo"] :is(.entrance-title, .entrance-auth-panel, .entrance-body, .entrance-footer) {
+  animation: onboardingIntroWait 60s;
+  pointer-events: none;
+}
+
+.onboarding-shell[data-intro="content"] :is(.entrance-title, .entrance-auth-panel, .entrance-body, .entrance-footer) {
+  animation: onboardingContentEnter var(--intro-content, 680ms) var(--intro-content-ease, cubic-bezier(0.16, 1, 0.3, 1)) both;
+}
+
+.onboarding-shell[data-intro="content"] .entrance-auth-panel {
+  animation-delay: var(--intro-card-at, 60ms);
+}
+
+.onboarding-shell[data-intro="content"] .entrance-footer {
+  animation-delay: var(--intro-footer-at, 120ms);
+}
+
+.onboarding-shell[data-motion="up-exit"] :is(.entrance-title, .entrance-auth-panel, .entrance-body, .entrance-footer) {
+  animation: onboardingContentExit 320ms cubic-bezier(0.11, 0, 0.5, 0) both;
+}
+
+.onboarding-shell[data-motion="up-exit"] .entrance-auth-panel {
+  animation-delay: 40ms;
+}
+
+.onboarding-shell[data-motion="up-exit"] .entrance-footer {
+  animation-delay: 80ms;
+}
+
+.onboarding-shell[data-motion="up-enter"] .entrance-step {
+  --intro-content-dy: 12px;
+  animation: onboardingContentEnter 640ms cubic-bezier(0.5, 1, 0.89, 1) calc(var(--entrance-step, 0) * 140ms) both;
+}
+
+/* Live Thinking Pulse Star, Smooth Collapsible Drawer, Scroll Fade & Streaming Caret */
+@keyframes zenshi-thinking-pulse {
+  0%,
+  100% {
+    opacity: 0.55;
+    transform: scale(0.88) rotate(0deg);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.06) rotate(45deg);
+  }
+}
+
+.zenshi-thinking-star {
+  color: var(--zenshi-primary);
+  animation: zenshi-thinking-pulse 1.8s ease-in-out infinite;
+}
+
+.zenshi-scroll-fade-y {
+  -webkit-mask-image: linear-gradient(
+    to bottom,
+    transparent 0,
+    rgb(0 0 0) 10px,
+    rgb(0 0 0) calc(100% - 12px),
+    transparent 100%
+  );
+  mask-image: linear-gradient(
+    to bottom,
+    transparent 0,
+    rgb(0 0 0) 10px,
+    rgb(0 0 0) calc(100% - 12px),
+    transparent 100%
+  );
+}
+
+@keyframes zenshi-stream-caret-pulse {
+  0%,
+  100% {
+    opacity: 0.9;
+  }
+  50% {
+    opacity: 0.28;
+  }
+}
+
+.zenshi-stream-caret {
+  display: inline-block;
+  width: 2.5px;
+  height: 14px;
+  margin-left: 3px;
+  vertical-align: -2px;
+  border-radius: var(--zenshi-radius-full);
+  background-color: var(--zenshi-primary);
+  animation: zenshi-stream-caret-pulse 900ms ease-in-out infinite;
+}
+
+/* Thinking Status Sweep Shimmer (solid editorial ink + alpha mask sweep, zero clipping) */
+@keyframes shimmer-text-sweep {
+  from {
+    -webkit-mask-position: 100% 0;
+    mask-position: 100% 0;
+  }
+  to {
+    -webkit-mask-position: 0 0;
+    mask-position: 0 0;
+  }
+}
+
+.zenshi-shimmer-text {
+  display: inline-block;
+  max-width: 100%;
+  color: var(--zenshi-fg);
+  -webkit-mask-image: linear-gradient(
+    90deg,
+    rgb(0 0 0 / 0.54) 0% 36%,
+    rgb(0 0 0) 50%,
+    rgb(0 0 0 / 0.54) 64% 100%
+  );
+  mask-image: linear-gradient(
+    90deg,
+    rgb(0 0 0 / 0.54) 0% 36%,
+    rgb(0 0 0) 50%,
+    rgb(0 0 0 / 0.54) 64% 100%
+  );
+  -webkit-mask-size: 260% 100%;
+  mask-size: 260% 100%;
+  animation: shimmer-text-sweep 1.9s linear infinite;
+}
+
+.zenshi-shimmer-text > .shimmer-text-mask,
+.zenshi-shimmer-text > .shimmer-text-mask > .shimmer-text-track {
+  display: inline;
+}
+
+/* Pause background shimmer & status spinner animations when Electron window is blurred (zero idle GPU burn) */
+[data-window-blurred="true"] .zenshi-shimmer-text,
+[data-window-blurred="true"] .zenshi-status-ring {
+  animation-play-state: paused;
+}
+
+/* Editorial Turn Arrival, Calm Sidebar Working Halo, Settled Prose Containment & Clamp Masks */
+@keyframes zenshi-arrive {
+  from {
+    opacity: 0;
+    transform: translateY(3px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.zenshi-arrive {
+  animation: zenshi-arrive 120ms cubic-bezier(0.2, 0, 0, 1) both;
+}
+
+.zenshi-settled-turn {
+  contain: layout style;
+}
+
+.zenshi-user-clamp-mask {
+  -webkit-mask-image: linear-gradient(to bottom, rgb(0 0 0) 68%, transparent 100%);
+  mask-image: linear-gradient(to bottom, rgb(0 0 0) 68%, transparent 100%);
+}
+
+.zenshi-composer-elevated {
+  background-color: var(--zenshi-card);
+  border: 1px solid var(--zenshi-composer-ring);
+  box-shadow:
+    0 10px 28px -12px rgb(15 18 24 / 0.08),
+    0 2px 6px -2px rgb(15 18 24 / 0.03);
+  transition:
+    border-color var(--zenshi-dur-fast) var(--zenshi-ease-expo-out),
+    box-shadow var(--zenshi-dur-fast) var(--zenshi-ease-expo-out);
+}
+
+:root.dark .zenshi-composer-elevated,
+[data-theme="dark"] .zenshi-composer-elevated {
+  box-shadow:
+    0 14px 32px -12px rgb(0 0 0 / 0.52),
+    0 2px 8px -2px rgb(0 0 0 / 0.34);
+}
+
+.zenshi-composer-elevated:focus-within {
+  border-color: var(--zenshi-composer-ring-focus);
+}
+
+/* Accessible Focus Indicator (WCAG 2.2 AA — quiet neutral input focus, clear control ring) */
+:focus-visible:not(input):not(select):not(textarea) {
+  outline: 2px solid color-mix(in srgb, var(--zenshi-fg) 22%, transparent);
+  outline-offset: 2px;
+}
+
+input:focus-visible:not(.zenshi-bare-input),
+select:focus-visible,
+textarea:focus-visible:not(.zenshi-bare-input) {
+  outline: 1px solid var(--zenshi-border-strong);
+  outline-offset: 0px;
+  border-color: var(--zenshi-border-strong);
+}
+
+.zenshi-bare-input:focus-visible {
+  outline: 2px solid transparent;
+  box-shadow: none;
+}
+
+/* Pointer affordance: every actionable surface shows the hand cursor */
+button:not(:disabled),
+[role="button"]:not([aria-disabled="true"]),
+[role="menuitem"],
+[role="option"],
+[role="tab"],
+[role="switch"],
+summary,
+select,
+input[type="checkbox"],
+input[type="radio"],
+input[type="range"],
+label[for] {
+  cursor: pointer;
+}
+
+button:disabled,
+[aria-disabled="true"] {
+  cursor: default;
+}
+
+/* Glass tooltip + shortcut keycap */
+@keyframes zenshi-tip-in {
+  from {
+    opacity: 0;
+  }
+}
+
+.zenshi-tooltip {
+  color: var(--zenshi-fg-secondary);
+  background-color: color-mix(in srgb, var(--zenshi-card) 86%, transparent);
+  border: 1px solid var(--zenshi-border-strong);
+  border-radius: var(--zenshi-radius-md);
+  box-shadow: 0 4px 12px -4px rgb(16 24 40 / 0.16), 0 1px 2px rgb(16 24 40 / 0.06);
+  -webkit-backdrop-filter: blur(20px) saturate(1.6);
+  backdrop-filter: blur(20px) saturate(1.6);
+  animation: zenshi-tip-in 120ms ease-out both;
+  line-height: 1.4;
+  user-select: none;
+}
+
+.zenshi-tooltip[data-warm="true"] {
+  animation: none;
+}
+
+:root.dark .zenshi-tooltip,
+[data-theme="dark"] .zenshi-tooltip {
+  box-shadow: 0 4px 12px -4px rgb(0 0 0 / 0.5), 0 1px 2px rgb(0 0 0 / 0.3);
+}
+
+.zenshi-keycap {
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  height: 18px;
+  padding-inline: 6px;
+  border-radius: var(--zenshi-radius-full);
+  background-color: color-mix(in srgb, var(--zenshi-fg) 9%, transparent);
+  color: color-mix(in srgb, var(--zenshi-fg-secondary) 55%, var(--zenshi-muted));
+  font-family: var(--zenshi-font-sans);
+  font-size: var(--zenshi-text-2xs);
+  font-weight: 500;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.zenshi-tooltip .zenshi-keycap {
+  display: inline-flex;
+}
+
+/* Conversation row: actions fade over the title through an opaque row-matched gradient */
+.zenshi-row {
+  --zenshi-row-bg: var(--zenshi-sidebar);
+}
+
+.zenshi-row:hover {
+  --zenshi-row-bg: color-mix(in srgb, var(--zenshi-fg) 5%, var(--zenshi-sidebar));
+}
+
+.zenshi-row[data-selected="true"] {
+  --zenshi-row-bg: color-mix(in srgb, var(--zenshi-fg) 8%, var(--zenshi-sidebar));
+}
+
+.zenshi-row-actions {
+  background: linear-gradient(to right, transparent 0%, var(--zenshi-row-bg) 28%);
+}
+
+/* Overlay + dialog + popover motion (slow-in physics) */
+@keyframes zenshi-overlay-in {
+  from {
+    opacity: 0;
+  }
+}
+
+@keyframes zenshi-overlay-out {
+  to {
+    opacity: 0;
+  }
+}
+
+@keyframes zenshi-dialog-in {
+  from {
+    opacity: 0;
+    transform: translateY(14px) scale(0.965);
+  }
+}
+
+@keyframes zenshi-dialog-out {
+  to {
+    opacity: 0;
+    transform: translateY(6px) scale(0.985);
+  }
+}
+
+@keyframes zenshi-pop-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px) scale(0.975);
+  }
+}
+
+.zenshi-overlay-enter {
+  animation: zenshi-overlay-in 220ms ease-out both;
+}
+
+.zenshi-scrim[data-state="open"] {
+  animation: zenshi-overlay-in 240ms ease-out both;
+}
+
+.zenshi-scrim[data-state="closed"] {
+  animation: zenshi-overlay-out 150ms var(--zenshi-ease-expo-out) both;
+  pointer-events: none;
+}
+
+.zenshi-dialog[data-state="open"] {
+  animation: zenshi-dialog-in 340ms var(--zenshi-ease-expo-out) both;
+}
+
+.zenshi-dialog[data-state="closed"] {
+  animation: zenshi-dialog-out 150ms var(--zenshi-ease-expo-out) both;
+}
+
+[role="menu"],
+[role="listbox"],
+[data-testid$="-popover"] {
+  animation: zenshi-pop-in 150ms var(--zenshi-ease-expo-out) both;
+}
+
+/* Full-window voice stage */
+.zenshi-voice-stage {
+  --zenshi-voice-ink: 255 255 255;
+  background-color: rgb(10 11 14 / 0.985);
+  color: rgb(var(--zenshi-voice-ink) / 0.88);
+}
+
+@keyframes zenshi-voice-breathe {
+  0%,
+  100% {
+    opacity: 0.86;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+@keyframes zenshi-voice-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.zenshi-voice-ring {
+  --voice-level: 0;
+  width: 232px;
+  height: 232px;
+  box-sizing: border-box;
+  border: 4px solid rgb(var(--zenshi-voice-ink) / 0.96);
+  border-radius: var(--zenshi-radius-full);
+  box-shadow:
+    0 0 calc(28px + 72px * var(--voice-level)) calc(1px + 12px * var(--voice-level)) rgb(var(--zenshi-voice-ink) / calc(0.2 + 0.32 * var(--voice-level))),
+    inset 0 0 calc(22px + 44px * var(--voice-level)) rgb(var(--zenshi-voice-ink) / calc(0.1 + 0.2 * var(--voice-level)));
+  transform: scale(calc(1 + 0.09 * var(--voice-level)));
+  transition: transform 90ms linear, box-shadow 90ms linear;
+  animation: zenshi-voice-breathe 3.2s ease-in-out infinite;
+}
+
+.zenshi-voice-ring[data-phase="transcribing"] {
+  border-color: transparent;
+  background: conic-gradient(from 0deg, transparent 0 52%, rgb(var(--zenshi-voice-ink) / 0.96) 100%);
+  -webkit-mask: radial-gradient(closest-side, transparent calc(100% - 5px), #000 calc(100% - 4px));
+  mask: radial-gradient(closest-side, transparent calc(100% - 5px), #000 calc(100% - 4px));
+  box-shadow: none;
+  transform: none;
+  transition: none;
+  animation: zenshi-voice-spin 1.1s linear infinite;
+}
+
+.zenshi-voice-meta {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 48px;
+  font-size: var(--zenshi-text-sm);
+  color: rgb(var(--zenshi-voice-ink) / 0.6);
+}
+
+.zenshi-voice-meta-sep {
+  width: 3px;
+  height: 3px;
+  border-radius: var(--zenshi-radius-full);
+  background-color: rgb(var(--zenshi-voice-ink) / 0.35);
+}
+
+.zenshi-voice-bars {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  height: 36px;
+  margin-top: 18px;
+}
+
+.zenshi-voice-bar {
+  width: 3px;
+  border-radius: var(--zenshi-radius-full);
+  background-color: rgb(var(--zenshi-voice-ink) / 0.5);
+  transition: height 90ms linear;
+}
+
+.zenshi-voice-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 48px;
+  height: 48px;
+  border-radius: var(--zenshi-radius-full);
+  background-color: rgb(var(--zenshi-voice-ink) / 0.12);
+  color: rgb(var(--zenshi-voice-ink) / 0.9);
+  transition: background-color 150ms var(--zenshi-ease-expo-out), transform 150ms var(--zenshi-ease-expo-out);
+}
+
+.zenshi-voice-btn:hover {
+  background-color: rgb(var(--zenshi-voice-ink) / 0.2);
+}
+
+.zenshi-voice-btn:active {
+  transform: scale(0.94);
+}
+
+.zenshi-voice-btn:focus-visible {
+  outline: 2px solid rgb(var(--zenshi-voice-ink) / 0.7);
+  outline-offset: 2px;
+}
+
+.zenshi-voice-btn-primary {
+  background-color: rgb(var(--zenshi-voice-ink) / 0.96);
+  color: rgb(10 11 14);
+}
+
+.zenshi-voice-btn-primary:hover {
+  background-color: rgb(var(--zenshi-voice-ink) / 1);
+}
+
+/* Zenshi voice glyph: sound-wave bars that lift on hover */
+.zenshi-voice-glyph rect {
+  transform-box: fill-box;
+  transform-origin: center;
+  transition: transform 220ms var(--zenshi-ease-expo-out);
+}
+
+.zenshi-voice-trigger:hover .zenshi-voice-glyph rect:nth-child(odd) {
+  transform: scaleY(1.28);
+}
+
+.zenshi-voice-trigger:hover .zenshi-voice-glyph rect:nth-child(even) {
+  transform: scaleY(0.78);
+}
+
+/* ============================================================================
+   Seamless Seat-Parent Horizon Aura (32% bottom-anchored behind Chat + Composer)
+   ========================================================================== */
+@keyframes zenshi-aura-breathe {
+  0%,
+  100% {
+    opacity: 0.78;
+    transform: translate3d(0, 0, 0) scaleY(1);
+  }
+  50% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scaleY(1.06);
+  }
+}
+
+.zenshi-conv-aura-host {
+  position: absolute;
+  inset-inline: 0;
+  bottom: 0;
+  height: 32%;
+  pointer-events: none;
+  z-index: 0;
+  transform-origin: 50% 100%;
+  opacity: 0;
+  transition: opacity 360ms var(--zenshi-ease-expo-out);
+  -webkit-mask-image: linear-gradient(to top, rgb(0 0 0 / 0.96) 0%, rgb(0 0 0 / 0.52) 48%, transparent 100%);
+  mask-image: linear-gradient(to top, rgb(0 0 0 / 0.96) 0%, rgb(0 0 0 / 0.52) 48%, transparent 100%);
+}
+
+.zenshi-conv-aura-host[data-aura-phase="running"] {
+  opacity: 1;
+  background: radial-gradient(
+    88% 95% at 50% 104%,
+    color-mix(in srgb, var(--zenshi-primary) 16%, transparent) 0%,
+    color-mix(in srgb, #0EA5E9 8%, transparent) 44%,
+    transparent 82%
+  );
+  animation: zenshi-aura-breathe 3.4s ease-in-out infinite;
+}
+
+.zenshi-conv-aura-host[data-aura-phase="awaiting-decision"] {
+  opacity: 1;
+  background: radial-gradient(
+    88% 95% at 50% 104%,
+    color-mix(in srgb, #F59E0B 18%, transparent) 0%,
+    color-mix(in srgb, var(--zenshi-warning) 9%, transparent) 44%,
+    transparent 82%
+  );
+  animation: zenshi-aura-breathe 2.8s ease-in-out infinite;
+}
+
+.zenshi-conv-aura-host[data-aura-phase="error-halted"] {
+  opacity: 0.92;
+  background: radial-gradient(
+    86% 92% at 50% 104%,
+    color-mix(in srgb, var(--zenshi-danger) 17%, transparent) 0%,
+    transparent 78%
+  );
+}
+
+.zenshi-conv-aura-host[data-aura-phase="complete"] {
+  opacity: 0.55;
+  background: radial-gradient(
+    86% 90% at 50% 104%,
+    color-mix(in srgb, var(--zenshi-success) 14%, transparent) 0%,
+    transparent 78%
+  );
+}
+
+/* ============================================================================
+   WebGL2 Liquid Glass Wave Layer & Celestial 3-State Sky Theme Switch
+   ========================================================================== */
+.zenshi-liquid-canvas {
+  position: fixed;
+  inset: 0;
+  width: 100vw;
+  height: 100vh;
+  z-index: 2147483646;
+  pointer-events: none;
+  margin: 0;
+}
+
+@keyframes zenshi-liquid-emerge {
+  0% {
+    opacity: 0;
+    transform: scale(0.988);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+body.zenshi-liquid-emerging main {
+  animation: zenshi-liquid-emerge 360ms var(--zenshi-ease-expo-out) both;
+}
+
+.zenshi-celestial-switch {
+  font-size: 13px;
+  position: relative;
+  display: inline-block;
+  width: 5.5em;
+  height: 2.2em;
+  min-width: 5.5em;
+  padding: 0;
+  border: 0;
+  border-radius: var(--zenshi-radius-full);
+  background: transparent;
+  box-shadow: 0 1px 6px rgb(0 0 0 / 0.12);
+  cursor: pointer;
+  vertical-align: middle;
+  flex-shrink: 0;
+  overflow: visible;
+}
+
+.zenshi-celestial-switch .z-ts-slider {
+  position: absolute;
+  inset: 0;
+  background: #23242C;
+  border: 1px solid rgb(255 255 255 / 0.14);
+  transition: background 380ms ease, border-color 380ms ease;
+  border-radius: var(--zenshi-radius-full);
+  overflow: hidden;
+  display: block;
+}
+
+.zenshi-celestial-switch .z-ts-stop {
+  position: absolute;
+  top: 50%;
+  width: 0.24em;
+  height: 0.24em;
+  border-radius: var(--zenshi-radius-full);
+  transform: translateY(-50%);
+  background: rgb(255 255 255 / 0.36);
+  opacity: 0;
+  transition: opacity 200ms ease;
+  pointer-events: none;
+  z-index: 1;
+}
+.zenshi-celestial-switch:hover .z-ts-stop {
+  opacity: 0.72;
+}
+.zenshi-celestial-switch .z-ts-stop-day {
+  left: 0.98em;
+}
+.zenshi-celestial-switch .z-ts-stop-pink {
+  left: 2.63em;
+}
+.zenshi-celestial-switch .z-ts-stop-night {
+  left: 4.28em;
+}
+
+.zenshi-celestial-switch .z-ts-knob {
+  position: absolute;
+  height: 1.32em;
+  width: 1.32em;
+  border-radius: var(--zenshi-radius-full);
+  left: 0.44em;
+  top: 50%;
+  margin-top: -0.66em;
+  z-index: 3;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: transform 360ms var(--zenshi-ease-expo-out),
+    box-shadow 360ms ease,
+    background 360ms ease;
+  pointer-events: none;
+}
+
+.zenshi-celestial-switch.is-day .z-ts-slider {
+  background: linear-gradient(135deg, #00A2FF 0%, #38BDF8 100%);
+  border-color: rgb(0 125 210 / 0.26);
+}
+.zenshi-celestial-switch.is-day .z-ts-knob {
+  transform: translateX(0);
+  background: radial-gradient(circle at 35% 35%, #FFF5A8 0%, #FFCF48 65%, #F59E0B 100%);
+  box-shadow: 0 0 10px rgb(255 207 72 / 0.65), inset 0 1px 1px rgb(255 255 255 / 0.65);
+}
+
+.zenshi-celestial-switch.is-pink .z-ts-slider {
+  background: linear-gradient(135deg, #FF9EC2 0%, #F472B6 54%, #FBCFE8 100%);
+  border-color: rgb(214 51 108 / 0.3);
+}
+.zenshi-celestial-switch.is-pink .z-ts-knob {
+  transform: translateX(1.65em);
+  background: #FFFBFD;
+  box-shadow: 0 1px 8px rgb(190 24 93 / 0.34), inset 0 0 0 1px rgb(244 114 182 / 0.28);
+}
+
+.zenshi-celestial-switch.is-night .z-ts-slider {
+  background: linear-gradient(135deg, #1D1E26 0%, #2C2D38 100%);
+  border-color: rgb(255 255 255 / 0.14);
+}
+.zenshi-celestial-switch.is-night .z-ts-knob {
+  transform: translateX(3.3em);
+  background: transparent;
+  box-shadow: inset -5px -3px 0 0 #FFFFFF;
+}
+
+.zenshi-celestial-switch .z-ts-blossom {
+  width: 0.92em;
+  height: 0.92em;
+  opacity: 0;
+  transform: scale(0.45) rotate(-35deg);
+  transition: opacity 280ms ease, transform 360ms var(--zenshi-ease-expo-out);
+}
+.zenshi-celestial-switch.is-pink .z-ts-blossom {
+  opacity: 1;
+  transform: scale(1) rotate(0deg);
+}
+
+.zenshi-celestial-switch .z-ts-petal {
+  position: absolute;
+  width: 0.42em;
+  height: 0.26em;
+  border-radius: var(--zenshi-radius-full);
+  background: rgb(255 255 255 / 0.85);
+  opacity: 0;
+  transition: opacity 320ms ease, transform 360ms ease;
+  pointer-events: none;
+  z-index: 2;
+}
+.zenshi-celestial-switch .z-ts-petal-1 {
+  left: 0.72em;
+  top: 0.52em;
+  transform: rotate(-28deg) translateY(3px);
+}
+.zenshi-celestial-switch .z-ts-petal-2 {
+  left: 1.05em;
+  top: 1.32em;
+  width: 0.32em;
+  height: 0.2em;
+  transform: rotate(22deg) translateY(3px);
+}
+.zenshi-celestial-switch .z-ts-petal-3 {
+  right: 0.78em;
+  top: 0.62em;
+  transform: rotate(32deg) translateY(3px);
+}
+.zenshi-celestial-switch .z-ts-petal-4 {
+  right: 1.08em;
+  top: 1.36em;
+  width: 0.3em;
+  height: 0.18em;
+  transform: rotate(-20deg) translateY(3px);
+}
+.zenshi-celestial-switch.is-pink .z-ts-petal {
+  opacity: 0.92;
+  transform: translateY(0) rotate(0deg);
+}
+
+.zenshi-celestial-switch .z-ts-star {
+  background-color: #FFFFFF;
+  border-radius: var(--zenshi-radius-full);
+  position: absolute;
+  width: 0.25em;
+  height: 0.25em;
+  transition: opacity 360ms ease;
+  opacity: 0;
+  z-index: 2;
+}
+.zenshi-celestial-switch .z-ts-star-1 {
+  left: 0.9em;
+  top: 0.52em;
+}
+.zenshi-celestial-switch .z-ts-star-2 {
+  left: 1.75em;
+  top: 1.32em;
+  width: 0.2em;
+  height: 0.2em;
+}
+.zenshi-celestial-switch .z-ts-star-3 {
+  left: 2.35em;
+  top: 0.68em;
+}
+.zenshi-celestial-switch.is-night .z-ts-star {
+  opacity: 0.95;
+}
+
+.zenshi-celestial-switch .z-ts-cloud {
+  width: 2.45em;
+  height: auto;
+  position: absolute;
+  bottom: 0.14em;
+  right: 0.42em;
+  color: #FFFFFF;
+  opacity: 0;
+  transition: opacity 360ms ease, transform 360ms ease;
+  transform: translateX(4px);
+  pointer-events: none;
+  z-index: 2;
+}
+.zenshi-celestial-switch.is-day .z-ts-cloud {
+  opacity: 0.96;
+  transform: translateX(0);
+}
+
+/* ============================================================================
+   Zenshi 6-Step Luminous Token Heatmap Ramp (Accent-Linked Polarity)
+   ========================================================================== */
+:root {
+  --zenshi-heatmap-empty: color-mix(in srgb, var(--zenshi-fg) 5.5%, transparent);
+  --zenshi-heatmap-accent: var(--zenshi-primary, #2563C9);
+  --zenshi-heatmap-h1: #38BDF8;
+  --zenshi-heatmap-h2: #60A5FA;
+}
+:root[data-theme="dark"],
+:root.dark {
+  --zenshi-heatmap-empty: color-mix(in srgb, var(--zenshi-fg) 8%, transparent);
+  --zenshi-heatmap-accent: var(--zenshi-primary, #669DF6);
+  --zenshi-heatmap-h1: #58C4F6;
+  --zenshi-heatmap-h2: #8CE0FF;
+}
+:root[data-palette="sakura"]:not(.dark) {
+  --zenshi-heatmap-accent: #E14B81;
+  --zenshi-heatmap-h1: #F472B6;
+  --zenshi-heatmap-h2: #FBCFE8;
+}
+:root.dark[data-palette="sakura"],
+[data-theme="dark"][data-palette="sakura"] {
+  --zenshi-heatmap-accent: #EC5C94;
+  --zenshi-heatmap-h1: #F472B6;
+  --zenshi-heatmap-h2: #FBCFE8;
+}
+:root[data-palette="alabaster"] {
+  --zenshi-heatmap-accent: #D97706;
+  --zenshi-heatmap-h1: #EE9B7A;
+  --zenshi-heatmap-h2: #F6C2A8;
+}
+:root[data-palette="crystal"] {
+  --zenshi-heatmap-accent: #0284C7;
+  --zenshi-heatmap-h1: #38BDF8;
+  --zenshi-heatmap-h2: #7DD3FC;
+}
+:root[data-palette="obsidian"] {
+  --zenshi-heatmap-accent: #4F8FF7;
+  --zenshi-heatmap-h1: #58C4F6;
+  --zenshi-heatmap-h2: #8CE0FF;
+}
+:root[data-palette="warm"] {
+  --zenshi-heatmap-accent: #E07A56;
+  --zenshi-heatmap-h1: #EE9B7A;
+  --zenshi-heatmap-h2: #F6C2A8;
+}
+.zenshi-heatmap-cell {
+  border-radius: 2px;
+  border: 1px solid color-mix(in srgb, var(--zenshi-fg) 4.5%, transparent);
+  background-color: var(--zenshi-heatmap-empty);
+  transition: transform 120ms ease, border-color 120ms ease, background-color 200ms ease;
+}
+.zenshi-heatmap-cell:hover,
+.zenshi-heatmap-cell:focus-visible {
+  transform: scale(1.18);
+  border-color: var(--zenshi-fg-secondary);
+  z-index: 2;
+}
+.zenshi-heatmap-cell[data-level="0"] {
+  background-color: var(--zenshi-heatmap-empty);
+}
+.zenshi-heatmap-cell[data-level="1"] {
+  background-color: color-mix(in srgb, var(--zenshi-heatmap-accent) 22%, var(--zenshi-heatmap-empty));
+}
+.zenshi-heatmap-cell[data-level="2"] {
+  background-color: color-mix(in srgb, var(--zenshi-heatmap-accent) 42%, var(--zenshi-heatmap-empty));
+}
+.zenshi-heatmap-cell[data-level="3"] {
+  background-color: color-mix(in srgb, var(--zenshi-heatmap-accent) 64%, var(--zenshi-heatmap-empty));
+}
+.zenshi-heatmap-cell[data-level="4"] {
+  background-color: color-mix(
+    in srgb,
+    var(--zenshi-heatmap-h1) 34%,
+    color-mix(in srgb, var(--zenshi-heatmap-accent) 86%, var(--zenshi-heatmap-empty))
+  );
+}
+.zenshi-heatmap-cell[data-level="5"] {
+  background-color: color-mix(in srgb, var(--zenshi-heatmap-h2) 38%, var(--zenshi-heatmap-accent));
+  box-shadow: 0 0 8px color-mix(in srgb, var(--zenshi-heatmap-h1) 36%, transparent);
+}
+.zenshi-heatmap-tooltip {
+  border-radius: 999px;
+  border: 1px solid var(--zenshi-border);
+  background-color: var(--zenshi-fg);
+  color: var(--zenshi-bg);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 16px;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+  box-shadow: 0 4px 14px color-mix(in srgb, var(--zenshi-fg) 24%, transparent);
+}
+
+/* Palette Swatch Dots */
+.zenshi-swatch-default {
+  background: linear-gradient(135deg, #F8F8F9 50%, #2563C9 50%);
+}
+.zenshi-swatch-crystal {
+  background: linear-gradient(135deg, #EBF0F7 50%, #0EA5E9 50%);
+}
+.zenshi-swatch-alabaster {
+  background: linear-gradient(135deg, #ECE7DF 50%, #B45309 50%);
+}
+.zenshi-swatch-sakura {
+  background: linear-gradient(135deg, #FCEBF1 50%, #E14B81 50%);
+}
+.zenshi-swatch-obsidian {
+  background: linear-gradient(135deg, #17181C 50%, #4F8FF7 50%);
+}
+.zenshi-swatch-warm {
+  background: linear-gradient(135deg, #1B1A18 50%, #DFB342 50%);
+}
+
+/* Ambient Home & Chat Wallpaper Surfaces (Vertical Fade Mask into --zenshi-bg) */
+.zenshi-wallpaper-home {
+  mask-image: linear-gradient(
+    to bottom,
+    #000000 0%,
+    #000000 12%,
+    rgb(0 0 0 / 0.6) 35%,
+    rgb(0 0 0 / 0.25) 55%,
+    rgb(0 0 0 / 0.07) 72%,
+    transparent 86%
+  );
+  -webkit-mask-image: linear-gradient(
+    to bottom,
+    #000000 0%,
+    #000000 12%,
+    rgb(0 0 0 / 0.6) 35%,
+    rgb(0 0 0 / 0.25) 55%,
+    rgb(0 0 0 / 0.07) 72%,
+    transparent 86%
+  );
+}
+
+.zenshi-wallpaper-chat {
+  mask-image: linear-gradient(
+    to bottom,
+    rgb(0 0 0 / 0.85) 0%,
+    rgb(0 0 0 / 0.55) 65%,
+    transparent 96%
+  );
+  -webkit-mask-image: linear-gradient(
+    to bottom,
+    rgb(0 0 0 / 0.85) 0%,
+    rgb(0 0 0 / 0.55) 65%,
+    transparent 96%
+  );
+}
+
+/* Built-in Browser Smooth Agent Pointer & Frosted Action Pill */
+@keyframes zenshi-pointer-ripple {
+  0% {
+    transform: translate(-50%, -50%) scale(0.35);
+    opacity: 0.95;
+  }
+  100% {
+    transform: translate(-50%, -50%) scale(2.35);
+    opacity: 0;
+  }
+}
+
+.zenshi-agent-pointer {
+  --zenshi-ptr-fill: #111317;
+  --zenshi-ptr-key: #ffffff;
+  --zenshi-ptr-accent: #3367f6;
+  --zenshi-ptr-pill-bg: #1f2023;
+  --zenshi-ptr-pill-fg: #e4e6eb;
+  --zenshi-ptr-pill-border: rgb(255 255 255 / 0.1);
+  transition:
+    left 340ms cubic-bezier(0.22, 1, 0.36, 1),
+    top 340ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 160ms ease-out;
+  will-change: left, top;
+}
+
+:root.dark .zenshi-agent-pointer,
+[data-theme="dark"] .zenshi-agent-pointer {
+  --zenshi-ptr-fill: #ffffff;
+  --zenshi-ptr-key: #0b0c0f;
+  --zenshi-ptr-accent: #8ab4f8;
+  --zenshi-ptr-pill-bg: #f4f4f6;
+  --zenshi-ptr-pill-fg: #1f2328;
+  --zenshi-ptr-pill-border: rgb(0 0 0 / 0.12);
+}
+
+.zenshi-agent-pointer-arrow {
+  fill: var(--zenshi-ptr-fill);
+  stroke: var(--zenshi-ptr-key);
+  stroke-width: 1.5;
+  stroke-linejoin: round;
+  filter: drop-shadow(0 1px 2px rgb(10 12 20 / 0.32)) drop-shadow(0 4px 10px rgb(10 12 20 / 0.16));
+}
+
+.zenshi-agent-pointer-ring {
+  position: absolute;
+  left: 4px;
+  top: 3px;
+  width: 26px;
+  height: 26px;
+  border-radius: 9999px;
+  border: 2px solid var(--zenshi-ptr-accent);
+  pointer-events: none;
+  animation: zenshi-pointer-ripple 380ms cubic-bezier(0.2, 0.7, 0.3, 1) forwards;
+}
+
+.zenshi-agent-pointer-pill {
+  background-color: var(--zenshi-ptr-pill-bg);
+  color: var(--zenshi-ptr-pill-fg);
+  border: 1px solid var(--zenshi-ptr-pill-border);
+  box-shadow: 0 2px 6px rgb(0 0 0 / 0.22), 0 8px 18px -4px rgb(0 0 0 / 0.28);
+}
+
+/* ============================================================================
+   Full-Bleed 28px Optical Starfield Effort Slider, 2x2 Agent Pulse & Glass Vial
+   (Strictly non-violet sapphire / cobalt / cyan / emerald / amber / titanium hues)
+   ========================================================================== */
+@keyframes zenshi-effort-sweep {
+  0% {
+    transform: translateX(100%);
+  }
+  100% {
+    transform: translateX(-100%);
+  }
+}
+
+@keyframes zenshi-effort-star-drift {
+  0% {
+    transform: translate3d(0, 0, 0);
+    opacity: 0;
+  }
+  8%,
+  92% {
+    opacity: 1;
+  }
+  100% {
+    transform: translate3d(-100%, 0, 0);
+    opacity: 0;
+  }
+}
+
+@keyframes zenshi-effort-rise {
+  0% {
+    transform: translateY(20%) scale(0.98);
+    opacity: 0.2;
+  }
+  65% {
+    opacity: 1;
+  }
+  85% {
+    transform: translateY(-2%) scale(1.01);
+  }
+  100% {
+    transform: none;
+    opacity: 1;
+  }
+}
+
+@keyframes zenshi-agent-caret-blink {
+  0%,
+  49% {
+    opacity: 1;
+  }
+  50%,
+  100% {
+    opacity: 0.22;
+  }
+}
+
+.zenshi-agent-caret-line {
+  animation: zenshi-agent-caret-blink 1.05s ease-in-out infinite;
+}
+
+.zenshi-effort-track {
+  position: relative;
+  width: 100%;
+  height: 28px;
+  border-radius: 9999px;
+  background-color: rgb(128 128 145 / 0.18);
+  box-shadow:
+    inset 0 1px 2px rgb(0 0 0 / 0.22),
+    inset 0 0 0 1px rgb(255 255 255 / 0.08);
+  cursor: pointer;
+  touch-action: none;
+  user-select: none;
+  transition: box-shadow 200ms ease, opacity 150ms ease;
+}
+
+:root:not(.dark) .zenshi-effort-track {
+  background-color: rgb(100 116 139 / 0.16);
+  box-shadow:
+    inset 0 1px 2px rgb(15 23 42 / 0.14),
+    inset 0 0 0 1px rgb(15 23 42 / 0.08);
+}
+
+.zenshi-effort-track[data-energy="high"] {
+  box-shadow:
+    0 0 14px color-mix(in srgb, var(--zenshi-heatmap-accent) 28%, transparent),
+    inset 0 1px 2px rgb(0 0 0 / 0.22);
+}
+
+.zenshi-effort-track[data-energy="max"] {
+  box-shadow:
+    0 0 18px color-mix(in srgb, var(--zenshi-heatmap-h1) 42%, transparent),
+    inset 0 1px 2px rgb(0 0 0 / 0.22);
+}
+
+.zenshi-effort-track[data-locked="true"] {
+  opacity: 0.48;
+  cursor: not-allowed;
+  filter: saturate(0.25);
+}
+
+.zenshi-effort-fill {
+  position: absolute;
+  top: 0;
+  left: 0;
+  bottom: 0;
+  border-radius: 14px 0 0 14px;
+  overflow: hidden;
+  pointer-events: none;
+  background-image: linear-gradient(
+    90deg,
+    color-mix(in srgb, var(--zenshi-heatmap-accent) 92%, #000 18%) 0%,
+    var(--zenshi-heatmap-accent) 42%,
+    color-mix(in srgb, var(--zenshi-heatmap-h1) 68%, var(--zenshi-heatmap-accent)) 76%,
+    var(--zenshi-heatmap-h2) 100%
+  );
+}
+
+.zenshi-effort-fill[data-off="true"] {
+  background-image: none;
+  background-color: rgb(148 163 184 / 0.26);
+}
+
+.zenshi-effort-sheen {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: linear-gradient(
+    100deg,
+    transparent 18%,
+    rgb(255 255 255 / 0.3) 50%,
+    transparent 82%
+  );
+  transform: translateX(100%);
+  animation: zenshi-effort-sweep 2.4s linear infinite;
+}
+
+.zenshi-effort-stars {
+  position: absolute;
+  top: 0;
+  left: 0;
+  bottom: 0;
+  border-radius: 14px 0 0 14px;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.zenshi-effort-star {
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 3px;
+  margin-top: -1.5px;
+  pointer-events: none;
+  animation: zenshi-effort-star-drift linear infinite;
+}
+
+.zenshi-effort-star-dot {
+  position: absolute;
+  left: 100%;
+  top: 0;
+  width: 2.5px;
+  height: 2.5px;
+  margin-left: -1.25px;
+  border-radius: 9999px;
+  background-color: #F0F9FF;
+  box-shadow: 0 0 5px rgb(186 230 253 / 0.95);
+}
+
+.zenshi-effort-tick {
+  position: absolute;
+  top: 50%;
+  width: 3px;
+  height: 3px;
+  margin: -1.5px 0 0 -1.5px;
+  border-radius: 9999px;
+  background-color: rgb(255 255 255 / 0.28);
+  pointer-events: none;
+  transition: background-color 120ms ease;
+}
+
+:root:not(.dark) .zenshi-effort-tick {
+  background-color: rgb(15 23 42 / 0.24);
+}
+
+.zenshi-effort-tick[data-on="true"] {
+  background-color: rgb(255 255 255 / 0.72);
+}
+
+.zenshi-effort-knob {
+  position: absolute;
+  top: 50%;
+  width: 28px;
+  height: 28px;
+  margin: -14px 0 0 -14px;
+  border-radius: 9999px;
+  background-color: #FFFFFF;
+  box-shadow:
+    0 1px 5px rgb(0 0 0 / 0.34),
+    0 0 0 0.5px rgb(0 0 0 / 0.08);
+  pointer-events: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.zenshi-effort-knob[data-fader="claude"] {
+  width: 24px;
+  height: 30px;
+  margin: -15px 0 0 -12px;
+  border-radius: 7px;
+  box-shadow:
+    0 2px 6px rgb(0 0 0 / 0.38),
+    0 0 0 0.5px rgb(0 0 0 / 0.12);
+}
+
+.zenshi-effort-knob-notch {
+  width: 2px;
+  height: 10px;
+  border-radius: 9999px;
+  background-color: rgb(15 23 42 / 0.28);
+}
+
+.zenshi-effort-val-rise {
+  animation: zenshi-effort-rise 240ms cubic-bezier(0.2, 0.85, 0.25, 1);
+}
+
+/* Reduced Motion Guarantee */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 100ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+/* Explicit User Calm Mode Toggle */
+[data-reduced-motion="true"] *,
+[data-reduced-motion="true"] *::before,
+[data-reduced-motion="true"] *::after {
+  animation-duration: 0.01ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 100ms !important;
+  scroll-behavior: auto !important;
+}

@@ -1,0 +1,272 @@
+/**
+ * High-level `SmartRouter` execution client tying together `AccountPool`,
+ * `StrategyPlanner`, `executeWithFailover`, `RouteTelemetryBus`, and optional
+ * `SecretMasker` outbound/inbound privacy protection.
+ */
+
+import { randomUUID } from "node:crypto";
+import {
+  collectStreamResponse,
+  type CollectedResponse,
+  type GenerationRequest,
+  type StreamEvent,
+} from "../ir.js";
+import { restoreStreamEvents, type SecretMasker } from "../privacy/secret-masker.js";
+import { RouteTelemetryBus } from "../telemetry.js";
+import { executeWithFailover } from "./failover.js";
+import { AccountPool } from "./pool.js";
+import { StrategyPlanner } from "./strategies.js";
+import { createLocalAwareFetch } from "./transport.js";
+import type { ModelEndpoint, RoutePlanResult, RoutingGroup } from "./types.js";
+
+export interface SmartRouterOptions {
+  readonly pool: AccountPool;
+  readonly telemetry?: RouteTelemetryBus;
+  /** Optional fallback group id used when `request.model` matches no group or endpoint id. */
+  readonly defaultGroupId?: string;
+  /** Default connect/TTFT timeout in milliseconds. Default: 45000ms (scales up automatically for medium/high/max reasoningEffort when unset). */
+  readonly defaultTtftTimeoutMs?: number;
+  /** Optional overall request timeout in milliseconds. */
+  readonly defaultRequestTimeoutMs?: number;
+  /** Maximum pre-commit transient retries on 429 / 5xx / overload / network blips when no healthy backup remains (default: 2). */
+  readonly maxTransientRetries?: number;
+  /** Opt-in session secret masker applied outbound and restored inbound. */
+  readonly secretMasker?: SecretMasker;
+  /** Injectable `fetch` implementation (defaults to global Node 24 native `fetch`). */
+  readonly fetch?: typeof globalThis.fetch;
+}
+
+export interface RouterStreamOptions {
+  readonly signal?: AbortSignal;
+  /** Optional per-call secret masker override (pass `null` to explicitly disable). */
+  readonly secretMasker?: SecretMasker | null;
+}
+
+/**
+ * Unified model router and streaming client for `@zenshi/ai`.
+ *
+ * Accepts dialect-neutral IR `GenerationRequest`s targeting either a named
+ * `RoutingGroup` (e.g. `"group/coding"`) or a concrete `ModelEndpoint.id`,
+ * selects ordered candidates via the group's strategy, handles automatic
+ * pre-commit failover, and emits real-time `route:*` telemetry events.
+ */
+export class SmartRouter {
+  readonly pool: AccountPool;
+  readonly telemetry: RouteTelemetryBus;
+
+  private readonly planner = new StrategyPlanner();
+  private readonly defaultGroupId?: string;
+  private readonly defaultTtftTimeoutMs: number;
+  private readonly hasExplicitTtftTimeout: boolean;
+  private readonly defaultRequestTimeoutMs?: number;
+  private readonly maxTransientRetries: number;
+  private readonly secretMasker?: SecretMasker;
+  private readonly fetchImpl: typeof globalThis.fetch;
+  private readonly hasCustomFetch: boolean;
+
+  constructor(options: SmartRouterOptions) {
+    this.pool = options.pool;
+    this.telemetry = options.telemetry ?? new RouteTelemetryBus();
+    this.defaultGroupId = options.defaultGroupId;
+    this.hasExplicitTtftTimeout = options.defaultTtftTimeoutMs !== undefined;
+    this.defaultTtftTimeoutMs = options.defaultTtftTimeoutMs ?? 45_000;
+    this.defaultRequestTimeoutMs = options.defaultRequestTimeoutMs;
+    this.maxTransientRetries = options.maxTransientRetries ?? 2;
+    this.secretMasker = options.secretMasker;
+    this.hasCustomFetch = options.fetch !== undefined;
+    this.fetchImpl = options.fetch ?? createLocalAwareFetch();
+  }
+
+  /** List all configured routing groups. */
+  listGroups(): readonly RoutingGroup[] {
+    return this.pool.listGroups();
+  }
+
+  /** List all configured model endpoints. */
+  listEndpoints(): readonly ModelEndpoint[] {
+    return this.pool.listEndpoints();
+  }
+
+  /** Stream unified IR `StreamEvent`s for a `GenerationRequest`. */
+  stream(
+    request: GenerationRequest,
+    options?: RouterStreamOptions,
+  ): AsyncIterable<StreamEvent> {
+    const reqId = request.requestId ?? `req_${randomUUID().slice(0, 12)}`;
+    const masker =
+      options?.secretMasker === null
+        ? undefined
+        : (options?.secretMasker ?? this.secretMasker);
+
+    const maskedRequest = masker ? masker.maskRequest(request) : request;
+    const resolution = this.resolveRoute(maskedRequest, true);
+    const effectiveRequest =
+      resolution.effortOverride !== undefined
+        ? { ...maskedRequest, reasoningEffort: resolution.effortOverride }
+        : maskedRequest;
+    const affinityKey =
+      resolution.cacheAffinityEnabled
+        ? (effectiveRequest.promptCacheKey ?? effectiveRequest.metadata?.["sessionId"])
+        : undefined;
+
+    const rawStream = executeWithFailover({
+      reqId,
+      groupId: resolution.groupId,
+      strategy: resolution.strategy,
+      selectionReason: resolution.selectionReason,
+      candidates: resolution.candidates,
+      decisionSteps: resolution.decisionSteps,
+      ...(resolution.matchedRuleId !== undefined ? { matchedRuleId: resolution.matchedRuleId } : {}),
+      ...(resolution.effortOverride !== undefined ? { effortOverride: resolution.effortOverride } : {}),
+      ...(resolution.cacheAffinityHit !== undefined ? { cacheAffinityHit: resolution.cacheAffinityHit } : {}),
+      ...(resolution.maxAttempts !== undefined ? { maxAttempts: resolution.maxAttempts } : {}),
+      request: effectiveRequest,
+      pool: this.pool,
+      telemetry: this.telemetry,
+      fetchImpl: this.fetchImpl,
+      hasCustomFetch: this.hasCustomFetch,
+      defaultTtftTimeoutMs: this.defaultTtftTimeoutMs,
+      adaptiveReasoningTtft: !this.hasExplicitTtftTimeout,
+      maxTransientRetries: this.maxTransientRetries,
+      ...(affinityKey ? { cacheAffinityKey: affinityKey } : {}),
+      ...(resolution.cacheAffinityTtlMs !== undefined
+        ? { cacheAffinityTtlMs: resolution.cacheAffinityTtlMs }
+        : {}),
+      ...(this.defaultRequestTimeoutMs !== undefined
+        ? { defaultRequestTimeoutMs: this.defaultRequestTimeoutMs }
+        : {}),
+      ...(options?.signal !== undefined ? { signal: options.signal } : {}),
+    });
+
+    return masker ? restoreStreamEvents(rawStream, masker) : rawStream;
+  }
+
+  /** Execute a request and materialize the full `CollectedResponse`. */
+  async complete(
+    request: GenerationRequest,
+    options?: RouterStreamOptions,
+  ): Promise<CollectedResponse> {
+    return collectStreamResponse(this.stream(request, options));
+  }
+
+  /** Side-effect-free Dry-Run route preview returning exact candidate rank order and explanation. */
+  peekRoute(request: GenerationRequest): RoutePlanResult {
+    const res = this.resolveRoute(request, false);
+    return {
+      groupId: res.groupId,
+      strategy: res.strategy,
+      selectionReason: res.selectionReason,
+      candidates: res.candidates,
+      decisionSteps: res.decisionSteps,
+      ...(res.matchedRuleId !== undefined ? { matchedRuleId: res.matchedRuleId } : {}),
+      ...(res.effortOverride !== undefined ? { effortOverride: res.effortOverride } : {}),
+      ...(res.cacheAffinityHit !== undefined ? { cacheAffinityHit: res.cacheAffinityHit } : {}),
+      ...(res.maxAttempts !== undefined ? { maxAttempts: res.maxAttempts } : {}),
+      ...(res.cacheAffinityEnabled !== undefined ? { cacheAffinityEnabled: res.cacheAffinityEnabled } : {}),
+      ...(res.cacheAffinityTtlMs !== undefined ? { cacheAffinityTtlMs: res.cacheAffinityTtlMs } : {}),
+    };
+  }
+
+  /** Reset stateful strategy cursors (round-robin / weighted). */
+  resetStrategyState(groupId?: string): void {
+    this.planner.reset(groupId);
+  }
+
+  private resolveRoute(
+    request: GenerationRequest,
+    mutateState = true,
+  ): RoutePlanResult {
+    // 1. Exact routing group match (also supports `auto/<model>` virtual pools directly).
+    const directGroup = this.pool.findGroupByReference(request.model);
+    if (directGroup) {
+      const selection = mutateState
+        ? this.planner.selectCandidates(directGroup, request, this.pool)
+        : this.planner.peekCandidates(directGroup, request, this.pool);
+      return {
+        groupId: directGroup.id,
+        strategy: directGroup.strategy,
+        selectionReason: selection.reason,
+        candidates: selection.candidates,
+        decisionSteps: selection.decisionSteps ?? [selection.reason],
+        ...(selection.matchedRuleId !== undefined ? { matchedRuleId: selection.matchedRuleId } : {}),
+        ...(selection.effortOverride !== undefined ? { effortOverride: selection.effortOverride } : {}),
+        ...(selection.cacheAffinityHit !== undefined ? { cacheAffinityHit: selection.cacheAffinityHit } : {}),
+        ...(directGroup.maxFailoverAttempts !== undefined
+          ? { maxAttempts: directGroup.maxFailoverAttempts }
+          : {}),
+        ...(directGroup.cacheAffinityEnabled !== undefined
+          ? { cacheAffinityEnabled: directGroup.cacheAffinityEnabled }
+          : {}),
+        ...(directGroup.cacheAffinityTtlMs !== undefined
+          ? { cacheAffinityTtlMs: directGroup.cacheAffinityTtlMs }
+          : {}),
+      };
+    }
+
+    // 1b. Virtual `auto/<model>` routing across all enabled endpoints with matching canonical model.
+    if (request.model.trim().toLowerCase().startsWith("auto/")) {
+      const autoEndpoints = this.pool.resolveAutoModelEndpoints(request.model);
+      const healthy = autoEndpoints.filter((ep) => this.pool.isHealthy(ep.id));
+      const ordered = healthy.length > 0 ? healthy : autoEndpoints;
+      return {
+        groupId: request.model,
+        strategy: "sequential",
+        selectionReason: ordered.length > 0 ? `auto:${request.model.slice(5)}` : "auto:empty",
+        candidates: ordered,
+        decisionSteps: [
+          `Expanded virtual pool "${request.model}" -> ${ordered.map((ep) => ep.id).join(", ") || "none"}`,
+        ],
+      };
+    }
+
+    // 2. Direct endpoint id match.
+    const directEndpoint = this.pool.getEndpoint(request.model);
+    if (directEndpoint && directEndpoint.enabled !== false) {
+      return {
+        groupId: directEndpoint.id,
+        strategy: "direct",
+        selectionReason: "direct:endpoint_id",
+        candidates: [directEndpoint],
+        decisionSteps: [`Direct endpoint match: ${directEndpoint.id}`],
+        maxAttempts: 1,
+      };
+    }
+
+    // 3. Fallback to configured default routing group.
+    if (this.defaultGroupId) {
+      const fallbackGroup = this.pool.findGroupByReference(this.defaultGroupId);
+      if (fallbackGroup) {
+        const selection = mutateState
+          ? this.planner.selectCandidates(fallbackGroup, request, this.pool)
+          : this.planner.peekCandidates(fallbackGroup, request, this.pool);
+        return {
+          groupId: fallbackGroup.id,
+          strategy: fallbackGroup.strategy,
+          selectionReason: `${selection.reason}(fallback:${request.model})`,
+          candidates: selection.candidates,
+          decisionSteps: selection.decisionSteps ?? [selection.reason],
+          ...(selection.matchedRuleId !== undefined ? { matchedRuleId: selection.matchedRuleId } : {}),
+          ...(selection.effortOverride !== undefined ? { effortOverride: selection.effortOverride } : {}),
+          ...(selection.cacheAffinityHit !== undefined ? { cacheAffinityHit: selection.cacheAffinityHit } : {}),
+          ...(fallbackGroup.maxFailoverAttempts !== undefined
+            ? { maxAttempts: fallbackGroup.maxFailoverAttempts }
+            : {}),
+          ...(fallbackGroup.cacheAffinityEnabled !== undefined
+            ? { cacheAffinityEnabled: fallbackGroup.cacheAffinityEnabled }
+            : {}),
+          ...(fallbackGroup.cacheAffinityTtlMs !== undefined
+            ? { cacheAffinityTtlMs: fallbackGroup.cacheAffinityTtlMs }
+            : {}),
+        };
+      }
+    }
+
+    return {
+      groupId: request.model,
+      strategy: "direct",
+      selectionReason: "unresolved",
+      candidates: [],
+      decisionSteps: [`No routing group or enabled endpoint matched "${request.model}"`],
+    };
+  }
+}

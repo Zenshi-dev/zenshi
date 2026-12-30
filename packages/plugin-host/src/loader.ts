@@ -1,0 +1,256 @@
+/**
+ * Unified Dual-Distribution Plugin Host (`ZenshiPluginHost`).
+ *
+ * Orchestrates:
+ * - `MicroSeamKernel` (LIFO scopes, reactive seam cascades, fault isolation, rollback)
+ * - Local zero-upload discovery & Node 24 `.ts`/`.mjs` `/reload`
+ * - Declarative `zenshi.patch.yml` filtering (`disabled` / `config`)
+ * - Backend Registry verified downloads & lockfile persistence
+ */
+
+import type { ZenshiPluginManifest, PluginModuleExport } from "@zenshi/plugin-sdk";
+import {
+  MicroSeamKernel,
+  type MicroSeamKernelOptions,
+  type MountedPluginInfo,
+} from "./kernel.js";
+import {
+  discoverLocalPlugins,
+  loadLocalPluginModule,
+  type DiscoveredPluginCandidate,
+  type LocalDiscoveryOptions,
+  type LocalDiscoveryReport,
+} from "./local-loader.js";
+import type { ResolvedPatchConfig } from "./patch-loader.js";
+import type { PluginVersionSnapshot, RollbackResult } from "./quarantine.js";
+import type {
+  DownloadVerifyOptions,
+  InstallFromRegistryOptions,
+  InstalledRegistryArtifact,
+  PluginRegistryClient,
+} from "./registry-client.js";
+
+export interface ZenshiPluginHostOptions extends MicroSeamKernelOptions {
+  readonly discovery?: LocalDiscoveryOptions;
+  readonly patchConfig?: ResolvedPatchConfig;
+  readonly registryClient?: PluginRegistryClient;
+}
+
+export interface LoadLocalSummary {
+  readonly discovery: LocalDiscoveryReport;
+  readonly mounted: readonly MountedPluginInfo[];
+  readonly skippedDisabled: readonly string[];
+  readonly declarativePlugins: readonly ZenshiPluginManifest[];
+  readonly errors: readonly { readonly pluginId: string; readonly error: string }[];
+}
+
+interface TrackedFilePlugin {
+  readonly pluginId: string;
+  readonly entryPath: string;
+  readonly manifest?: ZenshiPluginManifest;
+  reloadEpoch: number;
+}
+
+/**
+ * High-level plugin host integrating local zero-upload discovery, `.ts`/`.mjs` hot-reload,
+ * declarative patch gating, fault isolation, rollback, and verified registry installs.
+ */
+export class ZenshiPluginHost {
+  readonly kernel: MicroSeamKernel;
+  readonly registryClient?: PluginRegistryClient;
+  private readonly discoveryOptions: LocalDiscoveryOptions;
+  private patchConfig?: ResolvedPatchConfig;
+  private readonly trackedFiles = new Map<string, TrackedFilePlugin>();
+  private readonly declarativeManifests = new Map<string, ZenshiPluginManifest>();
+
+  constructor(options: ZenshiPluginHostOptions = {}) {
+    this.kernel = new MicroSeamKernel(options);
+    this.discoveryOptions = options.discovery ?? {};
+    if (options.patchConfig) {
+      this.patchConfig = options.patchConfig;
+    }
+    if (options.registryClient) {
+      this.registryClient = options.registryClient;
+    }
+  }
+
+  setPatchConfig(patchConfig: ResolvedPatchConfig): void {
+    this.patchConfig = patchConfig;
+  }
+
+  getDeclarativeManifests(): readonly ZenshiPluginManifest[] {
+    return Array.from(this.declarativeManifests.values());
+  }
+
+  private isDisabledByPatch(pluginId: string): boolean {
+    return this.patchConfig?.plugins[pluginId]?.disabled === true;
+  }
+
+  /**
+   * Discover and mount all eligible local plugins and `.ts`/`.mjs` extensions.
+   */
+  async loadLocalPlugins(overrideDiscovery?: LocalDiscoveryOptions): Promise<LoadLocalSummary> {
+    const discovery = discoverLocalPlugins({
+      ...this.discoveryOptions,
+      ...(overrideDiscovery ?? {}),
+    });
+
+    const mounted: MountedPluginInfo[] = [];
+    const skippedDisabled: string[] = [];
+    const declarativePlugins: ZenshiPluginManifest[] = [];
+    const errors: { readonly pluginId: string; readonly error: string }[] = [];
+
+    const allCandidates: readonly DiscoveredPluginCandidate[] = [
+      ...discovery.plugins,
+      ...discovery.extensions,
+    ];
+
+    for (const candidate of allCandidates) {
+      if (this.isDisabledByPatch(candidate.id)) {
+        skippedDisabled.push(candidate.id);
+        continue;
+      }
+
+      if (candidate.manifest && candidate.manifest.kind === "declarative") {
+        this.declarativeManifests.set(candidate.manifest.id, candidate.manifest);
+        declarativePlugins.push(candidate.manifest);
+        continue;
+      }
+
+      if (!candidate.entryPath) {
+        continue;
+      }
+
+      try {
+        const info = await this.loadFromFile(
+          candidate.entryPath,
+          candidate.id,
+          candidate.manifest,
+        );
+        mounted.push(info);
+        if (candidate.manifest) {
+          this.declarativeManifests.set(candidate.manifest.id, candidate.manifest);
+        }
+      } catch (err: unknown) {
+        errors.push({
+          pluginId: candidate.id,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+
+    return {
+      discovery,
+      mounted,
+      skippedDisabled,
+      declarativePlugins,
+      errors,
+    };
+  }
+
+  /**
+   * Load and mount a single local `.ts` / `.mjs` / `.js` plugin or extension file.
+   */
+  async loadFromFile(
+    entryPath: string,
+    pluginId: string,
+    manifest?: ZenshiPluginManifest,
+  ): Promise<MountedPluginInfo> {
+    const existing = this.trackedFiles.get(pluginId);
+    const nextEpoch = (existing?.reloadEpoch ?? 0) + 1;
+
+    const loaded = await loadLocalPluginModule(entryPath, nextEpoch);
+    const info = existing
+      ? await this.kernel.hotSwapPlugin(pluginId, loaded.plugin, {
+          ...(manifest ? { manifest } : {}),
+          entryPath: loaded.entryPath,
+          version: manifest?.version ?? `0.0.0-reload.${nextEpoch}`,
+        })
+      : await this.kernel.mountPlugin(loaded.plugin, {
+          pluginId,
+          ...(manifest ? { manifest } : {}),
+          entryPath: loaded.entryPath,
+          version: manifest?.version ?? `0.0.0-reload.${nextEpoch}`,
+        });
+
+    this.trackedFiles.set(pluginId, {
+      pluginId,
+      entryPath: loaded.entryPath,
+      ...(manifest ? { manifest } : {}),
+      reloadEpoch: nextEpoch,
+    });
+
+    return info;
+  }
+
+  /**
+   * Hot-reload an already-loaded local `.ts` / `.mjs` extension or plugin (backing `/reload`).
+   * Cleans up the previous instance in strict LIFO order and imports the latest source from disk.
+   */
+  async reloadPlugin(pluginId: string): Promise<MountedPluginInfo> {
+    const tracked = this.trackedFiles.get(pluginId);
+    if (!tracked) {
+      throw new Error(`Cannot reload plugin "${pluginId}": no tracked local entry file.`);
+    }
+    return this.loadFromFile(tracked.entryPath, pluginId, tracked.manifest);
+  }
+
+  /**
+   * Hot-reload every tracked local file-backed plugin/extension.
+   */
+  async reloadAll(): Promise<{
+    readonly reloaded: readonly MountedPluginInfo[];
+    readonly errors: readonly { readonly pluginId: string; readonly error: string }[];
+  }> {
+    const reloaded: MountedPluginInfo[] = [];
+    const errors: { readonly pluginId: string; readonly error: string }[] = [];
+
+    for (const pluginId of Array.from(this.trackedFiles.keys())) {
+      try {
+        reloaded.push(await this.reloadPlugin(pluginId));
+      } catch (err: unknown) {
+        errors.push({
+          pluginId,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+
+    return { reloaded, errors };
+  }
+
+  /**
+   * Roll back a broken or quarantined plugin to its last-known-good recorded version.
+   */
+  async rollbackPlugin(pluginId: string): Promise<RollbackResult> {
+    return this.kernel.rollbackPlugin(pluginId, async (snapshot: PluginVersionSnapshot): Promise<PluginModuleExport> => {
+      if (snapshot.entryPath) {
+        const tracked = this.trackedFiles.get(pluginId);
+        const nextEpoch = (tracked?.reloadEpoch ?? 0) + 1;
+        const loaded = await loadLocalPluginModule(snapshot.entryPath, nextEpoch);
+        return loaded.plugin;
+      }
+      throw new Error(`No entryPath or pluginExport on snapshot for "${pluginId}@${snapshot.version}".`);
+    });
+  }
+
+  /**
+   * Download, verify (Ed25519 + SHA-256 + revocation), cache, and lock a plugin from the backend registry.
+   */
+  async installFromRegistry(
+    pluginId: string,
+    version: string,
+    options: InstallFromRegistryOptions & DownloadVerifyOptions,
+  ): Promise<InstalledRegistryArtifact> {
+    if (!this.registryClient) {
+      throw new Error("No registryClient configured on ZenshiPluginHost.");
+    }
+    return this.registryClient.installVerifiedArtifact(pluginId, version, options);
+  }
+
+  async dispose(): Promise<void> {
+    this.trackedFiles.clear();
+    this.declarativeManifests.clear();
+    await this.kernel.dispose();
+  }
+}

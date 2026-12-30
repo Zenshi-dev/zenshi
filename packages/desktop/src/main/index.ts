@@ -1,0 +1,5170 @@
+import { execFile } from "node:child_process";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import {
+  app,
+  BrowserWindow,
+  dialog,
+  globalShortcut,
+  ipcMain,
+  Menu,
+  nativeImage,
+  nativeTheme,
+  Notification,
+  powerSaveBlocker,
+  protocol,
+  safeStorage,
+  screen,
+  session as electronSession,
+  shell,
+  Tray,
+  WebContentsView,
+} from "electron";
+import {
+  DESKTOP_IPC_CHANNELS,
+  MIN_WINDOW_HEIGHT,
+  MIN_WINDOW_WIDTH,
+  PLUGIN_VIEW_PROTOCOL,
+  appendSegmentTextDelta,
+  appendSegmentThinkingDelta,
+  appendSegmentToolCall,
+  freezeTrailingThinkingSegment,
+  resolveRoutingGroupContextWindow,
+  SURFACE_HEX,
+  type AppIconId,
+  type ApprovalDecisionType,
+  type ArtifactKind,
+  type ArtifactSummary,
+  type BackgroundTaskItem,
+  type BrowserActionInput,
+  type ChatMessageItem,
+  type ContextBreakdownSnapshot,
+  type ContextMentionCandidate,
+  type ConversationAttachment,
+  type DesktopBootstrapPayload,
+  type DesktopCheckpointItem,
+  type DesktopEvent,
+  type DesktopGoalSnapshot,
+  type DesktopTodoItem,
+  type DesktopTodoSnapshot,
+  type DesktopTokenUsage,
+  type ExecutionPolicyMode,
+  type PendingQuestionRequest,
+  type PendingToolApprovalItem,
+  type PromptQuestionItem,
+  type QueuedTurnItem,
+  type ReasoningEffort,
+  type ResolvedTheme,
+  type RouteCompletePayload,
+  type RouteDispatchPayload,
+  type RouteErrorPayload,
+  type RouteFailoverPayload,
+  type RouteHopPayload,
+  type RouteTraceRecord,
+  type RoutingPoolConfig,
+  type ScheduledTaskItem,
+  type SessionDetail,
+  type SessionSearchHit,
+  type SessionSummary,
+  type SlashCommandItem,
+  type SubagentItem,
+  type ThemeMode,
+  type ToolCallBlock,
+  type UsageLedgerRollup,
+  type UsageLedgerSnapshot,
+  type VisualArtifactAuditReport,
+  type VisualViewportAuditSummary,
+  type VisualViewportDefect,
+  type WebSearchSettings,
+  type WindowControlRequest,
+  type WindowControlResponse,
+  type WindowInfo,
+} from "../shared/contracts.js";
+import {
+  captureDesktopScreenPreviews,
+  IsolatedBrowserController,
+} from "./browser-controller.js";
+import { DevServerManager } from "./dev-server-detector.js";
+import { DesktopIpcBus, type RpcHandlerRegistry } from "./ipc-bus.js";
+import { attachStartupLoadingOverlay } from "./loading-overlay.js";
+import {
+  PluginViewHostManager,
+  type PluginViewAdapterHandle,
+} from "./plugin-views.js";
+import { resolveDefaultCliBinPath, SidecarSupervisor } from "./sidecar.js";
+import { TerminalManager } from "./terminal-manager.js";
+import {
+  AppUpdaterService,
+  HotSidecarRuntimeManager,
+} from "./updater.js";
+import {
+  clampWindowBoundsToDisplays,
+  clampZoomLevel,
+  loadWindowState,
+  saveWindowState,
+  stepZoomLevel,
+  type DisplayWorkArea,
+  type PersistedWindowState,
+} from "./window-state.js";
+import {
+  DEFAULT_SLASH_COMMANDS,
+  WorkspaceService,
+} from "./workspace-service.js";
+
+const currentDir = path.dirname(fileURLToPath(import.meta.url));
+
+protocol.registerSchemesAsPrivileged([
+  {
+    scheme: PLUGIN_VIEW_PROTOCOL,
+    privileges: {
+      standard: true,
+      secure: true,
+      supportFetchAPI: true,
+      corsEnabled: false,
+    },
+  },
+]);
+
+function resolveTheme(mode: ThemeMode): ResolvedTheme {
+  if (mode === "light" || mode === "dark") return mode;
+  return nativeTheme.shouldUseDarkColors ? "dark" : "light";
+}
+
+function getDisplayWorkAreas(): readonly DisplayWorkArea[] {
+  return screen.getAllDisplays().map((d) => ({
+    x: d.workArea.x,
+    y: d.workArea.y,
+    width: d.workArea.width,
+    height: d.workArea.height,
+  }));
+}
+
+function summarizeToolArgs(args: Readonly<Record<string, unknown>>): string {
+  const parts: string[] = [];
+  for (const [k, v] of Object.entries(args)) {
+    const raw = typeof v === "string" ? v : JSON.stringify(v);
+    const short = raw.length > 48 ? `${raw.slice(0, 45)}...` : raw;
+    parts.push(`${k}=${short}`);
+  }
+  return parts.join(" ");
+}
+
+function mapExecutionPolicyToApproval(
+  policy: ExecutionPolicyMode,
+): "always-proceed" | "ask" | "read-only" {
+  if (
+    policy === "plan" ||
+    policy === "request-review" ||
+    policy === "accept-edits" ||
+    policy === "strict"
+  ) {
+    return "ask";
+  }
+  return "always-proceed";
+}
+
+function buildEngineWebOptions(
+  ws: WebSearchSettings | undefined,
+): Readonly<Record<string, string>> {
+  if (!ws) return { preferredBackend: "auto" };
+  const cleanKey = (v: string | undefined) =>
+    v && v.trim().length > 0 && !v.includes("••••") ? v.trim() : undefined;
+  return {
+    preferredBackend: ws.preferredBackend ?? "auto",
+    ...(cleanKey(ws.exaApiKey) ? { exaApiKey: cleanKey(ws.exaApiKey)! } : {}),
+    ...(cleanKey(ws.tavilyApiKey) ? { tavilyApiKey: cleanKey(ws.tavilyApiKey)! } : {}),
+    ...(cleanKey(ws.firecrawlApiKey) ? { firecrawlApiKey: cleanKey(ws.firecrawlApiKey)! } : {}),
+    ...(cleanKey(ws.braveApiKey) ? { braveApiKey: cleanKey(ws.braveApiKey)! } : {}),
+    ...(cleanKey(ws.perplexityApiKey) ? { perplexityApiKey: cleanKey(ws.perplexityApiKey)! } : {}),
+    ...(ws.searxngUrl?.trim() ? { searxngUrl: ws.searxngUrl.trim() } : {}),
+  };
+}
+
+function resolveEndpointApiKey(
+  dialect: string,
+  explicitApiKey: string | undefined,
+): string | undefined {
+  if (explicitApiKey && explicitApiKey.trim().length > 0 && !explicitApiKey.includes("••••")) {
+    return explicitApiKey.trim();
+  }
+  if (process.env["ZENSHI_API_KEY"]) return process.env["ZENSHI_API_KEY"];
+  if (dialect === "anthropic-messages") return process.env["ANTHROPIC_API_KEY"];
+  if (dialect === "gemini") return process.env["GEMINI_API_KEY"];
+  return process.env["OPENAI_API_KEY"];
+}
+
+function buildEngineRouterPayload(routing: RoutingPoolConfig): {
+  readonly endpoints: Record<string, unknown>[];
+  readonly groups: Record<string, unknown>[];
+  readonly activeGroupId: string;
+  readonly hasLiveEndpoint: boolean;
+} {
+  let hasLiveEndpoint = false;
+  const endpoints = routing.endpoints.map((ep) => {
+    const apiKey = resolveEndpointApiKey(ep.dialect, ep.apiKey);
+    const cleanPoolKeys = Array.isArray(ep.apiKeys)
+      ? ep.apiKeys.map((k) => k.trim()).filter((k) => k.length > 0 && !k.includes("••••"))
+      : [];
+    const isLocal = ep.billing === "local" || ep.baseUrl.includes("127.0.0.1") || ep.baseUrl.includes("localhost");
+    if (ep.enabled && (apiKey || cleanPoolKeys.length > 0 || isLocal)) {
+      hasLiveEndpoint = true;
+    }
+    return {
+      id: ep.id,
+      label: ep.label,
+      dialect: ep.dialect,
+      baseUrl: ep.baseUrl,
+      model: ep.model,
+      ...(apiKey !== undefined ? { apiKey } : {}),
+      ...(cleanPoolKeys.length > 0 ? { apiKeys: cleanPoolKeys } : {}),
+      ...(ep.wireModel ? { wireModel: ep.wireModel } : {}),
+      ...(ep.proxyUrl ? { proxyUrl: ep.proxyUrl } : {}),
+      ...(ep.headers ? { headers: ep.headers } : {}),
+      ...(ep.dailyBudgetUsd !== undefined ? { dailyBudgetUsd: ep.dailyBudgetUsd } : {}),
+      ...(ep.monthlyBudgetUsd !== undefined ? { monthlyBudgetUsd: ep.monthlyBudgetUsd } : {}),
+      tier:
+        ep.tier === "reasoning"
+          ? "flagship"
+          : ep.tier === "standard"
+            ? "balanced"
+            : ep.tier,
+      billing: ep.billing,
+      priority: ep.priority,
+      weight: ep.weight,
+      enabled: ep.enabled,
+      ...(ep.contextWindow !== undefined ? { contextWindow: ep.contextWindow } : {}),
+      ...(ep.maxOutputTokens !== undefined ? { maxOutputTokens: ep.maxOutputTokens } : {}),
+    };
+  });
+
+  const groups = [
+    ...routing.groups.map((g) => ({
+      id: g.id,
+      strategy: g.strategy,
+      endpointIds:
+        g.endpointIds.length > 0
+          ? g.endpointIds
+          : routing.endpoints.filter((e) => e.enabled).map((e) => e.id),
+      ...(g.pinnedEndpointId ? { pinnedEndpointId: g.pinnedEndpointId } : {}),
+      ...(g.orchestratorEndpointId ? { orchestratorEndpointId: g.orchestratorEndpointId } : {}),
+      ...(g.executorEndpointId ? { executorEndpointId: g.executorEndpointId } : {}),
+      ...(g.description !== undefined ? { description: g.description } : {}),
+      ...(routing.rules && routing.rules.length > 0 ? { rules: routing.rules } : {}),
+      cacheAffinityEnabled: routing.cacheAffinityEnabled !== false,
+      cacheAffinityTtlMs: (routing.cacheAffinityTtlSec ?? 300) * 1000,
+    })),
+    ...routing.endpoints
+      .filter((e) => e.enabled)
+      .map((ep) => ({
+        id: `model/${ep.id}`,
+        strategy: "sequential",
+        endpointIds: [ep.id],
+        description: `Direct pin to ${ep.label || ep.model}`,
+      })),
+  ];
+
+  return {
+    endpoints,
+    groups,
+    activeGroupId: routing.activeGroupId,
+    hasLiveEndpoint,
+  };
+}
+
+function inferArtifactKindFromPath(filePath: string): ArtifactKind | null {
+  const ext = path.extname(filePath).toLowerCase();
+  if (ext === ".html" || ext === ".htm") return "html";
+  if (ext === ".md" || ext === ".markdown") return "markdown";
+  if (ext === ".mmd" || ext === ".mermaid") return "mermaid";
+  return null;
+}
+
+const OFFSCREEN_VISUAL_PROBE_JS = `(() => {
+  const defects = [];
+  const docEl = document.documentElement;
+  const vw = window.innerWidth || 320;
+  if (docEl && docEl.scrollWidth > vw + 2) {
+    defects.push({
+      ruleId: "DOM-OVERFLOW-X",
+      message: "Document overflows horizontal viewport (" + docEl.scrollWidth + "px > " + vw + "px)."
+    });
+  }
+  const buttons = Array.from(document.querySelectorAll("button, [role='button']"));
+  for (const btn of buttons) {
+    const label = (btn.textContent || "").trim() || btn.getAttribute("aria-label") || btn.getAttribute("title") || "";
+    if (!label) {
+      defects.push({
+        ruleId: "A11Y-UNLABELED-BTN",
+        message: "Interactive button is missing accessible text or aria-label.",
+        selector: btn.tagName.toLowerCase()
+      });
+    }
+    const rect = btn.getBoundingClientRect();
+    if (rect.width > 0 && rect.right > vw + 2) {
+      defects.push({
+        ruleId: "DOM-CLIPPED-CTRL",
+        message: "Interactive control extends past right viewport edge (" + Math.round(rect.right) + "px > " + vw + "px).",
+        selector: btn.tagName.toLowerCase()
+      });
+    }
+  }
+  return defects.slice(0, 25);
+})()`;
+
+interface MainSessionRecord {
+  summary: SessionSummary;
+  messages: ChatMessageItem[];
+  queuedTurns: QueuedTurnItem[];
+  branches: {
+    readonly branchId: string;
+    readonly leafId: string;
+    readonly label?: string;
+    readonly messageCount: number;
+    readonly updatedAt: number;
+  }[];
+  remoteSessionId?: string;
+  activeAssistantMsgId?: string;
+  abortedAssistantMsgIds?: Set<string>;
+  needsParagraphBreak?: boolean;
+  remoteLeafByMsgId?: Map<string, string | null>;
+  remoteLeafMap?: Readonly<Record<string, string | null>>;
+}
+
+const EMPTY_LEDGER_ROLLUP: UsageLedgerRollup = Object.freeze({
+  requests: 0,
+  errors: 0,
+  inputTokens: 0,
+  outputTokens: 0,
+  cacheReadTokens: 0,
+  cacheWriteTokens: 0,
+  totalTokens: 0,
+  estimatedCostUsd: 0,
+  savedUsd: 0,
+});
+
+function addLedgerRollup(
+  prev: UsageLedgerRollup | undefined,
+  delta: Partial<UsageLedgerRollup>,
+): UsageLedgerRollup {
+  const base = prev ?? EMPTY_LEDGER_ROLLUP;
+  return {
+    requests: base.requests + (delta.requests ?? 0),
+    errors: base.errors + (delta.errors ?? 0),
+    inputTokens: base.inputTokens + (delta.inputTokens ?? 0),
+    outputTokens: base.outputTokens + (delta.outputTokens ?? 0),
+    cacheReadTokens: base.cacheReadTokens + (delta.cacheReadTokens ?? 0),
+    cacheWriteTokens: base.cacheWriteTokens + (delta.cacheWriteTokens ?? 0),
+    totalTokens: base.totalTokens + (delta.totalTokens ?? 0),
+    estimatedCostUsd: Number(
+      (base.estimatedCostUsd + (delta.estimatedCostUsd ?? 0)).toFixed(8),
+    ),
+    savedUsd: Number((base.savedUsd + (delta.savedUsd ?? 0)).toFixed(8)),
+  };
+}
+
+function formatSessionAsMarkdown(rec: MainSessionRecord): string {
+  const lines: string[] = [
+    `# ${rec.summary.title}`,
+    "",
+    `- Workspace: \`${rec.summary.cwd}\``,
+    `- Model: \`${rec.summary.model}\``,
+    `- Exported: ${new Date().toISOString()}`,
+    "",
+    "---",
+    "",
+  ];
+  for (const msg of rec.messages) {
+    const roleTitle =
+      msg.role === "user" ? "User" : msg.role === "assistant" ? "Assistant" : "System";
+    lines.push(`## ${roleTitle} (${new Date(msg.createdAt).toISOString()})`, "");
+    if (msg.thinking && msg.thinking.trim()) {
+      lines.push("<details><summary>Reasoning</summary>", "", msg.thinking.trim(), "", "</details>", "");
+    }
+    if (msg.content.trim()) {
+      lines.push(msg.content.trim(), "");
+    }
+    if (msg.toolCalls && msg.toolCalls.length > 0) {
+      for (const tc of msg.toolCalls) {
+        lines.push(`### Tool: \`${tc.name}\` (${tc.status})`, "");
+        if (tc.argsSummary) lines.push(`Arguments: \`${tc.argsSummary}\``, "");
+        if (tc.diff) {
+          lines.push("```diff", tc.diff.trimEnd(), "```", "");
+        } else if (tc.output) {
+          lines.push("```text", tc.output.slice(0, 4000).trimEnd(), "```", "");
+        }
+      }
+    }
+  }
+  return `${lines.join("\n").trimEnd()}\n`;
+}
+
+interface PendingApprovalEntry {
+  readonly item: PendingToolApprovalItem;
+  readonly resolve: (decision: ApprovalDecisionType) => void;
+}
+
+interface PendingQuestionEntry {
+  readonly item: PendingQuestionRequest;
+  readonly resolve: (answers: Readonly<Record<string, readonly string[]>>) => void;
+}
+
+const ATTACHMENT_IMAGE_MIME_BY_EXT: Readonly<Record<string, string>> = {
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
+  ".gif": "image/gif",
+};
+
+function extractMultimodalAttachments(
+  attachments: readonly ConversationAttachment[] | undefined,
+): {
+  readonly images: readonly { readonly mimeType: string; readonly base64: string }[];
+  readonly textContextSuffix: string;
+} {
+  if (!attachments || attachments.length === 0) {
+    return { images: [], textContextSuffix: "" };
+  }
+
+  const images: { readonly mimeType: string; readonly base64: string }[] = [];
+  const textBlocks: string[] = [];
+
+  for (const att of attachments) {
+    if (att.previewDataUrl && att.previewDataUrl.startsWith("data:image/")) {
+      const match = /^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/s.exec(att.previewDataUrl);
+      if (match && match[1] && match[2]) {
+        images.push({ mimeType: match[1], base64: match[2].trim() });
+        continue;
+      }
+    }
+
+    if (att.textContent && att.textContent.length > 0) {
+      const snippet = att.textContent.slice(0, 32_000);
+      const pathHint = att.path ? ` (${att.path})` : "";
+      textBlocks.push(`[Attached File: ${att.name}${pathHint}]\n\`\`\`\n${snippet}\n\`\`\``);
+      continue;
+    }
+
+    if (att.path && fs.existsSync(att.path)) {
+      const ext = path.extname(att.path).toLowerCase();
+      const imageMime = att.mimeType?.startsWith("image/")
+        ? att.mimeType
+        : ATTACHMENT_IMAGE_MIME_BY_EXT[ext];
+      try {
+        const st = fs.statSync(att.path);
+        if (imageMime && st.isFile() && st.size <= 10 * 1024 * 1024) {
+          images.push({
+            mimeType: imageMime,
+            base64: fs.readFileSync(att.path).toString("base64"),
+          });
+          continue;
+        }
+        if (st.isDirectory()) {
+          const entries = fs
+            .readdirSync(att.path, { withFileTypes: true })
+            .slice(0, 80)
+            .map((e) => (e.isDirectory() ? `${e.name}/` : e.name));
+          textBlocks.push(`[Attached Folder: ${att.name} (${att.path})]\n${entries.join(", ")}`);
+          continue;
+        }
+        if (st.isFile() && st.size <= 256 * 1024) {
+          const snippet = fs.readFileSync(att.path, "utf8").slice(0, 32_000);
+          textBlocks.push(`[Attached File: ${att.name} (${att.path})]\n\`\`\`\n${snippet}\n\`\`\``);
+        }
+      } catch {
+        // Ignore unreadable external attachment cleanly
+      }
+    }
+  }
+
+  return {
+    images,
+    textContextSuffix: textBlocks.join("\n\n"),
+  };
+}
+
+class DesktopMainRuntime {
+  private mainWindow: BrowserWindow | null = null;
+  private tray: Tray | null = null;
+  private windowState: PersistedWindowState;
+  private readonly windowStatePath: string;
+  private readonly sessionsDir: string;
+  private readonly sessionsIndexFile: string;
+  private readonly tracesFile: string;
+  private readonly devServers = new DevServerManager();
+  private readonly usageLedgerFile: string;
+  private readonly artifactsFile: string;
+  private readonly scheduledRunsFile: string;
+  private readonly workspace: WorkspaceService;
+  private readonly terminals: TerminalManager;
+  private readonly runtimeManager: HotSidecarRuntimeManager;
+  private readonly sidecar: SidecarSupervisor;
+  private readonly updater: AppUpdaterService;
+  private readonly pluginViews: PluginViewHostManager;
+  private readonly browserController: IsolatedBrowserController;
+  private readonly ipcBus: DesktopIpcBus;
+
+  private readonly sessions = new Map<string, MainSessionRecord>();
+  private activeSessionId: string | null = null;
+  private readonly sessionBrowserTabs = new Map<string, string>();
+  private readonly subagents: SubagentItem[] = [];
+  private readonly backgroundTasks: BackgroundTaskItem[] = [];
+  private readonly artifacts: ArtifactSummary[] = [];
+  private readonly routeTraces: RouteTraceRecord[] = [];
+  private usageLedger: UsageLedgerSnapshot = {
+    updatedAt: Date.now(),
+    totals: EMPTY_LEDGER_ROLLUP,
+    byDay: {},
+    byModel: {},
+  };
+  private readonly pendingApprovals = new Map<string, PendingApprovalEntry>();
+  private readonly pendingQuestions = new Map<string, PendingQuestionEntry>();
+  private readonly registeredPartitions = new Set<string>();
+  private readonly runningScheduledIds = new Set<string>();
+  private scheduleSupervisorTimer: ReturnType<typeof setInterval> | null = null;
+  private persistSessionsTimer: ReturnType<typeof setTimeout> | null = null;
+  private persistTracesTimer: ReturnType<typeof setTimeout> | null = null;
+  private persistUsageTimer: ReturnType<typeof setTimeout> | null = null;
+  private persistArtifactsTimer: ReturnType<typeof setTimeout> | null = null;
+  private routerConfigured = false;
+  private powerSaveBlockerId: number | null = null;
+
+  constructor() {
+    const dataDir = path.join(app.getPath("userData"), "zenshi-state");
+    this.windowStatePath = path.join(dataDir, "window-state.json");
+    this.sessionsDir = path.join(dataDir, "sessions");
+    this.sessionsIndexFile = path.join(dataDir, "sessions-index.json");
+    this.tracesFile = path.join(dataDir, "route-traces.json");
+    this.usageLedgerFile = path.join(dataDir, "usage-ledger.json");
+    this.artifactsFile = path.join(dataDir, "artifacts.json");
+    this.scheduledRunsFile = path.join(dataDir, "scheduled-runs.json");
+    fs.mkdirSync(this.sessionsDir, { recursive: true });
+    this.windowState = loadWindowState(this.windowStatePath);
+
+    try {
+      if (fs.existsSync(this.scheduledRunsFile)) {
+        const persistedRuns = JSON.parse(
+          fs.readFileSync(this.scheduledRunsFile, "utf8"),
+        ) as BackgroundTaskItem[];
+        if (Array.isArray(persistedRuns)) {
+          for (const item of persistedRuns.slice(0, 100)) {
+            if (item && typeof item.id === "string") {
+              this.backgroundTasks.push(
+                item.status === "running"
+                  ? { ...item, status: "stopped", finishedAt: Date.now() }
+                  : item,
+              );
+            }
+          }
+        }
+      }
+    } catch {
+      // Ignore corrupt scheduled-runs history cleanly
+    }
+
+    this.workspace = new WorkspaceService({
+      dataDir,
+      defaultWorkspacePath: process.cwd(),
+      emitEvent: (event) => this.emitEvent(event),
+      secretVault: {
+        encrypt: (plain) => {
+          if (safeStorage.isEncryptionAvailable()) {
+            return `enc:safe:${safeStorage.encryptString(plain).toString("base64")}`;
+          }
+          throw new Error("safeStorage unavailable");
+        },
+        decrypt: (cipher) => {
+          if (cipher.startsWith("enc:safe:") && safeStorage.isEncryptionAvailable()) {
+            const buf = Buffer.from(cipher.slice("enc:safe:".length), "base64");
+            return safeStorage.decryptString(buf);
+          }
+          return cipher;
+        },
+      },
+    });
+
+    this.terminals = new TerminalManager({
+      defaultCwd: this.workspace.listProjects()[0]?.path ?? process.cwd(),
+      onData: (chunk) => this.emitEvent({ type: "terminal:data", payload: chunk }),
+      onExit: (exitInfo) => this.emitEvent({ type: "terminal:exit", payload: exitInfo }),
+    });
+
+    const bundledCliPath = resolveDefaultCliBinPath(currentDir);
+    let resolvedPkgVersion: string | undefined;
+    for (const pkgCand of [
+      path.resolve(currentDir, "../../package.json"),
+      path.resolve(currentDir, "../../../package.json"),
+    ]) {
+      try {
+        if (fs.existsSync(pkgCand)) {
+          const pkgJson = JSON.parse(fs.readFileSync(pkgCand, "utf8")) as {
+            name?: string;
+            version?: string;
+          };
+          if (
+            typeof pkgJson.version === "string" &&
+            pkgJson.version.trim().length > 0 &&
+            (!pkgJson.name || pkgJson.name.includes("zenshi"))
+          ) {
+            resolvedPkgVersion = pkgJson.version.trim();
+            break;
+          }
+        }
+      } catch {
+        // Ignore package.json read failure
+      }
+    }
+    const appVersion =
+      (app.isPackaged ? app.getVersion() : resolvedPkgVersion) ||
+      resolvedPkgVersion ||
+      app.getVersion() ||
+      "0.1.0";
+
+    this.runtimeManager = new HotSidecarRuntimeManager({
+      userDataDir: dataDir,
+      bundledVersion: appVersion,
+      bundledCliPath,
+    });
+
+    const activeCliEntry = this.runtimeManager.getActiveEntryPath() ?? bundledCliPath ?? undefined;
+    const isCustomHotRuntime =
+      activeCliEntry !== undefined &&
+      bundledCliPath !== null &&
+      path.resolve(activeCliEntry) !== path.resolve(bundledCliPath);
+
+    this.sidecar = new SidecarSupervisor({
+      cliBinPath: activeCliEntry,
+      cwd: this.workspace.listProjects()[0]?.path ?? process.cwd(),
+      preferEmbedded: !isCustomHotRuntime,
+      onNotification: (method, params) => this.handleSidecarNotification(method, params),
+      onServerRequest: (method, params) => this.handleServerRequest(method, params),
+      onStatusChange: (status) => {
+        if (status.lastError) {
+          this.updater?.recordError("sidecar", status.lastError);
+        }
+        this.emitEvent({ type: "sidecar:status", payload: status });
+      },
+    });
+
+    const customFeedUrl = process.env["ZENSHI_UPDATE_FEED_URL"]?.trim();
+    this.updater = new AppUpdaterService({
+      currentVersion: appVersion,
+      userDataDir: dataDir,
+      isPackaged: app.isPackaged,
+      ...(customFeedUrl ? { feedBaseUrl: customFeedUrl } : {}),
+      runtimeManager: this.runtimeManager,
+      getSidecarStatus: () => this.sidecar.getStatus(),
+      onApplyInstall: () => {
+        app.relaunch();
+        app.exit(0);
+      },
+      onStateChange: (state) => this.emitEvent({ type: "updater:state", payload: state }),
+    });
+
+    this.pluginViews = new PluginViewHostManager({
+      adapterFactory: {
+        createView: (opts) => this.createElectronPluginView(opts),
+      },
+      onMessage: (event) => this.emitEvent({ type: "pluginView:message", payload: event }),
+    });
+
+    const initialAppearance = this.workspace.getSettings().appearance;
+    this.browserController = new IsolatedBrowserController({
+      userDataDir: dataDir,
+      onUpdate: (state) => this.emitEvent({ type: "browser:updated", payload: state }),
+      ...(initialAppearance.browserDefaultViewport
+        ? { initialViewport: initialAppearance.browserDefaultViewport }
+        : {}),
+      ...(initialAppearance.browserDefaultWireframes !== undefined
+        ? { initialShowWireframes: initialAppearance.browserDefaultWireframes }
+        : {}),
+    });
+
+    this.ipcBus = new DesktopIpcBus({
+      handlers: this.buildRpcHandlers(),
+      windowHandler: (req) => this.handleWindowControl(req),
+      allowedOrigins: process.env["ELECTRON_RENDERER_URL"]
+        ? [new URL(process.env["ELECTRON_RENDERER_URL"]).origin]
+        : [],
+    });
+
+    this.loadPersistedTraces();
+    this.loadPersistedUsageLedger();
+    this.loadPersistedArtifacts();
+    if (!this.loadPersistedSessions()) {
+      this.seedInitialSession();
+      this.schedulePersistSessions();
+    }
+  }
+
+  private emitEvent(event: DesktopEvent): void {
+    this.captureRouteTrace(event);
+    this.ipcBus.broadcast(event);
+  }
+
+  private async syncRouterToEngine(): Promise<boolean> {
+    if (this.sidecar.getStatus().state !== "ready") return false;
+    const routingCfg = this.workspace.getSettings().routing;
+    const payload = buildEngineRouterPayload(routingCfg);
+    if (payload.endpoints.length === 0 || payload.groups.length === 0) return false;
+    try {
+      await this.sidecar.request("router.configure", {
+        endpoints: payload.endpoints,
+        groups: payload.groups,
+        activeGroupId: payload.activeGroupId,
+        secretMaskingEnabled: Boolean(routingCfg.secretMaskingEnabled),
+      });
+      this.routerConfigured = true;
+      return payload.hasLiveEndpoint;
+    } catch {
+      return false;
+    }
+  }
+
+  private async ensureRemoteSession(rec: MainSessionRecord): Promise<string | undefined> {
+    if (this.sidecar.getStatus().state !== "ready") return undefined;
+    if (!this.routerConfigured) {
+      await this.syncRouterToEngine();
+    }
+    if (rec.remoteSessionId) return rec.remoteSessionId;
+
+    const fullSettings = this.workspace.getSettings();
+    const effective = this.workspace.getEffectiveProjectSettings(rec.summary.projectId);
+    const sessionFile = path.join(this.sessionsDir, `${rec.summary.id}.jsonl`);
+    try {
+      const created = await this.sidecar.request<{
+        readonly sessionId: string;
+        readonly mcpStatus?: {
+          readonly connectedServers?: readonly string[];
+          readonly toolCount?: number;
+          readonly errors?: Readonly<Record<string, string>>;
+        };
+      }>(
+        "session.create",
+        {
+          cwd: rec.summary.cwd,
+          group: rec.summary.groupId,
+          sessionFile,
+          reasoningEffort: rec.summary.reasoningEffort,
+          approvalPolicy: mapExecutionPolicyToApproval(effective.execution.policy),
+          executionPolicy: effective.execution,
+          disabledCapabilities: this.workspace.getDisabledPluginIds(),
+          extensionsDir: this.workspace.getExtensionsDir(),
+          localPluginDirs: fullSettings.pluginsRegistry.localPluginDirs,
+          webOptions: buildEngineWebOptions(fullSettings.webSearch),
+          secretMaskingEnabled: Boolean(fullSettings.routing.secretMaskingEnabled),
+          autoMemory: fullSettings.appearance.autoMemory !== false,
+          autoCompact: fullSettings.appearance.autoCompact !== false,
+          enableSearchTools: true,
+          enableWebTools: true,
+          enableKnowledgeTools: true,
+          enableOrchestrationTools: true,
+          enableBrowserTool: true,
+        },
+      );
+      rec.remoteSessionId = created.sessionId;
+      const mcpErrors = created.mcpStatus?.errors ?? {};
+      const mcpErrorKeys = Object.keys(mcpErrors);
+      if (mcpErrorKeys.length > 0) {
+        const errDetail = mcpErrorKeys
+          .map((k) => `${k}: ${mcpErrors[k]}`)
+          .join("; ")
+          .slice(0, 320);
+        this.updater.recordError("mcp.mount", errDetail);
+        this.emitEvent({
+          type: "sidecar:status",
+          payload: {
+            ...this.sidecar.getStatus(),
+            lastError: `MCP server mount error (${errDetail})`,
+          },
+        });
+      }
+      return created.sessionId;
+    } catch {
+      return undefined;
+    }
+  }
+
+  private async hydrateSessionRuntimeState(rec: MainSessionRecord): Promise<void> {
+    if (this.sidecar.getStatus().state !== "ready") return;
+    const sessionFile = path.join(this.sessionsDir, `${rec.summary.id}.jsonl`);
+    const remoteSid =
+      rec.remoteSessionId ??
+      (fs.existsSync(sessionFile) ? await this.ensureRemoteSession(rec) : undefined);
+    if (!remoteSid) return;
+
+    try {
+      const state = await this.sidecar.request<{
+        readonly goal?: Record<string, unknown>;
+        readonly todo?: Record<string, unknown>;
+        readonly checkpoints?: readonly Record<string, unknown>[];
+      }>("session.getState", { sessionId: remoteSid });
+
+      if (state.todo && typeof state.todo === "object") {
+        this.handleSidecarNotification("todo.updated", {
+          ...state.todo,
+          sessionId: remoteSid,
+        });
+      }
+      if (state.goal && typeof state.goal === "object") {
+        this.handleSidecarNotification("goal.updated", {
+          ...state.goal,
+          sessionId: remoteSid,
+        });
+      }
+      if (Array.isArray(state.checkpoints)) {
+        this.handleSidecarNotification("checkpoint.updated", {
+          sessionId: remoteSid,
+          checkpoints: state.checkpoints,
+        });
+      }
+    } catch {
+      // Ignore transient state hydration errors cleanly
+    }
+  }
+
+  private async getMergedSlashCommands(cwd?: string): Promise<readonly SlashCommandItem[]> {
+    if (this.sidecar.getStatus().state !== "ready") {
+      return DEFAULT_SLASH_COMMANDS;
+    }
+    try {
+      const res = await this.sidecar.request<{
+        readonly skills?: readonly {
+          readonly name: string;
+          readonly description: string;
+          readonly slashCommand?: string;
+        }[];
+      }>("skills.list", cwd ? { cwd } : {});
+      const seen = new Set(DEFAULT_SLASH_COMMANDS.map((c) => c.name.toLowerCase()));
+      const extras: SlashCommandItem[] = [];
+      for (const sk of res.skills ?? []) {
+        const cmd = sk.slashCommand?.trim();
+        if (!cmd) continue;
+        const normalized = cmd.startsWith("/") ? cmd : `/${cmd}`;
+        if (seen.has(normalized.toLowerCase())) continue;
+        seen.add(normalized.toLowerCase());
+        extras.push({
+          name: normalized,
+          description: sk.description,
+          category: "skill",
+        });
+      }
+      return extras.length > 0 ? [...DEFAULT_SLASH_COMMANDS, ...extras] : DEFAULT_SLASH_COMMANDS;
+    } catch {
+      return DEFAULT_SLASH_COMMANDS;
+    }
+  }
+
+  private markSessionWaitingForHuman(localSessionId: string, waiting: boolean): void {
+    const rec = this.sessions.get(localSessionId);
+    if (!rec) return;
+    if (waiting) {
+      rec.summary = {
+        ...rec.summary,
+        status: "waiting",
+        unreadCount:
+          this.activeSessionId === localSessionId ? 0 : rec.summary.unreadCount + 1,
+        updatedAt: Date.now(),
+      };
+      this.schedulePersistSessions();
+      this.emitEvent({ type: "session:updated", payload: { session: rec.summary } });
+      return;
+    }
+    const stillBlocked =
+      [...this.pendingApprovals.values()].some((a) => a.item.sessionId === localSessionId) ||
+      [...this.pendingQuestions.values()].some((q) => q.item.sessionId === localSessionId);
+    if (!stillBlocked && rec.summary.status === "waiting") {
+      rec.summary = {
+        ...rec.summary,
+        status: rec.activeAssistantMsgId ? "working" : "idle",
+        updatedAt: Date.now(),
+      };
+      this.schedulePersistSessions();
+      this.emitEvent({ type: "session:updated", payload: { session: rec.summary } });
+    }
+  }
+
+  private async pushExecutionPolicyToActiveSessions(): Promise<void> {
+    for (const [requestId, entry] of [...this.pendingApprovals.entries()]) {
+      const rec = this.sessions.get(entry.item.sessionId);
+      const effective = this.workspace.getEffectiveProjectSettings(rec?.summary.projectId ?? "");
+      if (effective.execution.policy === "always-proceed") {
+        this.pendingApprovals.delete(requestId);
+        entry.resolve("accept");
+        this.markSessionWaitingForHuman(entry.item.sessionId, false);
+        this.emitEvent({
+          type: "approval:resolved",
+          payload: {
+            requestId,
+            sessionId: entry.item.sessionId,
+            decision: "accept",
+          },
+        });
+      }
+    }
+    if (this.sidecar.getStatus().state !== "ready") return;
+    for (const rec of this.sessions.values()) {
+      if (!rec.remoteSessionId) continue;
+      const effective = this.workspace.getEffectiveProjectSettings(rec.summary.projectId);
+      await this.sidecar
+        .request("session.setExecutionPolicy", {
+          sessionId: rec.remoteSessionId,
+          executionPolicy: effective.execution,
+        })
+        .catch(() => undefined);
+    }
+  }
+
+  private async handleServerRequest(
+    method: string,
+    params: Record<string, unknown>,
+  ): Promise<unknown> {
+    if (method === "approval.request") {
+      const requestId =
+        typeof params["requestId"] === "string"
+          ? params["requestId"]
+          : `apr-${crypto.randomUUID().slice(0, 8)}`;
+      const remoteSid = typeof params["sessionId"] === "string" ? params["sessionId"] : "";
+      const targetRec = [...this.sessions.values()].find((s) => s.remoteSessionId === remoteSid);
+      // Unattended scheduled automation session (not bound to an interactive thread): auto-decline safely instead of deadlocking
+      if (remoteSid && !targetRec) {
+        return { decision: "decline" as ApprovalDecisionType };
+      }
+      const toolName = typeof params["toolName"] === "string" ? params["toolName"] : "tool";
+      const effective = this.workspace.getEffectiveProjectSettings(
+        targetRec?.summary.projectId ?? "",
+      );
+      if (effective.execution.policy === "always-proceed" && toolName !== "exit_plan_mode") {
+        return { decision: "accept" as ApprovalDecisionType };
+      }
+      const localSessionId = targetRec?.summary.id ?? this.activeSessionId ?? "sess-main";
+      const argsObj =
+        typeof params["args"] === "object" && params["args"] !== null
+          ? (params["args"] as Record<string, unknown>)
+          : {};
+      const item: PendingToolApprovalItem = {
+        requestId,
+        sessionId: localSessionId,
+        toolCallId: typeof params["toolCallId"] === "string" ? params["toolCallId"] : requestId,
+        toolName,
+        argsSummary: summarizeToolArgs(argsObj),
+        argsJson: JSON.stringify(argsObj, null, 2),
+        cwd: typeof params["cwd"] === "string" ? params["cwd"] : process.cwd(),
+        reason:
+          typeof params["reason"] === "string"
+            ? params["reason"]
+            : `Approve ${toolName} execution`,
+        ...(typeof params["previewDiff"] === "string"
+          ? { previewDiff: params["previewDiff"] }
+          : {}),
+        ...(typeof params["approvalScopeLabel"] === "string"
+          ? { approvalScopeLabel: params["approvalScopeLabel"] }
+          : {}),
+        createdAt: Date.now(),
+      };
+
+      this.markSessionWaitingForHuman(localSessionId, true);
+      const decision = await new Promise<ApprovalDecisionType>((resolve) => {
+        this.pendingApprovals.set(requestId, { item, resolve });
+        this.emitEvent({ type: "approval:requested", payload: item });
+        this.maybeNotifyDesktop("Zenshi Approval Required", `${toolName}: ${item.argsSummary}`);
+      });
+      this.markSessionWaitingForHuman(localSessionId, false);
+
+      return { decision };
+    }
+
+    if (method === "question.request") {
+      const requestId =
+        typeof params["requestId"] === "string"
+          ? params["requestId"]
+          : `qreq-${crypto.randomUUID().slice(0, 8)}`;
+      const remoteSid = typeof params["sessionId"] === "string" ? params["sessionId"] : "";
+      const targetRec = [...this.sessions.values()].find((s) => s.remoteSessionId === remoteSid);
+      // Unattended scheduled automation session: return empty answers immediately instead of hanging forever
+      if (remoteSid && !targetRec) {
+        return { answers: {} };
+      }
+      const localSessionId = targetRec?.summary.id ?? this.activeSessionId ?? "sess-main";
+      const rawList = Array.isArray(params["questions"]) ? params["questions"] : [];
+      const questions: PromptQuestionItem[] = rawList
+        .filter((q): q is Record<string, unknown> => typeof q === "object" && q !== null)
+        .map((q, idx) => ({
+          id: typeof q["id"] === "string" ? q["id"] : `q_${idx + 1}`,
+          question: typeof q["question"] === "string" ? q["question"] : "",
+          options: Array.isArray(q["options"])
+            ? q["options"].filter((o): o is string => typeof o === "string")
+            : [],
+          multiSelect: Boolean(q["multiSelect"]),
+        }))
+        .filter((q) => q.question.length > 0 && q.options.length > 0);
+
+      const item: PendingQuestionRequest = {
+        requestId,
+        sessionId: localSessionId,
+        questions,
+        createdAt: Date.now(),
+      };
+
+      this.markSessionWaitingForHuman(localSessionId, true);
+      const answers = await new Promise<Readonly<Record<string, readonly string[]>>>((resolve) => {
+        this.pendingQuestions.set(requestId, { item, resolve });
+        this.emitEvent({ type: "question:requested", payload: item });
+        this.maybeNotifyDesktop("Zenshi Question", questions[0]?.question ?? "Clarification needed");
+      });
+      this.markSessionWaitingForHuman(localSessionId, false);
+
+      return { answers };
+    }
+
+    if (method === "browser.request") {
+      const rawReq = params as Record<string, unknown>;
+      const reqSessionId =
+        typeof rawReq["sessionId"] === "string" ? rawReq["sessionId"] : undefined;
+      let actionInput = params as unknown as BrowserActionInput;
+
+      // Isolate concurrent conversation browser tabs when multiple sessions use the browser tool
+      if (reqSessionId && !actionInput.tabId && actionInput.action !== "newTab") {
+        let leasedTab = this.sessionBrowserTabs.get(reqSessionId);
+        const tabOccupiedByOther = [...this.sessionBrowserTabs.entries()].some(
+          ([otherSid, tid]) =>
+            otherSid !== reqSessionId &&
+            tid === (leasedTab ?? this.browserController.getState().activeTabId),
+        );
+        if (!leasedTab && tabOccupiedByOther) {
+          const freshSnap = await this.browserController.act(
+            { action: "newTab", ...(actionInput.url ? { url: actionInput.url } : {}) },
+            { fromAgent: true },
+          );
+          if (freshSnap.activeTabId) {
+            leasedTab = freshSnap.activeTabId;
+            this.sessionBrowserTabs.set(reqSessionId, leasedTab);
+          }
+        } else if (!leasedTab && this.browserController.getState().activeTabId) {
+          leasedTab = this.browserController.getState().activeTabId;
+          if (leasedTab) {
+            this.sessionBrowserTabs.set(reqSessionId, leasedTab);
+          }
+        }
+        if (leasedTab) {
+          actionInput = { ...actionInput, tabId: leasedTab };
+        }
+      }
+
+      const snap = await this.browserController.act(actionInput, { fromAgent: true });
+      if (reqSessionId && snap.activeTabId && !this.sessionBrowserTabs.has(reqSessionId)) {
+        this.sessionBrowserTabs.set(reqSessionId, snap.activeTabId);
+      }
+      return {
+        ...(snap.activeTabId ? { activeTabId: snap.activeTabId } : {}),
+        ...(snap.snapshotId ? { snapshotId: snap.snapshotId } : {}),
+        url: snap.url,
+        title: snap.title,
+        elements: snap.elements,
+        consoleEntries: snap.consoleEntries,
+      };
+    }
+
+    throw new Error(`Unsupported server request "${method}".`);
+  }
+
+  private maybeNotifyDesktop(title: string, body: string): void {
+    try {
+      if (!this.workspace.getSettings().appearance.desktopNotifications) return;
+      if (this.mainWindow && !this.mainWindow.isDestroyed() && this.mainWindow.isFocused()) {
+        return;
+      }
+      if (Notification.isSupported()) {
+        new Notification({ title, body: body.slice(0, 140) }).show();
+      }
+    } catch {
+      // Ignore OS notification errors
+    }
+  }
+
+  private recordUsageLedgerEvent(params: {
+    readonly targetNode?: string;
+    readonly isError?: boolean;
+    readonly usage?: DesktopTokenUsage;
+    readonly savedUsd?: number;
+    readonly timestamp?: number;
+  }): void {
+    const ts = params.timestamp ?? Date.now();
+    const dayKey = new Date(ts).toISOString().slice(0, 10);
+    const rawNode = params.targetNode?.trim() || "unknown";
+    const matchedEndpoint = this.workspace
+      .getSettings()
+      .routing.endpoints.find((ep) => ep.id === rawNode);
+    const modelKey =
+      matchedEndpoint?.model?.trim() || matchedEndpoint?.label?.trim() || rawNode;
+    const u = params.usage;
+    const delta: Partial<UsageLedgerRollup> = {
+      requests: 1,
+      errors: params.isError ? 1 : 0,
+      inputTokens: u?.inputTokens ?? 0,
+      outputTokens: u?.outputTokens ?? 0,
+      cacheReadTokens: u?.cacheReadTokens ?? 0,
+      cacheWriteTokens: u?.cacheWriteTokens ?? 0,
+      totalTokens: u?.totalTokens ?? ((u?.inputTokens ?? 0) + (u?.outputTokens ?? 0)),
+      estimatedCostUsd: u?.estimatedCostUsd ?? 0,
+      savedUsd: params.savedUsd ?? 0,
+    };
+    this.usageLedger = {
+      updatedAt: ts,
+      totals: addLedgerRollup(this.usageLedger.totals, delta),
+      byDay: {
+        ...this.usageLedger.byDay,
+        [dayKey]: addLedgerRollup(this.usageLedger.byDay[dayKey], delta),
+      },
+      byModel: {
+        ...this.usageLedger.byModel,
+        [modelKey]: addLedgerRollup(this.usageLedger.byModel[modelKey], delta),
+      },
+    };
+    this.schedulePersistUsageLedger();
+    this.ipcBus.broadcast({ type: "usage:ledger", payload: this.usageLedger });
+  }
+
+  private captureRouteTrace(event: DesktopEvent): void {
+    if (event.type === "route:dispatch") {
+      const p = event.payload;
+      if (p.reqId.startsWith("sim-") || p.sourceId === "route-simulator") {
+        return;
+      }
+      this.routeTraces.unshift({
+        reqId: p.reqId,
+        sourceId: p.sourceId ?? p.sessionId ?? "session-main",
+        groupId: p.groupId,
+        strategy: p.strategy,
+        status: "inflight",
+        failovers: 0,
+        timestamp: p.timestamp,
+      });
+      if (this.routeTraces.length > 500) this.routeTraces.length = 500;
+      this.schedulePersistTraces();
+      return;
+    }
+
+    if (
+      event.type === "route:hop" ||
+      event.type === "route:failover" ||
+      event.type === "route:complete" ||
+      event.type === "route:error"
+    ) {
+      if (event.payload.reqId.startsWith("sim-")) return;
+      const idx = this.routeTraces.findIndex((r) => r.reqId === event.payload.reqId);
+      if (idx === -1) return;
+      const prev = this.routeTraces[idx]!;
+      if (event.type === "route:hop") {
+        this.routeTraces[idx] = {
+          ...prev,
+          targetNode: event.payload.toNode,
+          reason: event.payload.reason,
+        };
+      } else if (event.type === "route:failover") {
+        this.routeTraces[idx] = {
+          ...prev,
+          targetNode: event.payload.nextNode,
+          failovers: prev.failovers + 1,
+          reason: event.payload.reason,
+        };
+      } else if (event.type === "route:complete") {
+        this.routeTraces[idx] = {
+          ...prev,
+          targetNode: event.payload.targetNode,
+          status: "complete",
+          ttftMs: event.payload.ttftMs,
+          durationMs: event.payload.durationMs,
+          savedUsd: event.payload.savedUsd,
+          usage: event.payload.usage,
+        };
+        this.recordUsageLedgerEvent({
+          targetNode: event.payload.targetNode,
+          usage: event.payload.usage,
+          savedUsd: event.payload.savedUsd,
+          timestamp: event.payload.timestamp,
+        });
+      } else if (event.type === "route:error") {
+        this.routeTraces[idx] = {
+          ...prev,
+          status: "error",
+          error: event.payload.error,
+        };
+        this.recordUsageLedgerEvent({
+          targetNode: prev.targetNode ?? prev.groupId,
+          isError: true,
+          timestamp: event.payload.timestamp,
+        });
+      }
+      this.schedulePersistTraces();
+    }
+  }
+
+  private maybePromoteArtifact(
+    sessionId: string,
+    msg: ChatMessageItem,
+    toolName: string,
+    args: Record<string, unknown>,
+  ): ArtifactSummary | null {
+    if (toolName !== "write" && toolName !== "edit") return null;
+    const rawPath = typeof args["path"] === "string" ? args["path"] : "";
+    if (!rawPath) return null;
+
+    const rec = this.sessions.get(sessionId);
+    const resolved = path.resolve(rec?.summary.cwd ?? process.cwd(), rawPath);
+    const kind = inferArtifactKindFromPath(resolved);
+    if (!kind) return null;
+
+    let content = typeof args["content"] === "string" ? args["content"] : "";
+    if (!content && fs.existsSync(resolved)) {
+      try {
+        const stat = fs.statSync(resolved);
+        if (stat.isFile() && stat.size <= 2 * 1024 * 1024) {
+          content = fs.readFileSync(resolved, "utf8");
+        }
+      } catch {
+        return null;
+      }
+    }
+    if (!content) return null;
+
+    const artifact: ArtifactSummary = {
+      id: `art-${crypto.createHash("sha256").update(resolved).digest("hex").slice(0, 10)}`,
+      title: path.basename(resolved),
+      kind,
+      path: resolved,
+      content,
+      updatedAt: Date.now(),
+      sessionId,
+    };
+
+    const existingIdx = this.artifacts.findIndex((a) => a.id === artifact.id);
+    if (existingIdx >= 0) {
+      this.artifacts[existingIdx] = artifact;
+    } else {
+      this.artifacts.unshift(artifact);
+    }
+    this.schedulePersistArtifacts();
+    this.schedulePersistSessions();
+
+    const msgIdx = rec?.messages.findIndex((m) => m.id === msg.id) ?? -1;
+    if (rec && msgIdx >= 0) {
+      const curMsg = rec.messages[msgIdx]!;
+      const prevArts = curMsg.artifacts ?? [];
+      const nextArts = prevArts.some((a) => a.id === artifact.id)
+        ? prevArts.map((a) => (a.id === artifact.id ? artifact : a))
+        : [...prevArts, artifact];
+      const updatedMsg: ChatMessageItem = { ...curMsg, artifacts: nextArts };
+      rec.messages[msgIdx] = updatedMsg;
+      this.emitEvent({
+        type: "session:message",
+        payload: { sessionId, message: updatedMsg },
+      });
+    }
+
+    return artifact;
+  }
+
+  private handleSidecarNotification(method: string, params: unknown): void {
+    if (typeof params !== "object" || params === null) return;
+    const rawObj = params as Record<string, unknown>;
+    const mappedSession = [...this.sessions.values()].find(
+      (s) => s.remoteSessionId === rawObj["sessionId"],
+    );
+    const localSid = mappedSession?.summary.id;
+
+    if (method === "route:dispatch") {
+      const p = params as RouteDispatchPayload;
+      this.emitEvent({
+        type: "route:dispatch",
+        payload: localSid ? { ...p, sourceId: localSid, sessionId: localSid } : p,
+      });
+      return;
+    }
+    if (method === "route:hop") {
+      this.emitEvent({ type: "route:hop", payload: params as RouteHopPayload });
+      return;
+    }
+    if (method === "route:failover") {
+      this.emitEvent({ type: "route:failover", payload: params as RouteFailoverPayload });
+      return;
+    }
+    if (method === "route:complete") {
+      const p = rawObj;
+      const u = (p["usage"] as Record<string, unknown> | undefined) ?? {};
+      const desktopUsage: DesktopTokenUsage = {
+        inputTokens: typeof u["input"] === "number" ? u["input"] : (typeof u["inputTokens"] === "number" ? u["inputTokens"] : 0),
+        outputTokens: typeof u["output"] === "number" ? u["output"] : (typeof u["outputTokens"] === "number" ? u["outputTokens"] : 0),
+        cacheReadTokens: typeof u["cacheRead"] === "number" ? u["cacheRead"] : (typeof u["cacheReadTokens"] === "number" ? u["cacheReadTokens"] : 0),
+        cacheWriteTokens: typeof u["cacheWrite"] === "number" ? u["cacheWrite"] : (typeof u["cacheWriteTokens"] === "number" ? u["cacheWriteTokens"] : 0),
+        totalTokens:
+          typeof u["totalTokens"] === "number"
+            ? u["totalTokens"]
+            : ((typeof u["input"] === "number" ? u["input"] : 0) +
+                (typeof u["output"] === "number" ? u["output"] : 0)),
+        ...(typeof u["estimatedCostUsd"] === "number"
+          ? { estimatedCostUsd: u["estimatedCostUsd"] }
+          : {}),
+      };
+      this.emitEvent({
+        type: "route:complete",
+        payload: {
+          reqId: typeof p["reqId"] === "string" ? p["reqId"] : "",
+          targetNode: typeof p["targetNode"] === "string" ? p["targetNode"] : "",
+          ttftMs: typeof p["ttftMs"] === "number" ? p["ttftMs"] : 0,
+          durationMs: typeof p["durationMs"] === "number" ? p["durationMs"] : 0,
+          usage: desktopUsage,
+          timestamp: typeof p["timestamp"] === "number" ? p["timestamp"] : Date.now(),
+        },
+      });
+      return;
+    }
+    if (method === "route:error") {
+      this.emitEvent({ type: "route:error", payload: params as RouteErrorPayload });
+      return;
+    }
+
+    if (method === "subagent.updated") {
+      const snap = rawObj as unknown as SubagentItem;
+      const parentMapped = [...this.sessions.values()].find(
+        (s) => s.remoteSessionId === snap.parentSessionId,
+      );
+      const normalized: SubagentItem = {
+        ...snap,
+        parentSessionId: parentMapped?.summary.id ?? snap.parentSessionId,
+      };
+      const idx = this.subagents.findIndex((s) => s.id === normalized.id);
+      if (idx >= 0) this.subagents[idx] = normalized;
+      else this.subagents.unshift(normalized);
+      this.emitEvent({ type: "subagent:updated", payload: normalized });
+      return;
+    }
+
+    if (method === "task.updated") {
+      const task = rawObj as unknown as BackgroundTaskItem;
+      const idx = this.backgroundTasks.findIndex((t) => t.id === task.id);
+      if (idx >= 0) this.backgroundTasks[idx] = task;
+      else this.backgroundTasks.unshift(task);
+      this.emitEvent({ type: "task:updated", payload: task });
+      return;
+    }
+
+    if (method === "swarm.updated") {
+      const targetCwd =
+        typeof rawObj["cwd"] === "string"
+          ? rawObj["cwd"]
+          : (mappedSession?.summary.cwd ?? this.workspace.listProjects()[0]?.path);
+      const snapshot = this.workspace.getSwarmOverview(targetCwd);
+      this.emitEvent({ type: "swarm:updated", payload: snapshot });
+      return;
+    }
+
+    if (method === "execution.policy_changed") {
+      const localSid = mappedSession?.summary.id ?? this.activeSessionId ?? "sess-main";
+      const rawPolicy = typeof rawObj["policy"] === "string" ? rawObj["policy"] : "accept-edits";
+      const nextPolicy =
+        rawPolicy === "plan" ||
+        rawPolicy === "request-review" ||
+        rawPolicy === "accept-edits" ||
+        rawPolicy === "proceed-in-sandbox" ||
+        rawPolicy === "always-proceed" ||
+        rawPolicy === "strict"
+          ? rawPolicy
+          : "accept-edits";
+      const nextSettings = this.workspace.updateSettings({
+        execution: {
+          ...this.workspace.getSettings().execution,
+          policy: nextPolicy,
+        },
+      });
+      this.emitEvent({ type: "settings:updated", payload: nextSettings });
+      this.emitEvent({
+        type: "execution:policyChanged",
+        payload: {
+          sessionId: localSid,
+          policy: nextPolicy,
+          ...(typeof rawObj["planFilePath"] === "string" ? { planFilePath: rawObj["planFilePath"] } : {}),
+        },
+      });
+      return;
+    }
+
+    if (method === "todo.updated") {
+      const localSid = mappedSession?.summary.id ?? this.activeSessionId ?? "sess-main";
+      const rawItems = Array.isArray(rawObj["items"]) ? rawObj["items"] : [];
+      const items: DesktopTodoItem[] = rawItems
+        .filter((x): x is Record<string, unknown> => typeof x === "object" && x !== null)
+        .map((x, idx): DesktopTodoItem => {
+          const stRaw = x["status"];
+          const status: DesktopTodoItem["status"] =
+            stRaw === "in_progress" ||
+            stRaw === "completed" ||
+            stRaw === "done" ||
+            stRaw === "skipped" ||
+            stRaw === "failed" ||
+            stRaw === "cancelled"
+              ? stRaw
+              : "pending";
+          return {
+            id: typeof x["id"] === "string" ? x["id"] : String(idx + 1),
+            content: typeof x["content"] === "string" ? x["content"] : "",
+            status,
+            ...(typeof x["parent"] === "string" ? { parent: x["parent"] } : {}),
+          };
+        })
+        .filter((x) => x.content.length > 0);
+
+      const snap: DesktopTodoSnapshot = {
+        sessionId: localSid,
+        revision: typeof rawObj["revision"] === "number" ? rawObj["revision"] : 1,
+        ...(typeof rawObj["focus"] === "string" ? { focus: rawObj["focus"] } : {}),
+        items,
+        updatedAt: typeof rawObj["updatedAt"] === "number" ? rawObj["updatedAt"] : Date.now(),
+      };
+      this.emitEvent({ type: "todo:updated", payload: snap });
+      return;
+    }
+
+    if (method === "goal.updated") {
+      const localSid = mappedSession?.summary.id ?? this.activeSessionId ?? "sess-main";
+      const rawStatus = rawObj["status"];
+      const status: DesktopGoalSnapshot["status"] =
+        rawStatus === "active" ||
+        rawStatus === "paused" ||
+        rawStatus === "done" ||
+        rawStatus === "blocked"
+          ? rawStatus
+          : "idle";
+      const lastVerdict = rawObj["lastVerdict"] as Record<string, unknown> | undefined;
+      const goalSnap: DesktopGoalSnapshot = {
+        sessionId: localSid,
+        status,
+        goalText: typeof rawObj["goalText"] === "string" ? rawObj["goalText"] : "",
+        subgoals: Array.isArray(rawObj["subgoals"])
+          ? rawObj["subgoals"].filter((s): s is string => typeof s === "string")
+          : [],
+        qualityGateCount: Array.isArray(rawObj["qualityGates"])
+          ? rawObj["qualityGates"].length
+          : 0,
+        iterationsUsed:
+          typeof rawObj["iterationsUsed"] === "number" ? rawObj["iterationsUsed"] : 0,
+        maxIterations:
+          typeof rawObj["maxIterations"] === "number" ? rawObj["maxIterations"] : 12,
+        ...(typeof lastVerdict?.["reason"] === "string"
+          ? { lastReason: lastVerdict["reason"] }
+          : {}),
+        updatedAt: typeof rawObj["updatedAt"] === "number" ? rawObj["updatedAt"] : Date.now(),
+      };
+      this.emitEvent({ type: "goal:updated", payload: goalSnap });
+      return;
+    }
+
+    if (method === "checkpoint.updated") {
+      const localSid = mappedSession?.summary.id ?? this.activeSessionId ?? "sess-main";
+      const rawList = Array.isArray(rawObj["checkpoints"]) ? rawObj["checkpoints"] : [];
+      const checkpoints: DesktopCheckpointItem[] = rawList
+        .filter((c): c is Record<string, unknown> => typeof c === "object" && c !== null)
+        .map((c, idx) => ({
+          id: typeof c["id"] === "string" ? c["id"] : `cp-${idx + 1}`,
+          index: typeof c["index"] === "number" ? c["index"] : idx + 1,
+          label: typeof c["label"] === "string" ? c["label"] : "Edit",
+          createdAt: typeof c["createdAt"] === "number" ? c["createdAt"] : Date.now(),
+          files: Array.isArray(c["files"])
+            ? (c["files"] as Array<Record<string, unknown>>)
+                .map((f) => (typeof f?.["relativePath"] === "string" ? f["relativePath"] : ""))
+                .filter(Boolean)
+            : [],
+        }));
+      this.emitEvent({
+        type: "checkpoint:updated",
+        payload: { sessionId: localSid, checkpoints },
+      });
+      return;
+    }
+
+    if (method === "session.event") {
+      const ev = rawObj["event"] as Record<string, unknown> | undefined;
+      if (!mappedSession || !ev) return;
+
+      const sessionId = mappedSession.summary.id;
+      const msgIdx = mappedSession.activeAssistantMsgId
+        ? mappedSession.messages.findIndex((m) => m.id === mappedSession.activeAssistantMsgId)
+        : mappedSession.messages.length - 1;
+      const activeMsg = msgIdx >= 0 ? mappedSession.messages[msgIdx] : undefined;
+      if (!activeMsg) return;
+
+      const evType = ev["type"];
+
+      // Core `AgentEvent` emits `text` on `text_delta` (also accept `delta` for backwards compatibility)
+      if (evType === "text_delta") {
+        let textChunk =
+          typeof ev["text"] === "string"
+            ? ev["text"]
+            : typeof ev["delta"] === "string"
+              ? ev["delta"]
+              : "";
+        if (textChunk.length > 0) {
+          if (mappedSession.needsParagraphBreak) {
+            mappedSession.needsParagraphBreak = false;
+            if (
+              activeMsg.content.length > 0 &&
+              !activeMsg.content.endsWith("\n\n") &&
+              !textChunk.startsWith("\n\n")
+            ) {
+              const sep = activeMsg.content.endsWith("\n") ? "\n" : "\n\n";
+              textChunk = `${sep}${textChunk}`;
+            }
+          }
+          const frozenThinkMs =
+            activeMsg.thinking && activeMsg.thinkingDurationMs === undefined
+              ? Math.max(1000, Date.now() - activeMsg.createdAt)
+              : activeMsg.thinkingDurationMs;
+          mappedSession.messages[msgIdx] = {
+            ...activeMsg,
+            content: `${activeMsg.content}${textChunk}`,
+            segments: appendSegmentTextDelta(activeMsg.segments, activeMsg.id, textChunk),
+            ...(frozenThinkMs !== undefined ? { thinkingDurationMs: frozenThinkMs } : {}),
+          };
+          this.emitEvent({
+            type: "session:delta",
+            payload: {
+              sessionId,
+              messageId: activeMsg.id,
+              delta: textChunk,
+            },
+          });
+        }
+        return;
+      }
+
+      if (evType === "turn_end") {
+        if (activeMsg.content.trim().length > 0) {
+          mappedSession.needsParagraphBreak = true;
+        }
+        return;
+      }
+
+      if (evType === "compaction_start") {
+        const reason =
+          ev["reason"] === "manual" || ev["reason"] === "overflow" ? ev["reason"] : "auto";
+        const customInstructions =
+          typeof ev["customInstructions"] === "string" ? ev["customInstructions"] : undefined;
+        const prevSegs = freezeTrailingThinkingSegment(activeMsg.segments);
+        const nextSegs = [
+          ...prevSegs,
+          {
+            id: `${activeMsg.id}-compact-${Date.now().toString(36)}`,
+            kind: "compaction" as const,
+            status: "running" as const,
+            reason: reason as "manual" | "auto" | "overflow",
+            ...(customInstructions ? { customInstructions } : {}),
+          },
+        ];
+        const updatedMsg: ChatMessageItem = {
+          ...activeMsg,
+          segments: nextSegs,
+        };
+        mappedSession.messages[msgIdx] = updatedMsg;
+        this.emitEvent({
+          type: "session:message",
+          payload: { sessionId, message: updatedMsg },
+        });
+        return;
+      }
+
+      if (evType === "compaction") {
+        const entryObj =
+          typeof ev["entry"] === "object" && ev["entry"] !== null
+            ? (ev["entry"] as Record<string, unknown>)
+            : {};
+        const beforeTok =
+          typeof ev["tokensBefore"] === "number"
+            ? ev["tokensBefore"]
+            : typeof entryObj["tokensBefore"] === "number"
+              ? entryObj["tokensBefore"]
+              : undefined;
+        const afterTok =
+          typeof ev["tokensAfter"] === "number"
+            ? ev["tokensAfter"]
+            : typeof entryObj["tokensAfter"] === "number"
+              ? entryObj["tokensAfter"]
+              : mappedSession.summary.contextUsedTokens;
+        const summaryText =
+          typeof entryObj["summary"] === "string" ? entryObj["summary"] : undefined;
+        const summaryVersion =
+          typeof entryObj["summaryVersion"] === "number" ? entryObj["summaryVersion"] : undefined;
+        const reason =
+          ev["reason"] === "manual" || ev["reason"] === "overflow" ? ev["reason"] : "auto";
+
+        const prevSegs = [...freezeTrailingThinkingSegment(activeMsg.segments)];
+        let replacedRunning = false;
+        for (let si = prevSegs.length - 1; si >= 0; si -= 1) {
+          const s = prevSegs[si]!;
+          if (s.kind === "compaction" && s.status === "running") {
+            prevSegs[si] = {
+              ...s,
+              status: "done",
+              ...(summaryText ? { summary: summaryText } : {}),
+              ...(beforeTok !== undefined ? { tokensBefore: beforeTok } : {}),
+              tokensAfter: afterTok,
+              ...(summaryVersion !== undefined ? { summaryVersion } : {}),
+            };
+            replacedRunning = true;
+            break;
+          }
+        }
+        if (!replacedRunning) {
+          prevSegs.push({
+            id: `${activeMsg.id}-compact-${Date.now().toString(36)}`,
+            kind: "compaction",
+            status: "done",
+            reason: reason as "manual" | "auto" | "overflow",
+            ...(summaryText ? { summary: summaryText } : {}),
+            ...(beforeTok !== undefined ? { tokensBefore: beforeTok } : {}),
+            tokensAfter: afterTok,
+            ...(summaryVersion !== undefined ? { summaryVersion } : {}),
+          });
+        }
+        const updatedMsg: ChatMessageItem = {
+          ...activeMsg,
+          segments: prevSegs,
+        };
+        mappedSession.messages[msgIdx] = updatedMsg;
+        mappedSession.summary = {
+          ...mappedSession.summary,
+          contextUsedTokens: afterTok,
+          updatedAt: Date.now(),
+        };
+        this.emitEvent({
+          type: "session:message",
+          payload: { sessionId, message: updatedMsg },
+        });
+        this.emitEvent({ type: "session:updated", payload: { session: mappedSession.summary } });
+        return;
+      }
+
+      if (evType === "usage") {
+        const u = (ev["usage"] as Record<string, unknown> | undefined) ?? {};
+        const inTok = typeof u["input"] === "number" ? u["input"] : 0;
+        const outTok = typeof u["output"] === "number" ? u["output"] : 0;
+        const cacheRead =
+          typeof u["cacheRead"] === "number"
+            ? u["cacheRead"]
+            : typeof u["cacheReadTokens"] === "number"
+              ? u["cacheReadTokens"]
+              : 0;
+        const estCost =
+          typeof u["estimatedCostUsd"] === "number"
+            ? u["estimatedCostUsd"]
+            : typeof u["cost"] === "number"
+              ? u["cost"]
+              : undefined;
+        if (inTok + outTok > 0) {
+          const nextCachePct =
+            inTok > 0 && cacheRead > 0
+              ? Math.min(100, Math.round((cacheRead / inTok) * 100))
+              : mappedSession.summary.cacheHitRatePct;
+          mappedSession.summary = {
+            ...mappedSession.summary,
+            contextUsedTokens: inTok + outTok,
+            cacheHitRatePct: nextCachePct,
+            ...(estCost !== undefined
+              ? {
+                  estimatedCostUsd: Number(
+                    ((mappedSession.summary.estimatedCostUsd ?? 0) + estCost).toFixed(6),
+                  ),
+                }
+              : {}),
+            updatedAt: Date.now(),
+          };
+          this.emitEvent({ type: "session:updated", payload: { session: mappedSession.summary } });
+        }
+        return;
+      }
+
+      if (evType === "steering_injected") {
+        const instructions = Array.isArray(ev["instructions"]) ? ev["instructions"] : [];
+        if (instructions.length > 0) {
+          const consumedSet = new Set(
+            instructions.filter((x): x is string => typeof x === "string"),
+          );
+          mappedSession.queuedTurns = mappedSession.queuedTurns.filter(
+            (q) => !(q.mode === "steer" && consumedSet.has(q.text)),
+          );
+          this.emitEvent({
+            type: "session:queue",
+            payload: { sessionId, queuedTurns: [...mappedSession.queuedTurns] },
+          });
+        }
+        return;
+      }
+
+      if (evType === "followup_started") {
+        const promptText = typeof ev["prompt"] === "string" ? ev["prompt"] : "";
+        if (promptText) {
+          const qIdx = mappedSession.queuedTurns.findIndex(
+            (q) => q.mode === "followUp" && q.text === promptText,
+          );
+          if (qIdx >= 0) {
+            mappedSession.queuedTurns.splice(qIdx, 1);
+            this.emitEvent({
+              type: "session:queue",
+              payload: { sessionId, queuedTurns: [...mappedSession.queuedTurns] },
+            });
+          }
+        }
+        return;
+      }
+
+      if (evType === "tool_call_start") {
+        const tcId = typeof ev["id"] === "string" ? ev["id"] : "";
+        const name = typeof ev["name"] === "string" ? ev["name"] : "tool";
+        if (tcId && !(activeMsg.toolCalls ?? []).some((c) => c.id === tcId)) {
+          const earlyBlock: ToolCallBlock = {
+            id: tcId,
+            name,
+            argsSummary: "",
+            argsJson: "{}",
+            status: "running",
+            startedAt: Date.now(),
+          };
+          const frozenThinkMs =
+            activeMsg.thinking && activeMsg.thinkingDurationMs === undefined
+              ? Math.max(1000, Date.now() - activeMsg.createdAt)
+              : activeMsg.thinkingDurationMs;
+          mappedSession.messages[msgIdx] = {
+            ...activeMsg,
+            toolCalls: [...(activeMsg.toolCalls ?? []), earlyBlock],
+            segments: appendSegmentToolCall(activeMsg.segments, activeMsg.id, tcId),
+            ...(frozenThinkMs !== undefined ? { thinkingDurationMs: frozenThinkMs } : {}),
+          };
+          this.emitEvent({
+            type: "session:tool",
+            payload: { sessionId, messageId: activeMsg.id, toolCall: earlyBlock },
+          });
+        }
+        return;
+      }
+
+      if (evType === "thinking_delta" && typeof ev["thinking"] === "string") {
+        const thinkChunk = ev["thinking"];
+        if (thinkChunk.length > 0) {
+          mappedSession.messages[msgIdx] = {
+            ...activeMsg,
+            thinking: `${activeMsg.thinking ?? ""}${thinkChunk}`,
+            segments: appendSegmentThinkingDelta(activeMsg.segments, activeMsg.id, thinkChunk),
+          };
+          this.emitEvent({
+            type: "session:delta",
+            payload: {
+              sessionId,
+              messageId: activeMsg.id,
+              delta: "",
+              thinkingDelta: thinkChunk,
+            },
+          });
+        }
+        return;
+      }
+
+      if (evType === "route_selected") {
+        const route = ev["route"] as Record<string, unknown> | undefined;
+        if (route && typeof route["model"] === "string") {
+          const updatedMsg = { ...activeMsg, model: route["model"] };
+          mappedSession.messages[msgIdx] = updatedMsg;
+          this.emitEvent({
+            type: "session:message",
+            payload: { sessionId, message: updatedMsg },
+          });
+        }
+        return;
+      }
+
+      if (evType === "tool_execution_start") {
+        const tcId = typeof ev["id"] === "string" ? ev["id"] : `tc-${Date.now()}`;
+        const name = typeof ev["name"] === "string" ? ev["name"] : "tool";
+        const args =
+          typeof ev["args"] === "object" && ev["args"] !== null
+            ? (ev["args"] as Record<string, unknown>)
+            : {};
+        const block: ToolCallBlock = {
+          id: tcId,
+          name,
+          argsSummary: summarizeToolArgs(args),
+          argsJson: JSON.stringify(args, null, 2),
+          status: "running",
+          startedAt: Date.now(),
+        };
+        const prevCalls = activeMsg.toolCalls ?? [];
+        mappedSession.messages[msgIdx] = {
+          ...activeMsg,
+          toolCalls: [...prevCalls.filter((c) => c.id !== tcId), block],
+          segments: appendSegmentToolCall(activeMsg.segments, activeMsg.id, tcId),
+        };
+        this.emitEvent({
+          type: "session:tool",
+          payload: { sessionId, messageId: activeMsg.id, toolCall: block },
+        });
+        return;
+      }
+
+      if (evType === "tool_output_delta") {
+        const tcId = typeof ev["id"] === "string" ? ev["id"] : "";
+        const chunk = typeof ev["chunk"] === "string" ? ev["chunk"] : "";
+        const existing = (activeMsg.toolCalls ?? []).find((c) => c.id === tcId);
+        if (existing && chunk) {
+          const updatedBlock: ToolCallBlock = {
+            ...existing,
+            output: `${existing.output ?? ""}${chunk}`.slice(-16_000),
+          };
+          mappedSession.messages[msgIdx] = {
+            ...activeMsg,
+            toolCalls: (activeMsg.toolCalls ?? []).map((c) =>
+              c.id === tcId ? updatedBlock : c,
+            ),
+          };
+          this.emitEvent({
+            type: "session:tool",
+            payload: { sessionId, messageId: activeMsg.id, toolCall: updatedBlock },
+          });
+        }
+        return;
+      }
+
+      if (evType === "tool_execution_end" || evType === "tool_skipped") {
+        const tcId = typeof ev["id"] === "string" ? ev["id"] : "";
+        const name = typeof ev["name"] === "string" ? ev["name"] : "tool";
+        const existing = (activeMsg.toolCalls ?? []).find((c) => c.id === tcId);
+        const resObj = (ev["result"] as Record<string, unknown> | undefined) ?? {};
+        const isError = evType === "tool_skipped" || resObj["isError"] === true;
+        const output =
+          evType === "tool_skipped"
+            ? (typeof ev["reason"] === "string" ? ev["reason"] : "Skipped")
+            : (typeof resObj["content"] === "string" ? resObj["content"] : "");
+        const meta = (resObj["metadata"] as Record<string, unknown> | undefined) ?? {};
+        const diff =
+          typeof meta["diff"] === "string"
+            ? meta["diff"]
+            : name === "edit" && output.includes("@@ -")
+              ? output.slice(output.indexOf("--- a/"))
+              : undefined;
+
+        const updatedBlock: ToolCallBlock = {
+          id: tcId,
+          name,
+          argsSummary: existing?.argsSummary ?? "",
+          argsJson: existing?.argsJson ?? "{}",
+          status: isError ? "error" : "done",
+          output,
+          ...(diff ? { diff } : {}),
+          ...(typeof ev["durationMs"] === "number" ? { durationMs: ev["durationMs"] } : {}),
+          startedAt: existing?.startedAt ?? Date.now(),
+        };
+
+        const prevCalls = activeMsg.toolCalls ?? [];
+        const hasPrev = prevCalls.some((c) => c.id === tcId);
+        if (activeMsg.content.trim().length > 0) {
+          mappedSession.needsParagraphBreak = true;
+        }
+        mappedSession.messages[msgIdx] = {
+          ...activeMsg,
+          toolCalls: hasPrev
+            ? prevCalls.map((c) => (c.id === tcId ? updatedBlock : c))
+            : [...prevCalls, updatedBlock],
+          segments: appendSegmentToolCall(activeMsg.segments, activeMsg.id, tcId),
+        };
+        this.emitEvent({
+          type: "session:tool",
+          payload: { sessionId, messageId: activeMsg.id, toolCall: updatedBlock },
+        });
+
+        if (!isError && existing?.argsJson) {
+          try {
+            const parsedArgs = JSON.parse(existing.argsJson) as Record<string, unknown>;
+            this.maybePromoteArtifact(
+              sessionId,
+              mappedSession.messages[msgIdx]!,
+              name,
+              parsedArgs,
+            );
+          } catch {
+            // Ignore malformed args JSON
+          }
+        }
+        return;
+      }
+
+      if (evType === "error") {
+        const errObj = (ev["error"] as Record<string, unknown> | undefined) ?? {};
+        const errMsg =
+          typeof errObj["message"] === "string" ? errObj["message"] : "Upstream model error";
+        const errLine = `\n\n> [!WARNING] ${errMsg}`;
+        mappedSession.messages[msgIdx] = {
+          ...activeMsg,
+          content: `${activeMsg.content}${errLine}`,
+        };
+        this.emitEvent({
+          type: "session:delta",
+          payload: { sessionId, messageId: activeMsg.id, delta: errLine },
+        });
+      }
+    }
+  }
+
+  private loadPersistedTraces(): void {
+    try {
+      if (!fs.existsSync(this.tracesFile)) return;
+      const parsed = JSON.parse(fs.readFileSync(this.tracesFile, "utf8")) as unknown;
+      if (Array.isArray(parsed)) {
+        for (const item of parsed.slice(0, 500)) {
+          if (
+            typeof item === "object" &&
+            item !== null &&
+            typeof (item as Record<string, unknown>)["reqId"] === "string" &&
+            !String((item as Record<string, unknown>)["reqId"]).startsWith("sim-")
+          ) {
+            this.routeTraces.push(item as RouteTraceRecord);
+          }
+        }
+      }
+    } catch {
+      // Ignore corrupt trace cache cleanly
+    }
+  }
+
+  private flushTracesSync(): void {
+    if (this.persistTracesTimer) {
+      clearTimeout(this.persistTracesTimer);
+      this.persistTracesTimer = null;
+    }
+    try {
+      const tmp = `${this.tracesFile}.${process.pid}.tmp`;
+      fs.writeFileSync(tmp, `${JSON.stringify(this.routeTraces.slice(0, 500), null, 2)}\n`, "utf8");
+      fs.renameSync(tmp, this.tracesFile);
+    } catch {
+      // Ignore transient fs race
+    }
+  }
+
+  private schedulePersistTraces(): void {
+    if (this.persistTracesTimer) return;
+    this.persistTracesTimer = setTimeout(() => {
+      this.persistTracesTimer = null;
+      this.flushTracesSync();
+    }, 400);
+    this.persistTracesTimer.unref();
+  }
+
+  private loadPersistedUsageLedger(): void {
+    try {
+      if (!fs.existsSync(this.usageLedgerFile)) return;
+      const parsed = JSON.parse(
+        fs.readFileSync(this.usageLedgerFile, "utf8"),
+      ) as Partial<UsageLedgerSnapshot>;
+      if (parsed && typeof parsed === "object" && parsed.totals) {
+        this.usageLedger = {
+          updatedAt: typeof parsed.updatedAt === "number" ? parsed.updatedAt : Date.now(),
+          totals: { ...EMPTY_LEDGER_ROLLUP, ...parsed.totals },
+          byDay: parsed.byDay && typeof parsed.byDay === "object" ? parsed.byDay : {},
+          byModel: parsed.byModel && typeof parsed.byModel === "object" ? parsed.byModel : {},
+        };
+      }
+    } catch {
+      // Ignore corrupt ledger file cleanly
+    }
+  }
+
+  private flushUsageLedgerSync(): void {
+    if (this.persistUsageTimer) {
+      clearTimeout(this.persistUsageTimer);
+      this.persistUsageTimer = null;
+    }
+    try {
+      const tmp = `${this.usageLedgerFile}.${process.pid}.tmp`;
+      fs.writeFileSync(tmp, `${JSON.stringify(this.usageLedger, null, 2)}\n`, "utf8");
+      fs.renameSync(tmp, this.usageLedgerFile);
+    } catch {
+      // Ignore transient fs race
+    }
+  }
+
+  private schedulePersistUsageLedger(): void {
+    if (this.persistUsageTimer) return;
+    this.persistUsageTimer = setTimeout(() => {
+      this.persistUsageTimer = null;
+      this.flushUsageLedgerSync();
+    }, 450);
+    this.persistUsageTimer.unref();
+  }
+
+  private loadPersistedArtifacts(): void {
+    try {
+      if (!fs.existsSync(this.artifactsFile)) return;
+      const parsed = JSON.parse(fs.readFileSync(this.artifactsFile, "utf8")) as unknown;
+      if (Array.isArray(parsed)) {
+        for (const item of parsed.slice(0, 120)) {
+          if (
+            typeof item === "object" &&
+            item !== null &&
+            typeof (item as Record<string, unknown>)["id"] === "string"
+          ) {
+            const art = item as ArtifactSummary;
+            if (!this.artifacts.some((a) => a.id === art.id)) {
+              this.artifacts.push(art);
+            }
+          }
+        }
+      }
+    } catch {
+      // Ignore corrupt artifacts cache cleanly
+    }
+  }
+
+  private flushArtifactsSync(): void {
+    if (this.persistArtifactsTimer) {
+      clearTimeout(this.persistArtifactsTimer);
+      this.persistArtifactsTimer = null;
+    }
+    try {
+      const tmp = `${this.artifactsFile}.${process.pid}.tmp`;
+      fs.writeFileSync(tmp, `${JSON.stringify(this.artifacts.slice(0, 120), null, 2)}\n`, "utf8");
+      fs.renameSync(tmp, this.artifactsFile);
+    } catch {
+      // Ignore transient fs race
+    }
+  }
+
+  private schedulePersistArtifacts(): void {
+    if (this.persistArtifactsTimer) return;
+    this.persistArtifactsTimer = setTimeout(() => {
+      this.persistArtifactsTimer = null;
+      this.flushArtifactsSync();
+    }, 400);
+    this.persistArtifactsTimer.unref();
+  }
+
+  private loadPersistedSessions(): boolean {
+    try {
+      if (!fs.existsSync(this.sessionsIndexFile)) return false;
+      const raw = JSON.parse(fs.readFileSync(this.sessionsIndexFile, "utf8")) as {
+        activeSessionId?: string | null;
+        sessions?: MainSessionRecord[];
+      };
+      if (!Array.isArray(raw.sessions) || raw.sessions.length === 0) return false;
+
+      this.sessions.clear();
+      for (const item of raw.sessions.slice(0, 80)) {
+        if (!item?.summary?.id) continue;
+        const messages = Array.isArray(item.messages) ? item.messages : [];
+        // Drop legacy 0-message unpinned placeholder sessions unless user explicitly selected a project
+        if (messages.length === 0 && !item.summary.pinned && !item.summary.projectId) {
+          continue;
+        }
+        const resolvedContextWindow = resolveRoutingGroupContextWindow(
+          this.workspace.getSettings().routing,
+          item.summary.groupId || item.summary.model,
+        );
+        const normalizedSummary: SessionSummary = {
+          ...item.summary,
+          contextWindowTokens: resolvedContextWindow,
+          messageCount: messages.length,
+          status:
+            item.summary.status === "working" || item.summary.status === "waiting"
+              ? "idle"
+              : item.summary.status,
+        };
+        for (const msg of messages) {
+          if (msg.artifacts) {
+            for (const art of msg.artifacts) {
+              if (!this.artifacts.some((a) => a.id === art.id)) {
+                this.artifacts.push(art);
+              }
+            }
+          }
+        }
+        const restoredLeafMap = new Map<string, string | null>();
+        if (item.remoteLeafMap && typeof item.remoteLeafMap === "object") {
+          for (const [k, v] of Object.entries(item.remoteLeafMap)) {
+            if (typeof v === "string" || v === null) {
+              restoredLeafMap.set(k, v);
+            }
+          }
+        }
+        this.sessions.set(normalizedSummary.id, {
+          summary: normalizedSummary,
+          messages,
+          queuedTurns: Array.isArray(item.queuedTurns) ? item.queuedTurns : [],
+          branches:
+            Array.isArray(item.branches) && item.branches.length > 0
+              ? item.branches
+              : [
+                  {
+                    branchId: "main",
+                    leafId: normalizedSummary.leafId ?? "root",
+                    label: "main",
+                    messageCount: messages.length,
+                    updatedAt: normalizedSummary.updatedAt,
+                  },
+                ],
+          ...(restoredLeafMap.size > 0 ? { remoteLeafByMsgId: restoredLeafMap } : {}),
+        });
+      }
+
+      if (this.sessions.size === 0) return false;
+      this.activeSessionId =
+        raw.activeSessionId && this.sessions.has(raw.activeSessionId)
+          ? raw.activeSessionId
+          : ([...this.sessions.keys()][0] ?? null);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private flushSessionsIndexSync(): void {
+    if (this.persistSessionsTimer) {
+      clearTimeout(this.persistSessionsTimer);
+      this.persistSessionsTimer = null;
+    }
+    try {
+      const serializable = [...this.sessions.values()]
+        .filter(
+          (rec) =>
+            rec.messages.length > 0 ||
+            Boolean(rec.summary.pinned) ||
+            Boolean(rec.summary.projectId),
+        )
+        .slice(0, 80)
+        .map((rec) => ({
+          summary: rec.summary,
+          messages: rec.messages.slice(-200),
+          queuedTurns: rec.queuedTurns,
+          branches: rec.branches,
+          ...(rec.remoteLeafByMsgId && rec.remoteLeafByMsgId.size > 0
+            ? { remoteLeafMap: Object.fromEntries(rec.remoteLeafByMsgId.entries()) }
+            : {}),
+        }));
+      const payload = {
+        schemaVersion: 1,
+        activeSessionId: this.activeSessionId,
+        sessions: serializable,
+      };
+      const tmp = `${this.sessionsIndexFile}.${process.pid}.tmp`;
+      fs.writeFileSync(tmp, `${JSON.stringify(payload, null, 2)}\n`, "utf8");
+      fs.renameSync(tmp, this.sessionsIndexFile);
+    } catch {
+      // Ignore shutdown write errors cleanly
+    }
+  }
+
+  private schedulePersistSessions(): void {
+    if (this.persistSessionsTimer) return;
+    this.persistSessionsTimer = setTimeout(() => {
+      this.persistSessionsTimer = null;
+      this.flushSessionsIndexSync();
+    }, 220);
+    this.persistSessionsTimer.unref();
+  }
+
+  private async hydrateDesktopMentions(rawPrompt: string, sessionCwd?: string): Promise<string> {
+    if (!rawPrompt.includes("@")) {
+      return rawPrompt;
+    }
+    const blocks: string[] = [];
+    for (const m of rawPrompt.matchAll(/@terminal:([A-Za-z0-9_-]+)/g)) {
+      const tid = m[1];
+      if (!tid) continue;
+      const term = this.terminals
+        .list()
+        .find((t) => t.id === tid || t.title.replace(/\s+/g, "-") === tid);
+      if (term) {
+        const buf = this.terminals.getScrollback(term.id, 8000);
+        if (buf.trim()) {
+          blocks.push(`[Referenced Terminal ${term.title} (${term.cwd})]\n\`\`\`\n${buf}\n\`\`\``);
+        }
+      }
+    }
+    for (const m of rawPrompt.matchAll(/@conversation:([A-Za-z0-9_-]+)/g)) {
+      const sid = m[1];
+      if (!sid) continue;
+      const found = this.sessions.get(sid);
+      if (found && found.messages.length > 0) {
+        const transcript = found.messages
+          .slice(-6)
+          .map((msg) => `${msg.role.toUpperCase()}: ${msg.content.slice(0, 1200)}`)
+          .join("\n\n");
+        blocks.push(`[Referenced Conversation "${found.summary.title}"]\n${transcript}`);
+      }
+    }
+    for (const m of rawPrompt.matchAll(/@rule:(user-memory|workspace-memory|workspace-agents)/g)) {
+      const ruleId = m[1] as "user-memory" | "workspace-memory" | "workspace-agents";
+      const files = this.workspace.getMemoryFiles(sessionCwd);
+      const hit = files.find((f) => f.id === ruleId);
+      if (hit && hit.content.trim()) {
+        blocks.push(`[Referenced Rule ${hit.label} (${hit.path})]\n${hit.content.slice(0, 6000)}`);
+      }
+    }
+    if (sessionCwd) {
+      const seenPaths = new Set<string>();
+      for (const m of rawPrompt.matchAll(/(?:^|\s)@([A-Za-z0-9._/\\-]+\.[A-Za-z0-9]+)(?::(\d+)(?:-(\d+))?)?/g)) {
+        const rel = m[1];
+        if (!rel || rel.includes("://") || seenPaths.has(rel) || seenPaths.size >= 5) continue;
+        seenPaths.add(rel);
+        try {
+          const doc = await this.workspace.readWorkspaceFile(sessionCwd, rel);
+          if (!doc.isBinary && doc.content.trim()) {
+            const startLn = m[2] ? Math.max(1, Number.parseInt(m[2], 10)) : null;
+            const endLn = m[3] ? Math.max(startLn ?? 1, Number.parseInt(m[3], 10)) : startLn;
+            let body = doc.content;
+            if (startLn !== null) {
+              const allLines = doc.content.split(/\r?\n/);
+              body = allLines.slice(startLn - 1, endLn ?? startLn + 80).join("\n");
+            }
+            blocks.push(
+              `[Referenced File ${doc.relPath}]\n\`\`\`\n${body.slice(0, 12_000)}\n\`\`\``,
+            );
+          }
+        } catch {
+          // Ignore unresolved @file tokens (e.g. @types/react package name)
+        }
+      }
+    }
+    return blocks.length > 0 ? `${rawPrompt}\n\n${blocks.join("\n\n")}` : rawPrompt;
+  }
+
+  private resolveScratchDir(): string {
+    let scratchDir = path.join(app.getPath("documents"), "Zenshi", "Scratch");
+    try {
+      fs.mkdirSync(scratchDir, { recursive: true });
+    } catch {
+      scratchDir = os.homedir();
+    }
+    return scratchDir;
+  }
+
+  private seedInitialSession(): void {
+    const id = "sess-main";
+    const routing = this.workspace.getSettings().routing;
+    const groupId = routing.activeGroupId;
+    const summary: SessionSummary = {
+      id,
+      projectId: "",
+      title: "New Conversation",
+      cwd: this.resolveScratchDir(),
+      model: groupId,
+      groupId,
+      reasoningEffort: "medium",
+      status: "idle",
+      unreadCount: 0,
+      messageCount: 0,
+      leafId: null,
+      branchCount: 1,
+      updatedAt: Date.now(),
+      contextUsedTokens: 0,
+      contextWindowTokens: resolveRoutingGroupContextWindow(routing, groupId),
+      cacheHitRatePct: 0,
+      estimatedCostUsd: 0,
+    };
+
+    this.sessions.set(id, {
+      summary,
+      messages: [],
+      queuedTurns: [],
+      branches: [
+        {
+          branchId: "main",
+          leafId: "root",
+          label: "main",
+          messageCount: 0,
+          updatedAt: summary.updatedAt,
+        },
+      ],
+    });
+    this.activeSessionId = id;
+  }
+
+  private getWindowInfo(): WindowInfo {
+    const resolvedTheme = resolveTheme(this.windowState.theme);
+    return {
+      platform: process.platform,
+      isMaximized: this.mainWindow?.isMaximized() ?? this.windowState.isMaximized,
+      isFullScreen: this.mainWindow?.isFullScreen() ?? this.windowState.isFullScreen,
+      zoomLevel: this.windowState.zoomLevel,
+      resolvedTheme,
+    };
+  }
+
+  private applyThemeToWindow(resolvedTheme: ResolvedTheme): void {
+    if (!this.mainWindow || this.mainWindow.isDestroyed()) return;
+    const bgHex = resolvedTheme === "dark" ? SURFACE_HEX.dark : SURFACE_HEX.light;
+    const fgHex = resolvedTheme === "dark" ? SURFACE_HEX.darkFg : SURFACE_HEX.lightFg;
+    this.mainWindow.setBackgroundColor(bgHex);
+    if (process.platform === "win32" && typeof this.mainWindow.setTitleBarOverlay === "function") {
+      try {
+        this.mainWindow.setTitleBarOverlay({
+          color: bgHex,
+          symbolColor: fgHex,
+          height: 40,
+        });
+      } catch {
+        // Ignore when custom controls are active instead of native overlay.
+      }
+    }
+    this.emitEvent({ type: "window:state", payload: this.getWindowInfo() });
+  }
+
+  private async runOffscreenVisualAudit(html: string): Promise<VisualArtifactAuditReport> {
+    const startedAt = Date.now();
+    const specs: readonly { readonly name: string; readonly width: number; readonly height: number }[] = [
+      { name: "mobile", width: 320, height: 720 },
+      { name: "tablet", width: 768, height: 1024 },
+      { name: "desktop", width: 1440, height: 900 },
+    ];
+
+    const viewSession = electronSession.fromPartition("zenshi-visual-audit");
+    const view = new WebContentsView({
+      webPreferences: {
+        session: viewSession,
+        nodeIntegration: false,
+        contextIsolation: true,
+        sandbox: true,
+        webSecurity: true,
+      },
+    });
+
+    const viewports: VisualViewportAuditSummary[] = [];
+    let totalDefects = 0;
+
+    try {
+      const encoded = `data:text/html;charset=utf-8,${encodeURIComponent(html)}`;
+      await view.webContents.loadURL(encoded);
+
+      for (const vp of specs) {
+        view.setBounds({ x: 0, y: 0, width: vp.width, height: vp.height });
+        await new Promise((r) => setTimeout(r, 40));
+        const rawDefects = (await view.webContents
+          .executeJavaScript(OFFSCREEN_VISUAL_PROBE_JS, true)
+          .catch(() => [])) as readonly VisualViewportDefect[];
+        const defects = Array.isArray(rawDefects) ? rawDefects : [];
+        totalDefects += defects.length;
+        viewports.push({
+          viewport: vp.name,
+          width: vp.width,
+          height: vp.height,
+          defectCount: defects.length,
+          defects,
+        });
+      }
+    } finally {
+      if (!view.webContents.isDestroyed()) {
+        view.webContents.close();
+      }
+    }
+
+    return {
+      passed: totalDefects === 0,
+      totalDefects,
+      durationMs: Date.now() - startedAt,
+      viewports,
+    };
+  }
+
+  private createElectronPluginView(opts: {
+    readonly viewId: string;
+    readonly pluginId: string;
+    readonly partition: string;
+    readonly documentUrl: string;
+    readonly bridgeUrl: string;
+    readonly onGuestMessage: (payload: unknown) => void;
+  }): PluginViewAdapterHandle {
+    const viewSession = electronSession.fromPartition(opts.partition);
+    if (!this.registeredPartitions.has(opts.partition)) {
+      this.registeredPartitions.add(opts.partition);
+      viewSession.protocol.handle(PLUGIN_VIEW_PROTOCOL, (request) => {
+        const res = this.pluginViews.resolveProtocolDocument(request.url);
+        return new Response(res.body, {
+          status: res.status,
+          headers: {
+            "Content-Type": res.contentType,
+            ...res.headers,
+          },
+        });
+      });
+    }
+
+    const preloadPath = path.resolve(currentDir, "../preload/plugin-view-preload.cjs");
+    const view = new WebContentsView({
+      webPreferences: {
+        session: viewSession,
+        preload: preloadPath,
+        nodeIntegration: false,
+        contextIsolation: true,
+        sandbox: true,
+        webviewTag: false,
+        webSecurity: true,
+      },
+    });
+
+    const onIpcMessage = (event: Electron.IpcMainEvent, payload: unknown): void => {
+      if (event.sender.id === view.webContents.id) {
+        opts.onGuestMessage(payload);
+      }
+    };
+    ipcMain.on(DESKTOP_IPC_CHANNELS.PLUGIN_VIEW_MESSAGE, onIpcMessage);
+
+    void view.webContents.loadURL(opts.bridgeUrl);
+
+    return {
+      viewId: opts.viewId,
+      partition: opts.partition,
+      attach: (bounds) => {
+        if (!this.mainWindow || this.mainWindow.isDestroyed()) return;
+        if (!this.mainWindow.contentView.children.includes(view)) {
+          this.mainWindow.contentView.addChildView(view);
+        }
+        view.setBounds({
+          x: Math.round(bounds.x),
+          y: Math.round(bounds.y),
+          width: Math.max(0, Math.round(bounds.width)),
+          height: Math.max(0, Math.round(bounds.height)),
+        });
+      },
+      detach: () => {
+        if (this.mainWindow && !this.mainWindow.isDestroyed()) {
+          try {
+            this.mainWindow.contentView.removeChildView(view);
+          } catch {
+            // Already detached.
+          }
+        }
+      },
+      postMessage: (payload) => {
+        if (!view.webContents.isDestroyed()) {
+          view.webContents.send(DESKTOP_IPC_CHANNELS.PLUGIN_VIEW_MESSAGE, payload);
+        }
+      },
+      destroy: () => {
+        ipcMain.removeListener(DESKTOP_IPC_CHANNELS.PLUGIN_VIEW_MESSAGE, onIpcMessage);
+        if (this.mainWindow && !this.mainWindow.isDestroyed()) {
+          try {
+            this.mainWindow.contentView.removeChildView(view);
+          } catch {
+            // Already detached.
+          }
+        }
+        if (!view.webContents.isDestroyed()) {
+          view.webContents.close();
+        }
+      },
+    };
+  }
+
+  private handleWindowControl(request: WindowControlRequest): WindowControlResponse {
+    const win = this.mainWindow;
+    if (!win || win.isDestroyed()) {
+      return { ok: false };
+    }
+
+    switch (request.action) {
+      case "minimize":
+        win.minimize();
+        return { ok: true };
+      case "maximize":
+        win.maximize();
+        return { ok: true, isMaximized: win.isMaximized() };
+      case "unmaximize":
+        win.unmaximize();
+        return { ok: true, isMaximized: win.isMaximized() };
+      case "close":
+        win.close();
+        return { ok: true };
+      case "isMaximized":
+        return { ok: true, isMaximized: win.isMaximized() };
+      case "setTheme":
+        this.windowState = { ...this.windowState, theme: request.theme };
+        saveWindowState(this.windowStatePath, this.windowState);
+        this.applyThemeToWindow(request.theme);
+        return { ok: true, info: this.getWindowInfo() };
+      case "zoomIn":
+      case "zoomOut":
+      case "resetZoom": {
+        const dir =
+          request.action === "zoomIn" ? "in" : request.action === "zoomOut" ? "out" : "reset";
+        const nextZoom = stepZoomLevel(this.windowState.zoomLevel, dir);
+        this.windowState = { ...this.windowState, zoomLevel: nextZoom };
+        win.webContents.setZoomLevel(nextZoom);
+        saveWindowState(this.windowStatePath, this.windowState);
+        this.emitEvent({ type: "window:state", payload: this.getWindowInfo() });
+        return { ok: true, zoomLevel: nextZoom };
+      }
+      case "getInfo":
+        return { ok: true, info: this.getWindowInfo() };
+    }
+  }
+
+  private getSessionOrThrow(sessionId: string): MainSessionRecord {
+    const rec = this.sessions.get(sessionId);
+    if (!rec) throw new Error(`Unknown session "${sessionId}".`);
+    return rec;
+  }
+
+  private toSessionDetail(rec: MainSessionRecord): SessionDetail {
+    return {
+      summary: rec.summary,
+      messages: [...rec.messages],
+      queuedTurns: [...rec.queuedTurns],
+      branches: [...rec.branches],
+    };
+  }
+
+  private syncPowerSaveBlocker(): void {
+    const wantKeepAwake = Boolean(this.workspace.getSettings().appearance.keepAwake);
+    if (wantKeepAwake && this.powerSaveBlockerId === null) {
+      try {
+        this.powerSaveBlockerId = powerSaveBlocker.start("prevent-app-suspension");
+      } catch {
+        this.powerSaveBlockerId = null;
+      }
+    } else if (!wantKeepAwake && this.powerSaveBlockerId !== null) {
+      try {
+        if (powerSaveBlocker.isStarted(this.powerSaveBlockerId)) {
+          powerSaveBlocker.stop(this.powerSaveBlockerId);
+        }
+      } catch {
+        // Ignore
+      }
+      this.powerSaveBlockerId = null;
+    }
+  }
+
+  private isExplicitlyQuitting = false;
+
+  markExplicitQuit(): void {
+    this.isExplicitlyQuitting = true;
+  }
+
+  hasActiveBackgroundWork(): boolean {
+    if (this.runningScheduledIds.size > 0) return true;
+    for (const rec of this.sessions.values()) {
+      if (rec.summary.status === "working" || rec.summary.status === "waiting") {
+        return true;
+      }
+    }
+    for (const bg of this.backgroundTasks) {
+      if (bg.status === "running") return true;
+    }
+    return false;
+  }
+
+  isBackgroundRunEnabled(): boolean {
+    return Boolean(this.workspace.getSettings().appearance.backgroundRun) || this.hasActiveBackgroundWork();
+  }
+
+  private persistScheduledRunsHistory(): void {
+    try {
+      const schedItems = this.backgroundTasks
+        .filter((t) => t.source === "scheduler")
+        .slice(0, 100);
+      fs.writeFileSync(this.scheduledRunsFile, `${JSON.stringify(schedItems, null, 2)}\n`, "utf8");
+    } catch {
+      // Ignore write failures
+    }
+  }
+
+  private async reloadExtensionsAndBroadcast(cwd?: string): Promise<void> {
+    for (const rec of this.sessions.values()) {
+      if (rec.summary.status !== "working") {
+        delete rec.remoteSessionId;
+      }
+    }
+    if (this.sidecar.getStatus().state === "ready") {
+      await this.sidecar.request("skills.reload", {}).catch(() => undefined);
+    }
+    const activeRec = this.activeSessionId
+      ? (this.sessions.get(this.activeSessionId) ?? null)
+      : null;
+    const effectiveCwd =
+      cwd ?? activeRec?.summary.cwd ?? this.workspace.listProjects()[0]?.path ?? process.cwd();
+    const slashCommands = await this.getMergedSlashCommands(effectiveCwd);
+    this.emitEvent({ type: "slashCommands:updated", payload: slashCommands });
+  }
+
+  private buildRpcHandlers(): RpcHandlerRegistry {
+    return {
+      "system.getBootstrap": async (): Promise<DesktopBootstrapPayload> => {
+        const projects = this.workspace.listProjects();
+        const activeRec = this.activeSessionId
+          ? (this.sessions.get(this.activeSessionId) ?? null)
+          : null;
+        const defaultCwd = activeRec?.summary.cwd ?? projects[0]?.path ?? process.cwd();
+        const [, gitStatus, slashCommands] = await Promise.all([
+          this.syncRouterToEngine(),
+          this.workspace.getGitStatus(defaultCwd),
+          this.getMergedSlashCommands(defaultCwd),
+        ]);
+        if (activeRec && activeRec.messages.length > 0) {
+          void this.hydrateSessionRuntimeState(activeRec);
+        }
+
+        const settings = this.workspace.getPublicSettings();
+        const auth = this.workspace.getAuthStatus();
+        const configuredName = (
+          auth.currentUser?.displayName ??
+          settings.appearance.displayName ??
+          ""
+        ).trim();
+
+        return {
+          auth,
+          ...(configuredName ? { userName: configuredName } : {}),
+          projects,
+          sessions: [...this.sessions.values()].map((s) => s.summary),
+          activeSession: activeRec ? this.toSessionDetail(activeRec) : null,
+          settings,
+          plugins: this.workspace.listPlugins(),
+          slashCommands,
+          scheduledTasks: this.workspace.listScheduledTasks(),
+          swarm: this.workspace.getSwarmOverview(defaultCwd),
+          subagents: [...this.subagents],
+          backgroundTasks: [...this.backgroundTasks],
+          terminals: this.terminals.list(),
+          artifacts: [...this.artifacts],
+          gitStatus,
+          routeTraces: [...this.routeTraces],
+          usageLedger: this.usageLedger,
+          browser: this.browserController.getState(),
+          sidecar: this.sidecar.getStatus(),
+          windowInfo: this.getWindowInfo(),
+        };
+      },
+
+      "auth.getStatus": () => this.workspace.getAuthStatus(),
+      "auth.register": (params) => {
+        const res = this.workspace.registerLocalAccount(params);
+        if (params.theme) {
+          const resolved = resolveTheme(params.theme);
+          this.windowState = { ...this.windowState, theme: resolved };
+          saveWindowState(this.windowStatePath, this.windowState);
+          this.applyThemeToWindow(resolved);
+        }
+        return res;
+      },
+      "auth.login": (params) => this.workspace.loginLocalAccount(params),
+      "auth.logout": () => this.workspace.logoutLocalAccount(),
+      "auth.updateProfile": (params) => this.workspace.updateLocalAccountProfile(params),
+      "memory.getFiles": ({ cwd }) => {
+        const activeRec = this.activeSessionId
+          ? (this.sessions.get(this.activeSessionId) ?? null)
+          : null;
+        const effectiveCwd =
+          cwd ?? activeRec?.summary.cwd ?? this.workspace.listProjects()[0]?.path ?? process.cwd();
+        return this.workspace.getMemoryFiles(effectiveCwd);
+      },
+      "memory.saveFile": ({ id, content, cwd }) => {
+        const activeRec = this.activeSessionId
+          ? (this.sessions.get(this.activeSessionId) ?? null)
+          : null;
+        const effectiveCwd =
+          cwd ?? activeRec?.summary.cwd ?? this.workspace.listProjects()[0]?.path ?? process.cwd();
+        const saved = this.workspace.saveMemoryFile({ id, content, cwd: effectiveCwd });
+        // Reset idle remote sessions so newly edited USER.md / MEMORY.md / AGENTS.md is loaded on next turn
+        for (const rec of this.sessions.values()) {
+          if (rec.summary.status !== "working") {
+            delete rec.remoteSessionId;
+          }
+        }
+        return saved;
+      },
+      "voice.transcribe": (params) => this.workspace.transcribeVoice(params),
+
+      "sidecar.status": () => this.sidecar.getStatus(),
+      "sidecar.restart": async () => {
+        this.routerConfigured = false;
+        const status = await this.sidecar.restart();
+        await this.syncRouterToEngine();
+        return status;
+      },
+
+      "projects.list": () => this.workspace.listProjects(),
+      "projects.open": ({ path: targetPath }) => this.workspace.openProject(targetPath),
+      "projects.createWorktree": async ({ cwd, branchName }) => {
+        const safeCwd = path.resolve(cwd);
+        const stamp = Date.now().toString(36).slice(-5);
+        const branch =
+          branchName && branchName.trim().length > 0
+            ? branchName.trim()
+            : `zenshi/wt-${stamp}`;
+        const repoBase = path.basename(safeCwd);
+        const worktreesRoot = path.join(os.homedir(), ".zenshi", "worktrees");
+        fs.mkdirSync(worktreesRoot, { recursive: true });
+        const worktreePath = path.join(worktreesRoot, `${repoBase}-${stamp}`);
+
+        await new Promise<void>((resolve, reject) => {
+          execFile(
+            "git",
+            ["worktree", "add", "-b", branch, worktreePath],
+            { cwd: safeCwd, windowsHide: true },
+            (err, _stdout, stderr) => {
+              if (err) {
+                reject(new Error((stderr || err.message).trim()));
+              } else {
+                resolve();
+              }
+            },
+          );
+        });
+        const project = await this.workspace.openProject(worktreePath);
+        return { ok: true, worktreePath, branch, project };
+      },
+      "projects.pickDirectory": async () => {
+        const result = this.mainWindow
+          ? await dialog.showOpenDialog(this.mainWindow, {
+              properties: ["openDirectory"],
+            })
+          : await dialog.showOpenDialog({
+              properties: ["openDirectory"],
+            });
+        if (result.canceled || result.filePaths.length === 0) {
+          return { path: null };
+        }
+        return { path: result.filePaths[0] ?? null };
+      },
+      "projects.gitStatus": ({ cwd }) => this.workspace.getGitStatus(cwd),
+      "git.stage": async ({ cwd, paths, stage }) => {
+        const next = await this.workspace.gitStage(cwd, paths, stage);
+        this.emitEvent({ type: "git:updated", payload: next });
+        return next;
+      },
+      "git.discard": async ({ cwd, paths, patch, reverse }) => {
+        const next = await this.workspace.gitDiscard(cwd, {
+          ...(paths ? { paths } : {}),
+          ...(patch ? { patch } : {}),
+          ...(reverse !== undefined ? { reverse } : {}),
+        });
+        this.emitEvent({ type: "git:updated", payload: next });
+        return next;
+      },
+      "git.commit": async ({ cwd, message }) => {
+        const res = await this.workspace.gitCommit(cwd, message);
+        this.emitEvent({ type: "git:updated", payload: res.status });
+        return res;
+      },
+      "shell.openPath": async ({ cwd, filePath, line, editor }) => {
+        const base = cwd ?? this.workspace.listProjects()[0]?.path ?? process.cwd();
+        return await this.workspace.openInExternalEditor({
+          cwd: base,
+          filePath,
+          ...(line !== undefined ? { line } : {}),
+          ...(editor ? { editor } : {}),
+          fallbackOpen: async (absPath) => {
+            await shell.openPath(absPath);
+          },
+        });
+      },
+      "editors.detect": () => this.workspace.detectExternalEditors(),
+      "workspace.listTree": ({ cwd, relDir }) => {
+        const safeCwd = cwd && cwd !== "." ? cwd : this.resolveScratchDir();
+        return this.workspace.listWorkspaceTree(safeCwd, relDir);
+      },
+      "workspace.readFile": ({ cwd, filePath }) => {
+        const safeCwd = cwd && cwd !== "." ? cwd : this.resolveScratchDir();
+        return this.workspace.readWorkspaceFile(safeCwd, filePath);
+      },
+      "workspace.writeFile": ({ cwd, filePath, content }) => {
+        const safeCwd = cwd && cwd !== "." ? cwd : this.resolveScratchDir();
+        return this.workspace.writeWorkspaceFile(safeCwd, filePath, content);
+      },
+      "workspace.createEntry": ({ cwd, relPath, kind, content }) => {
+        const safeCwd = cwd && cwd !== "." ? cwd : this.resolveScratchDir();
+        return this.workspace.createWorkspaceEntry(safeCwd, relPath, kind, content);
+      },
+      "workspace.renameEntry": ({ cwd, oldRelPath, newRelPath }) => {
+        const safeCwd = cwd && cwd !== "." ? cwd : this.resolveScratchDir();
+        return this.workspace.renameWorkspaceEntry(safeCwd, oldRelPath, newRelPath);
+      },
+      "workspace.deleteEntry": ({ cwd, relPath }) => {
+        const safeCwd = cwd && cwd !== "." ? cwd : this.resolveScratchDir();
+        return this.workspace.deleteWorkspaceEntry(safeCwd, relPath);
+      },
+      "projects.listContextCandidates": async ({ cwd, query }) => {
+        const safeCwd = cwd && cwd !== "." ? cwd : this.resolveScratchDir();
+        const fileHits = await this.workspace.listContextCandidatesAsync(safeCwd, query);
+        const q = (query ?? "").trim().toLowerCase();
+        const extras: ContextMentionCandidate[] = [];
+        for (const ruleFile of this.workspace.getMemoryFiles(safeCwd)) {
+          if (
+            ruleFile.exists &&
+            (!q || `${ruleFile.label} ${ruleFile.id} rule memory`.toLowerCase().includes(q))
+          ) {
+            extras.push({
+              id: `rule:${ruleFile.id}`,
+              kind: "rule",
+              label: ruleFile.label,
+              detail: ruleFile.path,
+              value: `@rule:${ruleFile.id}`,
+            });
+          }
+        }
+        const seenDirs = new Set<string>();
+        for (const fh of fileHits) {
+          const slashIdx = fh.label.lastIndexOf("/");
+          if (slashIdx > 0 && seenDirs.size < 16) {
+            const dirRel = `${fh.label.slice(0, slashIdx + 1)}`;
+            if (!seenDirs.has(dirRel) && (!q || dirRel.toLowerCase().includes(q))) {
+              seenDirs.add(dirRel);
+              extras.push({
+                id: `folder:${dirRel}`,
+                kind: "folder",
+                label: dirRel,
+                detail: "Folder",
+                value: `@${dirRel}`,
+              });
+            }
+          }
+        }
+        for (const t of this.terminals.list()) {
+          const slug = t.id;
+          if (!q || `${t.title} ${t.cwd} terminal`.toLowerCase().includes(q)) {
+            extras.push({
+              id: `terminal:${t.id}`,
+              kind: "terminal",
+              label: t.title,
+              detail: `${t.shell} · ${t.cwd}`,
+              value: `@terminal:${slug}`,
+            });
+          }
+        }
+        for (const s of this.sessions.values()) {
+          if (s.summary.id === this.activeSessionId || s.messages.length === 0) continue;
+          if (!q || `${s.summary.title} conversation`.toLowerCase().includes(q)) {
+            extras.push({
+              id: `conv:${s.summary.id}`,
+              kind: "conversation",
+              label: s.summary.title,
+              detail: `${s.messages.length} turns`,
+              value: `@conversation:${s.summary.id}`,
+            });
+          }
+        }
+        const cap = q ? 200 : 120;
+        return [...extras.slice(0, 12), ...fileHits].slice(0, cap);
+      },
+
+      "session.list": ({ projectId }) =>
+        [...this.sessions.values()]
+          .filter((s) => !projectId || s.summary.projectId === projectId)
+          .map((s) => s.summary),
+
+      "session.get": ({ sessionId }) => {
+        const rec = this.getSessionOrThrow(sessionId);
+        this.activeSessionId = sessionId;
+        if (rec.summary.unreadCount > 0) {
+          rec.summary = { ...rec.summary, unreadCount: 0 };
+          this.emitEvent({ type: "session:updated", payload: { session: rec.summary } });
+        }
+        this.schedulePersistSessions();
+        if (rec.messages.length > 0) {
+          void this.hydrateSessionRuntimeState(rec);
+        }
+        return this.toSessionDetail(rec);
+      },
+
+      "session.delete": ({ sessionId }) => {
+        const existing = this.sessions.get(sessionId);
+        if (!existing) return { ok: false };
+        if (existing.remoteSessionId && this.sidecar.getStatus().state === "ready") {
+          void this.sidecar
+            .request("session.dispose", { sessionId: existing.remoteSessionId })
+            .catch(() => undefined);
+        }
+        this.sessions.delete(sessionId);
+        this.sessionBrowserTabs.delete(sessionId);
+        try {
+          const jsonlPath = path.join(this.sessionsDir, `${sessionId}.jsonl`);
+          if (fs.existsSync(jsonlPath)) fs.unlinkSync(jsonlPath);
+        } catch {
+          // Ignore file removal errors
+        }
+        if (this.sessions.size === 0) {
+          this.seedInitialSession();
+        } else if (this.activeSessionId === sessionId) {
+          this.activeSessionId = [...this.sessions.keys()][0] ?? null;
+        }
+        this.flushSessionsIndexSync();
+        return { ok: true };
+      },
+
+      "session.togglePin": ({ sessionId, pinned }) => {
+        const rec = this.getSessionOrThrow(sessionId);
+        const nextPinned = pinned ?? !Boolean(rec.summary.pinned);
+        rec.summary = {
+          ...rec.summary,
+          pinned: nextPinned,
+        };
+        this.schedulePersistSessions();
+        this.emitEvent({ type: "session:updated", payload: { session: rec.summary } });
+        return rec.summary;
+      },
+
+      "session.toggleArchive": ({ sessionId, archived }) => {
+        const rec = this.getSessionOrThrow(sessionId);
+        const nextArchived = archived ?? !Boolean(rec.summary.archived);
+        rec.summary = {
+          ...rec.summary,
+          archived: nextArchived,
+          ...(nextArchived ? { pinned: false } : {}),
+        };
+        this.schedulePersistSessions();
+        this.emitEvent({ type: "session:updated", payload: { session: rec.summary } });
+        return rec.summary;
+      },
+
+      "session.toggleUnread": ({ sessionId, unread }) => {
+        const rec = this.getSessionOrThrow(sessionId);
+        const nextUnread = unread ?? rec.summary.unreadCount === 0;
+        rec.summary = {
+          ...rec.summary,
+          unreadCount: nextUnread ? Math.max(1, rec.summary.unreadCount || 1) : 0,
+        };
+        this.schedulePersistSessions();
+        this.emitEvent({ type: "session:updated", payload: { session: rec.summary } });
+        return rec.summary;
+      },
+
+      "session.rename": ({ sessionId, title }) => {
+        const rec = this.getSessionOrThrow(sessionId);
+        const cleanTitle = title.trim();
+        if (!cleanTitle) return rec.summary;
+        rec.summary = {
+          ...rec.summary,
+          title: cleanTitle,
+          updatedAt: Date.now(),
+        };
+        this.schedulePersistSessions();
+        this.emitEvent({ type: "session:updated", payload: { session: rec.summary } });
+        return rec.summary;
+      },
+
+      "session.search": ({ query, projectId }) => {
+        const q = query.trim().toLowerCase();
+        if (!q) return [];
+        const hits: SessionSearchHit[] = [];
+        for (const rec of this.sessions.values()) {
+          if (projectId && rec.summary.projectId !== projectId) continue;
+          if (rec.messages.length === 0 && !rec.summary.pinned) continue;
+          if (rec.summary.title.toLowerCase().includes(q)) {
+            hits.push({ sessionId: rec.summary.id, snippet: rec.summary.title });
+            continue;
+          }
+          let matchedSnippet: string | null = null;
+          for (let i = rec.messages.length - 1; i >= 0; i -= 1) {
+            const msg = rec.messages[i]!;
+            const idx = msg.content.toLowerCase().indexOf(q);
+            if (idx !== -1) {
+              const start = Math.max(0, idx - 24);
+              const end = Math.min(msg.content.length, idx + q.length + 48);
+              matchedSnippet = msg.content
+                .slice(start, end)
+                .replace(/\s+/g, " ")
+                .trim();
+              break;
+            }
+          }
+          if (matchedSnippet !== null) {
+            hits.push({ sessionId: rec.summary.id, snippet: matchedSnippet });
+          }
+        }
+        return hits.slice(0, 40);
+      },
+
+      "session.duplicate": ({ sessionId }) => {
+        const src = this.getSessionOrThrow(sessionId);
+        const now = Date.now();
+        const newId = `sess-${crypto.randomUUID().slice(0, 8)}`;
+        const clonedMessages = src.messages.map((m) => ({ ...m }));
+        const clonedSummary: SessionSummary = {
+          ...src.summary,
+          id: newId,
+          title: `${src.summary.title} (Fork)`,
+          status: "idle",
+          pinned: false,
+          unreadCount: 0,
+          updatedAt: now,
+        };
+        const srcJsonl = path.join(this.sessionsDir, `${src.summary.id}.jsonl`);
+        const dstJsonl = path.join(this.sessionsDir, `${newId}.jsonl`);
+        if (fs.existsSync(srcJsonl)) {
+          try {
+            fs.copyFileSync(srcJsonl, dstJsonl);
+          } catch {
+            // Ignore copy error; new session will initialize cleanly on next turn
+          }
+        }
+        const rec: MainSessionRecord = {
+          summary: clonedSummary,
+          messages: clonedMessages,
+          queuedTurns: [],
+          branches: src.branches.map((b) => ({ ...b })),
+          ...(src.remoteLeafByMsgId
+            ? { remoteLeafByMsgId: new Map(src.remoteLeafByMsgId.entries()) }
+            : {}),
+        };
+        this.sessions.set(newId, rec);
+        this.activeSessionId = newId;
+        this.schedulePersistSessions();
+        this.emitEvent({ type: "session:updated", payload: { session: clonedSummary } });
+        return this.toSessionDetail(rec);
+      },
+
+      "session.exportMarkdown": async ({ sessionId, targetPath }) => {
+        const rec = this.getSessionOrThrow(sessionId);
+        const markdown = formatSessionAsMarkdown(rec);
+        let chosenPath = targetPath?.trim();
+        if (!chosenPath) {
+          const safeSlug =
+            rec.summary.title
+              .replace(/[^a-zA-Z0-9\u4e00-\u9fff_-]+/g, "-")
+              .replace(/^-+|-+$/g, "")
+              .slice(0, 48) || rec.summary.id;
+          const defaultFile = path.join(
+            app.getPath("documents"),
+            `${safeSlug}.md`,
+          );
+          const saveRes = this.mainWindow
+            ? await dialog.showSaveDialog(this.mainWindow, {
+                defaultPath: defaultFile,
+                filters: [{ name: "Markdown", extensions: ["md"] }],
+              })
+            : await dialog.showSaveDialog({
+                defaultPath: defaultFile,
+                filters: [{ name: "Markdown", extensions: ["md"] }],
+              });
+          if (saveRes.canceled || !saveRes.filePath) {
+            return { ok: false, canceled: true, markdown };
+          }
+          chosenPath = saveRes.filePath;
+        }
+        fs.mkdirSync(path.dirname(chosenPath), { recursive: true });
+        fs.writeFileSync(chosenPath, markdown, "utf8");
+        return { ok: true, filePath: chosenPath, markdown };
+      },
+
+      "session.getContextBreakdown": async ({ sessionId }): Promise<ContextBreakdownSnapshot> => {
+        const rec = this.getSessionOrThrow(sessionId);
+        if (this.sidecar.getStatus().state === "ready") {
+          const remoteSid = rec.remoteSessionId ?? (await this.ensureRemoteSession(rec));
+          if (remoteSid) {
+            try {
+              return await this.sidecar.request<ContextBreakdownSnapshot>(
+                "session.getContextBreakdown",
+                { sessionId: remoteSid },
+              );
+            } catch {
+              // Fall back to measured local file/message calculation
+            }
+          }
+        }
+        const msgChars = rec.messages.reduce(
+          (acc, m) => acc + m.content.length + (m.thinking?.length ?? 0),
+          0,
+        );
+        const msgTokens = Math.ceil(msgChars / 3.8);
+        let ruleAndMemoryBytes = 0;
+        for (const candidate of [
+          path.join(rec.summary.cwd, "AGENTS.md"),
+          path.join(rec.summary.cwd, "ZENSHI.md"),
+          path.join(rec.summary.cwd, "CLAUDE.md"),
+          path.join(rec.summary.cwd, ".zenshi", "MEMORY.md"),
+          path.join(os.homedir(), ".zenshi", "USER.md"),
+        ]) {
+          try {
+            if (fs.existsSync(candidate)) {
+              ruleAndMemoryBytes += Math.min(24_000, fs.statSync(candidate).size);
+            }
+          } catch {
+            // Ignore unreadable rule file
+          }
+        }
+        const memoryTokens = Math.ceil(ruleAndMemoryBytes / 3.8);
+        const enabledPlugins = this.workspace
+          .listPlugins()
+          .filter((p) => p.installed && p.enabled && p.category !== "skill").length;
+        const toolCount = 4 + enabledPlugins * 2;
+        const systemTokens = rec.messages.length > 0 ? 128 : 0;
+        const toolTokens = rec.messages.length > 0 ? 595 + enabledPlugins * 140 : 0;
+        return {
+          sessionId,
+          systemTokens,
+          toolTokens,
+          memoryTokens,
+          messageTokens: msgTokens,
+          totalTokens:
+            rec.messages.length === 0
+              ? rec.summary.contextUsedTokens
+              : Math.max(rec.summary.contextUsedTokens, systemTokens + memoryTokens + msgTokens),
+          windowTokens: rec.summary.contextWindowTokens,
+          toolCount,
+          messageCount: rec.messages.length,
+          prefixHash: "local-measured",
+        };
+      },
+
+      "session.create": async (params) => {
+        const project = params.projectId
+          ? this.workspace.listProjects().find((p) => p.id === params.projectId)
+          : undefined;
+        const cwd = params.cwd ?? project?.path ?? this.resolveScratchDir();
+        const routing = this.workspace.getSettings().routing;
+        const groupId = params.groupId ?? routing.activeGroupId;
+        const reasoningEffort: ReasoningEffort = params.reasoningEffort ?? "medium";
+        const id = `sess-${crypto.randomUUID().slice(0, 8)}`;
+
+        const summary: SessionSummary = {
+          id,
+          projectId: project?.id ?? "",
+          title: params.title?.trim() || "New Conversation",
+          cwd,
+          model: groupId,
+          groupId,
+          reasoningEffort,
+          status: "idle",
+          unreadCount: 0,
+          messageCount: 0,
+          leafId: null,
+          branchCount: 1,
+          updatedAt: Date.now(),
+          contextUsedTokens: 0,
+          contextWindowTokens: resolveRoutingGroupContextWindow(routing, groupId),
+          cacheHitRatePct: 0,
+          estimatedCostUsd: 0,
+        };
+
+        const rec: MainSessionRecord = {
+          summary,
+          messages: [],
+          queuedTurns: [],
+          branches: [
+            {
+              branchId: "main",
+              leafId: "root",
+              label: "main",
+              messageCount: 0,
+              updatedAt: summary.updatedAt,
+            },
+          ],
+        };
+        this.sessions.set(id, rec);
+        this.activeSessionId = id;
+        await this.ensureRemoteSession(rec);
+        this.schedulePersistSessions();
+        this.emitEvent({ type: "session:updated", payload: { session: summary } });
+        return this.toSessionDetail(rec);
+      },
+
+      "session.prompt": async ({ sessionId, prompt, attachments }) => {
+        const rec = this.getSessionOrThrow(sessionId);
+        const now = Date.now();
+        const prevUiLeafId =
+          rec.messages.length > 0 ? rec.messages[rec.messages.length - 1]!.id : null;
+        const userMsg: ChatMessageItem = {
+          id: `msg-${crypto.randomUUID().slice(0, 8)}`,
+          parentId: prevUiLeafId,
+          role: "user",
+          content: prompt,
+          ...(attachments && attachments.length > 0 ? { attachments } : {}),
+          createdAt: now,
+        };
+        rec.messages.push(userMsg);
+        const title =
+          rec.messages.length === 1
+            ? prompt.trim().slice(0, 48) || rec.summary.title
+            : rec.summary.title;
+        rec.summary = {
+          ...rec.summary,
+          title,
+          status: "working",
+          messageCount: rec.messages.length,
+          leafId: userMsg.id,
+          updatedAt: now,
+        };
+        this.emitEvent({ type: "session:message", payload: { sessionId, message: userMsg } });
+        this.emitEvent({ type: "session:updated", payload: { session: rec.summary } });
+
+        const assistantId = `msg-${crypto.randomUUID().slice(0, 8)}`;
+        const assistantMsg: ChatMessageItem = {
+          id: assistantId,
+          parentId: userMsg.id,
+          role: "assistant",
+          content: "",
+          model: rec.summary.model,
+          createdAt: Date.now(),
+        };
+        rec.messages.push(assistantMsg);
+        rec.activeAssistantMsgId = assistantId;
+        this.emitEvent({ type: "session:message", payload: { sessionId, message: assistantMsg } });
+
+        const routerState = buildEngineRouterPayload(this.workspace.getSettings().routing);
+        const remoteSid = routerState.hasLiveEndpoint
+          ? await this.ensureRemoteSession(rec)
+          : undefined;
+
+        const { images, textContextSuffix } = extractMultimodalAttachments(attachments);
+        const desktopHydratedPrompt = await this.hydrateDesktopMentions(prompt, rec.summary.cwd);
+        const effectivePrompt = textContextSuffix
+          ? `${desktopHydratedPrompt}\n\n${textContextSuffix}`
+          : desktopHydratedPrompt;
+
+        if (this.sidecar.getStatus().state === "ready" && remoteSid && routerState.hasLiveEndpoint) {
+          rec.needsParagraphBreak = false;
+          void this.sidecar
+            .request<{
+              readonly leafId?: string | null;
+              readonly finalText?: string;
+              readonly stopReason?: string;
+              readonly cacheHitRatio?: number;
+              readonly estimatedContextTokens?: number;
+              readonly usage?: Record<string, unknown>;
+            }>("session.prompt", {
+              sessionId: remoteSid,
+              prompt: effectivePrompt,
+              ...(images.length > 0 ? { images } : {}),
+            })
+            .then((runSummary) => {
+              const wasAborted =
+                Boolean(rec.abortedAssistantMsgIds?.has(assistantId)) ||
+                runSummary?.stopReason === "cancelled";
+              rec.abortedAssistantMsgIds?.delete(assistantId);
+              if (rec.activeAssistantMsgId === assistantId) {
+                delete rec.activeAssistantMsgId;
+              }
+              rec.needsParagraphBreak = false;
+              const u = runSummary?.usage ?? {};
+              const inputTok = typeof u["input"] === "number" ? u["input"] : 0;
+              const outputTok = typeof u["output"] === "number" ? u["output"] : 0;
+              const cacheReadTok = typeof u["cacheRead"] === "number" ? u["cacheRead"] : 0;
+              const cacheWriteTok = typeof u["cacheWrite"] === "number" ? u["cacheWrite"] : 0;
+              const costUsd = typeof u["estimatedCostUsd"] === "number" ? u["estimatedCostUsd"] : 0;
+              const usagePayload: DesktopTokenUsage = {
+                inputTokens: inputTok,
+                outputTokens: outputTok,
+                cacheReadTokens: cacheReadTok,
+                cacheWriteTokens: cacheWriteTok,
+                totalTokens: inputTok + outputTok,
+                estimatedCostUsd: costUsd,
+              };
+
+              const mIdx = rec.messages.findIndex((m) => m.id === assistantId);
+              if (mIdx !== -1) {
+                const curAssistant = rec.messages[mIdx]!;
+                const fallbackText =
+                  !wasAborted &&
+                  curAssistant.content.trim().length === 0 &&
+                  typeof runSummary?.finalText === "string" &&
+                  runSummary.finalText.trim().length > 0
+                    ? runSummary.finalText
+                    : null;
+                const nextSegs =
+                  fallbackText !== null
+                    ? appendSegmentTextDelta(curAssistant.segments, assistantId, fallbackText)
+                    : freezeTrailingThinkingSegment(curAssistant.segments);
+                rec.messages[mIdx] = {
+                  ...curAssistant,
+                  ...(fallbackText !== null ? { content: fallbackText } : {}),
+                  ...(nextSegs.length > 0 ? { segments: nextSegs } : {}),
+                  usage: usagePayload,
+                };
+                if (fallbackText !== null) {
+                  this.emitEvent({
+                    type: "session:delta",
+                    payload: {
+                      sessionId,
+                      messageId: assistantId,
+                      delta: fallbackText,
+                    },
+                  });
+                }
+              }
+
+              const hitPct =
+                typeof runSummary?.cacheHitRatio === "number"
+                  ? Math.round(runSummary.cacheHitRatio * 100)
+                  : rec.summary.cacheHitRatePct;
+
+              const trueContextTokens =
+                typeof runSummary?.estimatedContextTokens === "number" &&
+                runSummary.estimatedContextTokens > 0
+                  ? runSummary.estimatedContextTokens
+                  : rec.summary.contextUsedTokens + Math.ceil((prompt.length + (rec.messages[mIdx]?.content.length ?? 0)) / 4);
+
+              if (!rec.remoteLeafByMsgId) {
+                rec.remoteLeafByMsgId = new Map();
+              }
+              if (typeof runSummary?.leafId === "string" && runSummary.leafId) {
+                rec.remoteLeafByMsgId.set(assistantId, runSummary.leafId);
+              }
+              const isBackgroundSession = this.activeSessionId !== sessionId;
+              const newerTurnRunning =
+                Boolean(rec.activeAssistantMsgId) && rec.activeAssistantMsgId !== assistantId;
+              rec.summary = {
+                ...rec.summary,
+                status: newerTurnRunning ? rec.summary.status : wasAborted ? "idle" : "done",
+                leafId: assistantId,
+                unreadCount:
+                  !wasAborted && isBackgroundSession ? rec.summary.unreadCount + 1 : 0,
+                messageCount: rec.messages.length,
+                contextUsedTokens: trueContextTokens,
+                cacheHitRatePct: hitPct,
+                estimatedCostUsd: Number((rec.summary.estimatedCostUsd + costUsd).toFixed(6)),
+                updatedAt: Date.now(),
+              };
+              if (!newerTurnRunning) {
+                rec.queuedTurns = [];
+              }
+              this.schedulePersistSessions();
+              this.emitEvent({
+                type: "session:done",
+                payload: { sessionId, messageId: assistantId, usage: usagePayload },
+              });
+              this.emitEvent({ type: "session:updated", payload: { session: rec.summary } });
+              if (!wasAborted) {
+                const donePreview =
+                  (mIdx !== -1 ? rec.messages[mIdx]?.content : "")?.replace(/\s+/g, " ").trim() ||
+                  "Turn completed";
+                this.maybeNotifyDesktop(rec.summary.title, donePreview);
+              }
+              void this.workspace
+                .getGitStatus(rec.summary.cwd)
+                .then((nextGit) => {
+                  this.emitEvent({ type: "git:updated", payload: nextGit });
+                })
+                .catch(() => undefined);
+            })
+            .catch((err) => {
+              const wasAborted = Boolean(rec.abortedAssistantMsgIds?.has(assistantId));
+              rec.abortedAssistantMsgIds?.delete(assistantId);
+              if (rec.activeAssistantMsgId === assistantId) {
+                delete rec.activeAssistantMsgId;
+              }
+              rec.needsParagraphBreak = false;
+              if (wasAborted) {
+                const newerTurnRunning =
+                  Boolean(rec.activeAssistantMsgId) && rec.activeAssistantMsgId !== assistantId;
+                if (!newerTurnRunning) {
+                  rec.summary = { ...rec.summary, status: "idle", updatedAt: Date.now() };
+                }
+                this.schedulePersistSessions();
+                this.emitEvent({ type: "session:done", payload: { sessionId, messageId: assistantId } });
+                this.emitEvent({ type: "session:updated", payload: { session: rec.summary } });
+                return;
+              }
+              const errText = err instanceof Error ? err.message : String(err);
+              const errIdx = rec.messages.findIndex((m) => m.id === assistantId);
+              if (errIdx !== -1) {
+                const cur = rec.messages[errIdx]!;
+                rec.messages[errIdx] = {
+                  ...cur,
+                  content: cur.content ? `${cur.content}\n\nApp-Server error: ${errText}` : `App-Server error: ${errText}`,
+                };
+              }
+              this.emitEvent({
+                type: "session:delta",
+                payload: { sessionId, messageId: assistantId, delta: `App-Server error: ${errText}` },
+              });
+              rec.summary = {
+                ...rec.summary,
+                status: "error",
+                unreadCount:
+                  this.activeSessionId !== sessionId ? rec.summary.unreadCount + 1 : 0,
+                updatedAt: Date.now(),
+              };
+              this.schedulePersistSessions();
+              this.emitEvent({ type: "session:done", payload: { sessionId, messageId: assistantId } });
+              this.emitEvent({ type: "session:updated", payload: { session: rec.summary } });
+              this.maybeNotifyDesktop(rec.summary.title, `Error: ${errText}`);
+            });
+        } else {
+          // Local slash commands (/context, /mcp, /hooks, /doctor, /tree, /reload, /verify, /loop, /rollback, /undo) can run via sidecar even without an upstream API key!
+          const localOnlySlash = /^\/(?:context|mcp|hooks|doctor|tree|reload|verify|loop|rollback|undo|goal\s+status|swarm\s+status)\b/i.test(
+            prompt.trim(),
+          );
+          const localRemoteSid =
+            localOnlySlash && this.sidecar.getStatus().state === "ready"
+              ? await this.ensureRemoteSession(rec)
+              : undefined;
+          if (localRemoteSid) {
+            void this.sidecar
+              .request<{ readonly finalText?: string }>("session.prompt", {
+                sessionId: localRemoteSid,
+                prompt: effectivePrompt,
+              })
+              .then((runSummary) => {
+                delete rec.activeAssistantMsgId;
+                const mIdx = rec.messages.findIndex((m) => m.id === assistantId);
+                if (
+                  mIdx !== -1 &&
+                  rec.messages[mIdx]!.content.trim().length === 0 &&
+                  typeof runSummary?.finalText === "string" &&
+                  runSummary.finalText.trim().length > 0
+                ) {
+                  rec.messages[mIdx] = { ...rec.messages[mIdx]!, content: runSummary.finalText };
+                  this.emitEvent({
+                    type: "session:delta",
+                    payload: { sessionId, messageId: assistantId, delta: runSummary.finalText },
+                  });
+                }
+                rec.summary = {
+                  ...rec.summary,
+                  status: "done",
+                  leafId: assistantId,
+                  messageCount: rec.messages.length,
+                  updatedAt: Date.now(),
+                };
+                this.schedulePersistSessions();
+                this.emitEvent({ type: "session:done", payload: { sessionId, messageId: assistantId } });
+                this.emitEvent({ type: "session:updated", payload: { session: rec.summary } });
+              })
+              .catch(() => undefined);
+            return { ok: true, messageId: userMsg.id };
+          }
+
+          // No upstream configured: answer honestly, without fabricated routing or token usage.
+          const uiLocale = this.workspace.getSettings().appearance.locale;
+          const preferZh =
+            uiLocale === "zh-CN" ||
+            uiLocale === "zh-TW" ||
+            ((!uiLocale || uiLocale === "system") &&
+              app.getLocale().toLowerCase().startsWith("zh"));
+          const reply = preferZh
+            ? "尚未配置可用的模型 API 密钥。请点击输入框左下角「配置模型」或前往「设置 -> 模型」添加您的供应商接口与密钥以开启真实流式对话。"
+            : "No active upstream API key configured yet. Click Configure Model in the composer or open Settings -> Models to connect an API key or local model server.";
+          setTimeout(() => {
+            delete rec.activeAssistantMsgId;
+            const idx = rec.messages.findIndex((m) => m.id === assistantId);
+            if (idx !== -1) {
+              rec.messages[idx] = { ...rec.messages[idx]!, content: reply };
+            }
+            this.emitEvent({
+              type: "session:delta",
+              payload: { sessionId, messageId: assistantId, delta: reply },
+            });
+            rec.summary = {
+              ...rec.summary,
+              status: "done",
+              leafId: assistantId,
+              messageCount: rec.messages.length,
+              updatedAt: Date.now(),
+            };
+            this.schedulePersistSessions();
+            this.emitEvent({
+              type: "session:done",
+              payload: { sessionId, messageId: assistantId },
+            });
+            this.emitEvent({ type: "session:updated", payload: { session: rec.summary } });
+          }, 180);
+        }
+
+        return { ok: true, messageId: userMsg.id };
+      },
+
+      "session.steer": async ({ sessionId, instruction }) => {
+        const rec = this.getSessionOrThrow(sessionId);
+        const item: QueuedTurnItem = {
+          id: `q-${crypto.randomUUID().slice(0, 8)}`,
+          text: instruction,
+          mode: "steer",
+          createdAt: Date.now(),
+        };
+        rec.queuedTurns.push(item);
+        if (this.sidecar.getStatus().state === "ready" && rec.remoteSessionId) {
+          await this.sidecar
+            .request("session.steer", { sessionId: rec.remoteSessionId, instruction })
+            .catch(() => undefined);
+        }
+        return { ok: true, queuedTurns: [...rec.queuedTurns] };
+      },
+
+      "session.followUp": async ({ sessionId, instruction }) => {
+        const rec = this.getSessionOrThrow(sessionId);
+        const item: QueuedTurnItem = {
+          id: `q-${crypto.randomUUID().slice(0, 8)}`,
+          text: instruction,
+          mode: "followUp",
+          createdAt: Date.now(),
+        };
+        rec.queuedTurns.push(item);
+        if (this.sidecar.getStatus().state === "ready" && rec.remoteSessionId) {
+          await this.sidecar
+            .request("session.followUp", { sessionId: rec.remoteSessionId, instruction })
+            .catch(() => undefined);
+        }
+        return { ok: true, queuedTurns: [...rec.queuedTurns] };
+      },
+
+      "session.cancelQueued": async ({ sessionId, turnId }) => {
+        const rec = this.getSessionOrThrow(sessionId);
+        const target = rec.queuedTurns.find((t) => t.id === turnId);
+        rec.queuedTurns = rec.queuedTurns.filter((t) => t.id !== turnId);
+        this.schedulePersistSessions();
+        if (target && this.sidecar.getStatus().state === "ready" && rec.remoteSessionId) {
+          await this.sidecar
+            .request("session.cancelQueued", {
+              sessionId: rec.remoteSessionId,
+              mode: target.mode === "steer" ? "steer" : "queue",
+              text: target.text,
+            })
+            .catch(() => undefined);
+        }
+        return { ok: true, queuedTurns: [...rec.queuedTurns] };
+      },
+
+      "session.reorderQueued": async ({ sessionId, orderedIds }) => {
+        const rec = this.getSessionOrThrow(sessionId);
+        const byId = new Map(rec.queuedTurns.map((t) => [t.id, t]));
+        const reordered: QueuedTurnItem[] = [];
+        for (const id of orderedIds) {
+          const item = byId.get(id);
+          if (item) {
+            reordered.push(item);
+            byId.delete(id);
+          }
+        }
+        for (const rem of byId.values()) reordered.push(rem);
+        rec.queuedTurns = reordered;
+        this.schedulePersistSessions();
+        if (this.sidecar.getStatus().state === "ready" && rec.remoteSessionId) {
+          await this.sidecar
+            .request("session.reorderQueued", {
+              sessionId: rec.remoteSessionId,
+              steering: reordered.filter((t) => t.mode === "steer").map((t) => t.text),
+              followUp: reordered.filter((t) => t.mode === "followUp").map((t) => t.text),
+            })
+            .catch(() => undefined);
+        }
+        return { ok: true, queuedTurns: [...rec.queuedTurns] };
+      },
+
+      "session.abort": async ({ sessionId }) => {
+        const rec = this.getSessionOrThrow(sessionId);
+        if (rec.activeAssistantMsgId) {
+          if (!rec.abortedAssistantMsgIds) {
+            rec.abortedAssistantMsgIds = new Set();
+          }
+          rec.abortedAssistantMsgIds.add(rec.activeAssistantMsgId);
+          delete rec.activeAssistantMsgId;
+        }
+        if (rec.queuedTurns.length > 0) {
+          rec.queuedTurns = [];
+          this.emitEvent({
+            type: "session:queue",
+            payload: { sessionId, queuedTurns: [] },
+          });
+        }
+        // Release anything the agent is blocked on so the stopped turn cannot hang on a dead prompt.
+        for (const [requestId, entry] of [...this.pendingApprovals.entries()]) {
+          if (entry.item.sessionId !== sessionId) continue;
+          this.pendingApprovals.delete(requestId);
+          entry.resolve("decline");
+          this.emitEvent({
+            type: "approval:resolved",
+            payload: { requestId, sessionId, decision: "decline" },
+          });
+        }
+        for (const [requestId, entry] of [...this.pendingQuestions.entries()]) {
+          if (entry.item.sessionId !== sessionId) continue;
+          this.pendingQuestions.delete(requestId);
+          entry.resolve({});
+          this.emitEvent({ type: "question:resolved", payload: { requestId, sessionId } });
+        }
+        if (this.sidecar.getStatus().state === "ready" && rec.remoteSessionId) {
+          await this.sidecar
+            .request("session.abort", { sessionId: rec.remoteSessionId })
+            .catch(() => undefined);
+        }
+        rec.summary = { ...rec.summary, status: "idle", updatedAt: Date.now() };
+        this.schedulePersistSessions();
+        this.emitEvent({ type: "session:updated", payload: { session: rec.summary } });
+        return { ok: true };
+      },
+
+      "session.fork": async ({ sessionId, entryId }) => {
+        const rec = this.getSessionOrThrow(sessionId);
+        let projected: ChatMessageItem[];
+        let remoteTargetId: string | null = null;
+
+        if (entryId === null) {
+          projected = [];
+          remoteTargetId = null;
+        } else {
+          const idx = rec.messages.findIndex((m) => m.id === entryId);
+          if (idx === -1) {
+            throw new Error(`Cannot fork session "${sessionId}": message "${entryId}" not found.`);
+          }
+          projected = rec.messages.slice(0, idx + 1);
+          const directRemote = rec.remoteLeafByMsgId?.get(entryId);
+          if (directRemote !== undefined) {
+            remoteTargetId = directRemote;
+          } else {
+            // Walk backwards from idx to find the nearest recorded remote leaf before this point
+            for (let k = idx - 1; k >= 0; k -= 1) {
+              const candidate = rec.remoteLeafByMsgId?.get(rec.messages[k]!.id);
+              if (candidate !== undefined) {
+                remoteTargetId = candidate;
+                break;
+              }
+            }
+          }
+        }
+
+        if (this.sidecar.getStatus().state === "ready" && rec.remoteSessionId) {
+          if (entryId !== null && remoteTargetId === null) {
+            // Remote leaf mapping unavailable (e.g. session restored after restart): dispose & reset cleanly
+            const oldRemote = rec.remoteSessionId;
+            delete rec.remoteSessionId;
+            await this.sidecar
+              .request("session.dispose", { sessionId: oldRemote })
+              .catch(() => undefined);
+          } else {
+            const forked = await this.sidecar.request<{
+              readonly leafId: string | null;
+              readonly branches: readonly {
+                readonly leafId: string;
+                readonly label: string | null;
+                readonly depth: number;
+                readonly lastTimestamp: number;
+              }[];
+            }>("session.fork", { sessionId: rec.remoteSessionId, entryId: remoteTargetId });
+
+            rec.branches = forked.branches.map((b, idx) => ({
+              branchId: `branch-${idx + 1}`,
+              leafId: b.leafId,
+              ...(b.label ? { label: b.label } : {}),
+              messageCount: b.depth,
+              updatedAt: b.lastTimestamp,
+            }));
+          }
+        } else if (projected.length === 0) {
+          const sessionFile = path.join(this.sessionsDir, `${rec.summary.id}.jsonl`);
+          try {
+            if (fs.existsSync(sessionFile)) fs.unlinkSync(sessionFile);
+          } catch {
+            // Ignore unlink error
+          }
+        }
+
+        const newBranchNum = rec.branches.length + 1;
+        const nextUiLeaf = projected[projected.length - 1]?.id ?? null;
+        if (!rec.branches.some((b) => b.leafId === (nextUiLeaf ?? "root"))) {
+          rec.branches.push({
+            branchId: `branch-${newBranchNum}`,
+            leafId: nextUiLeaf ?? "root",
+            label: `fork-${newBranchNum}`,
+            messageCount: projected.length,
+            updatedAt: Date.now(),
+          });
+        }
+        rec.messages = projected;
+        rec.summary = {
+          ...rec.summary,
+          ...(projected.length === 0 ? { title: "New Conversation", contextUsedTokens: 0 } : {}),
+          leafId: nextUiLeaf,
+          messageCount: projected.length,
+          branchCount: rec.branches.length,
+          updatedAt: Date.now(),
+        };
+        this.schedulePersistSessions();
+        this.emitEvent({ type: "session:updated", payload: { session: rec.summary } });
+        return this.toSessionDetail(rec);
+      },
+
+      "session.btw": async ({ sessionId, question }) => {
+        const rec = this.getSessionOrThrow(sessionId);
+        const cleanQuestion = question.trim();
+        if (!cleanQuestion) {
+          return { sessionId, answer: "" };
+        }
+        const routerState = buildEngineRouterPayload(this.workspace.getSettings().routing);
+        const remoteSid = routerState.hasLiveEndpoint
+          ? await this.ensureRemoteSession(rec)
+          : undefined;
+
+        if (this.sidecar.getStatus().state === "ready" && remoteSid && routerState.hasLiveEndpoint) {
+          const res = await this.sidecar.request<{
+            readonly sessionId: string;
+            readonly answer: string;
+          }>("session.btw", {
+            sessionId: remoteSid,
+            question: cleanQuestion,
+          });
+          return { sessionId, answer: res.answer };
+        }
+
+        const uiLocale = this.workspace.getSettings().appearance.locale;
+        const preferZh =
+          uiLocale === "zh-CN" ||
+          uiLocale === "zh-TW" ||
+          ((!uiLocale || uiLocale === "system") &&
+            app.getLocale().toLowerCase().startsWith("zh"));
+        return {
+          sessionId,
+          answer: preferZh
+            ? "尚未配置可用的模型 API 密钥。前往「设置 -> 模型」添加密钥后即可在不改动当前对话上下文的情况下获取支线解答。"
+            : "No active upstream API key configured yet. Add an API key in Settings -> Models to run ephemeral /btw side questions.",
+        };
+      },
+
+      "session.compact": async ({ sessionId, customInstructions }) => {
+        const rec = this.getSessionOrThrow(sessionId);
+        if (this.sidecar.getStatus().state === "ready") {
+          const remoteSid = rec.remoteSessionId ?? (await this.ensureRemoteSession(rec));
+          if (remoteSid) {
+            try {
+              const res = await this.sidecar.request<{
+                readonly compacted: boolean;
+                readonly estimatedContextTokens?: number;
+                readonly entry?: {
+                  readonly summary?: string;
+                  readonly tokensBefore?: number;
+                  readonly tokensAfter?: number;
+                  readonly summaryVersion?: number;
+                } | null;
+              }>("session.compact", {
+                sessionId: remoteSid,
+                ...(customInstructions?.trim()
+                  ? { customInstructions: customInstructions.trim() }
+                  : {}),
+              });
+              if (res.compacted && res.entry) {
+                const afterTokens =
+                  res.estimatedContextTokens ??
+                  res.entry.tokensAfter ??
+                  rec.summary.contextUsedTokens;
+                const dividerMsg: ChatMessageItem = {
+                  id: `msg-compact-${crypto.randomUUID().slice(0, 8)}`,
+                  parentId: rec.summary.leafId,
+                  role: "system",
+                  content: res.entry.summary ?? "",
+                  compaction: {
+                    status: "done",
+                    reason: "manual",
+                    ...(res.entry.summary ? { summary: res.entry.summary } : {}),
+                    ...(res.entry.tokensBefore !== undefined
+                      ? { tokensBefore: res.entry.tokensBefore }
+                      : {}),
+                    tokensAfter: afterTokens,
+                    ...(res.entry.summaryVersion !== undefined
+                      ? { summaryVersion: res.entry.summaryVersion }
+                      : {}),
+                    ...(customInstructions?.trim()
+                      ? { customInstructions: customInstructions.trim() }
+                      : {}),
+                  },
+                  createdAt: Date.now(),
+                };
+                rec.messages.push(dividerMsg);
+                rec.summary = {
+                  ...rec.summary,
+                  leafId: dividerMsg.id,
+                  messageCount: rec.messages.length,
+                  contextUsedTokens: afterTokens,
+                  updatedAt: Date.now(),
+                };
+                this.schedulePersistSessions();
+                this.emitEvent({
+                  type: "session:message",
+                  payload: { sessionId, message: dividerMsg },
+                });
+                this.emitEvent({ type: "session:updated", payload: { session: rec.summary } });
+                return {
+                  ok: true,
+                  compacted: true,
+                  summary: `Compacted ${res.entry.tokensBefore ?? 0} -> ${afterTokens} tokens.`,
+                  ...(res.entry.tokensBefore !== undefined
+                    ? { tokensBefore: res.entry.tokensBefore }
+                    : {}),
+                  tokensAfter: afterTokens,
+                };
+              }
+            } catch {
+              // Fall through cleanly if session has zero messages yet
+            }
+          }
+        }
+
+        return { ok: true, compacted: false, summary: "No older turns needed compaction." };
+      },
+
+      "quickEntry.submit": async ({ prompt }) => {
+        const cleanPrompt = prompt.trim();
+        if (!cleanPrompt) return { ok: false };
+        if (this.quickEntryWindow && !this.quickEntryWindow.isDestroyed()) {
+          this.quickEntryWindow.hide();
+        }
+        if (!this.mainWindow || this.mainWindow.isDestroyed()) {
+          this.createMainWindow();
+        } else {
+          if (this.mainWindow.isMinimized()) this.mainWindow.restore();
+          this.mainWindow.show();
+          this.mainWindow.focus();
+        }
+
+        const handlers = this.buildRpcHandlers();
+        const createFn = handlers["session.create"];
+        const promptFn = handlers["session.prompt"];
+        const activeProj = this.workspace.listProjects()[0];
+        let targetId = this.activeSessionId;
+        const existingRec = targetId ? this.sessions.get(targetId) : undefined;
+        if ((!existingRec || existingRec.summary.status === "working") && createFn) {
+          const created = await createFn({
+            ...(activeProj ? { projectId: activeProj.id, cwd: activeProj.path } : {}),
+          });
+          targetId = created.summary.id;
+        }
+        if (targetId && promptFn) {
+          await promptFn({
+            sessionId: targetId,
+            prompt: cleanPrompt,
+          });
+        }
+        return { ok: true, ...(targetId ? { sessionId: targetId } : {}) };
+      },
+
+      "session.rollback": async ({ sessionId, count, checkpointId, forceAll }) => {
+        const rec = this.getSessionOrThrow(sessionId);
+        if (this.sidecar.getStatus().state === "ready" && rec.remoteSessionId) {
+          try {
+            const res = await this.sidecar.request<{
+              readonly ok: boolean;
+              readonly restoredFiles: readonly string[];
+              readonly deletedNewFiles: readonly string[];
+              readonly skippedHandEditedFiles: readonly string[];
+              readonly checkpoints: readonly Record<string, unknown>[];
+            }>("session.rollback", {
+              sessionId: rec.remoteSessionId,
+              ...(count !== undefined ? { count } : {}),
+              ...(checkpointId !== undefined ? { checkpointId } : {}),
+              ...(forceAll !== undefined ? { forceAll } : {}),
+            });
+            const mappedCps: DesktopCheckpointItem[] = (res.checkpoints ?? []).map((c, idx) => ({
+              id: typeof c["id"] === "string" ? c["id"] : `cp-${idx + 1}`,
+              index: typeof c["index"] === "number" ? c["index"] : idx + 1,
+              label: typeof c["label"] === "string" ? c["label"] : "Edit",
+              createdAt: typeof c["createdAt"] === "number" ? c["createdAt"] : Date.now(),
+              files: Array.isArray(c["files"])
+                ? (c["files"] as Array<Record<string, unknown>>)
+                    .map((f) => (typeof f?.["relativePath"] === "string" ? f["relativePath"] : ""))
+                    .filter(Boolean)
+                : [],
+            }));
+            this.emitEvent({
+              type: "checkpoint:updated",
+              payload: { sessionId, checkpoints: mappedCps },
+            });
+            void this.workspace
+              .getGitStatus(rec.summary.cwd)
+              .then((nextGit) => {
+                this.emitEvent({ type: "git:updated", payload: nextGit });
+              })
+              .catch(() => undefined);
+            return {
+              ok: res.ok,
+              restoredFiles: res.restoredFiles ?? [],
+              deletedNewFiles: res.deletedNewFiles ?? [],
+              skippedHandEditedFiles: res.skippedHandEditedFiles ?? [],
+              checkpoints: mappedCps,
+            };
+          } catch {
+            // Fall through when sidecar has no checkpoints
+          }
+        }
+        return {
+          ok: false,
+          restoredFiles: [],
+          deletedNewFiles: [],
+          skippedHandEditedFiles: [],
+          checkpoints: [],
+        };
+      },
+
+      "session.setWorkspace": async ({ sessionId, projectId, cwd }) => {
+        const rec = this.getSessionOrThrow(sessionId);
+        const project = projectId
+          ? this.workspace.listProjects().find((p) => p.id === projectId)
+          : undefined;
+        const nextCwd = cwd ?? project?.path ?? this.resolveScratchDir();
+        if (rec.remoteSessionId) {
+          const oldRemote = rec.remoteSessionId;
+          delete rec.remoteSessionId;
+          if (this.sidecar.getStatus().state === "ready") {
+            await this.sidecar
+              .request("session.dispose", { sessionId: oldRemote })
+              .catch(() => undefined);
+          }
+        }
+        rec.summary = {
+          ...rec.summary,
+          projectId: project?.id ?? "",
+          cwd: nextCwd,
+          updatedAt: Date.now(),
+        };
+        this.schedulePersistSessions();
+        this.emitEvent({ type: "session:updated", payload: { session: rec.summary } });
+        return rec.summary;
+      },
+
+      "session.setGroup": async ({ sessionId, groupId }) => {
+        const rec = this.getSessionOrThrow(sessionId);
+        const routing = this.workspace.getSettings().routing;
+        const pinnedEp = groupId.startsWith("model/")
+          ? routing.endpoints.find((e) => `model/${e.id}` === groupId)
+          : undefined;
+        const modelLabel = pinnedEp?.model ?? groupId;
+        const contextWindowTokens = resolveRoutingGroupContextWindow(routing, groupId);
+        rec.summary = {
+          ...rec.summary,
+          groupId,
+          model: modelLabel,
+          contextWindowTokens,
+          updatedAt: Date.now(),
+        };
+        this.schedulePersistSessions();
+        if (this.sidecar.getStatus().state === "ready" && rec.remoteSessionId) {
+          await this.sidecar
+            .request("router.setGroup", { sessionId: rec.remoteSessionId, groupId })
+            .catch(() => undefined);
+        }
+        this.emitEvent({ type: "session:updated", payload: { session: rec.summary } });
+        return rec.summary;
+      },
+
+      "session.setReasoningEffort": async ({ sessionId, reasoningEffort }) => {
+        const rec = this.getSessionOrThrow(sessionId);
+        rec.summary = { ...rec.summary, reasoningEffort, updatedAt: Date.now() };
+        this.schedulePersistSessions();
+        if (this.sidecar.getStatus().state === "ready" && rec.remoteSessionId) {
+          await this.sidecar
+            .request("session.setReasoningEffort", {
+              sessionId: rec.remoteSessionId,
+              reasoningEffort,
+            })
+            .catch(() => undefined);
+        }
+        this.emitEvent({ type: "session:updated", payload: { session: rec.summary } });
+        return rec.summary;
+      },
+
+      "session.respondApproval": ({ requestId, decision }) => {
+        const pending = this.pendingApprovals.get(requestId);
+        if (!pending) return { ok: false };
+        this.pendingApprovals.delete(requestId);
+        pending.resolve(decision);
+        this.emitEvent({
+          type: "approval:resolved",
+          payload: {
+            requestId,
+            sessionId: pending.item.sessionId,
+            decision,
+          },
+        });
+        return { ok: true };
+      },
+
+      "session.respondQuestion": ({ requestId, answers }) => {
+        const pending = this.pendingQuestions.get(requestId);
+        if (!pending) return { ok: false };
+        this.pendingQuestions.delete(requestId);
+        pending.resolve(answers);
+        this.emitEvent({
+          type: "question:resolved",
+          payload: {
+            requestId,
+            sessionId: pending.item.sessionId,
+          },
+        });
+        return { ok: true };
+      },
+
+      "browser.getState": () => this.browserController.getState(),
+      "browser.act": (input) => this.browserController.act(input, { fromAgent: false }),
+      "browser.clearSession": () => this.browserController.clearSessionData(),
+      "browser.detectDevServers": ({ cwd }) => {
+        const activeCwd = cwd ?? this.workspace.listProjects()[0]?.path;
+        return this.devServers.detectServers(activeCwd);
+      },
+      "browser.toggleDevServer": ({ id, action, cwd }) => {
+        const activeCwd = cwd ?? this.workspace.listProjects()[0]?.path;
+        return this.devServers.toggleServer({ id, action, ...(activeCwd ? { cwd: activeCwd } : {}) });
+      },
+      "browser.pickElementAt": ({ x, y, tabId }) =>
+        this.browserController.pickElementAt(x, y, tabId),
+      "projects.pickFiles": async () => {
+        const res = this.mainWindow
+          ? await dialog.showOpenDialog(this.mainWindow, {
+              properties: ["openFile", "multiSelections"],
+            })
+          : await dialog.showOpenDialog({ properties: ["openFile", "multiSelections"] });
+        if (res.canceled || res.filePaths.length === 0) return [];
+        const out: ConversationAttachment[] = [];
+        for (const fp of res.filePaths) {
+          const name = path.basename(fp);
+          const ext = path.extname(fp).toLowerCase();
+          const imgMime = ATTACHMENT_IMAGE_MIME_BY_EXT[ext];
+          try {
+            const st = fs.statSync(fp);
+            out.push({
+              id: `att-file-${crypto.randomUUID().slice(0, 8)}`,
+              kind: imgMime ? "image" : "file",
+              chipKind: imgMime ? "image" : "file",
+              name,
+              path: fp,
+              sizeBytes: st.size,
+              ...(imgMime ? { mimeType: imgMime } : {}),
+            });
+          } catch {
+            // Skip unreadable file
+          }
+        }
+        return out;
+      },
+      "projects.pickFolderAttachment": async () => {
+        const res = this.mainWindow
+          ? await dialog.showOpenDialog(this.mainWindow, { properties: ["openDirectory"] })
+          : await dialog.showOpenDialog({ properties: ["openDirectory"] });
+        const folderPath = res.canceled ? undefined : res.filePaths[0];
+        if (!folderPath) return null;
+        return {
+          id: `att-dir-${crypto.randomUUID().slice(0, 8)}`,
+          kind: "context",
+          chipKind: "folder",
+          name: path.basename(folderPath) || folderPath,
+          path: folderPath,
+        };
+      },
+      "mcp.listResources": async ({ sessionId }) => {
+        const localRec = sessionId ? this.sessions.get(sessionId) : undefined;
+        const remoteSid = localRec?.remoteSessionId;
+        try {
+          const res = await this.sidecar.request<{ resources?: readonly { server: string; uri: string; name?: string; description?: string; mimeType?: string }[] }>(
+            "mcp.listResources",
+            remoteSid ? { sessionId: remoteSid } : {},
+          );
+          return res.resources ?? [];
+        } catch {
+          return [];
+        }
+      },
+      "mcp.readResource": async ({ sessionId, server, uri }) => {
+        const localRec = sessionId ? this.sessions.get(sessionId) : undefined;
+        const remoteSid = localRec?.remoteSessionId;
+        return await this.sidecar.request<{
+          server: string;
+          uri: string;
+          content: string;
+          mimeType?: string;
+        }>("mcp.readResource", {
+          server,
+          uri,
+          ...(remoteSid ? { sessionId: remoteSid } : {}),
+        });
+      },
+      "router.clearCooldown": async ({ endpointId }) => {
+        this.workspace.clearEndpointCooldown(endpointId);
+        if (this.sidecar.getStatus().state === "ready") {
+          await this.sidecar
+            .request("router.clearCooldown", { endpointId })
+            .catch(() => undefined);
+        }
+        await this.syncRouterToEngine();
+        return this.workspace.getPublicSettings().routing;
+      },
+      "router.importLocalProviders": async () => {
+        const res = this.workspace.importLocalProviders();
+        if (res.importedCount > 0) {
+          await this.syncRouterToEngine();
+        }
+        return res;
+      },
+      "computer.capturePreview": async ({ maxSources }) => ({
+        sources: await captureDesktopScreenPreviews(maxSources ?? 4),
+      }),
+
+      "ui.auditArtifact": ({ html }) => this.runOffscreenVisualAudit(html),
+
+      "router.getConfig": () => this.workspace.getPublicSettings().routing,
+      "router.updateConfig": async ({ routing }) => {
+        const updatedRouting = this.workspace.updateRoutingConfig(routing);
+        let sessionsMutated = false;
+        for (const rec of this.sessions.values()) {
+          const nextWin = resolveRoutingGroupContextWindow(
+            updatedRouting,
+            rec.summary.groupId || updatedRouting.activeGroupId,
+          );
+          if (rec.summary.contextWindowTokens !== nextWin) {
+            rec.summary = { ...rec.summary, contextWindowTokens: nextWin };
+            sessionsMutated = true;
+            this.emitEvent({ type: "session:updated", payload: { session: rec.summary } });
+          }
+        }
+        if (sessionsMutated) {
+          this.schedulePersistSessions();
+        }
+        await this.syncRouterToEngine();
+        return this.workspace.getPublicSettings().routing;
+      },
+      "router.simulateRoute": (params) => this.workspace.simulateRoute(params),
+      "router.testEndpoint": (params) => this.workspace.testEndpoint(params),
+      "router.detectSubscriptions": () => this.workspace.detectSubscriptions(),
+      "router.connectSubscription": async (params) => {
+        const res = this.workspace.connectSubscription(params);
+        if (res.ok && params.action !== "launch-login") {
+          await this.syncRouterToEngine();
+        }
+        return res;
+      },
+      "router.warmupSubscription": async (params) => {
+        const res = await this.workspace.warmupSubscription(params);
+        if (res.ok) {
+          await this.syncRouterToEngine();
+        }
+        return res;
+      },
+      "traces.exportOtlp": ({ targetPath }) => {
+        const spans = this.routeTraces.map((tr) => {
+          const startNano = String(BigInt(tr.timestamp) * 1_000_000n);
+          const endNano = String(BigInt(tr.timestamp + (tr.durationMs ?? 50)) * 1_000_000n);
+          const traceHex = crypto.createHash("md5").update(tr.reqId).digest("hex");
+          const spanHex = traceHex.slice(0, 16);
+          return {
+            traceId: traceHex,
+            spanId: spanHex,
+            name: `zenshi.route.${tr.groupId}`,
+            kind: 3,
+            startTimeUnixNano: startNano,
+            endTimeUnixNano: endNano,
+            attributes: [
+              { key: "gen_ai.system", value: { stringValue: "zenshi" } },
+              { key: "zenshi.group_id", value: { stringValue: tr.groupId } },
+              { key: "zenshi.strategy", value: { stringValue: tr.strategy } },
+              { key: "zenshi.target_node", value: { stringValue: tr.targetNode ?? "pending" } },
+              { key: "zenshi.failovers", value: { intValue: tr.failovers } },
+              ...(tr.ttftMs !== undefined
+                ? [{ key: "zenshi.ttft_ms", value: { intValue: tr.ttftMs } }]
+                : []),
+              ...(tr.usage
+                ? [
+                    { key: "gen_ai.usage.input_tokens", value: { intValue: tr.usage.inputTokens } },
+                    { key: "gen_ai.usage.output_tokens", value: { intValue: tr.usage.outputTokens } },
+                  ]
+                : []),
+            ],
+            status: { code: tr.status === "error" ? 2 : 1, ...(tr.error ? { message: tr.error } : {}) },
+          };
+        });
+
+        const otlpDoc = {
+          resourceSpans: [
+            {
+              resource: {
+                attributes: [
+                  { key: "service.name", value: { stringValue: "zenshi-desktop" } },
+                  { key: "service.version", value: { stringValue: app.getVersion() || "0.1.0" } },
+                ],
+              },
+              scopeSpans: [
+                {
+                  scope: { name: "@zenshi/ai.telemetry", version: "0.1.0" },
+                  spans,
+                },
+              ],
+            },
+          ],
+        };
+        const json = `${JSON.stringify(otlpDoc, null, 2)}\n`;
+        const outFile =
+          targetPath ??
+          path.join(app.getPath("userData"), "zenshi-state", `otlp-traces-${Date.now()}.json`);
+        fs.mkdirSync(path.dirname(outFile), { recursive: true });
+        fs.writeFileSync(outFile, json, "utf8");
+        return { ok: true, filePath: outFile, spanCount: spans.length, json };
+      },
+
+      "usage.getLedger": () => this.usageLedger,
+      "usage.resetLedger": () => {
+        this.usageLedger = {
+          updatedAt: Date.now(),
+          totals: EMPTY_LEDGER_ROLLUP,
+          byDay: {},
+          byModel: {},
+        };
+        this.routeTraces.length = 0;
+        this.flushUsageLedgerSync();
+        this.flushTracesSync();
+        this.ipcBus.broadcast({ type: "usage:ledger", payload: this.usageLedger });
+        return this.usageLedger;
+      },
+
+      "settings.get": () => this.workspace.getPublicSettings(),
+      "settings.update": async ({ patch }) => {
+        this.workspace.updateSettings(patch);
+        if (patch.routing) {
+          await this.syncRouterToEngine();
+        }
+        if (patch.execution) {
+          await this.pushExecutionPolicyToActiveSessions();
+        }
+        if (patch.pluginsRegistry?.localPluginDirs !== undefined) {
+          for (const rec of this.sessions.values()) {
+            if (rec.summary.status !== "working") {
+              delete rec.remoteSessionId;
+            }
+          }
+          if (this.sidecar.getStatus().state === "ready") {
+            void this.sidecar.request("skills.reload", {}).catch(() => undefined);
+          }
+        }
+        if (patch.appearance?.theme) {
+          this.windowState = { ...this.windowState, theme: resolveTheme(patch.appearance.theme) };
+          saveWindowState(this.windowStatePath, this.windowState);
+          this.applyThemeToWindow(resolveTheme(patch.appearance.theme));
+        }
+        if (patch.appearance?.zoomLevel !== undefined) {
+          const nextZoom = clampZoomLevel(patch.appearance.zoomLevel);
+          this.windowState = { ...this.windowState, zoomLevel: nextZoom };
+          saveWindowState(this.windowStatePath, this.windowState);
+          if (this.mainWindow && !this.mainWindow.isDestroyed()) {
+            this.mainWindow.webContents.setZoomLevel(nextZoom);
+          }
+          this.emitEvent({ type: "window:state", payload: this.getWindowInfo() });
+        }
+        if (
+          patch.appearance?.browserDefaultViewport !== undefined ||
+          patch.appearance?.browserDefaultWireframes !== undefined
+        ) {
+          this.browserController.applyDefaults({
+            ...(patch.appearance.browserDefaultViewport
+              ? { viewport: patch.appearance.browserDefaultViewport }
+              : {}),
+            ...(patch.appearance.browserDefaultWireframes !== undefined
+              ? { showWireframes: patch.appearance.browserDefaultWireframes }
+              : {}),
+          });
+        }
+        if (patch.appearance?.appIcon) {
+          this.applyAppIcon(patch.appearance.appIcon);
+        }
+        if (patch.appearance?.keepAwake !== undefined) {
+          this.syncPowerSaveBlocker();
+        }
+        return this.workspace.getPublicSettings();
+      },
+      "settings.getEffective": ({ projectId }) =>
+        this.workspace.getEffectiveProjectSettings(projectId),
+      "settings.updateProjectOverride": async ({ override }) => {
+        this.workspace.updateProjectOverride(override);
+        await this.pushExecutionPolicyToActiveSessions();
+        return this.workspace.getPublicSettings();
+      },
+      "settings.resetProjectOverride": async ({ projectId }) => {
+        this.workspace.resetProjectOverride(projectId);
+        await this.pushExecutionPolicyToActiveSessions();
+        return this.workspace.getPublicSettings();
+      },
+
+      "swarm.getOverview": ({ cwd }) => this.workspace.getSwarmOverview(cwd),
+
+      "tasks.list": () => [...this.backgroundTasks],
+      "tasks.sendInput": async ({ taskId, input }) => {
+        if (this.sidecar.getStatus().state === "ready") {
+          const res = await this.sidecar
+            .request<{ readonly ok: boolean }>("tasks.sendInput", { taskId, input })
+            .catch(() => ({ ok: false }));
+          return { ok: Boolean(res?.ok) };
+        }
+        return { ok: false };
+      },
+      "tasks.kill": async ({ taskId }) => {
+        if (this.sidecar.getStatus().state === "ready") {
+          await this.sidecar.request("tasks.kill", { taskId }).catch(() => undefined);
+        }
+        const idx = this.backgroundTasks.findIndex((t) => t.id === taskId);
+        if (idx === -1) return { ok: false };
+        const updated: BackgroundTaskItem = {
+          ...this.backgroundTasks[idx]!,
+          status: "stopped",
+          finishedAt: Date.now(),
+        };
+        this.backgroundTasks[idx] = updated;
+        this.emitEvent({ type: "task:updated", payload: updated });
+        return { ok: true };
+      },
+
+      "scheduled.list": () => this.workspace.listScheduledTasks(),
+      "scheduled.create": (input) => this.workspace.createScheduledTask(input),
+      "scheduled.toggle": ({ id, enabled }) => this.workspace.toggleScheduledTask(id, enabled),
+      "scheduled.update": ({ id, ...patch }) => this.workspace.updateScheduledTask(id, patch),
+      "scheduled.runNow": async ({ id }) => {
+        const task = await this.executeScheduledTaskById(id);
+        return { ok: true, task };
+      },
+      "scheduled.delete": ({ id }) => ({ ok: this.workspace.deleteScheduledTask(id) }),
+
+      "plugins.list": () => this.workspace.listPlugins(),
+      "plugins.toggle": ({ id, enabled }) => {
+        const toggled = this.workspace.togglePlugin(id, enabled);
+        void this.reloadExtensionsAndBroadcast();
+        return toggled;
+      },
+      "plugins.uninstall": ({ id }) => {
+        const updated = this.workspace.uninstallPlugin(id);
+        void this.reloadExtensionsAndBroadcast();
+        return updated;
+      },
+      "plugins.installLocal": ({ path: pluginPath, kind }) => {
+        const installed = this.workspace.installLocalPlugin(pluginPath, kind);
+        void this.reloadExtensionsAndBroadcast();
+        return installed;
+      },
+      "plugins.installRemote": async (params) => {
+        const installed = await this.workspace.installRemotePlugin(params);
+        void this.reloadExtensionsAndBroadcast();
+        return installed;
+      },
+      "plugins.pickPath": async ({ kind }) => {
+        const properties: Array<"openFile" | "openDirectory"> =
+          kind === "mcp"
+            ? ["openFile"]
+            : kind === "plugin"
+              ? ["openDirectory", "openFile"]
+              : ["openDirectory", "openFile"];
+        const filters =
+          kind === "mcp"
+            ? [{ name: "MCP JSON", extensions: ["json"] }]
+            : undefined;
+        const dialogOpts: Electron.OpenDialogOptions = {
+          properties,
+          ...(filters ? { filters } : {}),
+        };
+        const res = this.mainWindow
+          ? await dialog.showOpenDialog(this.mainWindow, dialogOpts)
+          : await dialog.showOpenDialog(dialogOpts);
+        if (res.canceled || res.filePaths.length === 0) {
+          return { path: null };
+        }
+        return { path: res.filePaths[0] ?? null };
+      },
+      "plugins.readExtensionSource": ({ id, cwd }) => {
+        const activeRec = this.activeSessionId
+          ? (this.sessions.get(this.activeSessionId) ?? null)
+          : null;
+        const effectiveCwd =
+          cwd ?? activeRec?.summary.cwd ?? this.workspace.listProjects()[0]?.path ?? process.cwd();
+        return this.workspace.readExtensionSource(id, effectiveCwd);
+      },
+      "plugins.saveSkill": (input) => {
+        const activeRec = this.activeSessionId
+          ? (this.sessions.get(this.activeSessionId) ?? null)
+          : null;
+        const effectiveCwd =
+          input.cwd ??
+          activeRec?.summary.cwd ??
+          this.workspace.listProjects()[0]?.path ??
+          process.cwd();
+        const saved = this.workspace.saveCustomSkill({ ...input, cwd: effectiveCwd });
+        void this.reloadExtensionsAndBroadcast(effectiveCwd);
+        return saved;
+      },
+      "mcp.saveServer": (input) => {
+        const activeRec = this.activeSessionId
+          ? (this.sessions.get(this.activeSessionId) ?? null)
+          : null;
+        const effectiveCwd =
+          input.cwd ??
+          activeRec?.summary.cwd ??
+          this.workspace.listProjects()[0]?.path ??
+          process.cwd();
+        const saved = this.workspace.saveMcpServer({ ...input, cwd: effectiveCwd });
+        void this.reloadExtensionsAndBroadcast(effectiveCwd);
+        return saved;
+      },
+      "mcp.testServer": (input) => {
+        const activeRec = this.activeSessionId
+          ? (this.sessions.get(this.activeSessionId) ?? null)
+          : null;
+        const effectiveCwd =
+          input.cwd ??
+          activeRec?.summary.cwd ??
+          this.workspace.listProjects()[0]?.path ??
+          process.cwd();
+        return this.workspace.testMcpServer({ ...input, cwd: effectiveCwd });
+      },
+
+      "terminal.create": (params) => this.terminals.create(params),
+      "terminal.list": () => this.terminals.list(),
+      "terminal.getScrollback": ({ terminalId, maxChars }) => ({
+        scrollback: this.terminals.getScrollback(terminalId, maxChars ?? 32_000),
+      }),
+      "terminal.write": ({ terminalId, data }) => ({
+        ok: this.terminals.write(terminalId, data),
+      }),
+      "terminal.resize": ({ terminalId, cols, rows }) => ({
+        ok: this.terminals.resize(terminalId, cols, rows),
+      }),
+      "terminal.kill": ({ terminalId }) => ({ ok: this.terminals.kill(terminalId) }),
+
+      "pluginView.open": (input) => this.pluginViews.open(input),
+      "pluginView.attach": ({ viewId, bounds }) => this.pluginViews.attach(viewId, bounds),
+      "pluginView.detach": ({ viewId }) => ({ ok: this.pluginViews.detach(viewId) }),
+      "pluginView.send": ({ viewId, payload }) => ({ ok: this.pluginViews.send(viewId, payload) }),
+      "pluginView.close": ({ viewId }) => ({ ok: this.pluginViews.close(viewId) }),
+
+      "shell.openExternal": async ({ url }) => {
+        const parsed = new URL(url);
+        if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+          throw new Error(`Blocked external URL protocol: ${parsed.protocol}`);
+        }
+        await shell.openExternal(parsed.toString());
+        return { ok: true };
+      },
+
+      "updater.getState": () => this.updater.getState(),
+      "updater.setChannel": ({ channel }) => this.updater.setChannel(channel),
+      "updater.check": ({ channel }) => this.updater.checkForUpdates(channel),
+      "updater.download": () => this.updater.downloadUpdate(),
+      "updater.install": () => this.updater.applyUpdateAndRestart(),
+      "updater.rollbackRuntime": async ({ reason }) => {
+        const res = this.updater.rollbackRuntime(reason);
+        this.sidecar.setCliBinPath(this.runtimeManager.getActiveEntryPath());
+        this.routerConfigured = false;
+        await this.sidecar.restart();
+        await this.syncRouterToEngine();
+        return res;
+      },
+      "updater.exportDiagnostics": ({ targetPath }) =>
+        this.updater.exportDiagnostics(targetPath),
+    };
+  }
+
+  private registerIpcHandlers(): void {
+    ipcMain.handle(DESKTOP_IPC_CHANNELS.RPC, (event, envelope: unknown) =>
+      this.ipcBus.handleRpcInvoke(event.senderFrame?.url, envelope),
+    );
+    ipcMain.handle(DESKTOP_IPC_CHANNELS.WINDOW, (event, request: unknown) =>
+      this.ipcBus.handleWindowInvoke(event.senderFrame?.url, request),
+    );
+  }
+
+  private resolveAppIconFile(
+    iconId: AppIconId = "portrait-light",
+    kind: "window" | "dock" | "tray" = "window",
+  ): string | null {
+    const safeId: AppIconId =
+      iconId === "portrait-light" ||
+      iconId === "starflower-dark" ||
+      iconId === "starflower-light"
+        ? iconId
+        : "portrait-light";
+
+    const fileName =
+      kind === "tray"
+        ? `${safeId}-tray.png`
+        : kind === "window" && process.platform === "win32"
+          ? `${safeId}.ico`
+          : `${safeId}.png`;
+
+    const fallbackName =
+      kind === "tray"
+        ? "tray.png"
+        : kind === "window" && process.platform === "win32"
+          ? "icon.ico"
+          : "icon.png";
+
+    const candidates = [
+      path.join(process.resourcesPath ?? "", "icons", fileName),
+      path.resolve(currentDir, "../../build/icons", fileName),
+      path.resolve(currentDir, "../../../build/icons", fileName),
+      path.join(process.resourcesPath ?? "", "icons", fallbackName),
+      path.resolve(currentDir, "../../build", fallbackName),
+      path.resolve(currentDir, "../../../build", fallbackName),
+    ];
+
+    return candidates.find((p) => fs.existsSync(p)) ?? null;
+  }
+
+  private applyAppIcon(iconId?: AppIconId): void {
+    const targetId = iconId ?? this.workspace.getSettings().appearance.appIcon ?? "portrait-light";
+
+    const winPath = this.resolveAppIconFile(targetId, "window");
+    if (winPath && this.mainWindow && !this.mainWindow.isDestroyed()) {
+      try {
+        const img = nativeImage.createFromPath(winPath);
+        if (!img.isEmpty()) {
+          this.mainWindow.setIcon(img);
+        }
+      } catch {
+        // Ignore platform window icon errors gracefully
+      }
+    }
+
+    if (process.platform === "darwin" && app.dock) {
+      const dockPath = this.resolveAppIconFile(targetId, "dock");
+      if (dockPath) {
+        try {
+          const dockImg = nativeImage.createFromPath(dockPath);
+          if (!dockImg.isEmpty()) {
+            app.dock.setIcon(dockImg);
+          }
+        } catch {
+          // Ignore dock icon errors
+        }
+      }
+    }
+
+    const trayPath = this.resolveAppIconFile(targetId, "tray");
+    if (trayPath && this.tray && !this.tray.isDestroyed()) {
+      try {
+        const trayImg = nativeImage.createFromPath(trayPath);
+        if (!trayImg.isEmpty()) {
+          this.tray.setImage(trayImg);
+        }
+      } catch {
+        // Ignore tray image errors
+      }
+    }
+  }
+
+  private ensureSystemTray(): void {
+    if (this.tray) return;
+    const activeIcon = this.workspace.getSettings().appearance.appIcon ?? "portrait-light";
+    const trayPath = this.resolveAppIconFile(activeIcon, "tray");
+    if (!trayPath) return;
+    try {
+      const img = nativeImage.createFromPath(trayPath);
+      if (img.isEmpty()) return;
+      const tray = new Tray(img);
+      tray.setToolTip("Zenshi");
+      tray.setContextMenu(
+        Menu.buildFromTemplate([
+          {
+            label: "Show Zenshi",
+            click: () => {
+              if (!this.mainWindow || this.mainWindow.isDestroyed()) {
+                this.createMainWindow();
+                return;
+              }
+              if (this.mainWindow.isMinimized()) this.mainWindow.restore();
+              this.mainWindow.show();
+              this.mainWindow.focus();
+            },
+          },
+          { type: "separator" },
+          {
+            label: "Quit Zenshi",
+            click: () => {
+              this.markExplicitQuit();
+              app.quit();
+            },
+          },
+        ]),
+      );
+      tray.on("click", () => {
+        if (!this.mainWindow || this.mainWindow.isDestroyed()) {
+          this.createMainWindow();
+          return;
+        }
+        if (this.mainWindow.isMinimized()) this.mainWindow.restore();
+        this.mainWindow.show();
+        this.mainWindow.focus();
+      });
+      this.tray = tray;
+    } catch {
+      // Headless / CI environment without system tray support
+    }
+  }
+
+  createMainWindow(): BrowserWindow {
+    const displays = getDisplayWorkAreas();
+    const bounds = clampWindowBoundsToDisplays(this.windowState, displays);
+    const resolvedTheme = resolveTheme(this.windowState.theme);
+    const bgHex = resolvedTheme === "dark" ? SURFACE_HEX.dark : SURFACE_HEX.light;
+
+    const preloadPath = path.resolve(currentDir, "../preload/index.cjs");
+    const activeAppIcon = this.workspace.getSettings().appearance.appIcon ?? "portrait-light";
+    const initialIconPath = this.resolveAppIconFile(activeAppIcon, "window");
+
+    const win = new BrowserWindow({
+      x: bounds.x,
+      y: bounds.y,
+      width: bounds.width,
+      height: bounds.height,
+      minWidth: MIN_WINDOW_WIDTH,
+      minHeight: MIN_WINDOW_HEIGHT,
+      show: false,
+      backgroundColor: bgHex,
+      ...(initialIconPath ? { icon: initialIconPath } : {}),
+      titleBarStyle: "hidden",
+      ...(process.platform === "darwin" ? { trafficLightPosition: { x: 12, y: 12 } } : {}),
+      titleBarOverlay: false,
+      webPreferences: {
+        preload: preloadPath,
+        nodeIntegration: false,
+        contextIsolation: true,
+        sandbox: true,
+        webviewTag: true,
+        webSecurity: true,
+      },
+    });
+
+    this.mainWindow = win;
+    // Enforce strict sandbox isolation on embedded built-in browser <webview> tags
+    win.webContents.on("will-attach-webview", (event, webPreferences, params) => {
+      delete (webPreferences as { preload?: string }).preload;
+      delete (webPreferences as { preloadURL?: string }).preloadURL;
+      webPreferences.nodeIntegration = false;
+      webPreferences.nodeIntegrationInWorker = false;
+      webPreferences.contextIsolation = true;
+      webPreferences.sandbox = true;
+      webPreferences.webSecurity = true;
+      webPreferences.allowRunningInsecureContent = false;
+      webPreferences.partition = "persist:zenshi-browser";
+      const src = String(params["src"] ?? "").trim();
+      if (src && src !== "about:blank" && !/^https?:\/\//i.test(src)) {
+        event.preventDefault();
+      }
+    });
+    win.webContents.setWindowOpenHandler(({ url }) => {
+      try {
+        const parsed = new URL(url);
+        if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+          void shell.openExternal(parsed.toString());
+        }
+      } catch {
+        // Block malformed popups
+      }
+      return { action: "deny" };
+    });
+    const fgHex = resolvedTheme === "dark" ? SURFACE_HEX.darkFg : SURFACE_HEX.lightFg;
+    const maskFileName = activeAppIcon.startsWith("starflower")
+      ? "mask-starflower.png"
+      : "mask-portrait.png";
+    let maskDataUrl: string | undefined;
+    for (const candidate of [
+      path.resolve(currentDir, "../../build/icons", maskFileName),
+      path.resolve(process.resourcesPath ?? "", "icons", maskFileName),
+      path.resolve(process.resourcesPath ?? "", "build/icons", maskFileName),
+    ]) {
+      if (fs.existsSync(candidate)) {
+        try {
+          maskDataUrl = `data:image/png;base64,${fs.readFileSync(candidate).toString("base64")}`;
+          break;
+        } catch {
+          // Optional fallback to SVG emblem in overlay
+        }
+      }
+    }
+
+    attachStartupLoadingOverlay(win, {
+      foregroundHex: fgHex,
+      backgroundHex: bgHex,
+      ...(maskDataUrl ? { maskDataUrl } : {}),
+      drawWindowControls: process.platform !== "darwin",
+      minDisplayMs: 480,
+    });
+
+    const detachSink = this.ipcBus.attachSink({
+      send: (channel, event) => win.webContents.send(channel, event),
+      isDestroyed: () => win.isDestroyed() || win.webContents.isDestroyed(),
+    });
+
+    // Show window immediately once created so the pulsing startup emblem overlay greets the user without delay
+    win.webContents.setZoomLevel(clampZoomLevel(this.windowState.zoomLevel));
+    if (this.windowState.isMaximized) {
+      win.maximize();
+    }
+    if (this.windowState.isFullScreen) {
+      win.setFullScreen(true);
+    }
+    win.show();
+
+    const persistBounds = (): void => {
+      if (win.isDestroyed()) return;
+      const isMax = win.isMaximized();
+      const isFull = win.isFullScreen();
+      if (!isMax && !isFull) {
+        const b = win.getBounds();
+        this.windowState = {
+          ...this.windowState,
+          x: b.x,
+          y: b.y,
+          width: b.width,
+          height: b.height,
+          isMaximized: false,
+          isFullScreen: false,
+        };
+      } else {
+        this.windowState = {
+          ...this.windowState,
+          isMaximized: isMax,
+          isFullScreen: isFull,
+        };
+      }
+      saveWindowState(this.windowStatePath, this.windowState);
+    };
+
+    win.on("resize", persistBounds);
+    win.on("move", persistBounds);
+    win.on("maximize", () => {
+      persistBounds();
+      this.emitEvent({ type: "window:state", payload: this.getWindowInfo() });
+    });
+    win.on("unmaximize", () => {
+      persistBounds();
+      this.emitEvent({ type: "window:state", payload: this.getWindowInfo() });
+    });
+    win.on("close", (event) => {
+      persistBounds();
+      if (
+        !this.isExplicitlyQuitting &&
+        this.isBackgroundRunEnabled() &&
+        this.tray &&
+        !this.tray.isDestroyed()
+      ) {
+        event.preventDefault();
+        if (win.isFullScreen()) {
+          win.setFullScreen(false);
+        }
+        win.hide();
+        try {
+          this.tray.setToolTip(
+            this.hasActiveBackgroundWork() ? "Zenshi (Active background session)" : "Zenshi",
+          );
+        } catch {
+          // Ignore tray tooltip update failure
+        }
+      }
+    });
+    win.on("closed", () => {
+      detachSink();
+      if (this.mainWindow === win) {
+        this.mainWindow = null;
+      }
+    });
+
+    const devUrl = process.env["ELECTRON_RENDERER_URL"];
+    if (devUrl) {
+      const target = new URL(devUrl);
+      target.searchParams.set("hostTheme", resolvedTheme);
+      void win.loadURL(target.toString());
+    } else {
+      const htmlPath = path.resolve(currentDir, "../renderer/index.html");
+      void win.loadFile(htmlPath, { query: { hostTheme: resolvedTheme } });
+    }
+
+    return win;
+  }
+
+  private async executeScheduledTaskById(id: string): Promise<ScheduledTaskItem> {
+    const found = this.workspace.listScheduledTasks().find((t) => t.id === id);
+    if (!found) {
+      throw new Error(`Unknown scheduled task "${id}".`);
+    }
+    if (this.runningScheduledIds.has(id)) {
+      return found;
+    }
+
+    this.runningScheduledIds.add(id);
+    const project = found.projectId
+      ? this.workspace.listProjects().find((p) => p.id === found.projectId)
+      : this.workspace.listProjects()[0];
+    const cwd = project?.path ?? this.resolveScratchDir();
+    const bgId = `sched-run-${crypto.randomUUID().slice(0, 8)}`;
+    const bgItem: BackgroundTaskItem = {
+      id: bgId,
+      title: `[Schedule] ${found.name}`,
+      command: found.prompt,
+      cwd,
+      status: "running",
+      startedAt: Date.now(),
+      logLines: [`[${new Date().toISOString()}] Triggered scheduled prompt: ${found.prompt}`],
+      source: "scheduler",
+      scheduledTaskId: found.id,
+    };
+    this.backgroundTasks.unshift(bgItem);
+    this.emitEvent({ type: "task:updated", payload: bgItem });
+
+    let tempRemoteSessionId: string | null = null;
+    try {
+      const routerState = buildEngineRouterPayload(this.workspace.getSettings().routing);
+      if (this.sidecar.getStatus().state !== "ready" || !routerState.hasLiveEndpoint) {
+        throw new Error(
+          "No active model provider configured. Add a model API key in Settings -> Models.",
+        );
+      }
+
+      await this.syncRouterToEngine();
+      const effective = this.workspace.getEffectiveProjectSettings(project?.id ?? "");
+      const sessionFile = path.join(this.sessionsDir, `sched-${found.id}.jsonl`);
+      const created = await this.sidecar.request<{ readonly sessionId: string }>(
+        "session.create",
+        {
+          cwd,
+          group: effective.activeRoutingGroupId,
+          sessionFile,
+          approvalPolicy: mapExecutionPolicyToApproval(effective.execution.policy),
+          executionPolicy: effective.execution,
+          disabledCapabilities: this.workspace.getDisabledPluginIds(),
+          extensionsDir: this.workspace.getExtensionsDir(),
+          enableSearchTools: true,
+          enableWebTools: true,
+          webOptions: buildEngineWebOptions(this.workspace.getSettings().webSearch),
+          enableKnowledgeTools: true,
+          autoMemory: this.workspace.getSettings().appearance.autoMemory !== false,
+          autoCompact: this.workspace.getSettings().appearance.autoCompact !== false,
+          enableOrchestrationTools: true,
+        },
+      );
+      tempRemoteSessionId = created.sessionId;
+      const summary = await this.sidecar.request<{ readonly finalText?: string }>(
+        "session.prompt",
+        {
+          sessionId: created.sessionId,
+          prompt: `[Scheduled Automation Trigger: ${found.name}]\n${found.prompt}`,
+        },
+      );
+      const doneBg: BackgroundTaskItem = {
+        ...bgItem,
+        status: "done",
+        finishedAt: Date.now(),
+        exitCode: 0,
+        logLines: [
+          ...bgItem.logLines,
+          ...(summary.finalText ? summary.finalText.split(/\r?\n/).slice(0, 60) : ["(completed)"]),
+        ],
+      };
+      const idx = this.backgroundTasks.findIndex((b) => b.id === bgId);
+      if (idx >= 0) this.backgroundTasks[idx] = doneBg;
+      this.persistScheduledRunsHistory();
+      this.emitEvent({ type: "task:updated", payload: doneBg });
+
+      const updated = this.workspace.recordScheduledTaskExecution(id, "success", Date.now());
+      this.emitEvent({ type: "scheduled:updated", payload: updated });
+      return updated;
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      const failedBg: BackgroundTaskItem = {
+        ...bgItem,
+        status: "failed",
+        finishedAt: Date.now(),
+        exitCode: 1,
+        logLines: [...bgItem.logLines, `Error: ${errMsg}`],
+      };
+      const idx = this.backgroundTasks.findIndex((b) => b.id === bgId);
+      if (idx >= 0) this.backgroundTasks[idx] = failedBg;
+      this.persistScheduledRunsHistory();
+      this.emitEvent({ type: "task:updated", payload: failedBg });
+
+      const updated = this.workspace.recordScheduledTaskExecution(id, "failed", Date.now());
+      this.emitEvent({ type: "scheduled:updated", payload: updated });
+      return updated;
+    } finally {
+      if (tempRemoteSessionId && this.sidecar.getStatus().state === "ready") {
+        void this.sidecar
+          .request("session.dispose", { sessionId: tempRemoteSessionId })
+          .catch(() => undefined);
+      }
+      this.runningScheduledIds.delete(id);
+    }
+  }
+
+  private startScheduleSupervisor(): void {
+    if (this.scheduleSupervisorTimer) return;
+    this.scheduleSupervisorTimer = setInterval(() => {
+      const due = this.workspace.listDueScheduledTasks(Date.now());
+      for (const item of due) {
+        if (!this.runningScheduledIds.has(item.id)) {
+          void this.executeScheduledTaskById(item.id).catch(() => undefined);
+        }
+      }
+    }, 15_000);
+    this.scheduleSupervisorTimer.unref();
+  }
+
+  private quickEntryWindow: BrowserWindow | null = null;
+
+  toggleQuickEntryWindow(): void {
+    if (this.quickEntryWindow && !this.quickEntryWindow.isDestroyed()) {
+      if (this.quickEntryWindow.isVisible()) {
+        this.quickEntryWindow.hide();
+        return;
+      }
+      const cursor = screen.getCursorScreenPoint();
+      const display = screen.getDisplayNearestPoint(cursor);
+      const x = Math.round(display.workArea.x + (display.workArea.width - 560) / 2);
+      const y = Math.round(display.workArea.y + Math.min(200, display.workArea.height * 0.2));
+      this.quickEntryWindow.setBounds({ x, y, width: 560, height: 112 });
+      this.quickEntryWindow.show();
+      this.quickEntryWindow.focus();
+      return;
+    }
+
+    const resolvedTheme = resolveTheme(this.windowState.theme);
+    const bgHex = resolvedTheme === "dark" ? SURFACE_HEX.dark : SURFACE_HEX.light;
+    const preloadPath = path.resolve(currentDir, "../preload/index.cjs");
+    const cursor = screen.getCursorScreenPoint();
+    const display = screen.getDisplayNearestPoint(cursor);
+    const x = Math.round(display.workArea.x + (display.workArea.width - 560) / 2);
+    const y = Math.round(display.workArea.y + Math.min(200, display.workArea.height * 0.2));
+
+    const qWin = new BrowserWindow({
+      x,
+      y,
+      width: 560,
+      height: 112,
+      frame: false,
+      resizable: false,
+      movable: true,
+      minimizable: false,
+      maximizable: false,
+      fullscreenable: false,
+      alwaysOnTop: true,
+      skipTaskbar: true,
+      show: false,
+      backgroundColor: bgHex,
+      webPreferences: {
+        preload: preloadPath,
+        nodeIntegration: false,
+        contextIsolation: true,
+        sandbox: true,
+        webSecurity: true,
+      },
+    });
+    this.quickEntryWindow = qWin;
+    qWin.on("blur", () => {
+      if (!qWin.isDestroyed() && qWin.isVisible()) {
+        qWin.hide();
+      }
+    });
+    qWin.on("closed", () => {
+      if (this.quickEntryWindow === qWin) {
+        this.quickEntryWindow = null;
+      }
+    });
+    qWin.once("ready-to-show", () => {
+      if (!qWin.isDestroyed()) {
+        qWin.show();
+        qWin.focus();
+      }
+    });
+
+    const devUrl = process.env["ELECTRON_RENDERER_URL"];
+    if (devUrl) {
+      const target = new URL(devUrl);
+      target.searchParams.set("hostTheme", resolvedTheme);
+      target.searchParams.set("quickEntry", "1");
+      target.searchParams.set("skipOnboarding", "1");
+      void qWin.loadURL(target.toString());
+    } else {
+      const htmlPath = path.resolve(currentDir, "../renderer/index.html");
+      void qWin.loadFile(htmlPath, {
+        query: { hostTheme: resolvedTheme, quickEntry: "1", skipOnboarding: "1" },
+      });
+    }
+  }
+
+  private registerQuickEntryShortcut(): void {
+    if (process.env["ZENSHI_DISABLE_GLOBAL_SHORTCUTS"] === "1") return;
+    const hotkey =
+      this.workspace.getSettings().appearance.quickEntryHotkey?.trim() || "Alt+Space";
+    try {
+      globalShortcut.unregister(hotkey);
+      globalShortcut.register(hotkey, () => {
+        this.toggleQuickEntryWindow();
+      });
+    } catch {
+      // Ignore shortcut registration collision with OS/other apps
+    }
+  }
+
+  start(): void {
+    try {
+      electronSession.defaultSession.setPermissionCheckHandler((webContents, permission) => {
+        if (permission === "media") {
+          const url = webContents?.getURL() ?? "";
+          return (
+            url.startsWith("file://") ||
+            url.startsWith("http://127.0.0.1") ||
+            url.startsWith("http://localhost")
+          );
+        }
+        return false;
+      });
+      electronSession.defaultSession.setPermissionRequestHandler(
+        (webContents, permission, callback) => {
+          if (permission === "media") {
+            const url = webContents?.getURL() ?? "";
+            const allowed =
+              url.startsWith("file://") ||
+              url.startsWith("http://127.0.0.1") ||
+              url.startsWith("http://localhost");
+            callback(allowed);
+            return;
+          }
+          callback(false);
+        },
+      );
+    } catch {
+      // Ignore headless test session permission handler setup errors
+    }
+    this.registerIpcHandlers();
+    this.sidecar.start();
+    void this.syncRouterToEngine();
+    this.syncPowerSaveBlocker();
+    this.startScheduleSupervisor();
+    this.createMainWindow();
+    this.ensureSystemTray();
+    this.applyAppIcon();
+    this.registerQuickEntryShortcut();
+
+    if (
+      this.workspace.getSettings().appearance.autoCheckUpdates !== false &&
+      (app.isPackaged || Boolean(process.env["ZENSHI_UPDATE_FEED_URL"]?.trim()))
+    ) {
+      const timer = setTimeout(() => {
+        void this.updater.checkForUpdates().catch(() => undefined);
+      }, 3500);
+      timer.unref();
+    }
+
+    nativeTheme.on("updated", () => {
+      if (this.windowState.theme === "system") {
+        this.applyThemeToWindow(resolveTheme("system"));
+      }
+    });
+  }
+
+  shutdownSyncCleanup(): void {
+    try {
+      globalShortcut.unregisterAll();
+    } catch {
+      // Ignore if app was not ready
+    }
+    if (this.quickEntryWindow && !this.quickEntryWindow.isDestroyed()) {
+      this.quickEntryWindow.destroy();
+      this.quickEntryWindow = null;
+    }
+    this.flushSessionsIndexSync();
+    this.flushTracesSync();
+    this.flushUsageLedgerSync();
+    this.flushArtifactsSync();
+    this.devServers.dispose();
+    this.browserController.dispose();
+    this.pluginViews.disposeAll();
+    this.terminals.killAll();
+  }
+
+  async shutdown(): Promise<void> {
+    try {
+      globalShortcut.unregisterAll();
+    } catch {
+      // Ignore
+    }
+    if (this.quickEntryWindow && !this.quickEntryWindow.isDestroyed()) {
+      this.quickEntryWindow.destroy();
+      this.quickEntryWindow = null;
+    }
+    this.flushSessionsIndexSync();
+    this.flushTracesSync();
+    this.flushUsageLedgerSync();
+    this.flushArtifactsSync();
+    if (this.scheduleSupervisorTimer) {
+      clearInterval(this.scheduleSupervisorTimer);
+      this.scheduleSupervisorTimer = null;
+    }
+    for (const [id, entry] of this.pendingApprovals.entries()) {
+      entry.resolve("decline");
+      this.pendingApprovals.delete(id);
+    }
+    for (const [id, entry] of this.pendingQuestions.entries()) {
+      entry.resolve({});
+      this.pendingQuestions.delete(id);
+    }
+    this.devServers.dispose();
+    this.browserController.dispose();
+    this.pluginViews.disposeAll();
+    this.terminals.killAll();
+    if (this.tray && !this.tray.isDestroyed()) {
+      this.tray.destroy();
+      this.tray = null;
+    }
+    if (this.powerSaveBlockerId !== null) {
+      try {
+        if (powerSaveBlocker.isStarted(this.powerSaveBlockerId)) {
+          powerSaveBlocker.stop(this.powerSaveBlockerId);
+        }
+      } catch {
+        // Ignore
+      }
+      this.powerSaveBlockerId = null;
+    }
+    await this.sidecar.stop();
+  }
+}
+
+app.setName("Zenshi");
+const customUserDataDir = process.env["ZENSHI_USER_DATA_DIR"]?.trim();
+if (customUserDataDir) {
+  app.setPath("userData", path.resolve(customUserDataDir));
+}
+
+const gotSingleLock = app.requestSingleInstanceLock();
+if (!gotSingleLock) {
+  app.quit();
+} else {
+  let runtime: DesktopMainRuntime | null = null;
+
+  app.on("second-instance", () => {
+    const win = BrowserWindow.getAllWindows()[0];
+    if (win && !win.isDestroyed()) {
+      if (win.isMinimized()) win.restore();
+      if (!win.isVisible()) win.show();
+      win.focus();
+    } else if (runtime) {
+      runtime.createMainWindow();
+    }
+  });
+
+  void app.whenReady().then(() => {
+    runtime = new DesktopMainRuntime();
+    runtime.start();
+
+    app.on("activate", () => {
+      const existing = BrowserWindow.getAllWindows()[0];
+      if (existing && !existing.isDestroyed()) {
+        if (!existing.isVisible()) existing.show();
+        existing.focus();
+      } else if (runtime) {
+        runtime.createMainWindow();
+      }
+    });
+  });
+
+  app.on("before-quit", () => {
+    runtime?.markExplicitQuit();
+    void runtime?.shutdown();
+  });
+
+  process.once("exit", () => {
+    try {
+      runtime?.shutdownSyncCleanup();
+    } catch {
+      // Ignore exit cleanup error
+    }
+  });
+
+  app.on("window-all-closed", () => {
+    if (process.platform !== "darwin" && !runtime?.isBackgroundRunEnabled()) {
+      app.quit();
+    }
+  });
+}

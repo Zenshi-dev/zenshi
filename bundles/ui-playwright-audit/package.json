@@ -1,0 +1,33 @@
+{
+  "name": "@zenshi/bundle-ui-playwright-audit",
+  "version": "0.1.0",
+  "description": "Optional Playwright 3-viewport runtime UI audit bundle with WCAG 2.2 contrast, overflow, animation, accessibility probes, and blind two-pass critique packager",
+  "author": "koko <kokozenshii0308@gmail.com>",
+  "license": "Apache-2.0",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "@zenshi/source": "./src/index.ts",
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "peerDependencies": {
+    "playwright": ">=1.40.0"
+  },
+  "peerDependenciesMeta": {
+    "playwright": {
+      "optional": true
+    }
+  },
+  "scripts": {
+    "build": "tsc -b tsconfig.json",
+    "typecheck": "tsc -b tsconfig.json && tsc -p tsconfig.json --noEmit",
+    "test": "vitest run --config ../../vitest.config.ts --root ."
+  }
+}

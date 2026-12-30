@@ -1,0 +1,55 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Build, Lint, License & Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build all workspace packages and bundles
+        run: pnpm build
+
+      - name: Run full workspace checks (brand hygiene, token budget, typecheck, unit tests)
+        run: pnpm check:all
+
+      - name: Audit Apache-2.0 dependency licenses
+        run: node scripts/check-licenses.mjs
+
+      - name: Build Electron production bundles
+        run: pnpm --filter @zenshi/desktop build:electron
+
+      - name: Run Anti-AI-Slop UI Gate on desktop renderer
+        run: node bundles/ui-slop-linter/dist/cli.js packages/desktop/src/renderer --tokens packages/desktop/tokens.json --design packages/desktop/DESIGN.md

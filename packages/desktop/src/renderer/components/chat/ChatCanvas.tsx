@@ -1,0 +1,4218 @@
+import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  AlertTriangle,
+  ArrowDown,
+  ArrowUp,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  ChevronsUpDown,
+  Copy,
+  ExternalLink,
+  FileCode2,
+  FileDiff,
+  FileText,
+  GitBranch,
+  GitFork,
+  Globe,
+  Info,
+  KeyRound,
+  Layers,
+  Paperclip,
+  Pencil,
+  RotateCcw,
+  ShieldAlert,
+  Terminal,
+  Wrench,
+  X,
+} from "lucide-react";
+import type {
+  AppIconId,
+  ApprovalDecisionType,
+  ArtifactSummary,
+  ChatMessageItem,
+  ChatTurnSegment,
+  ConversationAttachment,
+  ConversationWidthPreset,
+  PendingQuestionRequest,
+  PendingToolApprovalItem,
+  QueuedTurnItem,
+  ResolvedTheme,
+  SessionDetail,
+  ToolCallBlock,
+} from "../../../shared/contracts.js";
+import { formatLocalizedRelativeTime, useI18n } from "../../lib/i18n.js";
+import { tokenizeCodeLine } from "../../lib/syntax-highlight.js";
+import { InlineAgentEmbed, MermaidDiagramPreview } from "../aux-pane/ArtifactsTab.js";
+import { AgentPulseMatrix, ZenshiInkMark } from "../chrome/TitleBar.js";
+
+export interface ChatCanvasProps {
+  readonly session: SessionDetail | null;
+  readonly userName?: string;
+  readonly projectName?: string;
+  readonly gitBranch?: string;
+  readonly conversationWidth: ConversationWidthPreset;
+  readonly resolvedTheme?: ResolvedTheme;
+  readonly appIcon?: AppIconId;
+  readonly hasLiveEndpoint?: boolean;
+  readonly onConfigureEndpoints?: () => void;
+  readonly pendingApprovals?: readonly PendingToolApprovalItem[];
+  readonly onRespondApproval?: (requestId: string, decision: ApprovalDecisionType) => void;
+  readonly pendingQuestions?: readonly PendingQuestionRequest[];
+  readonly onRespondQuestion?: (
+    requestId: string,
+    answers: Readonly<Record<string, readonly string[]>>,
+  ) => void;
+  readonly savedScrollTop: number;
+  readonly onScrollPositionChange: (sessionId: string, scrollTop: number) => void;
+  readonly onForkMessage: (messageId: string) => void;
+  readonly onRetryMessage?: (messageId: string) => void;
+  readonly onEditMessage?: (messageId: string, newContent: string) => void;
+  readonly onOpenArtifact: (artifact: ArtifactSummary) => void;
+  readonly onOpenChangesPane?: () => void;
+  readonly onOpenWorkspaceFile?: (filePath: string, line?: number) => void;
+  readonly onOpenExternalUrl?: (url: string) => void;
+  readonly onReadWorkspaceFile?: (filePath: string) => Promise<string | null>;
+  readonly onCancelQueued: (turnId: string) => void;
+  readonly onReorderQueued: (orderedIds: readonly string[]) => void;
+  readonly onQuickPrompt: (prompt: string) => void;
+  readonly streamChoreography?: boolean;
+  readonly reducedMotion?: boolean;
+  readonly mascotActive?: boolean;
+  readonly onQuoteSelection?: (excerpt: string) => void;
+  readonly onAskBtwSelection?: (excerpt: string) => void;
+}
+
+const CodeBlockView = memo(function CodeBlockView({
+  code,
+  language,
+  showStreamingCaret = false,
+}: {
+  readonly code: string;
+  readonly language?: string;
+  readonly showStreamingCaret?: boolean;
+}) {
+  const { t } = useI18n();
+  const [copied, setCopied] = useState(false);
+  const [folded, setFolded] = useState(false);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lines = useMemo(() => code.replace(/\n$/, "").split("\n"), [code]);
+  const canFold = lines.length >= 36;
+  const visibleLines = folded && canFold ? lines.slice(0, 12) : lines;
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    };
+  }, []);
+
+  const handleCopy = () => {
+    if (typeof navigator !== "undefined" && navigator.clipboard) {
+      void navigator.clipboard.writeText(code);
+    }
+    if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    setCopied(true);
+    copyTimerRef.current = setTimeout(() => {
+      copyTimerRef.current = null;
+      setCopied(false);
+    }, 1400);
+  };
+
+  return (
+    <div className="my-2 overflow-hidden rounded-md border border-zenshi-border bg-zenshi-surface">
+      <div className="sticky top-0 z-10 flex items-center justify-between border-b border-zenshi-border bg-zenshi-surface px-3 py-1 text-[11px] text-zenshi-muted">
+        <span className="font-mono uppercase">{language?.trim() || "text"}</span>
+        <div className="flex items-center gap-1">
+          {canFold ? (
+            <button
+              type="button"
+              onClick={() => setFolded((v) => !v)}
+              className="inline-flex h-7 items-center gap-1 rounded-md px-2 tabular-nums text-[11px] text-zenshi-muted transition-colors duration-150 ease-out hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg motion-reduce:transition-none"
+            >
+              {folded ? (
+                <ChevronRight className="h-3 w-3" aria-hidden="true" />
+              ) : (
+                <ChevronDown className="h-3 w-3" aria-hidden="true" />
+              )}
+              <span>
+                {folded
+                  ? t("chat.expandLines", { count: lines.length })
+                  : t("chat.foldLines", { count: lines.length })}
+              </span>
+            </button>
+          ) : null}
+          <button
+            type="button"
+            onClick={handleCopy}
+            className="inline-flex h-7 items-center gap-1 rounded-md px-2 text-[11px] text-zenshi-muted transition-colors duration-150 ease-out hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg motion-reduce:transition-none"
+          >
+            {copied ? (
+              <>
+                <Check className="h-3 w-3 text-zenshi-success" aria-hidden="true" />
+                <span>{t("chat.copied")}</span>
+              </>
+            ) : (
+              <>
+                <Copy className="h-3 w-3" aria-hidden="true" />
+                <span>{t("chat.copy")}</span>
+              </>
+            )}
+          </button>
+        </div>
+      </div>
+      <pre className="overflow-x-auto px-3 py-2 font-mono text-xs leading-relaxed">
+        <code>
+          {visibleLines.map((line, idx) => {
+            const isTailLine = showStreamingCaret && idx === visibleLines.length - 1;
+            return (
+              <div key={idx} className="whitespace-pre">
+                {tokenizeCodeLine(line).map((tok, tIdx) => (
+                  <span key={tIdx} style={{ color: tok.colorVar }}>
+                    {tok.text}
+                  </span>
+                ))}
+                {isTailLine ? (
+                  <span
+                    aria-hidden="true"
+                    data-testid="zenshi-streaming-caret"
+                    className="zenshi-stream-caret"
+                  />
+                ) : line.length === 0 ? (
+                  "\n"
+                ) : null}
+              </div>
+            );
+          })}
+        </code>
+      </pre>
+    </div>
+  );
+});
+
+// ---------------------------------------------------------------------------
+// Safe Inline & Rich GFM Block Markdown Renderer (Tables, Alerts, File Chips, Embeds)
+// ---------------------------------------------------------------------------
+
+export function parseWorkspaceLinkTarget(
+  rawHref: string,
+): { readonly filePath: string; readonly line?: number } | null {
+  const trimmed = rawHref.trim();
+  if (!trimmed || /^https?:\/\//i.test(trimmed) || /^mailto:/i.test(trimmed)) {
+    return null;
+  }
+
+  let working = trimmed;
+  if (/^file:\/\//i.test(working)) {
+    working = working.replace(/^file:\/\/\/?/i, "");
+    if (!/^[A-Za-z]:[\\/]/.test(working) && !working.startsWith("/")) {
+      working = `/${working}`;
+    }
+    try {
+      working = decodeURIComponent(working);
+    } catch {
+      // Keep raw decoded path
+    }
+  }
+
+  let line: number | undefined;
+  const hashMatch = /^(.+?)#L(\d+)(?:-L?\d+)?$/i.exec(working);
+  if (hashMatch && hashMatch[1]) {
+    working = hashMatch[1];
+    line = Number.parseInt(hashMatch[2]!, 10);
+  } else {
+    const colonMatch = /^(.+?):(\d+)(?::\d+)?$/.exec(working);
+    if (colonMatch && colonMatch[1] && !/^[A-Za-z]$/.test(colonMatch[1])) {
+      working = colonMatch[1];
+      line = Number.parseInt(colonMatch[2]!, 10);
+    }
+  }
+
+  const cleanPath = working.trim();
+  if (!cleanPath) return null;
+  return {
+    filePath: cleanPath,
+    ...(line !== undefined && Number.isFinite(line) && line > 0 ? { line } : {}),
+  };
+}
+
+const INLINE_CODE_FILE_REF_RE =
+  /^([A-Za-z0-9_./\\-]+\.(?:ts|tsx|js|jsx|mjs|cjs|json|md|css|html|py|rs|go|java|kt|c|cpp|h|hpp|yml|yaml|toml|sh|ps1|ipynb))(?::(\d+)(?::\d+)?|#L(\d+)(?:-L?\d+)?)?$/i;
+
+interface InlineLinkHandlers {
+  readonly onOpenWorkspaceFile?: (filePath: string, line?: number) => void;
+  readonly onOpenExternalUrl?: (url: string) => void;
+}
+
+function renderInlineMarkdown(
+  text: string,
+  handlers?: InlineLinkHandlers,
+): React.ReactNode[] {
+  const nodes: React.ReactNode[] = [];
+  const pattern =
+    /(`[^`]+`|\*\*[^*]+\*\*|\*[^*]+\*|\[([^\]]+)\]\(([^)\s]+)\))/g;
+  let lastIndex = 0;
+  let match: RegExpExecArray | null;
+  let key = 0;
+
+  while ((match = pattern.exec(text)) !== null) {
+    if (match.index > lastIndex) {
+      nodes.push(<Fragment key={key++}>{text.slice(lastIndex, match.index)}</Fragment>);
+    }
+    const token = match[0];
+    if (token.startsWith("`") && token.endsWith("`")) {
+      const inner = token.slice(1, -1);
+      const codeRef = INLINE_CODE_FILE_REF_RE.exec(inner.trim());
+      if (
+        codeRef &&
+        handlers?.onOpenWorkspaceFile &&
+        (inner.includes("/") || inner.includes("\\") || codeRef[2] || codeRef[3])
+      ) {
+        const refPath = codeRef[1]!;
+        const refLine = codeRef[2]
+          ? Number.parseInt(codeRef[2], 10)
+          : codeRef[3]
+            ? Number.parseInt(codeRef[3], 10)
+            : undefined;
+        nodes.push(
+          <button
+            key={key++}
+            type="button"
+            onClick={() => handlers.onOpenWorkspaceFile?.(refPath, refLine)}
+            title={inner}
+            className="inline-flex min-h-[24px] items-center gap-1 rounded-md border border-zenshi-border bg-[var(--zenshi-fill-subtle)] px-1.5 py-0.5 font-mono text-xs text-zenshi-primary transition-colors duration-150 hover:bg-[var(--zenshi-hover)] motion-reduce:transition-none"
+          >
+            <FileCode2 className="h-3 w-3 shrink-0" aria-hidden="true" />
+            <span>{inner}</span>
+          </button>,
+        );
+      } else {
+        nodes.push(
+          <code
+            key={key++}
+            className="rounded-md bg-[var(--zenshi-fill-subtle)] px-1 py-0.5 font-mono text-xs"
+            style={{ color: "var(--zenshi-code-fg)" }}
+          >
+            {inner}
+          </code>,
+        );
+      }
+    } else if (token.startsWith("**") && token.endsWith("**")) {
+      nodes.push(
+        <strong key={key++} className="font-semibold text-zenshi-fg">
+          {token.slice(2, -2)}
+        </strong>,
+      );
+    } else if (token.startsWith("*") && token.endsWith("*")) {
+      nodes.push(
+        <em key={key++} className="italic">
+          {token.slice(1, -1)}
+        </em>,
+      );
+    } else if (match[2] && match[3]) {
+      const label = match[2];
+      const href = match[3];
+      const isHttp = /^https?:\/\//i.test(href);
+      const wsTarget = !isHttp ? parseWorkspaceLinkTarget(href) : null;
+      nodes.push(
+        wsTarget ? (
+          <button
+            key={key++}
+            type="button"
+            onClick={() => handlers?.onOpenWorkspaceFile?.(wsTarget.filePath, wsTarget.line)}
+            title={href}
+            className="inline-flex min-h-[24px] items-center gap-1 rounded-md border border-zenshi-border bg-[var(--zenshi-fill-subtle)] px-1.5 py-0.5 font-mono text-xs text-zenshi-primary transition-colors duration-150 hover:bg-[var(--zenshi-hover)] motion-reduce:transition-none"
+          >
+            <FileCode2 className="h-3 w-3 shrink-0" aria-hidden="true" />
+            <span>{label}</span>
+          </button>
+        ) : (
+          <a
+            key={key++}
+            href={href}
+            target="_blank"
+            rel="noreferrer"
+            onClick={(e) => {
+              if (isHttp && handlers?.onOpenExternalUrl) {
+                e.preventDefault();
+                handlers.onOpenExternalUrl(href);
+              }
+            }}
+            className="underline decoration-zenshi-border-strong underline-offset-2"
+            style={{ color: "var(--zenshi-link)" }}
+          >
+            {label}
+          </a>
+        ),
+      );
+    }
+    lastIndex = match.index + token.length;
+  }
+
+  if (lastIndex < text.length) {
+    nodes.push(<Fragment key={key++}>{text.slice(lastIndex)}</Fragment>);
+  }
+  return nodes;
+}
+
+export type AlertKind = "NOTE" | "TIP" | "IMPORTANT" | "WARNING" | "CAUTION";
+
+export type MarkdownBlock =
+  | { readonly kind: "code"; readonly language: string; readonly code: string }
+  | { readonly kind: "mermaid"; readonly title?: string; readonly code: string }
+  | {
+      readonly kind: "embed";
+      readonly title?: string;
+      readonly html: string;
+      readonly srcPath?: string;
+    }
+  | { readonly kind: "heading"; readonly level: number; readonly text: string }
+  | { readonly kind: "alert"; readonly alertKind: AlertKind; readonly text: string }
+  | {
+      readonly kind: "table";
+      readonly headers: readonly string[];
+      readonly rows: readonly (readonly string[])[];
+    }
+  | { readonly kind: "list"; readonly ordered: boolean; readonly items: readonly string[] }
+  | { readonly kind: "quote"; readonly text: string }
+  | { readonly kind: "paragraph"; readonly text: string };
+
+function splitTableRow(raw: string): string[] {
+  const trimmed = raw.trim().replace(/^\|/, "").replace(/\|$/, "");
+  return trimmed.split("|").map((cell) => cell.trim());
+}
+
+function isTableSeparatorLine(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed.includes("|") && !trimmed.includes("-")) return false;
+  const cells = splitTableRow(trimmed);
+  return cells.length > 0 && cells.every((c) => /^:?-{2,}:?$/.test(c));
+}
+
+export function parseMarkdownBlocks(markdown: string): readonly MarkdownBlock[] {
+  const blocks: MarkdownBlock[] = [];
+  const lines = markdown.split(/\r?\n/);
+  let i = 0;
+
+  while (i < lines.length) {
+    const line = lines[i] ?? "";
+    const trimmed = line.trim();
+
+    if (!trimmed) {
+      i += 1;
+      continue;
+    }
+
+    // Inline `<agent-embed ...>` or `<zenshi-artifact ...>` block
+    if (trimmed.startsWith("<agent-embed") || trimmed.startsWith("<zenshi-artifact")) {
+      const isArtifactTag = trimmed.startsWith("<zenshi-artifact");
+      const closeTag = isArtifactTag ? "</zenshi-artifact>" : "</agent-embed>";
+      const titleMatch = /title="([^"]+)"/i.exec(trimmed);
+      const srcMatch = /src="([^"]+)"/i.exec(trimmed);
+      const typeMatch = /type="([^"]+)"/i.exec(trimmed);
+      const selfClosing = trimmed.endsWith("/>");
+      const htmlLines: string[] = [];
+
+      if (selfClosing) {
+        i += 1;
+      } else if (trimmed.includes(closeTag)) {
+        const inner = trimmed
+          .replace(/^<(?:agent-embed|zenshi-artifact)[^>]*>/i, "")
+          .replace(new RegExp(`${closeTag}$`, "i"), "");
+        if (inner.trim()) htmlLines.push(inner);
+        i += 1;
+      } else {
+        i += 1;
+        while (
+          i < lines.length &&
+          !(lines[i] ?? "").trim().toLowerCase().startsWith(closeTag)
+        ) {
+          htmlLines.push(lines[i] ?? "");
+          i += 1;
+        }
+        if (i < lines.length) i += 1;
+      }
+
+      const bodyText = htmlLines.join("\n");
+      const parsedSrc = srcMatch?.[1] ? parseWorkspaceLinkTarget(srcMatch[1]) : null;
+      const artKind = (typeMatch?.[1] ?? "html").toLowerCase();
+
+      if (artKind === "mermaid" && bodyText.trim()) {
+        blocks.push({
+          kind: "mermaid",
+          ...(titleMatch?.[1] ? { title: titleMatch[1] } : {}),
+          code: bodyText,
+        });
+      } else if (bodyText.trim().length > 0 || parsedSrc?.filePath) {
+        blocks.push({
+          kind: "embed",
+          ...(titleMatch?.[1] ? { title: titleMatch[1] } : {}),
+          html: bodyText,
+          ...(parsedSrc?.filePath ? { srcPath: parsedSrc.filePath } : {}),
+        });
+      }
+      continue;
+    }
+
+    // Fenced code block (`html-widget` / `zenshi-widget` -> inline widget; `mermaid` -> diagram)
+    const fenceMatch = /^```([a-zA-Z0-9_+-]*)/.exec(trimmed);
+    if (fenceMatch) {
+      const language = fenceMatch[1] ?? "";
+      const codeLines: string[] = [];
+      i += 1;
+      while (i < lines.length && !(lines[i] ?? "").trim().startsWith("```")) {
+        codeLines.push(lines[i] ?? "");
+        i += 1;
+      }
+      if (i < lines.length) i += 1;
+      const body = codeLines.join("\n");
+      if (language === "html-widget" || language === "zenshi-widget") {
+        blocks.push({ kind: "embed", html: body });
+      } else if (language.toLowerCase() === "mermaid") {
+        blocks.push({ kind: "mermaid", code: body });
+      } else {
+        blocks.push({ kind: "code", language, code: body });
+      }
+      continue;
+    }
+
+    // Heading
+    const headingMatch = /^(#{1,4})\s+(.+)$/.exec(trimmed);
+    if (headingMatch) {
+      blocks.push({
+        kind: "heading",
+        level: headingMatch[1]!.length,
+        text: headingMatch[2]!,
+      });
+      i += 1;
+      continue;
+    }
+
+    // GFM Table (`| A | B |` followed by `| --- | --- |`)
+    if (trimmed.includes("|") && i + 1 < lines.length && isTableSeparatorLine(lines[i + 1] ?? "")) {
+      const headers = splitTableRow(trimmed);
+      i += 2;
+      const rows: string[][] = [];
+      while (i < lines.length) {
+        const rowLine = (lines[i] ?? "").trim();
+        if (!rowLine || !rowLine.includes("|")) break;
+        rows.push(splitTableRow(rowLine));
+        i += 1;
+      }
+      blocks.push({ kind: "table", headers, rows });
+      continue;
+    }
+
+    // GitHub Alert (`> [!NOTE] ...`) or standard Blockquote
+    if (trimmed.startsWith(">")) {
+      const quoteLines: string[] = [];
+      while (i < lines.length && (lines[i] ?? "").trim().startsWith(">")) {
+        quoteLines.push((lines[i] ?? "").trim().replace(/^>\s?/, ""));
+        i += 1;
+      }
+      const firstQuote = quoteLines[0] ?? "";
+      const alertMatch = /^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*(.*)$/i.exec(firstQuote);
+      if (alertMatch) {
+        const alertKind = alertMatch[1]!.toUpperCase() as AlertKind;
+        const restFirst = alertMatch[2]?.trim() ?? "";
+        const bodyLines = restFirst
+          ? [restFirst, ...quoteLines.slice(1)]
+          : quoteLines.slice(1);
+        blocks.push({
+          kind: "alert",
+          alertKind,
+          text: bodyLines.filter((l) => l.length > 0).join(" "),
+        });
+      } else {
+        blocks.push({ kind: "quote", text: quoteLines.join(" ") });
+      }
+      continue;
+    }
+
+    // Unordered or ordered list
+    const unorderedMatch = /^[-*]\s+(.+)$/.exec(trimmed);
+    const orderedMatch = /^\d+\.\s+(.+)$/.exec(trimmed);
+    if (unorderedMatch || orderedMatch) {
+      const ordered = Boolean(orderedMatch);
+      const items: string[] = [];
+      while (i < lines.length) {
+        const cur = (lines[i] ?? "").trim();
+        const m = ordered ? /^\d+\.\s+(.+)$/.exec(cur) : /^[-*]\s+(.+)$/.exec(cur);
+        if (!m) break;
+        items.push(m[1]!);
+        i += 1;
+      }
+      blocks.push({ kind: "list", ordered, items });
+      continue;
+    }
+
+    // Paragraph
+    const paraLines: string[] = [];
+    while (i < lines.length) {
+      const cur = (lines[i] ?? "").trim();
+      if (
+        !cur ||
+        cur.startsWith("```") ||
+        cur.startsWith("<agent-embed") ||
+        cur.startsWith("<zenshi-artifact") ||
+        /^#{1,4}\s+/.test(cur) ||
+        cur.startsWith(">") ||
+        /^[-*]\s+/.test(cur) ||
+        /^\d+\.\s+/.test(cur) ||
+        (cur.includes("|") && i + 1 < lines.length && isTableSeparatorLine(lines[i + 1] ?? ""))
+      ) {
+        break;
+      }
+      paraLines.push(cur);
+      i += 1;
+    }
+    blocks.push({ kind: "paragraph", text: paraLines.join(" ") });
+  }
+
+  return blocks;
+}
+
+function LazySrcAgentEmbed({
+  embedId,
+  title,
+  initialHtml,
+  srcPath,
+  resolvedTheme,
+  onReadWorkspaceFile,
+  onOpenArtifact,
+}: {
+  readonly embedId: string;
+  readonly title?: string;
+  readonly initialHtml: string;
+  readonly srcPath?: string;
+  readonly resolvedTheme: ResolvedTheme;
+  readonly onReadWorkspaceFile?: (filePath: string) => Promise<string | null>;
+  readonly onOpenArtifact: (artifact: ArtifactSummary) => void;
+}) {
+  const [loadedHtml, setLoadedHtml] = useState<string>(initialHtml);
+
+  useEffect(() => {
+    if (initialHtml.trim().length > 0 || !srcPath || !onReadWorkspaceFile) {
+      setLoadedHtml(initialHtml);
+      return;
+    }
+    let cancelled = false;
+    void onReadWorkspaceFile(srcPath)
+      .then((res) => {
+        if (!cancelled && res) {
+          setLoadedHtml(res);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [initialHtml, srcPath, onReadWorkspaceFile]);
+
+  const effectiveHtml = loadedHtml.trim()
+    ? loadedHtml
+    : `<div class="p-3 text-xs text-muted font-mono">${srcPath ?? "Loading widget…"}</div>`;
+
+  return (
+    <InlineAgentEmbed
+      embedId={embedId}
+      {...(title ? { title } : srcPath ? { title: srcPath.split(/[\\/]/).pop() ?? srcPath } : {})}
+      htmlContent={effectiveHtml}
+      resolvedTheme={resolvedTheme}
+      onExpandToAux={() =>
+        onOpenArtifact({
+          id: `art-${embedId}`,
+          title: title ?? srcPath?.split(/[\\/]/).pop() ?? "Interactive Widget",
+          kind: "html",
+          ...(srcPath ? { path: srcPath } : {}),
+          content: effectiveHtml,
+          updatedAt: Date.now(),
+        })
+      }
+    />
+  );
+}
+
+export function healStreamingMarkdown(markdown: string, isStreaming: boolean): string {
+  if (!isStreaming || !markdown) return markdown;
+  const lines = markdown.split(/\r?\n/);
+  let inFence = false;
+  for (const raw of lines) {
+    if (/^\s*```/.test(raw)) {
+      inFence = !inFence;
+    }
+  }
+  if (inFence) {
+    return `${markdown}\n\`\`\``;
+  }
+
+  if (lines.length >= 2) {
+    const tail = (lines[lines.length - 1] ?? "").trim();
+    const prev = (lines[lines.length - 2] ?? "").trim();
+    if (
+      prev.includes("|") &&
+      tail.startsWith("|") &&
+      /^[\s|:-]+$/.test(tail) &&
+      !isTableSeparatorLine(tail)
+    ) {
+      lines.pop();
+    }
+  }
+
+  if (lines.length > 0) {
+    let last = lines[lines.length - 1] ?? "";
+    const backticks = (last.match(/`/g) ?? []).length;
+    if (backticks % 2 === 1 && !last.trim().startsWith("```")) {
+      last = `${last}\``;
+    } else {
+      const boldMarkers = (last.match(/\*\*/g) ?? []).length;
+      if (boldMarkers % 2 === 1) {
+        last = `${last}**`;
+      }
+    }
+    lines[lines.length - 1] = last;
+  }
+  return lines.join("\n");
+}
+
+const MarkdownBody = memo(function MarkdownBody({
+  content,
+  messageId,
+  resolvedTheme,
+  showStreamingCaret = false,
+  onOpenArtifact,
+  onOpenWorkspaceFile,
+  onOpenExternalUrl,
+  onReadWorkspaceFile,
+}: {
+  readonly content: string;
+  readonly messageId: string;
+  readonly resolvedTheme: ResolvedTheme;
+  readonly showStreamingCaret?: boolean;
+  readonly onOpenArtifact: (artifact: ArtifactSummary) => void;
+  readonly onOpenWorkspaceFile?: (filePath: string, line?: number) => void;
+  readonly onOpenExternalUrl?: (url: string) => void;
+  readonly onReadWorkspaceFile?: (filePath: string) => Promise<string | null>;
+}) {
+  const healed = useMemo(
+    () => healStreamingMarkdown(content, showStreamingCaret),
+    [content, showStreamingCaret],
+  );
+  const blocks = useMemo(() => parseMarkdownBlocks(healed), [healed]);
+  const linkHandlers = useMemo<InlineLinkHandlers>(
+    () => ({
+      ...(onOpenWorkspaceFile ? { onOpenWorkspaceFile } : {}),
+      ...(onOpenExternalUrl ? { onOpenExternalUrl } : {}),
+    }),
+    [onOpenWorkspaceFile, onOpenExternalUrl],
+  );
+  const inlineCaret = (isLast: boolean) =>
+    showStreamingCaret && isLast ? (
+      <span
+        aria-hidden="true"
+        data-testid="zenshi-streaming-caret"
+        className="zenshi-stream-caret"
+      />
+    ) : null;
+
+  return (
+    <div className="zenshi-prose space-y-3 text-sm leading-relaxed text-zenshi-fg">
+      {blocks.map((block, idx) => {
+        const isLastBlock = idx === blocks.length - 1;
+        switch (block.kind) {
+          case "code":
+            return (
+              <CodeBlockView
+                key={idx}
+                code={block.code}
+                language={block.language}
+                showStreamingCaret={showStreamingCaret && isLastBlock}
+              />
+            );
+          case "mermaid":
+            return <MermaidDiagramPreview key={idx} source={block.code} compact={true} />;
+          case "embed": {
+            const embedId = `${messageId}-embed-${idx}`;
+            return (
+              <LazySrcAgentEmbed
+                key={idx}
+                embedId={embedId}
+                {...(block.title ? { title: block.title } : {})}
+                initialHtml={block.html}
+                {...(block.srcPath ? { srcPath: block.srcPath } : {})}
+                resolvedTheme={resolvedTheme}
+                {...(onReadWorkspaceFile ? { onReadWorkspaceFile } : {})}
+                onOpenArtifact={onOpenArtifact}
+              />
+            );
+          }
+          case "heading":
+            return block.level === 1 ? (
+              <h2 key={idx} className="pt-1 font-display text-base font-semibold text-zenshi-fg">
+                {renderInlineMarkdown(block.text, linkHandlers)}
+                {inlineCaret(isLastBlock)}
+              </h2>
+            ) : (
+              <h3 key={idx} className="pt-1 font-display text-sm font-semibold text-zenshi-fg">
+                {renderInlineMarkdown(block.text, linkHandlers)}
+                {inlineCaret(isLastBlock)}
+              </h3>
+            );
+          case "alert": {
+            const isWarn = block.alertKind === "WARNING" || block.alertKind === "CAUTION";
+            const isDanger = block.alertKind === "CAUTION";
+            const isTip = block.alertKind === "TIP";
+            const isImportant = block.alertKind === "IMPORTANT";
+            const AlertIcon = isDanger ? ShieldAlert : isWarn ? AlertTriangle : Info;
+            const toneStyle = isDanger
+              ? {
+                  backgroundColor: "var(--zenshi-danger-soft)",
+                  borderColor: "var(--zenshi-danger)",
+                }
+              : isWarn
+                ? {
+                    backgroundColor: "var(--zenshi-warning-soft)",
+                    borderColor: "var(--zenshi-warning)",
+                  }
+                : isTip
+                  ? {
+                      backgroundColor: "var(--zenshi-success-soft)",
+                      borderColor: "var(--zenshi-success)",
+                    }
+                  : isImportant
+                    ? {
+                        backgroundColor: "var(--zenshi-accent-soft)",
+                        borderColor: "var(--zenshi-primary)",
+                      }
+                    : {
+                        backgroundColor: "var(--zenshi-fill-subtle)",
+                        borderColor: "var(--zenshi-border-strong)",
+                      };
+            return (
+              <div
+                key={idx}
+                className="rounded-md border-l-2 px-3 py-2 text-xs text-zenshi-fg"
+                style={toneStyle}
+              >
+                <div className="mb-1 flex items-center gap-1 font-mono text-[11px] font-semibold uppercase">
+                  <AlertIcon className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  <span>{block.alertKind}</span>
+                </div>
+                <div className="max-w-[68ch] text-zenshi-fg-secondary">
+                  {renderInlineMarkdown(block.text, linkHandlers)}
+                </div>
+              </div>
+            );
+          }
+          case "table":
+            return (
+              <div
+                key={idx}
+                className="my-2 overflow-x-auto rounded-md border border-zenshi-border bg-zenshi-surface"
+              >
+                <table className="w-full border-collapse text-left text-xs">
+                  <thead>
+                    <tr className="border-b border-zenshi-border bg-[var(--zenshi-fill-subtle)]">
+                      {block.headers.map((header, hIdx) => (
+                        <th key={hIdx} className="px-3 py-2 font-semibold text-zenshi-fg">
+                          {renderInlineMarkdown(header, linkHandlers)}
+                        </th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-zenshi-border tabular-nums">
+                    {block.rows.map((row, rIdx) => (
+                      <tr key={rIdx}>
+                        {row.map((cell, cIdx) => (
+                          <td key={cIdx} className="px-3 py-2 text-zenshi-fg-secondary">
+                            {renderInlineMarkdown(cell, linkHandlers)}
+                          </td>
+                        ))}
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            );
+          case "quote":
+            return (
+              <blockquote
+                key={idx}
+                className="border-l-2 border-zenshi-border-strong pl-3 text-[13px] text-zenshi-muted"
+              >
+                {renderInlineMarkdown(block.text, linkHandlers)}
+                {inlineCaret(isLastBlock)}
+              </blockquote>
+            );
+          case "list":
+            return block.ordered ? (
+              <ol key={idx} className="max-w-[68ch] list-decimal space-y-1 pl-5">
+                {block.items.map((item, itemIdx) => (
+                  <li key={itemIdx}>
+                    {renderInlineMarkdown(item, linkHandlers)}
+                    {inlineCaret(isLastBlock && itemIdx === block.items.length - 1)}
+                  </li>
+                ))}
+              </ol>
+            ) : (
+              <ul key={idx} className="max-w-[68ch] list-disc space-y-1 pl-5">
+                {block.items.map((item, itemIdx) => (
+                  <li key={itemIdx}>
+                    {renderInlineMarkdown(item, linkHandlers)}
+                    {inlineCaret(isLastBlock && itemIdx === block.items.length - 1)}
+                  </li>
+                ))}
+              </ul>
+            );
+          case "paragraph":
+            return (
+              <p key={idx} className="max-w-[68ch]">
+                {renderInlineMarkdown(block.text, linkHandlers)}
+                {inlineCaret(isLastBlock)}
+              </p>
+            );
+        }
+      })}
+    </div>
+  );
+});
+
+// ---------------------------------------------------------------------------
+// Inline Diff Hunk Viewer
+// ---------------------------------------------------------------------------
+
+interface ParsedDiffRow {
+  readonly kind: "hunk" | "add" | "del" | "context";
+  readonly oldLine: string;
+  readonly newLine: string;
+  readonly text: string;
+}
+
+export function parseUnifiedDiffRows(diffText: string): readonly ParsedDiffRow[] {
+  const rows: ParsedDiffRow[] = [];
+  let oldNum = 1;
+  let newNum = 1;
+
+  for (const rawLine of diffText.split(/\r?\n/)) {
+    if (rawLine.startsWith("@@")) {
+      const match = /@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(rawLine);
+      if (match) {
+        oldNum = Number.parseInt(match[1]!, 10);
+        newNum = Number.parseInt(match[2]!, 10);
+      }
+      rows.push({ kind: "hunk", oldLine: "", newLine: "", text: rawLine });
+    } else if (rawLine.startsWith("+") && !rawLine.startsWith("+++")) {
+      rows.push({ kind: "add", oldLine: "", newLine: String(newNum++), text: rawLine });
+    } else if (rawLine.startsWith("-") && !rawLine.startsWith("---")) {
+      rows.push({ kind: "del", oldLine: String(oldNum++), newLine: "", text: rawLine });
+    } else if (!rawLine.startsWith("---") && !rawLine.startsWith("+++")) {
+      rows.push({
+        kind: "context",
+        oldLine: String(oldNum++),
+        newLine: String(newNum++),
+        text: rawLine,
+      });
+    }
+  }
+  return rows;
+}
+
+export function InlineDiffView({
+  diff,
+  borderless = false,
+}: {
+  readonly diff: string;
+  readonly borderless?: boolean;
+}) {
+  const { locale } = useI18n();
+  const isZh = locale.startsWith("zh");
+  const rows = useMemo(() => parseUnifiedDiffRows(diff), [diff]);
+  const [expandedFolds, setExpandedFolds] = useState<Readonly<Record<number, boolean>>>({});
+
+  const displayChunks = useMemo(() => {
+    const out: Array<
+      | { readonly type: "row"; readonly row: ParsedDiffRow; readonly index: number }
+      | {
+          readonly type: "fold";
+          readonly foldId: number;
+          readonly rows: readonly ParsedDiffRow[];
+          readonly startIndex: number;
+        }
+    > = [];
+
+    let i = 0;
+    while (i < rows.length) {
+      if (rows[i]?.kind !== "context") {
+        out.push({ type: "row", row: rows[i]!, index: i });
+        i += 1;
+        continue;
+      }
+      let end = i;
+      while (end < rows.length && rows[end]?.kind === "context") {
+        end += 1;
+      }
+      const runLen = end - i;
+      if (runLen > 8) {
+        for (let k = i; k < i + 3; k += 1) {
+          out.push({ type: "row", row: rows[k]!, index: k });
+        }
+        out.push({
+          type: "fold",
+          foldId: i + 3,
+          rows: rows.slice(i + 3, end - 3),
+          startIndex: i + 3,
+        });
+        for (let k = end - 3; k < end; k += 1) {
+          out.push({ type: "row", row: rows[k]!, index: k });
+        }
+      } else {
+        for (let k = i; k < end; k += 1) {
+          out.push({ type: "row", row: rows[k]!, index: k });
+        }
+      }
+      i = end;
+    }
+    return out;
+  }, [rows]);
+
+  const renderDiffRow = (row: ParsedDiffRow, idx: number) => {
+    const codeBody =
+      row.kind === "add" || row.kind === "del"
+        ? row.text.slice(1)
+        : row.kind === "context" && row.text.startsWith(" ")
+          ? row.text.slice(1)
+          : row.text;
+
+    const style =
+      row.kind === "add"
+        ? { backgroundColor: "var(--zenshi-diff-add-bg)" }
+        : row.kind === "del"
+          ? { backgroundColor: "var(--zenshi-diff-del-bg)" }
+          : row.kind === "hunk"
+            ? {
+                backgroundColor: "var(--zenshi-fill-subtle)",
+                color: "var(--zenshi-muted)",
+              }
+            : undefined;
+
+    const singleLineNum =
+      row.kind === "del" ? row.oldLine : row.kind === "add" ? row.newLine : row.newLine || row.oldLine;
+    const marker =
+      row.kind === "add" ? "+" : row.kind === "del" ? "-" : row.kind === "hunk" ? "" : " ";
+    const markerColor =
+      row.kind === "add"
+        ? "var(--zenshi-diff-add-text)"
+        : row.kind === "del"
+          ? "var(--zenshi-diff-del-text)"
+          : "var(--zenshi-muted)";
+
+    return (
+      <div key={idx} className="flex leading-5" style={style}>
+        <span className="w-10 shrink-0 select-none pr-2 text-right tabular-nums text-[11px] text-zenshi-muted">
+          {singleLineNum}
+        </span>
+        <span
+          className="w-4 shrink-0 select-none text-center font-semibold"
+          style={{ color: markerColor }}
+        >
+          {marker}
+        </span>
+        <span className="whitespace-pre pr-3">
+          {row.kind === "hunk"
+            ? row.text
+            : tokenizeCodeLine(codeBody).map((tok, tIdx) => (
+                <span key={tIdx} style={{ color: tok.colorVar }}>
+                  {tok.text}
+                </span>
+              ))}
+        </span>
+      </div>
+    );
+  };
+
+  return (
+    <div
+      className={`max-h-96 overflow-auto bg-zenshi-bg font-mono text-xs ${
+        borderless ? "" : "mt-2 rounded-md border border-zenshi-border"
+      }`}
+      data-testid="inline-diff-viewer"
+    >
+      {displayChunks.map((chunk) => {
+        if (chunk.type === "row") {
+          return renderDiffRow(chunk.row, chunk.index);
+        }
+        if (expandedFolds[chunk.foldId]) {
+          return chunk.rows.map((r, offset) => renderDiffRow(r, chunk.startIndex + offset));
+        }
+        return (
+          <button
+            key={`fold-${chunk.foldId}`}
+            type="button"
+            onClick={() =>
+              setExpandedFolds((prev) => ({ ...prev, [chunk.foldId]: true }))
+            }
+            className="flex h-6 w-full items-center gap-1.5 border-y border-zenshi-border bg-[var(--zenshi-fill-subtle)] px-3 text-left font-sans text-[11px] text-zenshi-muted transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg motion-reduce:transition-none"
+          >
+            <ChevronsUpDown className="h-3 w-3 shrink-0" aria-hidden="true" />
+            <span>
+              {isZh
+                ? `展开 ${chunk.rows.length} 行未改动代码`
+                : `Expand ${chunk.rows.length} unchanged lines`}
+            </span>
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Collapsible Thinking, ToolCard, Progress Strip, Approval Card & ArtifactCard
+// ---------------------------------------------------------------------------
+
+function estimateFrozenThinkingSeconds(
+  thinking: string | undefined,
+  thinkingDurationMs?: number,
+): number {
+  if (thinkingDurationMs !== undefined && Number.isFinite(thinkingDurationMs)) {
+    return Math.max(1, Math.round(thinkingDurationMs / 1000));
+  }
+  const chars = (thinking ?? "").trim().length;
+  if (chars === 0) return 1;
+  return Math.max(1, Math.min(90, Math.round(chars / 160)));
+}
+
+const THINKING_PHASE_VERBS_INITIAL_ZH = ["正在构思", "正在拆解任务", "正在检索上下文"] as const;
+const THINKING_PHASE_VERBS_POST_TOOL_ZH = ["正在分析执行结果", "正在推演下一步", "正在核对改动"] as const;
+const THINKING_PHASE_VERBS_INITIAL_EN = ["Synthesizing", "Analyzing request", "Inspecting context"] as const;
+const THINKING_PHASE_VERBS_POST_TOOL_EN = ["Analyzing tool output", "Planning next step", "Verifying state"] as const;
+
+function renderThoughtBodyWithInlineCode(raw: string): React.ReactNode[] {
+  const parts = raw.split(/(`[^`\n]+`)/g);
+  return parts.map((part, idx) => {
+    if (part.startsWith("`") && part.endsWith("`") && part.length >= 3) {
+      return (
+        <code
+          key={idx}
+          className="rounded-md bg-[var(--zenshi-fill-subtle)] px-1 py-0.5 font-mono text-[11px] text-zenshi-fg-secondary"
+        >
+          {part.slice(1, -1)}
+        </code>
+      );
+    }
+    return <Fragment key={idx}>{part}</Fragment>;
+  });
+}
+
+function formatThinkingDurationSeconds(
+  durationMs: number | undefined,
+  fallbackSec: number,
+): string | number {
+  if (durationMs !== undefined && Number.isFinite(durationMs) && durationMs > 0) {
+    const sec = durationMs / 1000;
+    if (sec < 10) {
+      const fixed = Math.max(0.8, sec).toFixed(1);
+      return fixed.endsWith(".0") ? Math.round(sec) : fixed;
+    }
+    return Math.round(sec);
+  }
+  return fallbackSec;
+}
+
+function extractLatestThinkingHeadline(raw: string): string | null {
+  if (!raw.trim()) return null;
+  const lines = raw
+    .split(/\r?\n/)
+    .map((l) =>
+      l
+        .replace(/^[-*#>0-9.)\s]+/, "")
+        .replace(/\*\*([^*]+)\*\*/g, "$1")
+        .replace(/`([^`]+)`/g, "$1")
+        .trim(),
+    )
+    .filter((l) => l.length >= 4);
+  const tail = lines.at(-1);
+  if (!tail) return null;
+  return tail.length > 76 ? `${tail.slice(0, 75)}…` : tail;
+}
+
+function ThinkingDisclosure({
+  thinking,
+  isLive,
+  startedAt,
+  thinkingDurationMs,
+  phaseHint = "initial",
+}: {
+  readonly thinking: string;
+  readonly isLive: boolean;
+  readonly startedAt: number;
+  readonly thinkingDurationMs?: number;
+  readonly phaseHint?: "initial" | "post-tool";
+}) {
+  const { t, locale } = useI18n();
+  const isZh = locale.startsWith("zh");
+  const safeThinking = thinking ?? "";
+  const [userExpanded, setUserExpanded] = useState<boolean | null>(null);
+  const liveOriginRef = useRef<number>(
+    isLive ? Math.max(startedAt, Date.now() - 120_000) : startedAt,
+  );
+  const [liveElapsedMs, setLiveElapsedMs] = useState(() =>
+    isLive
+      ? Math.max(400, Date.now() - liveOriginRef.current)
+      : (thinkingDurationMs ?? estimateFrozenThinkingSeconds(safeThinking) * 1000),
+  );
+
+  useEffect(() => {
+    if (!isLive) {
+      if (thinkingDurationMs !== undefined) {
+        setLiveElapsedMs(thinkingDurationMs);
+      }
+      return;
+    }
+    const tick = () => {
+      setLiveElapsedMs(Math.max(400, Date.now() - liveOriginRef.current));
+    };
+    tick();
+    const timer = setInterval(tick, 1000);
+    return () => clearInterval(timer);
+  }, [isLive, thinkingDurationMs]);
+
+  const hasThoughtBody = safeThinking.trim().length > 0;
+  // Default collapsed both while streaming and after completion; click expands inline on demand.
+  const expanded = userExpanded ?? false;
+
+  const shownSec = Math.max(1, Math.round(liveElapsedMs / 1000));
+  const verbPool = isZh
+    ? phaseHint === "post-tool"
+      ? THINKING_PHASE_VERBS_POST_TOOL_ZH
+      : THINKING_PHASE_VERBS_INITIAL_ZH
+    : phaseHint === "post-tool"
+      ? THINKING_PHASE_VERBS_POST_TOOL_EN
+      : THINKING_PHASE_VERBS_INITIAL_EN;
+  const phaseVerb = verbPool[Math.floor(liveElapsedMs / 3200) % verbPool.length]!;
+  const liveHeadline = useMemo(
+    () => (isLive ? extractLatestThinkingHeadline(safeThinking) : null),
+    [isLive, safeThinking],
+  );
+
+  const baseThinkingPrefix = isZh ? "正在思考" : "Thinking";
+  const labelText = isLive
+    ? liveHeadline
+      ? `${baseThinkingPrefix} · ${liveHeadline}`
+      : phaseHint === "post-tool"
+        ? `${baseThinkingPrefix} · ${phaseVerb}…`
+        : `${baseThinkingPrefix}…`
+    : t("chat.thoughtDuration", {
+        seconds: formatThinkingDurationSeconds(thinkingDurationMs, shownSec),
+      });
+
+  return (
+    <div className="mb-1" data-testid="thinking-disclosure">
+      <button
+        type="button"
+        disabled={!hasThoughtBody}
+        onClick={() => setUserExpanded((prev) => !(prev ?? expanded))}
+        aria-expanded={hasThoughtBody ? expanded : undefined}
+        data-testid="thinking-collapsible-trigger"
+        className="group/think -ml-1.5 inline-flex min-h-7 max-w-full items-center gap-1.5 rounded-md px-1.5 text-left text-xs text-zenshi-muted transition-colors duration-150 ease-out hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg disabled:hover:bg-transparent motion-reduce:transition-none"
+      >
+        {isLive ? (
+          <span className="zenshi-shimmer-text truncate">
+            <span className="shimmer-text-mask">
+              <span className="shimmer-text-track">{labelText}</span>
+            </span>
+          </span>
+        ) : (
+          <span className="truncate tabular-nums">{labelText}</span>
+        )}
+
+        {hasThoughtBody ? (
+          expanded ? (
+            <ChevronDown className="h-3.5 w-3.5 shrink-0 opacity-70" aria-hidden="true" />
+          ) : (
+            <ChevronRight className="h-3.5 w-3.5 shrink-0 opacity-50 transition-opacity duration-150 group-hover/think:opacity-90" aria-hidden="true" />
+          )
+        ) : null}
+      </button>
+
+      {hasThoughtBody ? (
+        <div
+          className={`grid transition-[grid-template-rows,opacity] duration-200 ease-out motion-reduce:transition-none ${
+            expanded ? "mt-1 grid-rows-[1fr] opacity-100" : "grid-rows-[0fr] opacity-0"
+          }`}
+        >
+          <div className="min-h-0 overflow-hidden">
+            <div
+              data-testid="thinking-collapsible-content"
+              className="ml-1 border-l border-zenshi-border py-1 pl-3 whitespace-pre-wrap text-xs leading-relaxed text-zenshi-muted"
+            >
+              {renderThoughtBodyWithInlineCode(safeThinking)}
+            </div>
+          </div>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+export function formatToolCallHeading(toolCall: ToolCallBlock): {
+  readonly verb: string;
+  readonly target: string;
+} {
+  const rawName = toolCall.name.trim();
+  const lower = rawName.toLowerCase();
+  const verb =
+    lower === "read" || lower === "read_file"
+      ? "Read"
+      : lower === "edit" || lower === "edit_file"
+        ? "Edit"
+        : lower === "write" || lower === "write_file"
+          ? "Write"
+          : lower === "bash" || lower === "run_command" || lower === "terminal"
+            ? "Bash"
+            : lower === "grep" || lower === "grep_search" || lower === "search"
+              ? "Grep"
+              : lower === "glob" || lower === "find" || lower === "find_by_name"
+                ? "Glob"
+                : lower === "web_search" || lower === "exa_search"
+                  ? "WebSearch"
+                  : lower === "web_fetch"
+                    ? "Fetch"
+                    : lower.includes("subagent") || lower === "task"
+                      ? "Subagent"
+                      : lower.includes("swarm")
+                        ? "Swarm"
+                        : rawName;
+
+  if (toolCall.argsSummary && toolCall.argsSummary.trim().length > 0) {
+    return { verb, target: toolCall.argsSummary.trim() };
+  }
+
+  try {
+    const parsed = JSON.parse(toolCall.argsJson) as Record<string, unknown>;
+    for (const k of [
+      "command",
+      "CommandLine",
+      "path",
+      "filePath",
+      "Path",
+      "pattern",
+      "query",
+      "url",
+      "Role",
+      "prompt",
+    ]) {
+      const val = parsed[k];
+      if (typeof val === "string" && val.trim().length > 0) {
+        const clean = val.trim().replace(/\s+/g, " ");
+        return {
+          verb,
+          target: k === "command" || k === "CommandLine" ? `$ ${clean}` : clean,
+        };
+      }
+    }
+  } catch {
+    // Keep empty target when argsJson is still streaming
+  }
+  return { verb, target: "" };
+}
+
+function countDiffChanges(diff?: string): { readonly adds: number; readonly dels: number } | null {
+  if (!diff) return null;
+  let adds = 0;
+  let dels = 0;
+  for (const line of diff.split(/\r?\n/)) {
+    if (line.startsWith("+") && !line.startsWith("+++")) adds += 1;
+    else if (line.startsWith("-") && !line.startsWith("---")) dels += 1;
+  }
+  return adds > 0 || dels > 0 ? { adds, dels } : null;
+}
+
+function extractToolFilePath(toolCall: ToolCallBlock): string | null {
+  try {
+    const parsed = JSON.parse(toolCall.argsJson) as Record<string, unknown>;
+    for (const k of ["path", "filePath", "Path", "file_path", "target"]) {
+      const v = parsed[k];
+      if (typeof v === "string" && v.trim()) return v.trim();
+    }
+  } catch {
+    // Fallback to argsSummary
+  }
+  const sum = toolCall.argsSummary.trim();
+  if (sum && !sum.startsWith("$") && /[./\\]/.test(sum)) {
+    return sum.split(/\s+/)[0] ?? null;
+  }
+  return null;
+}
+
+function isExplorationToolVerb(verb: string): boolean {
+  return (
+    verb === "Read" ||
+    verb === "Grep" ||
+    verb === "Glob" ||
+    verb === "WebSearch" ||
+    verb === "Fetch"
+  );
+}
+
+function isFileMutationTool(toolCall: ToolCallBlock, verb: string): boolean {
+  return Boolean(toolCall.diff) || verb === "Edit" || verb === "Write";
+}
+
+function buildSemanticExplorationLabel(
+  calls: readonly ToolCallBlock[],
+  isZh: boolean,
+): string {
+  let reads = 0;
+  let searches = 0;
+  let webs = 0;
+  for (const tc of calls) {
+    const { verb } = formatToolCallHeading(tc);
+    if (verb === "Read") reads += 1;
+    else if (verb === "Grep" || verb === "Glob") searches += 1;
+    else if (verb === "WebSearch" || verb === "Fetch") webs += 1;
+  }
+  const parts: string[] = [];
+  if (isZh) {
+    if (reads > 0) parts.push(`已读取 ${reads} 个文件`);
+    if (searches > 0) parts.push(`检索 ${searches} 处`);
+    if (webs > 0) parts.push(`联网查询 ${webs} 次`);
+    return parts.length > 0 ? parts.join(" · ") : `已完成 ${calls.length} 步探索`;
+  }
+  if (reads > 0) parts.push(`Read ${reads} file${reads > 1 ? "s" : ""}`);
+  if (searches > 0) parts.push(`Searched ${searches} pattern${searches > 1 ? "s" : ""}`);
+  if (webs > 0) parts.push(`Fetched ${webs} source${webs > 1 ? "s" : ""}`);
+  return parts.length > 0 ? parts.join(" · ") : `Completed ${calls.length} steps`;
+}
+
+const StudioFileDiffCard = memo(function StudioFileDiffCard({
+  toolCall,
+  onOpenWorkspaceFile,
+}: {
+  readonly toolCall: ToolCallBlock;
+  readonly onOpenWorkspaceFile?: (filePath: string, line?: number) => void;
+}) {
+  const { t, locale } = useI18n();
+  const isZh = locale.startsWith("zh");
+  const [expanded, setExpanded] = useState(toolCall.status === "error");
+  const [copiedPatch, setCopiedPatch] = useState(false);
+  const copyPatchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const { verb, target } = useMemo(() => formatToolCallHeading(toolCall), [toolCall]);
+  const filePath = useMemo(() => extractToolFilePath(toolCall) ?? target, [target, toolCall]);
+  const diffStats = useMemo(() => countDiffChanges(toolCall.diff), [toolCall.diff]);
+  const isNewFile = verb === "Write" && (!diffStats || diffStats.dels === 0);
+
+  useEffect(() => {
+    return () => {
+      if (copyPatchTimerRef.current) clearTimeout(copyPatchTimerRef.current);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (toolCall.status === "error") {
+      setExpanded(true);
+    }
+  }, [toolCall.status]);
+
+  return (
+    <div
+      data-testid="studio-file-diff-card"
+      className="my-1 overflow-hidden rounded-xl border border-zenshi-border bg-zenshi-card"
+    >
+      <div
+        onClick={() => setExpanded((v) => !v)}
+        className={`flex cursor-pointer items-center justify-between gap-2 bg-[var(--zenshi-fill-subtle)] px-3 py-1.5 text-xs transition-colors duration-150 hover:bg-[var(--zenshi-hover)] motion-reduce:transition-none ${
+          expanded ? "border-b border-zenshi-border" : ""
+        }`}
+      >
+        <div className="flex min-w-0 items-center gap-2">
+          {toolCall.status === "running" ? (
+            <AgentPulseMatrix className="text-zenshi-fg-secondary" />
+          ) : toolCall.status === "error" ? (
+            <span className="h-2 w-2 shrink-0 rounded-full bg-zenshi-danger" />
+          ) : (
+            <FileCode2 className="h-3.5 w-3.5 shrink-0 text-zenshi-muted" aria-hidden="true" />
+          )}
+
+          {filePath && onOpenWorkspaceFile ? (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onOpenWorkspaceFile(filePath);
+              }}
+              className="truncate font-mono font-medium text-zenshi-fg transition-colors duration-150 hover:text-zenshi-primary motion-reduce:transition-none"
+            >
+              {filePath}
+            </button>
+          ) : (
+            <span className="truncate font-mono font-medium text-zenshi-fg">
+              {filePath || verb}
+            </span>
+          )}
+
+          {diffStats ? (
+            <span className="inline-flex shrink-0 items-center gap-1 font-mono text-[11px] tabular-nums">
+              {diffStats.adds > 0 ? (
+                <span className="text-zenshi-success">+{diffStats.adds}</span>
+              ) : null}
+              {diffStats.dels > 0 ? (
+                <span className="text-zenshi-danger">-{diffStats.dels}</span>
+              ) : null}
+            </span>
+          ) : null}
+
+          {isNewFile ? (
+            <span className="shrink-0 font-mono text-[11px] font-medium text-zenshi-success">
+              {isZh ? "新建" : "NEW"}
+            </span>
+          ) : null}
+        </div>
+
+        <div className="flex shrink-0 items-center gap-0.5">
+          {toolCall.diff ? (
+            <button
+              type="button"
+              aria-label={t("chat.copy")}
+              title={t("chat.copy")}
+              onClick={(e) => {
+                e.stopPropagation();
+                if (typeof navigator !== "undefined" && navigator.clipboard && toolCall.diff) {
+                  void navigator.clipboard.writeText(toolCall.diff);
+                }
+                if (copyPatchTimerRef.current) clearTimeout(copyPatchTimerRef.current);
+                setCopiedPatch(true);
+                copyPatchTimerRef.current = setTimeout(() => {
+                  copyPatchTimerRef.current = null;
+                  setCopiedPatch(false);
+                }, 1200);
+              }}
+              className="inline-flex h-6 w-6 items-center justify-center rounded-md text-zenshi-muted transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg motion-reduce:transition-none"
+            >
+              {copiedPatch ? (
+                <Check className="h-3 w-3 text-zenshi-success" aria-hidden="true" />
+              ) : (
+                <Copy className="h-3 w-3" aria-hidden="true" />
+              )}
+            </button>
+          ) : null}
+
+          {filePath && onOpenWorkspaceFile ? (
+            <button
+              type="button"
+              aria-label={isZh ? "在编辑器中打开" : "Open in editor"}
+              title={isZh ? "在编辑器中打开" : "Open in editor"}
+              onClick={(e) => {
+                e.stopPropagation();
+                onOpenWorkspaceFile(filePath);
+              }}
+              className="inline-flex h-6 w-6 items-center justify-center rounded-md text-zenshi-muted transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg motion-reduce:transition-none"
+            >
+              <ExternalLink className="h-3 w-3" aria-hidden="true" />
+            </button>
+          ) : null}
+
+          <button
+            type="button"
+            aria-expanded={expanded}
+            aria-label={expanded ? "Collapse diff" : "Expand diff"}
+            onClick={(e) => {
+              e.stopPropagation();
+              setExpanded((v) => !v);
+            }}
+            className="inline-flex h-6 w-6 items-center justify-center rounded-md text-zenshi-muted transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg motion-reduce:transition-none"
+          >
+            {expanded ? (
+              <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
+            ) : (
+              <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
+            )}
+          </button>
+        </div>
+      </div>
+
+      {expanded ? (
+        toolCall.diff ? (
+          <InlineDiffView diff={toolCall.diff} borderless={true} />
+        ) : toolCall.output ? (
+          <pre className="max-h-48 overflow-auto bg-zenshi-bg px-3 py-2 font-mono text-[11px] text-zenshi-fg-secondary">
+            {toolCall.output}
+          </pre>
+        ) : null
+      ) : null}
+    </div>
+  );
+});
+
+function ExplorationGroupBar({
+  calls,
+  onOpenWorkspaceFile,
+}: {
+  readonly calls: readonly ToolCallBlock[];
+  readonly onOpenWorkspaceFile?: (filePath: string, line?: number) => void;
+}) {
+  const { locale } = useI18n();
+  const isZh = locale.startsWith("zh");
+  const hasError = calls.some((c) => c.status === "error");
+  const running = calls.find((c) => c.status === "running");
+  const [open, setOpen] = useState(hasError);
+
+  const fileChips = useMemo(() => {
+    const seen = new Set<string>();
+    const list: Array<{ readonly fullPath: string; readonly basename: string }> = [];
+    for (const tc of calls) {
+      const fp = extractToolFilePath(tc);
+      if (!fp) continue;
+      const base = fp.split(/[\\/]/).pop() ?? fp;
+      if (seen.has(base)) continue;
+      seen.add(base);
+      list.push({ fullPath: fp, basename: base });
+      if (list.length >= 4) break;
+    }
+    return list;
+  }, [calls]);
+
+  if (calls.length === 1 && !hasError) {
+    return <ToolCallCard toolCall={calls[0]!} {...(onOpenWorkspaceFile ? { onOpenWorkspaceFile } : {})} />;
+  }
+
+  const runningHead = running ? formatToolCallHeading(running) : null;
+  const label =
+    running && runningHead
+      ? isZh
+        ? `正在执行 ${runningHead.verb} ${runningHead.target}`
+        : `Running ${runningHead.verb} ${runningHead.target}`
+      : buildSemanticExplorationLabel(calls, isZh);
+
+  return (
+    <div className="my-0.5" data-testid="semantic-exploration-group">
+      <div className="flex flex-wrap items-center gap-1.5 py-0.5 text-xs">
+        <button
+          type="button"
+          onClick={() => setOpen((v) => !v)}
+          aria-expanded={open}
+          className="group/exp -ml-1.5 inline-flex min-h-7 items-center gap-1.5 rounded-md px-1.5 text-left text-zenshi-muted transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg motion-reduce:transition-none"
+        >
+          {hasError ? (
+            <span aria-hidden="true" className="h-2 w-2 shrink-0 rounded-full bg-zenshi-danger" />
+          ) : null}
+          {running ? (
+            <span className="zenshi-shimmer-text truncate">
+              <span className="shimmer-text-mask">
+                <span className="shimmer-text-track">{label}</span>
+              </span>
+            </span>
+          ) : (
+            <span>{label}</span>
+          )}
+          {open ? (
+            <ChevronDown className="h-3.5 w-3.5 shrink-0 opacity-75" aria-hidden="true" />
+          ) : (
+            <ChevronRight className="h-3.5 w-3.5 shrink-0 opacity-55 transition-opacity duration-150 group-hover/exp:opacity-90" aria-hidden="true" />
+          )}
+        </button>
+
+        {!running &&
+          fileChips.map((chip) =>
+            onOpenWorkspaceFile ? (
+              <button
+                key={chip.fullPath}
+                type="button"
+                onClick={() => onOpenWorkspaceFile(chip.fullPath)}
+                title={chip.fullPath}
+                className="inline-flex h-6 items-center rounded-md bg-[var(--zenshi-fill-subtle)] px-2 font-mono text-[11px] text-zenshi-fg-secondary transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg motion-reduce:transition-none"
+              >
+                {chip.basename}
+              </button>
+            ) : (
+              <span
+                key={chip.fullPath}
+                className="inline-flex h-6 items-center rounded-md bg-[var(--zenshi-fill-subtle)] px-2 font-mono text-[11px] text-zenshi-fg-secondary"
+              >
+                {chip.basename}
+              </span>
+            ),
+          )}
+      </div>
+
+      {open ? (
+        <div className="ml-2.5 mt-0.5 border-l border-zenshi-border pl-2.5">
+          {calls.map((tc) => (
+            <ToolCallCard
+              key={tc.id}
+              toolCall={tc}
+              {...(onOpenWorkspaceFile ? { onOpenWorkspaceFile } : {})}
+            />
+          ))}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function ToolCallsSection({
+  toolCalls,
+  onOpenWorkspaceFile,
+}: {
+  readonly toolCalls: readonly ToolCallBlock[];
+  readonly onOpenWorkspaceFile?: (filePath: string, line?: number) => void;
+}) {
+  const runs = useMemo(() => {
+    const out: Array<
+      | { readonly kind: "explore"; readonly calls: ToolCallBlock[] }
+      | { readonly kind: "diff-card"; readonly call: ToolCallBlock }
+      | { readonly kind: "single"; readonly call: ToolCallBlock }
+    > = [];
+
+    for (const tc of toolCalls) {
+      if (isStepOrFocusToolName(tc.name)) continue;
+      const { verb } = formatToolCallHeading(tc);
+      if (isFileMutationTool(tc, verb)) {
+        out.push({ kind: "diff-card", call: tc });
+      } else if (isExplorationToolVerb(verb)) {
+        const prev = out[out.length - 1];
+        if (prev && prev.kind === "explore") {
+          prev.calls.push(tc);
+        } else {
+          out.push({ kind: "explore", calls: [tc] });
+        }
+      } else {
+        out.push({ kind: "single", call: tc });
+      }
+    }
+    return out;
+  }, [toolCalls]);
+
+  return (
+    <div className="space-y-1">
+      {runs.map((run, idx) => {
+        if (run.kind === "explore") {
+          return (
+            <ExplorationGroupBar
+              key={`exp-${run.calls[0]?.id ?? idx}`}
+              calls={run.calls}
+              {...(onOpenWorkspaceFile ? { onOpenWorkspaceFile } : {})}
+            />
+          );
+        }
+        if (run.kind === "diff-card") {
+          return (
+            <StudioFileDiffCard
+              key={run.call.id}
+              toolCall={run.call}
+              {...(onOpenWorkspaceFile ? { onOpenWorkspaceFile } : {})}
+            />
+          );
+        }
+        return (
+          <ToolCallCard
+            key={run.call.id}
+            toolCall={run.call}
+            {...(onOpenWorkspaceFile ? { onOpenWorkspaceFile } : {})}
+          />
+        );
+      })}
+    </div>
+  );
+}
+
+const HUMAN_PARAM_LABELS_ZH: Readonly<Record<string, string>> = {
+  path: "路径",
+  file_path: "路径",
+  filePath: "路径",
+  notebook_path: "笔记本",
+  offset: "起始行",
+  limit: "最大行数",
+  pages: "页码范围",
+  pattern: "匹配模式",
+  query: "查询词",
+  url: "链接",
+  command: "命令",
+  oldText: "原文本",
+  old_string: "原文本",
+  newText: "新文本",
+  new_string: "新文本",
+  replaceAll: "全部替换",
+  role: "角色",
+  Role: "角色",
+  typeName: "子智能体类型",
+  prompt: "任务说明",
+};
+
+const HUMAN_PARAM_LABELS_EN: Readonly<Record<string, string>> = {
+  path: "Path",
+  file_path: "Path",
+  filePath: "Path",
+  notebook_path: "Notebook",
+  offset: "Start line",
+  limit: "Max lines",
+  pages: "Pages",
+  pattern: "Pattern",
+  query: "Query",
+  url: "URL",
+  command: "Command",
+  oldText: "Old text",
+  old_string: "Old text",
+  newText: "New text",
+  new_string: "New text",
+  replaceAll: "Replace all",
+  role: "Role",
+  Role: "Role",
+  typeName: "Agent type",
+  prompt: "Prompt",
+};
+
+function formatHumanToolVerb(verb: string, isRunning: boolean, isZh: boolean): string {
+  if (isZh) {
+    switch (verb) {
+      case "Read":
+        return isRunning ? "正在读取" : "读取";
+      case "Bash":
+        return isRunning ? "正在执行命令" : "执行命令";
+      case "Grep":
+      case "Glob":
+        return isRunning ? "正在检索" : "检索";
+      case "WebSearch":
+        return isRunning ? "正在联网搜索" : "联网搜索";
+      case "Fetch":
+        return isRunning ? "正在抓取网页" : "抓取网页";
+      case "Subagent":
+        return isRunning ? "正在运行子智能体" : "委托子智能体";
+      case "Swarm":
+        return isRunning ? "正在调度蜂群" : "调度蜂群";
+      default:
+        return verb;
+    }
+  }
+  switch (verb) {
+    case "Read":
+      return isRunning ? "Reading" : "Read";
+    case "Bash":
+      return isRunning ? "Running command" : "Ran";
+    case "Grep":
+    case "Glob":
+      return isRunning ? "Searching" : "Searched";
+    case "WebSearch":
+      return isRunning ? "Searching web" : "Searched web";
+    case "Fetch":
+      return isRunning ? "Fetching" : "Fetched";
+    case "Subagent":
+      return isRunning ? "Running subagent" : "Delegated";
+    case "Swarm":
+      return isRunning ? "Coordinating swarm" : "Swarm";
+    default:
+      return verb;
+  }
+}
+
+interface ConsolidatedStepItem {
+  readonly id: string;
+  readonly content: string;
+  readonly status: "pending" | "in_progress" | "done" | "skipped" | "failed";
+}
+
+interface ConsolidatedTurnPlan {
+  readonly focus?: string;
+  readonly steps: readonly ConsolidatedStepItem[];
+}
+
+function normalizeStepStatus(raw: unknown): ConsolidatedStepItem["status"] {
+  if (raw === "in_progress") return "in_progress";
+  if (raw === "done" || raw === "completed") return "done";
+  if (raw === "skipped" || raw === "cancelled") return "skipped";
+  if (raw === "failed") return "failed";
+  return "pending";
+}
+
+function isStepOrFocusToolName(name: string): boolean {
+  const lower = name.trim().toLowerCase();
+  return (
+    lower === "update_steps" ||
+    lower === "update_focus" ||
+    lower === "todo_list" ||
+    lower === "todowrite"
+  );
+}
+
+/**
+ * Fold ALL `update_steps`, `update_focus`, and `todo_list` tool calls inside an
+ * assistant turn into ONE live checklist state (eliminating duplicate cards!).
+ */
+function extractConsolidatedTurnPlan(
+  toolCalls: readonly ToolCallBlock[] | undefined,
+): ConsolidatedTurnPlan | null {
+  if (!toolCalls || toolCalls.length === 0) return null;
+  let focus: string | undefined;
+  let items: ConsolidatedStepItem[] = [];
+  const itemById = new Map<string, number>();
+
+  for (const tc of toolCalls) {
+    const lower = tc.name.trim().toLowerCase();
+    if (!isStepOrFocusToolName(lower)) continue;
+    let parsed: Record<string, unknown>;
+    try {
+      parsed = JSON.parse(tc.argsJson) as Record<string, unknown>;
+    } catch {
+      continue;
+    }
+
+    if (typeof parsed["focus"] === "string" && parsed["focus"].trim()) {
+      focus = parsed["focus"].trim();
+    }
+    if (lower === "update_focus") continue;
+
+    if (lower === "update_steps" && Array.isArray(parsed["steps"])) {
+      items = [];
+      itemById.clear();
+      parsed["steps"].forEach((raw, idx) => {
+        if (!raw || typeof raw !== "object") return;
+        const rec = raw as Record<string, unknown>;
+        const title = typeof rec["title"] === "string" ? rec["title"].trim() : "";
+        if (!title) return;
+        const id = String(idx + 1);
+        itemById.set(id, items.length);
+        items.push({ id, content: title, status: normalizeStepStatus(rec["status"]) });
+      });
+      continue;
+    }
+
+    if ((lower === "todo_list" || lower === "todowrite") && Array.isArray(parsed["todos"])) {
+      const merge = parsed["merge"] === true;
+      if (!merge) {
+        items = [];
+        itemById.clear();
+      }
+      parsed["todos"].forEach((raw, idx) => {
+        if (!raw || typeof raw !== "object") return;
+        const rec = raw as Record<string, unknown>;
+        const id = typeof rec["id"] === "string" && rec["id"].trim() ? rec["id"].trim() : String(idx + 1);
+        const content = typeof rec["content"] === "string" ? rec["content"].trim() : "";
+        const status = normalizeStepStatus(rec["status"]);
+        const existingIdx = itemById.get(id);
+        if (existingIdx !== undefined && items[existingIdx]) {
+          items[existingIdx] = {
+            id,
+            content: content || items[existingIdx]!.content,
+            status,
+          };
+        } else if (content) {
+          itemById.set(id, items.length);
+          items.push({ id, content, status });
+        }
+      });
+    }
+  }
+
+  if (items.length === 0 && !focus) return null;
+  return { ...(focus ? { focus } : {}), steps: items };
+}
+
+function StepStatusIcon({
+  status,
+  isRunning,
+}: {
+  readonly status: ConsolidatedStepItem["status"];
+  readonly isRunning: boolean;
+}) {
+  if (status === "done") {
+    return (
+      <svg viewBox="0 0 16 16" className="h-4 w-4 shrink-0 text-zenshi-fg-secondary" aria-hidden="true">
+        <circle cx="8" cy="8" r="6" fill="none" stroke="currentColor" strokeWidth="1.3" />
+        <path d="M5.4 8.2L7.2 10L10.8 6.2" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" />
+      </svg>
+    );
+  }
+  if (status === "failed") {
+    return (
+      <svg viewBox="0 0 16 16" className="h-4 w-4 shrink-0 text-zenshi-danger" aria-hidden="true">
+        <circle cx="8" cy="8" r="6" fill="none" stroke="currentColor" strokeWidth="1.4" />
+        <path d="M8 5v3.6M8 11h.01" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+      </svg>
+    );
+  }
+  if (status === "skipped") {
+    return (
+      <svg viewBox="0 0 16 16" className="h-4 w-4 shrink-0 text-zenshi-muted opacity-65" aria-hidden="true">
+        <circle cx="8" cy="8" r="5.8" fill="none" stroke="currentColor" strokeWidth="1.1" strokeDasharray="3.3 2.7" />
+      </svg>
+    );
+  }
+  if (status === "in_progress" && isRunning) {
+    return (
+      <AgentPulseMatrix
+        className="h-3.5 w-3.5 text-zenshi-fg-secondary"
+        testId="status-loading-spinner"
+      />
+    );
+  }
+  return (
+    <svg viewBox="0 0 16 16" className="h-4 w-4 shrink-0 text-zenshi-muted" aria-hidden="true">
+      <circle cx="8" cy="8" r="5.8" fill="none" stroke="currentColor" strokeWidth="1.2" />
+    </svg>
+  );
+}
+
+function formatWorkedDuration(ms: number, isZh: boolean): string {
+  const sec = Math.max(1, Math.round(ms / 1000));
+  if (sec < 60) return isZh ? `${sec}s` : `${sec}s`;
+  const mins = Math.floor(sec / 60);
+  const rem = sec % 60;
+  if (mins < 60) return rem > 0 ? `${mins}m ${rem}s` : `${mins}m`;
+  const hrs = Math.floor(mins / 60);
+  return `${hrs}h ${mins % 60}m`;
+}
+
+const ConsolidatedStepsHeaderAndCard = memo(function ConsolidatedStepsHeaderAndCard({
+  plan,
+  isRunning,
+  durationMs,
+}: {
+  readonly plan: ConsolidatedTurnPlan;
+  readonly isRunning: boolean;
+  readonly durationMs: number;
+}) {
+  const { locale } = useI18n();
+  const isZh = locale.startsWith("zh");
+  const [planOpen, setPlanOpen] = useState(true);
+
+  const skippedCount = plan.steps.filter((s) => s.status === "skipped").length;
+  const failedCount = plan.steps.filter((s) => s.status === "failed").length;
+  const doneCount = plan.steps.filter((s) => s.status === "done").length;
+  const totalCount = Math.max(0, plan.steps.length - skippedCount);
+  const ratio = totalCount > 0 ? Math.min(1, doneCount / totalCount) : 0;
+  const circ = 28.274;
+
+  const progressText = [
+    totalCount > 0 ? `${doneCount}/${totalCount} steps` : "",
+    failedCount > 0 ? (isZh ? `${failedCount} 失败` : `${failedCount} failed`) : "",
+    skippedCount > 0 ? (isZh ? `${skippedCount} 跳过` : `${skippedCount} skipped`) : "",
+  ]
+    .filter(Boolean)
+    .join(" · ");
+
+  return (
+    <div className="my-1.5" data-testid="step-plan-wrapper">
+      <div className="flex min-w-0 items-center gap-2 text-xs text-zenshi-muted">
+        {isRunning && plan.focus ? (
+          <span className="zenshi-shimmer-text truncate">
+            <span className="shimmer-text-mask">
+              <span className="shimmer-text-track">{plan.focus}</span>
+            </span>
+          </span>
+        ) : (
+          <span className="shrink-0 tabular-nums">
+            {isRunning
+              ? isZh
+                ? "正在执行…"
+                : "Working…"
+              : isZh
+                ? `已工作 ${formatWorkedDuration(durationMs, isZh)}`
+                : `Worked for ${formatWorkedDuration(durationMs, isZh)}`}
+          </span>
+        )}
+
+        {plan.steps.length > 0 ? (
+          <button
+            type="button"
+            data-testid="step-plan-chip"
+            aria-expanded={planOpen}
+            onClick={() => setPlanOpen((v) => !v)}
+            className="inline-flex h-6 shrink-0 items-center gap-1.5 rounded-md px-1.5 tabular-nums text-zenshi-muted transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg motion-reduce:transition-none"
+          >
+            <svg viewBox="0 0 14 14" className="h-3 w-3 shrink-0" aria-hidden="true">
+              <circle cx="7" cy="7" r="4.5" fill="none" stroke="currentColor" strokeOpacity="0.25" strokeWidth="2" />
+              <circle
+                cx="7"
+                cy="7"
+                r="4.5"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2"
+                strokeLinecap="round"
+                strokeDasharray={`${(ratio * circ).toFixed(2)} ${circ}`}
+                transform="rotate(-90 7 7)"
+              />
+            </svg>
+            <span>{progressText}</span>
+            {planOpen ? (
+              <ChevronDown className="h-3 w-3 opacity-70" aria-hidden="true" />
+            ) : (
+              <ChevronRight className="h-3 w-3 opacity-70" aria-hidden="true" />
+            )}
+          </button>
+        ) : null}
+      </div>
+
+      {plan.steps.length > 0 ? (
+        <div
+          className={`grid transition-[grid-template-rows,opacity] duration-200 ease-out motion-reduce:transition-none ${
+            planOpen ? "mt-1.5 grid-rows-[1fr] opacity-100" : "grid-rows-[0fr] opacity-0"
+          }`}
+        >
+          <div className="min-h-0 overflow-hidden">
+            <div
+              data-testid="step-plan"
+              className="rounded-xl border border-zenshi-border bg-zenshi-card px-3 py-2"
+            >
+              <ol
+                aria-label={
+                  isZh
+                    ? `计划，已完成 ${doneCount} 步，共 ${totalCount} 步`
+                    : `Plan, ${doneCount} of ${totalCount} steps done`
+                }
+                className="m-0 flex list-none flex-col gap-2 p-0 text-xs"
+              >
+                {plan.steps.map((step) => (
+                  <li
+                    key={step.id}
+                    data-testid="step-plan-item"
+                    data-status={step.status}
+                    className="flex min-w-0 items-center gap-2.5"
+                  >
+                    <StepStatusIcon status={step.status} isRunning={isRunning} />
+                    <span
+                      className={
+                        step.status === "skipped"
+                          ? "min-w-0 truncate text-zenshi-muted line-through"
+                          : step.status === "done"
+                            ? "min-w-0 truncate text-zenshi-muted"
+                            : "min-w-0 truncate text-zenshi-fg"
+                      }
+                    >
+                      {step.content}
+                    </span>
+                  </li>
+                ))}
+              </ol>
+            </div>
+          </div>
+        </div>
+      ) : null}
+    </div>
+  );
+});
+
+interface ParsedTodoChecklistPayload {
+  readonly focus?: string;
+  readonly todos: readonly {
+    readonly id: string;
+    readonly content: string;
+    readonly status: "pending" | "in_progress" | "completed" | "cancelled";
+  }[];
+}
+
+function parseTodoToolCall(toolCall: ToolCallBlock): ParsedTodoChecklistPayload | null {
+  const lower = toolCall.name.trim().toLowerCase();
+  if (lower !== "todo_list" && lower !== "todowrite") return null;
+  try {
+    const parsed = JSON.parse(toolCall.argsJson) as Record<string, unknown>;
+    if (!Array.isArray(parsed["todos"])) return null;
+    const todos = parsed["todos"]
+      .filter((x): x is Record<string, unknown> => typeof x === "object" && x !== null)
+      .map((item, idx) => ({
+        id: typeof item["id"] === "string" ? item["id"] : String(idx + 1),
+        content: typeof item["content"] === "string" ? item["content"] : "",
+        status: (
+          item["status"] === "in_progress" ||
+          item["status"] === "completed" ||
+          item["status"] === "cancelled"
+            ? item["status"]
+            : "pending"
+        ) as "pending" | "in_progress" | "completed" | "cancelled",
+      }))
+      .filter((item) => item.content.length > 0);
+    if (todos.length === 0) return null;
+    return {
+      ...(typeof parsed["focus"] === "string" && parsed["focus"].trim()
+        ? { focus: parsed["focus"].trim() }
+        : {}),
+      todos,
+    };
+  } catch {
+    return null;
+  }
+}
+
+const InlineTodoChecklistCard = memo(function InlineTodoChecklistCard({
+  payload,
+  isRunning,
+}: {
+  readonly payload: ParsedTodoChecklistPayload;
+  readonly isRunning: boolean;
+}) {
+  const { locale } = useI18n();
+  const isZh = locale.startsWith("zh");
+  const [open, setOpen] = useState(true);
+  const completedCount = payload.todos.filter((t) => t.status === "completed").length;
+  const activeItem = payload.todos.find((t) => t.status === "in_progress");
+  const headerLabel =
+    activeItem?.content ??
+    payload.focus ??
+    (isZh ? "任务进度清单" : "Task checklist");
+
+  return (
+    <div
+      data-testid="inline-todo-checklist"
+      className="my-1.5 overflow-hidden rounded-xl border border-zenshi-border bg-zenshi-card"
+    >
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        aria-expanded={open}
+        className="flex min-h-8 w-full items-center justify-between gap-2 bg-[var(--zenshi-fill-subtle)] px-3 py-1.5 text-left text-xs transition-colors duration-150 hover:bg-[var(--zenshi-hover)] motion-reduce:transition-none"
+      >
+        <span className="flex min-w-0 items-center gap-2">
+          <span className="shrink-0 rounded-md bg-zenshi-card px-1.5 py-0.5 font-mono text-[11px] tabular-nums text-zenshi-fg-secondary">
+            {completedCount}/{payload.todos.length}
+          </span>
+          {isRunning || activeItem ? (
+            <span className="zenshi-shimmer-text truncate font-medium text-zenshi-fg">
+              <span className="shimmer-text-mask">
+                <span className="shimmer-text-track">{headerLabel}</span>
+              </span>
+            </span>
+          ) : (
+            <span className="truncate font-medium text-zenshi-fg">{headerLabel}</span>
+          )}
+        </span>
+        {open ? (
+          <ChevronDown className="h-3.5 w-3.5 shrink-0 text-zenshi-muted" aria-hidden="true" />
+        ) : (
+          <ChevronRight className="h-3.5 w-3.5 shrink-0 text-zenshi-muted" aria-hidden="true" />
+        )}
+      </button>
+
+      <div
+        className={`grid transition-[grid-template-rows,opacity] duration-200 ease-out motion-reduce:transition-none ${
+          open ? "grid-rows-[1fr] opacity-100" : "grid-rows-[0fr] opacity-0"
+        }`}
+      >
+        <div className="min-h-0 overflow-hidden">
+          <ul className="divide-y divide-zenshi-border px-3 py-1.5 text-xs">
+            {payload.todos.map((item) => {
+              const isDone = item.status === "completed";
+              const isActive = item.status === "in_progress";
+              return (
+                <li
+                  key={item.id}
+                  className="group/todo flex items-center gap-2 py-1"
+                >
+                  {isDone ? (
+                    <Check className="h-3.5 w-3.5 shrink-0 text-zenshi-success" aria-hidden="true" />
+                  ) : isActive ? (
+                    <AgentPulseMatrix className="h-3.5 w-3.5 text-zenshi-fg-secondary" />
+                  ) : (
+                    <span className="h-2 w-2 shrink-0 rounded-full border border-zenshi-border-strong" />
+                  )}
+                  <span
+                    className={
+                      isDone
+                        ? "text-zenshi-muted line-through transition-colors duration-150 group-hover/todo:text-zenshi-fg-secondary group-hover/todo:no-underline"
+                        : isActive
+                          ? "font-medium text-zenshi-fg"
+                          : "text-zenshi-fg-secondary"
+                    }
+                  >
+                    {item.content}
+                  </span>
+                </li>
+              );
+            })}
+          </ul>
+        </div>
+      </div>
+    </div>
+  );
+});
+
+const CompactionStepRow = memo(function CompactionStepRow({
+  compaction,
+}: {
+  readonly compaction: {
+    readonly status: "running" | "done";
+    readonly reason?: "manual" | "auto" | "overflow";
+    readonly summary?: string;
+    readonly tokensBefore?: number;
+    readonly tokensAfter?: number;
+    readonly summaryVersion?: number;
+    readonly customInstructions?: string;
+  };
+}) {
+  const { locale } = useI18n();
+  const isZh = locale.startsWith("zh");
+  const [expanded, setExpanded] = useState(false);
+
+  if (compaction.status === "running") {
+    const liveLabel = isZh ? "正在压缩上下文…" : "Compacting conversation context…";
+    return (
+      <div className="my-1" data-testid="compaction-timeline-row">
+        <div className="-ml-1.5 inline-flex min-h-7 items-center gap-1.5 px-1.5 text-xs text-zenshi-muted">
+          <span className="zenshi-shimmer-text">
+            <span className="shimmer-text-mask">
+              <span className="shimmer-text-track">{liveLabel}</span>
+            </span>
+          </span>
+        </div>
+      </div>
+    );
+  }
+
+  const savedTokens =
+    compaction.tokensBefore !== undefined && compaction.tokensAfter !== undefined
+      ? Math.max(0, compaction.tokensBefore - compaction.tokensAfter)
+      : 0;
+  const savedLabel =
+    savedTokens >= 1000
+      ? `${(savedTokens / 1000).toFixed(1)}k`
+      : savedTokens > 0
+        ? String(savedTokens)
+        : null;
+  const titleText = isZh
+    ? `上下文已压缩${compaction.summaryVersion ? ` (v${compaction.summaryVersion})` : ""}${savedLabel ? ` · 节省 ${savedLabel} tokens` : ""}`
+    : `Context compacted${compaction.summaryVersion ? ` (v${compaction.summaryVersion})` : ""}${savedLabel ? ` · saved ${savedLabel} tokens` : ""}`;
+  const hasSummary = Boolean(compaction.summary && compaction.summary.trim().length > 0);
+
+  return (
+    <div className="my-3" data-testid="compaction-timeline-row">
+      <div className="flex items-center gap-3">
+        <div className="h-px flex-1 bg-zenshi-border" />
+        <button
+          type="button"
+          disabled={!hasSummary}
+          onClick={() => setExpanded((v) => !v)}
+          aria-expanded={hasSummary ? expanded : undefined}
+          className="inline-flex h-7 items-center gap-1.5 rounded-full border border-zenshi-border bg-zenshi-surface px-3 text-[11px] tabular-nums text-zenshi-muted transition-colors duration-150 hover:border-zenshi-border-strong hover:text-zenshi-fg disabled:hover:border-zenshi-border motion-reduce:transition-none"
+        >
+          <span>{titleText}</span>
+          {hasSummary ? (
+            expanded ? (
+              <ChevronDown className="h-3 w-3 shrink-0" aria-hidden="true" />
+            ) : (
+              <ChevronRight className="h-3 w-3 shrink-0" aria-hidden="true" />
+            )
+          ) : null}
+        </button>
+        <div className="h-px flex-1 bg-zenshi-border" />
+      </div>
+
+      {hasSummary ? (
+        <div
+          className={`grid transition-[grid-template-rows,opacity] duration-200 ease-out motion-reduce:transition-none ${
+            expanded ? "mt-2 grid-rows-[1fr] opacity-100" : "grid-rows-[0fr] opacity-0"
+          }`}
+        >
+          <div className="min-h-0 overflow-hidden">
+            <div className="max-h-96 overflow-y-auto rounded-xl border border-zenshi-border bg-zenshi-surface px-3.5 py-2.5 whitespace-pre-wrap text-xs leading-relaxed text-zenshi-fg-secondary">
+              {compaction.summary}
+            </div>
+          </div>
+        </div>
+      ) : null}
+    </div>
+  );
+});
+
+const ToolCallCard = memo(function ToolCallCard({
+  toolCall,
+  onOpenWorkspaceFile,
+}: {
+  readonly toolCall: ToolCallBlock;
+  readonly onOpenWorkspaceFile?: (filePath: string, line?: number) => void;
+}) {
+  const { locale } = useI18n();
+  const isZh = locale.startsWith("zh");
+  // Default collapsed during and after execution; auto-expand only on error.
+  const [expanded, setExpanded] = useState(toolCall.status === "error");
+  const [showFullOutput, setShowFullOutput] = useState(false);
+  const [showAllParams, setShowAllParams] = useState(false);
+  const outputPreRef = useRef<HTMLPreElement | null>(null);
+  const [liveMs, setLiveMs] = useState(() => Math.max(0, Date.now() - toolCall.startedAt));
+
+  const todoPayload = useMemo(() => parseTodoToolCall(toolCall), [toolCall]);
+  const lowerToolName = toolCall.name.trim().toLowerCase();
+  const isHiddenStepTool = isStepOrFocusToolName(lowerToolName);
+  const subagentMeta = useMemo(() => {
+    if (lowerToolName !== "invoke_subagent" && lowerToolName !== "subagent") return null;
+    try {
+      const obj = JSON.parse(toolCall.argsJson) as Record<string, unknown>;
+      return {
+        role: typeof obj["role"] === "string" ? obj["role"] : typeof obj["Role"] === "string" ? obj["Role"] : "Subagent",
+        typeName:
+          typeof obj["typeName"] === "string"
+            ? obj["typeName"]
+            : typeof obj["TypeName"] === "string"
+              ? obj["TypeName"]
+              : "",
+        prompt:
+          typeof obj["prompt"] === "string"
+            ? obj["prompt"]
+            : typeof obj["Prompt"] === "string"
+              ? obj["Prompt"]
+              : "",
+      };
+    } catch {
+      return { role: "Subagent", typeName: "", prompt: "" };
+    }
+  }, [lowerToolName, toolCall.argsJson]);
+
+  useEffect(() => {
+    if (toolCall.status === "error") {
+      setExpanded(true);
+    }
+  }, [toolCall.status]);
+
+  useEffect(() => {
+    if (toolCall.status !== "running") return;
+    const timer = setInterval(() => {
+      setLiveMs(Math.max(0, Date.now() - toolCall.startedAt));
+    }, 500);
+    return () => clearInterval(timer);
+  }, [toolCall.status, toolCall.startedAt]);
+
+  useEffect(() => {
+    if (expanded && toolCall.status === "running" && outputPreRef.current) {
+      outputPreRef.current.scrollTop = outputPreRef.current.scrollHeight;
+    }
+  }, [expanded, toolCall.status, toolCall.output]);
+
+  const { verb, target } = useMemo(() => formatToolCallHeading(toolCall), [toolCall]);
+  const diffStats = useMemo(() => countDiffChanges(toolCall.diff), [toolCall.diff]);
+  const targetFilePath = useMemo(() => extractToolFilePath(toolCall), [toolCall]);
+
+  const parsedParamRows = useMemo(() => {
+    try {
+      const obj = JSON.parse(toolCall.argsJson) as Record<string, unknown>;
+      const labelDict = isZh ? HUMAN_PARAM_LABELS_ZH : HUMAN_PARAM_LABELS_EN;
+      return Object.entries(obj)
+        .filter(([, v]) => v !== undefined && v !== null && v !== "")
+        .map(([k, v]) => ({
+          key: k,
+          label: labelDict[k] ?? k,
+          value: typeof v === "string" ? v : JSON.stringify(v),
+        }));
+    } catch {
+      return [];
+    }
+  }, [isZh, toolCall.argsJson]);
+
+  if (isHiddenStepTool || todoPayload) {
+    return null;
+  }
+
+  if (subagentMeta) {
+    const runningSub = toolCall.status === "running";
+    const errSub = toolCall.status === "error";
+    return (
+      <div
+        data-testid="inline-subagent-card"
+        className="my-1 rounded-xl border border-zenshi-border bg-zenshi-card px-3 py-2 text-xs"
+      >
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex min-w-0 items-center gap-2">
+            {runningSub ? (
+              <AgentPulseMatrix className="h-3.5 w-3.5 text-zenshi-fg-secondary" />
+            ) : errSub ? (
+              <span className="h-2 w-2 shrink-0 rounded-full bg-zenshi-danger" />
+            ) : (
+              <Check className="h-3.5 w-3.5 shrink-0 text-zenshi-success" aria-hidden="true" />
+            )}
+            <span className="truncate font-medium text-zenshi-fg">{subagentMeta.role}</span>
+            {subagentMeta.typeName ? (
+              <span className="shrink-0 rounded-md bg-[var(--zenshi-fill-subtle)] px-1.5 py-0.5 font-mono text-[11px] text-zenshi-muted">
+                {subagentMeta.typeName}
+              </span>
+            ) : null}
+          </div>
+          <button
+            type="button"
+            onClick={() => setExpanded((v) => !v)}
+            className="inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-[11px] text-zenshi-muted hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg"
+          >
+            <span>{runningSub ? (isZh ? "运行中" : "Running") : errSub ? (isZh ? "失败" : "Error") : isZh ? "已完成" : "Done"}</span>
+            {expanded ? <ChevronDown className="h-3 w-3" /> : <ChevronRight className="h-3 w-3" />}
+          </button>
+        </div>
+        {expanded ? (
+          <div className="mt-2 space-y-1.5 border-t border-zenshi-border pt-2 text-[11px] text-zenshi-fg-secondary">
+            {subagentMeta.prompt ? (
+              <div className="line-clamp-3 whitespace-pre-wrap">{subagentMeta.prompt}</div>
+            ) : null}
+            {toolCall.output ? (
+              <pre className="max-h-40 overflow-auto rounded-md bg-zenshi-bg px-2.5 py-1.5 font-mono text-[11px] text-zenshi-fg-secondary">
+                {toolCall.output}
+              </pre>
+            ) : null}
+          </div>
+        ) : null}
+      </div>
+    );
+  }
+
+  const isRunning = toolCall.status === "running";
+  const humanVerb = formatHumanToolVerb(verb, isRunning, isZh);
+
+  const durationLabel =
+    !isRunning && toolCall.durationMs !== undefined
+      ? toolCall.durationMs >= 1000
+        ? `${(toolCall.durationMs / 1000).toFixed(1)}s`
+        : `${toolCall.durationMs}ms`
+      : isRunning && liveMs >= 2000
+        ? `${Math.round(liveMs / 1000)}s`
+        : null;
+
+  const outputLines = useMemo(
+    () => (toolCall.output ? toolCall.output.split(/\r?\n/) : []),
+    [toolCall.output],
+  );
+  const canFoldOutput = !showFullOutput && !isRunning && outputLines.length > 26;
+  const displayedOutput = canFoldOutput
+    ? [...outputLines.slice(0, 8), `… (${outputLines.length - 16} lines omitted) …`, ...outputLines.slice(-8)].join("\n")
+    : toolCall.output;
+
+  const visibleParams = showAllParams ? parsedParamRows : parsedParamRows.slice(0, 4);
+
+  return (
+    <div className="my-0.5">
+      <div className="group/tool -ml-1.5 flex min-h-7 w-full items-center justify-between gap-2 rounded-md px-1.5 py-0.5 text-xs transition-colors duration-150 ease-out hover:bg-[var(--zenshi-hover)] motion-reduce:transition-none">
+        <button
+          type="button"
+          onClick={() => setExpanded((v) => !v)}
+          aria-expanded={expanded}
+          className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
+        >
+          {toolCall.status === "error" ? (
+            <span aria-hidden="true" className="h-2 w-2 shrink-0 rounded-full bg-zenshi-danger" />
+          ) : null}
+
+          {isRunning ? (
+            <span className="zenshi-shimmer-text truncate">
+              <span className="shimmer-text-mask">
+                <span className="shimmer-text-track">
+                  {humanVerb}
+                  {target ? ` ${target}` : "…"}
+                </span>
+              </span>
+            </span>
+          ) : (
+            <>
+              <span className="shrink-0 text-zenshi-muted">{humanVerb}</span>
+              {target ? (
+                <span className="truncate font-mono text-zenshi-fg-secondary">{target}</span>
+              ) : null}
+            </>
+          )}
+
+          {expanded ? (
+            <ChevronDown className="h-3.5 w-3.5 shrink-0 text-zenshi-muted" aria-hidden="true" />
+          ) : (
+            <ChevronRight className="h-3.5 w-3.5 shrink-0 text-zenshi-muted opacity-50 transition-opacity duration-150 group-hover/tool:opacity-90" aria-hidden="true" />
+          )}
+        </button>
+
+        <span className="flex shrink-0 items-center gap-2 font-mono text-[11px] tabular-nums">
+          {targetFilePath && onOpenWorkspaceFile ? (
+            <button
+              type="button"
+              onClick={() => onOpenWorkspaceFile(targetFilePath)}
+              aria-label={isZh ? "打开文件" : "Open file"}
+              className="inline-flex h-6 w-6 items-center justify-center rounded-md text-zenshi-muted opacity-0 transition-opacity duration-150 group-hover/tool:opacity-100 focus-visible:opacity-100 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg motion-reduce:transition-none"
+            >
+              <ExternalLink className="h-3 w-3" aria-hidden="true" />
+            </button>
+          ) : null}
+          {diffStats ? (
+            <span className="inline-flex items-center gap-1">
+              {diffStats.adds > 0 ? (
+                <span className="text-zenshi-success">+{diffStats.adds}</span>
+              ) : null}
+              {diffStats.dels > 0 ? (
+                <span className="text-zenshi-danger">-{diffStats.dels}</span>
+              ) : null}
+            </span>
+          ) : null}
+          {durationLabel ? <span className="text-zenshi-muted">{durationLabel}</span> : null}
+          {toolCall.status === "error" ? (
+            <span className="font-sans font-medium text-zenshi-danger">
+              {isZh ? "异常" : "error"}
+            </span>
+          ) : null}
+        </span>
+      </div>
+
+      {expanded ? (
+        <div className="mt-1 ml-1 space-y-1.5 border-l border-zenshi-border pl-3 pb-1 text-xs">
+          {verb === "Bash" && target ? (
+            <div className="rounded-md border border-zenshi-border bg-zenshi-surface">
+              <div className="flex items-center justify-between border-b border-zenshi-border px-2.5 py-1 font-mono text-[11px] text-zenshi-fg-secondary">
+                <span className="truncate">{target.startsWith("$") ? target : `$ ${target}`}</span>
+                {durationLabel ? <span className="shrink-0 text-zenshi-muted">{durationLabel}</span> : null}
+              </div>
+              {displayedOutput ? (
+                <pre
+                  ref={outputPreRef}
+                  className="max-h-56 overflow-auto px-2.5 py-2 font-mono text-[11px] text-zenshi-fg-secondary"
+                >
+                  {displayedOutput}
+                </pre>
+              ) : null}
+              {canFoldOutput ? (
+                <button
+                  type="button"
+                  onClick={() => setShowFullOutput(true)}
+                  className="w-full border-t border-zenshi-border px-2.5 py-1 text-left text-[11px] text-zenshi-muted hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg"
+                >
+                  {isZh
+                    ? `展开全部 ${outputLines.length} 行终端输出`
+                    : `Show all ${outputLines.length} output lines`}
+                </button>
+              ) : null}
+            </div>
+          ) : (
+            <>
+              {!toolCall.diff && visibleParams.length > 0 ? (
+                <div className="rounded-md border border-zenshi-border bg-zenshi-surface px-2.5 py-1.5 text-[11px]">
+                  <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1">
+                    {visibleParams.map((p) => (
+                      <Fragment key={p.key}>
+                        <dt className="text-zenshi-muted">{p.label}</dt>
+                        <dd className="truncate font-mono text-zenshi-fg-secondary">{p.value}</dd>
+                      </Fragment>
+                    ))}
+                  </dl>
+                  {parsedParamRows.length > 4 && !showAllParams ? (
+                    <button
+                      type="button"
+                      onClick={() => setShowAllParams(true)}
+                      className="mt-1 text-[11px] text-zenshi-primary hover:underline"
+                    >
+                      {isZh
+                        ? `显示全部 ${parsedParamRows.length} 项参数`
+                        : `Show all ${parsedParamRows.length} parameters`}
+                    </button>
+                  ) : null}
+                </div>
+              ) : null}
+              {toolCall.diff ? <InlineDiffView diff={toolCall.diff} /> : null}
+              {displayedOutput ? (
+                <pre
+                  ref={outputPreRef}
+                  className="max-h-56 overflow-auto rounded-md bg-zenshi-surface px-2.5 py-2 font-mono text-[11px] text-zenshi-fg-secondary"
+                >
+                  {displayedOutput}
+                </pre>
+              ) : null}
+            </>
+          )}
+        </div>
+      ) : null}
+    </div>
+  );
+});
+
+function ArtifactCard({
+  artifact,
+  onOpen,
+}: {
+  readonly artifact: ArtifactSummary;
+  readonly onOpen: (artifact: ArtifactSummary) => void;
+}) {
+  const { t } = useI18n();
+  const Icon =
+    artifact.kind === "html"
+      ? Globe
+      : artifact.kind === "mermaid"
+        ? Layers
+        : artifact.kind === "diff"
+          ? FileDiff
+          : artifact.kind === "code"
+            ? FileCode2
+            : FileText;
+
+  return (
+    <button
+      type="button"
+      onClick={() => onOpen(artifact)}
+      className="mt-2 flex w-full items-center justify-between gap-3 rounded-md border border-zenshi-border bg-zenshi-card px-3 py-2 text-left transition-colors duration-150 ease-out hover:border-zenshi-border-strong hover:bg-[var(--zenshi-hover)] motion-reduce:transition-none"
+    >
+      <span className="flex min-w-0 items-center gap-2">
+        <Icon className="h-4 w-4 shrink-0 text-zenshi-primary" aria-hidden="true" />
+        <span className="min-w-0">
+          <span className="block truncate text-[13px] font-medium text-zenshi-fg">
+            {artifact.title}
+          </span>
+          <span className="block font-mono text-[11px] text-zenshi-muted">
+            {artifact.kind}
+          </span>
+        </span>
+      </span>
+      <span className="shrink-0 rounded-md border border-zenshi-border bg-[var(--zenshi-fill-subtle)] px-2 py-0.5 text-[11px] font-medium text-zenshi-fg-secondary">
+        {t("chat.openInAux")}
+      </span>
+    </button>
+  );
+}
+
+function PendingApprovalBanner({
+  item,
+  onRespond,
+}: {
+  readonly item: PendingToolApprovalItem;
+  readonly onRespond: (requestId: string, decision: ApprovalDecisionType) => void;
+}) {
+  const { t, locale } = useI18n();
+  const isZh = locale.startsWith("zh");
+  const parsedArgs = useMemo(() => {
+    try {
+      return JSON.parse(item.argsJson) as Record<string, unknown>;
+    } catch {
+      return null;
+    }
+  }, [item.argsJson]);
+
+  const isExitPlanMode = item.toolName === "exit_plan_mode";
+  const planSummaryText =
+    isExitPlanMode && typeof parsedArgs?.["planSummary"] === "string"
+      ? parsedArgs["planSummary"]
+      : isExitPlanMode && typeof parsedArgs?.["plan"] === "string"
+        ? parsedArgs["plan"]
+        : null;
+  const shellCommand =
+    item.toolName === "bash" && typeof parsedArgs?.["command"] === "string"
+      ? parsedArgs["command"]
+      : null;
+  const targetPath =
+    typeof parsedArgs?.["path"] === "string" ? parsedArgs["path"] : null;
+
+  if (isExitPlanMode && planSummaryText) {
+    return (
+      <div
+        className="rounded-xl border border-zenshi-border-strong bg-zenshi-card p-3 text-xs"
+        data-testid="plan-approval-card"
+      >
+        <div className="mb-2 flex items-center justify-between gap-2">
+          <span className="inline-flex items-center gap-1.5 text-[13px] font-medium text-zenshi-fg">
+            <FileText className="h-4 w-4 text-zenshi-primary" aria-hidden="true" />
+            <span>{isZh ? "实施计划已就绪，请审批" : "Plan ready for review"}</span>
+          </span>
+        </div>
+        <div className="max-h-72 overflow-y-auto border-y border-zenshi-border bg-zenshi-bg px-3 py-2.5 text-xs leading-relaxed text-zenshi-fg">
+          <MarkdownBody
+            content={planSummaryText}
+            messageId={`plan-${item.requestId}`}
+            resolvedTheme="light"
+            onOpenArtifact={() => {}}
+          />
+        </div>
+        <div className="mt-3 flex items-center justify-end gap-2">
+          <button
+            type="button"
+            onClick={() => onRespond(item.requestId, "decline")}
+            className="rounded-md border border-zenshi-border px-3 py-1.5 text-xs font-medium text-zenshi-fg-secondary transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg"
+          >
+            {isZh ? "退回修改" : "Revise Plan"}
+          </button>
+          <button
+            type="button"
+            data-testid="plan-proceed-btn"
+            onClick={() => onRespond(item.requestId, "accept")}
+            className="rounded-md px-3.5 py-1.5 text-xs font-medium transition-colors duration-150"
+            style={{
+              backgroundColor: "var(--zenshi-primary)",
+              color: "var(--zenshi-primary-fg)",
+            }}
+          >
+            {isZh ? "批准计划并继续执行" : "Proceed with Plan"}
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div
+      className="rounded-2xl border border-zenshi-border-strong bg-zenshi-surface p-2.5 text-xs"
+      data-testid="tool-approval-card"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="inline-flex items-center gap-1.5 font-semibold text-zenshi-fg">
+          <ShieldAlert className="h-3.5 w-3.5 text-zenshi-warning" aria-hidden="true" />
+          <span>{t("approval.required")}:</span>
+          <span className="font-mono text-zenshi-primary">{item.toolName}</span>
+          {targetPath ? (
+            <span className="font-mono font-normal text-zenshi-fg-secondary">{targetPath}</span>
+          ) : null}
+        </span>
+        <span className="truncate font-mono text-[11px] text-zenshi-muted">{item.cwd}</span>
+      </div>
+
+      {item.previewDiff ? (
+        <InlineDiffView diff={item.previewDiff} />
+      ) : shellCommand ? (
+        <pre className="mt-2 max-h-36 overflow-auto rounded-md border border-zenshi-border bg-zenshi-bg px-2.5 py-2 font-mono text-xs text-zenshi-fg">
+          {`$ ${shellCommand}`}
+        </pre>
+      ) : (
+        <pre className="mt-2 max-h-32 overflow-auto rounded-md border border-zenshi-border bg-zenshi-bg p-2 font-mono text-[11px] text-zenshi-fg-secondary">
+          {item.argsJson}
+        </pre>
+      )}
+
+      <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
+        <span className="font-mono text-[11px] text-zenshi-muted">
+          {item.approvalScopeLabel
+            ? `Covers: ${item.approvalScopeLabel}`
+            : `Scope: ${item.toolName}`}
+        </span>
+        <div className="flex flex-wrap items-center justify-end gap-2">
+          <button
+            type="button"
+            onClick={() => onRespond(item.requestId, "decline")}
+            className="rounded-md border border-zenshi-border px-3 py-1 text-xs font-medium text-zenshi-danger transition-colors duration-150 motion-reduce:transition-none hover:bg-[var(--zenshi-danger-soft)]"
+          >
+            {t("approval.decline")}
+          </button>
+          <button
+            type="button"
+            onClick={() => onRespond(item.requestId, "acceptForSession")}
+            className="rounded-md border border-zenshi-border px-3 py-1 text-xs font-medium text-zenshi-fg transition-colors duration-150 motion-reduce:transition-none hover:bg-[var(--zenshi-hover)]"
+          >
+            {item.approvalScopeLabel
+              ? t("approval.allowScope", { scope: item.approvalScopeLabel })
+              : t("approval.allowSession")}
+          </button>
+          <button
+            type="button"
+            onClick={() => onRespond(item.requestId, "accept")}
+            className="rounded-md px-3 py-1 text-xs font-medium transition-colors duration-150 motion-reduce:transition-none"
+            style={{
+              backgroundColor: "var(--zenshi-primary)",
+              color: "var(--zenshi-primary-fg)",
+            }}
+          >
+            {t("approval.approve")}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function PendingQuestionCard({
+  item,
+  onRespond,
+}: {
+  readonly item: PendingQuestionRequest;
+  readonly onRespond: (
+    requestId: string,
+    answers: Readonly<Record<string, readonly string[]>>,
+  ) => void;
+}) {
+  const { t } = useI18n();
+  const [selected, setSelected] = useState<Record<string, string[]>>(() => {
+    const init: Record<string, string[]> = {};
+    for (const q of item.questions) {
+      if (q.options[0]) init[q.id] = [q.options[0]];
+    }
+    return init;
+  });
+  const [customNotes, setCustomNotes] = useState<Record<string, string>>({});
+  const [writeInActive, setWriteInActive] = useState<Record<string, boolean>>({});
+
+  const toggleOption = (qId: string, opt: string, multi: boolean): void => {
+    if (!multi) {
+      setWriteInActive((prev) => ({ ...prev, [qId]: false }));
+      setSelected((prev) => ({ ...prev, [qId]: [opt] }));
+      return;
+    }
+    setSelected((prev) => {
+      const cur = prev[qId] ?? [];
+      const next = cur.includes(opt) ? cur.filter((x) => x !== opt) : [...cur, opt];
+      return { ...prev, [qId]: next };
+    });
+  };
+
+  const handleSubmit = (): void => {
+    const finalAnswers: Record<string, readonly string[]> = {};
+    for (const q of item.questions) {
+      const isMulti = Boolean(q.multiSelect);
+      const note = (customNotes[q.id] ?? "").trim();
+      if (!isMulti && writeInActive[q.id] && note) {
+        // Single-select write-in replaces preset radio selection cleanly
+        finalAnswers[q.id] = [note];
+      } else {
+        const list = [...(selected[q.id] ?? [])];
+        if (isMulti && note) list.push(note);
+        finalAnswers[q.id] = list;
+      }
+    }
+    onRespond(item.requestId, finalAnswers);
+  };
+
+  const parseRecommendedPrefix = (
+    rawOpt: string,
+  ): { readonly cleanLabel: string; readonly isRecommended: boolean } => {
+    const match = /^\s*(?:\(Recommended\)|（推荐）|\[Recommended\])\s*/i.exec(rawOpt);
+    if (!match) return { cleanLabel: rawOpt, isRecommended: false };
+    return {
+      cleanLabel: rawOpt.slice(match[0].length).trim() || rawOpt,
+      isRecommended: true,
+    };
+  };
+
+  return (
+    <div
+      className="rounded-2xl border border-zenshi-border-strong bg-zenshi-card p-2.5 text-xs"
+      data-testid="structured-question-card"
+    >
+      <div className="divide-y divide-zenshi-border">
+        {item.questions.map((q) => {
+          const isMulti = Boolean(q.multiSelect);
+          const picked = selected[q.id] ?? [];
+          const isCustomSelected = Boolean(writeInActive[q.id]);
+          const noteVal = customNotes[q.id] ?? "";
+
+          return (
+            <div key={q.id} className="py-2.5 first:pt-0 last:pb-0">
+              <div className="mb-2 text-[13px] font-medium text-zenshi-fg">{q.question}</div>
+              <div
+                role={isMulti ? "group" : "radiogroup"}
+                aria-label={q.question}
+                className="flex flex-col gap-1"
+              >
+                {q.options.map((opt, idx) => {
+                  const isActive =
+                    (!isCustomSelected || isMulti) && picked.includes(opt);
+                  const { cleanLabel, isRecommended } = parseRecommendedPrefix(opt);
+                  const keyBadge = idx < 9 ? String(idx + 1) : String.fromCharCode(65 + idx - 9);
+
+                  return (
+                    <button
+                      key={opt}
+                      type="button"
+                      role={isMulti ? "checkbox" : "radio"}
+                      aria-checked={isActive}
+                      onClick={() => toggleOption(q.id, opt, isMulti)}
+                      className={`flex w-full items-center justify-between gap-2.5 rounded-md border px-2.5 py-2 text-left text-xs transition-colors duration-150 motion-reduce:transition-none ${
+                        isActive
+                          ? "border-zenshi-border-strong bg-[var(--zenshi-fill-muted)] font-medium text-zenshi-fg"
+                          : "border-transparent bg-[var(--zenshi-fill-subtle)] text-zenshi-fg-secondary hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg"
+                      }`}
+                    >
+                      <span className="flex min-w-0 items-center gap-2">
+                        <span className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-md bg-zenshi-card font-mono text-[11px] tabular-nums text-zenshi-muted">
+                          {keyBadge}
+                        </span>
+                        <span className="break-words">{cleanLabel}</span>
+                        {isRecommended ? (
+                          <span className="shrink-0 rounded-full bg-zenshi-card px-1.5 py-0.5 text-[11px] text-zenshi-muted">
+                            {t("question.recommended")}
+                          </span>
+                        ) : null}
+                      </span>
+                      {isActive ? (
+                        <Check className="h-3.5 w-3.5 shrink-0 text-zenshi-fg" aria-hidden="true" />
+                      ) : null}
+                    </button>
+                  );
+                })}
+
+                {/* Integrated Write-in Option Row (`__write_in__`) */}
+                <div
+                  data-testid="ask-question-writein"
+                  className={`flex items-center gap-2 rounded-md border px-2.5 py-1.5 transition-colors duration-150 motion-reduce:transition-none ${
+                    isCustomSelected
+                      ? "border-zenshi-border-strong bg-[var(--zenshi-fill-muted)]"
+                      : "border-zenshi-border bg-zenshi-bg"
+                  }`}
+                >
+                  <input
+                    type="text"
+                    value={noteVal}
+                    onFocus={() => {
+                      if (!isMulti && noteVal.trim().length > 0) {
+                        setWriteInActive((prev) => ({ ...prev, [q.id]: true }));
+                      }
+                    }}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setCustomNotes((prev) => ({ ...prev, [q.id]: val }));
+                      setWriteInActive((prev) => ({
+                        ...prev,
+                        [q.id]: val.trim().length > 0,
+                      }));
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && !e.shiftKey) {
+                        e.preventDefault();
+                        handleSubmit();
+                      }
+                    }}
+                    placeholder={t("question.customPlaceholder")}
+                    aria-label={t("question.customPlaceholder")}
+                    className="zenshi-bare-input h-6 w-full bg-transparent text-xs text-zenshi-fg placeholder:text-[var(--zenshi-placeholder)]"
+                  />
+                </div>
+              </div>
+            </div>
+          );
+        })}
+      </div>
+
+      <div className="mt-3 flex items-center justify-end gap-2">
+        <button
+          type="button"
+          onClick={() => onRespond(item.requestId, {})}
+          className="rounded-md border border-zenshi-border px-3 py-1 text-xs font-medium text-zenshi-muted transition-colors duration-150 motion-reduce:transition-none hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg"
+        >
+          {t("question.skip")}
+        </button>
+        <button
+          type="button"
+          onClick={handleSubmit}
+          className="rounded-md bg-zenshi-primary px-3 py-1 text-xs font-medium text-zenshi-primary-fg transition-opacity duration-150 hover:opacity-90 motion-reduce:transition-none"
+        >
+          {t("question.submit")}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+const ChatMessageRow = memo(function ChatMessageRow({
+  msg,
+  isActiveStreaming,
+  isLatestMessage,
+  copied,
+  resolvedTheme,
+  onCopy,
+  onFork,
+  onRetry,
+  onEdit,
+  onOpenArtifact,
+  onOpenChangesPane,
+  onOpenWorkspaceFile,
+  onOpenExternalUrl,
+  onReadWorkspaceFile,
+  onInspectAttachment,
+  streamChoreography = true,
+  reducedMotion = false,
+}: {
+  readonly msg: ChatMessageItem;
+  readonly isActiveStreaming: boolean;
+  readonly isLatestMessage: boolean;
+  readonly copied: boolean;
+  readonly resolvedTheme: ResolvedTheme;
+  readonly onCopy: (msg: ChatMessageItem) => void;
+  readonly onFork: (messageId: string) => void;
+  readonly onRetry?: (messageId: string) => void;
+  readonly onEdit?: (messageId: string, newContent: string) => void;
+  readonly onOpenArtifact: (artifact: ArtifactSummary) => void;
+  readonly onOpenChangesPane?: () => void;
+  readonly onOpenWorkspaceFile?: (filePath: string, line?: number) => void;
+  readonly onOpenExternalUrl?: (url: string) => void;
+  readonly onReadWorkspaceFile?: (filePath: string) => Promise<string | null>;
+  readonly onInspectAttachment?: (att: ConversationAttachment) => void;
+  readonly streamChoreography?: boolean;
+  readonly reducedMotion?: boolean;
+}) {
+  const { t, locale } = useI18n();
+  const isZh = locale.startsWith("zh");
+  const isUser = msg.role === "user";
+  const [editing, setEditing] = useState(false);
+  const [editDraft, setEditDraft] = useState(msg.content);
+  const [userPromptExpanded, setUserPromptExpanded] = useState(false);
+  const [userPromptNeedsClamp, setUserPromptNeedsClamp] = useState(false);
+  const userTextRef = useRef<HTMLParagraphElement | null>(null);
+  const streamProseRef = useRef<HTMLDivElement | null>(null);
+  const prevStreamLenRef = useRef<number>(msg.content.length);
+
+  useLayoutEffect(() => {
+    if (!isUser || editing || !userTextRef.current) return;
+    setUserPromptNeedsClamp(userTextRef.current.scrollHeight > 300);
+  }, [isUser, editing, msg.content]);
+
+  // Zero-Reflow W3C `CSS.highlights` 4-Step Streaming Token Ink Fade (`240ms`, 0 wrapper nodes)
+  useEffect(() => {
+    const cssAny = (typeof CSS !== "undefined" ? CSS : null) as
+      | (typeof CSS & {
+          highlights?: {
+            set: (name: string, highlight: unknown) => void;
+            delete: (name: string) => void;
+          };
+        })
+      | null;
+    const HighlightCtor = (
+      typeof window !== "undefined"
+        ? (window as unknown as { Highlight?: new (...ranges: Range[]) => unknown }).Highlight
+        : undefined
+    );
+
+    if (
+      !isActiveStreaming ||
+      !streamChoreography ||
+      reducedMotion ||
+      !cssAny?.highlights ||
+      !HighlightCtor ||
+      !streamProseRef.current
+    ) {
+      prevStreamLenRef.current = msg.content.length;
+      return;
+    }
+
+    const addedChars = msg.content.length - prevStreamLenRef.current;
+    prevStreamLenRef.current = msg.content.length;
+    if (addedChars <= 0) return;
+
+    // Locate the tail text node inside the streaming prose container
+    const walker = document.createTreeWalker(streamProseRef.current, NodeFilter.SHOW_TEXT);
+    let lastText: Text | null = null;
+    while (walker.nextNode()) {
+      const node = walker.currentNode as Text;
+      if ((node.nodeValue ?? "").trim().length > 0) {
+        lastText = node;
+      }
+    }
+    if (!lastText || !lastText.nodeValue) return;
+
+    const len = lastText.nodeValue.length;
+    const sliceLen = Math.min(len, Math.max(1, addedChars));
+    const range = document.createRange();
+    try {
+      range.setStart(lastText, Math.max(0, len - sliceLen));
+      range.setEnd(lastText, len);
+    } catch {
+      return;
+    }
+
+    const buckets = [
+      "zenshi-stream-0",
+      "zenshi-stream-1",
+      "zenshi-stream-2",
+      "zenshi-stream-3",
+    ] as const;
+    let step = 0;
+    cssAny.highlights.set(buckets[0], new HighlightCtor(range));
+    const timer = setInterval(() => {
+      cssAny.highlights?.delete(buckets[step]!);
+      step += 1;
+      if (step < buckets.length) {
+        cssAny.highlights?.set(buckets[step]!, new HighlightCtor(range));
+      } else {
+        clearInterval(timer);
+      }
+    }, 60);
+
+    return () => {
+      clearInterval(timer);
+      for (const b of buckets) {
+        cssAny.highlights?.delete(b);
+      }
+    };
+  }, [isActiveStreaming, streamChoreography, reducedMotion, msg.content]);
+
+  if (msg.role === "system" && msg.compaction) {
+    return <CompactionStepRow compaction={msg.compaction} />;
+  }
+
+  return (
+    <article
+      id={`zenshi-msg-${msg.id}`}
+      data-message-role={msg.role}
+      className={`group zenshi-arrive ${!isUser && !isActiveStreaming ? "zenshi-settled-turn" : ""}`}
+      aria-label={isUser ? "User message" : "Assistant response"}
+    >
+      {isUser ? (
+        <div className="flex flex-col items-end gap-1">
+          <div
+            data-testid="user-message-bubble"
+            className={
+              editing
+                ? "w-full max-w-[92%] rounded-2xl border border-zenshi-border-strong bg-zenshi-card p-2.5 text-sm text-zenshi-fg shadow-[var(--zenshi-shadow-sm)]"
+                : "max-w-[85%] rounded-2xl px-4 py-2.5 text-sm text-zenshi-fg"
+            }
+            style={editing ? undefined : { backgroundColor: "var(--zenshi-user-bubble-bg)" }}
+          >
+            {msg.attachments && msg.attachments.length > 0 ? (
+              <div className="mb-2 flex flex-wrap gap-2">
+                {msg.attachments.map((att) =>
+                  att.kind === "image" && att.previewDataUrl ? (
+                    <button
+                      key={att.id}
+                      type="button"
+                      onClick={() => onInspectAttachment?.(att)}
+                      aria-label={att.name}
+                      className="overflow-hidden rounded-md border border-zenshi-border transition-opacity duration-150 hover:opacity-90 motion-reduce:transition-none"
+                    >
+                      <img
+                        src={att.previewDataUrl}
+                        alt={att.name}
+                        className="h-14 w-14 object-cover"
+                      />
+                    </button>
+                  ) : (
+                    <button
+                      key={att.id}
+                      type="button"
+                      onClick={() => {
+                        if (att.path && !att.textContent && onOpenWorkspaceFile) {
+                          onOpenWorkspaceFile(att.path);
+                        } else {
+                          onInspectAttachment?.(att);
+                        }
+                      }}
+                      className="inline-flex min-h-7 items-center gap-1 rounded-md border border-zenshi-border bg-zenshi-card px-2 py-0.5 text-[11px] text-zenshi-fg-secondary transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg motion-reduce:transition-none"
+                    >
+                      <Paperclip className="h-3 w-3 shrink-0" aria-hidden="true" />
+                      <span>{att.name}</span>
+                    </button>
+                  ),
+                )}
+              </div>
+            ) : null}
+            {editing && onEdit ? (
+              <form
+                data-testid="user-message-edit-form"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  const next = editDraft.trim();
+                  if (next) {
+                    onEdit(msg.id, next);
+                    setEditing(false);
+                  }
+                }}
+                className="space-y-2.5"
+              >
+                <textarea
+                  value={editDraft}
+                  onChange={(e) => setEditDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Escape") {
+                      e.preventDefault();
+                      setEditing(false);
+                    } else if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+                      e.preventDefault();
+                      const next = editDraft.trim();
+                      if (next) {
+                        onEdit(msg.id, next);
+                        setEditing(false);
+                      }
+                    }
+                  }}
+                  rows={Math.min(10, Math.max(2, editDraft.split("\n").length + 1))}
+                  aria-label={t("chat.edit")}
+                  className="w-full resize-none rounded-md border-0 bg-transparent p-1 text-sm leading-relaxed text-zenshi-fg focus:outline-none focus-visible:ring-1 focus-visible:ring-zenshi-primary/40"
+                  autoFocus
+                />
+                <div className="flex items-center justify-between gap-2 border-t border-zenshi-border pt-2 text-xs">
+                  <span className="text-[11px] text-zenshi-muted">
+                    {isZh ? "Esc 取消 · Ctrl+Enter 重发" : "Esc cancel · Ctrl+Enter resend"}
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setEditing(false)}
+                      className="inline-flex h-7 items-center rounded-md border border-zenshi-border bg-zenshi-bg px-2.5 text-zenshi-fg-secondary transition-colors hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg"
+                    >
+                      {t("common.cancel")}
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={!editDraft.trim()}
+                      className="inline-flex h-7 items-center rounded-md bg-zenshi-fg px-3 font-medium text-zenshi-bg transition-opacity hover:opacity-90 disabled:opacity-40"
+                    >
+                      {isZh ? "保存并重发" : "Save & Send"}
+                    </button>
+                  </div>
+                </div>
+              </form>
+            ) : (
+              <div>
+                <p
+                  ref={userTextRef}
+                  className={`max-w-[68ch] whitespace-pre-wrap leading-relaxed ${
+                    userPromptNeedsClamp && !userPromptExpanded
+                      ? "zenshi-user-clamp-mask max-h-48 overflow-hidden"
+                      : ""
+                  }`}
+                >
+                  {msg.content}
+                </p>
+                {userPromptNeedsClamp ? (
+                  <button
+                    type="button"
+                    onClick={() => setUserPromptExpanded((v) => !v)}
+                    className="mt-1 inline-flex h-6 items-center text-xs font-medium text-zenshi-primary hover:underline"
+                  >
+                    {userPromptExpanded
+                      ? isZh
+                        ? "收起"
+                        : "Show less"
+                      : isZh
+                        ? "展开全部"
+                        : "Show more"}
+                  </button>
+                ) : null}
+              </div>
+            )}
+          </div>
+          {!editing ? (
+            <div
+              data-testid="user-message-actions"
+              className="mt-0.5 flex h-6 items-center gap-0.5 pr-0.5 opacity-0 transition-opacity duration-150 group-hover:opacity-100 focus-within:opacity-100 motion-reduce:transition-none"
+            >
+              <span className="mr-1 tabular-nums text-[11px] text-zenshi-muted">
+                {formatLocalizedRelativeTime(msg.createdAt, locale)}
+              </span>
+              <button
+                type="button"
+                onClick={() => onCopy(msg)}
+                aria-label={copied ? t("chat.copied") : t("chat.copy")}
+                title={copied ? t("chat.copied") : t("chat.copy")}
+                className="inline-flex h-6 w-6 items-center justify-center rounded-md text-zenshi-muted transition-colors duration-150 ease-out hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg motion-reduce:transition-none"
+              >
+                {copied ? (
+                  <Check className="h-3.5 w-3.5 text-zenshi-success" aria-hidden="true" />
+                ) : (
+                  <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                )}
+              </button>
+              {onEdit ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEditDraft(msg.content);
+                    setEditing(true);
+                  }}
+                  aria-label={t("chat.edit")}
+                  title={t("chat.edit")}
+                  className="inline-flex h-6 w-6 items-center justify-center rounded-md text-zenshi-muted transition-colors duration-150 ease-out hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg motion-reduce:transition-none"
+                >
+                  <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
+                </button>
+              ) : null}
+              <button
+                type="button"
+                onClick={() => onFork(msg.id)}
+                aria-label={t("chat.fork")}
+                title={t("chat.fork")}
+                className="inline-flex h-6 w-6 items-center justify-center rounded-md text-zenshi-muted transition-colors duration-150 ease-out hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg motion-reduce:transition-none"
+              >
+                <GitFork className="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
+            </div>
+          ) : null}
+        </div>
+      ) : (
+        <div ref={streamProseRef} className="relative space-y-2">
+          {(() => {
+            const toolById = new Map((msg.toolCalls ?? []).map((tc) => [tc.id, tc]));
+            const resolvedSegments: readonly ChatTurnSegment[] =
+              msg.segments && msg.segments.length > 0
+                ? msg.segments
+                : [
+                    ...(msg.thinking
+                      ? [
+                          {
+                            id: `${msg.id}-legacy-think`,
+                            kind: "thinking" as const,
+                            thinking: msg.thinking,
+                            startedAt: msg.createdAt,
+                            ...(msg.thinkingDurationMs !== undefined
+                              ? { durationMs: msg.thinkingDurationMs }
+                              : {}),
+                          },
+                        ]
+                      : []),
+                    ...(msg.toolCalls && msg.toolCalls.length > 0
+                      ? [
+                          {
+                            id: `${msg.id}-legacy-tools`,
+                            kind: "tools" as const,
+                            toolCallIds: msg.toolCalls.map((tc) => tc.id),
+                          },
+                        ]
+                      : []),
+                    ...(msg.content
+                      ? [
+                          {
+                            id: `${msg.id}-legacy-text`,
+                            kind: "text" as const,
+                            content: msg.content,
+                          },
+                        ]
+                      : []),
+                  ];
+
+            const tailSeg = resolvedSegments[resolvedSegments.length - 1];
+            const waitingInitialTTFT = isActiveStreaming && resolvedSegments.length === 0;
+            const waitingPostToolThinking =
+              isActiveStreaming &&
+              tailSeg?.kind === "tools" &&
+              tailSeg.toolCallIds.every((id) => {
+                const st = toolById.get(id)?.status;
+                return st === "done" || st === "error";
+              });
+
+            const consolidatedPlan = extractConsolidatedTurnPlan(msg.toolCalls);
+            const totalTurnDurationMs =
+              msg.toolCalls && msg.toolCalls.length > 0
+                ? Math.max(
+                    1000,
+                    msg.toolCalls.reduce((sum, tc) => sum + (tc.durationMs ?? 0), 0) +
+                      (msg.thinkingDurationMs ?? 0),
+                  )
+                : msg.thinkingDurationMs ?? 1000;
+
+            return (
+              <>
+                {consolidatedPlan ? (
+                  <ConsolidatedStepsHeaderAndCard
+                    plan={consolidatedPlan}
+                    isRunning={isActiveStreaming}
+                    durationMs={totalTurnDurationMs}
+                  />
+                ) : null}
+
+                {waitingInitialTTFT ? (
+                  <ThinkingDisclosure
+                    thinking=""
+                    isLive={true}
+                    startedAt={msg.createdAt}
+                    phaseHint="initial"
+                  />
+                ) : null}
+
+                {resolvedSegments.map((seg, segIdx) => {
+                  const isTailSeg = segIdx === resolvedSegments.length - 1;
+                  if (seg.kind === "thinking") {
+                    const segIsLive =
+                      isActiveStreaming && isTailSeg && seg.durationMs === undefined;
+                    return (
+                      <ThinkingDisclosure
+                        key={seg.id}
+                        thinking={seg.thinking ?? ""}
+                        isLive={segIsLive}
+                        startedAt={seg.startedAt ?? msg.createdAt}
+                        phaseHint={segIdx > 0 ? "post-tool" : "initial"}
+                        {...(seg.durationMs !== undefined ? { thinkingDurationMs: seg.durationMs } : {})}
+                      />
+                    );
+                  }
+                  if (seg.kind === "compaction") {
+                    return <CompactionStepRow key={seg.id} compaction={seg} />;
+                  }
+                  if (seg.kind === "tools") {
+                    const calls = (Array.isArray(seg.toolCallIds) ? seg.toolCallIds : [])
+                      .map((id) => toolById.get(id))
+                      .filter((c): c is ToolCallBlock => Boolean(c));
+                    if (calls.length === 0) return null;
+                    return (
+                      <ToolCallsSection
+                        key={seg.id}
+                        toolCalls={calls}
+                        {...(onOpenWorkspaceFile ? { onOpenWorkspaceFile } : {})}
+                      />
+                    );
+                  }
+                  return seg.content ? (
+                    <MarkdownBody
+                      key={seg.id}
+                      content={seg.content}
+                      messageId={`${msg.id}-${segIdx}`}
+                      resolvedTheme={resolvedTheme}
+                      showStreamingCaret={isActiveStreaming && isTailSeg && !reducedMotion}
+                      onOpenArtifact={onOpenArtifact}
+                      {...(onOpenWorkspaceFile ? { onOpenWorkspaceFile } : {})}
+                      {...(onOpenExternalUrl ? { onOpenExternalUrl } : {})}
+                      {...(onReadWorkspaceFile ? { onReadWorkspaceFile } : {})}
+                    />
+                  ) : null;
+                })}
+
+                {waitingPostToolThinking ? (
+                  <ThinkingDisclosure
+                    thinking=""
+                    isLive={true}
+                    startedAt={Date.now()}
+                    phaseHint="post-tool"
+                  />
+                ) : null}
+              </>
+            );
+          })()}
+
+          {msg.artifacts && msg.artifacts.length > 0 ? (
+            <div className="space-y-2 pt-1">
+              {msg.artifacts.map((art) => (
+                <ArtifactCard key={art.id} artifact={art} onOpen={onOpenArtifact} />
+              ))}
+            </div>
+          ) : null}
+        </div>
+      )}
+
+      {/* Clean Editorial Assistant Turn Footer Bar (`[📋] [↻] [⑂] [↑↓ 本轮变更] · model · 2m ago`) */}
+      {!isUser && !isActiveStreaming ? (
+        <div
+          className={`mt-2 flex items-center gap-1 text-xs text-zenshi-muted ${
+            isLatestMessage
+              ? "justify-start"
+              : "justify-start opacity-0 transition-opacity duration-150 group-hover:opacity-100 focus-within:opacity-100 motion-reduce:transition-none"
+          }`}
+        >
+          <button
+            type="button"
+            onClick={() => onCopy(msg)}
+            aria-label={copied ? t("chat.copied") : t("chat.copy")}
+            title={copied ? t("chat.copied") : t("chat.copy")}
+            className="inline-flex h-7 w-7 items-center justify-center rounded-md text-zenshi-muted transition-colors duration-150 ease-out hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg motion-reduce:transition-none"
+          >
+            {copied ? (
+              <Check className="h-3.5 w-3.5 text-zenshi-success" aria-hidden="true" />
+            ) : (
+              <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+            )}
+          </button>
+
+          {isUser && onEdit ? (
+            <button
+              type="button"
+              onClick={() => {
+                setEditDraft(msg.content);
+                setEditing(true);
+              }}
+              aria-label={t("chat.edit")}
+              title={t("chat.edit")}
+              className="inline-flex h-7 w-7 items-center justify-center rounded-md text-zenshi-muted transition-colors duration-150 ease-out hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg motion-reduce:transition-none"
+            >
+              <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+          ) : null}
+
+          {!isUser && onRetry ? (
+            <button
+              type="button"
+              onClick={() => onRetry(msg.id)}
+              aria-label={t("chat.retry")}
+              title={t("chat.retry")}
+              className="inline-flex h-7 w-7 items-center justify-center rounded-md text-zenshi-muted transition-colors duration-150 ease-out hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg motion-reduce:transition-none"
+            >
+              <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+          ) : null}
+
+          <button
+            type="button"
+            onClick={() => onFork(msg.id)}
+            aria-label={t("chat.fork")}
+            title={t("chat.fork")}
+            className="inline-flex h-7 w-7 items-center justify-center rounded-md text-zenshi-muted transition-colors duration-150 ease-out hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg motion-reduce:transition-none"
+          >
+            <GitFork className="h-3.5 w-3.5" aria-hidden="true" />
+          </button>
+
+          {!isUser &&
+          onOpenChangesPane &&
+          (msg.toolCalls ?? []).some((tc) => {
+            const { verb } = formatToolCallHeading(tc);
+            return isFileMutationTool(tc, verb);
+          }) ? (
+            <button
+              type="button"
+              onClick={() => onOpenChangesPane()}
+              className="inline-flex h-7 items-center gap-1 rounded-md px-2 text-xs text-zenshi-muted transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg motion-reduce:transition-none"
+            >
+              <FileDiff className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>{locale.startsWith("zh") ? "本轮变更" : "Turn changes"}</span>
+            </button>
+          ) : null}
+
+          {!isUser ? (
+            <span
+              className="ml-1 tabular-nums text-xs text-zenshi-muted"
+              title={
+                msg.usage
+                  ? [msg.model, `${msg.usage.totalTokens.toLocaleString()} tokens`]
+                      .filter(Boolean)
+                      .join(" · ")
+                  : msg.model
+              }
+            >
+              {formatLocalizedRelativeTime(msg.createdAt, locale)}
+            </span>
+          ) : null}
+        </div>
+      ) : null}
+    </article>
+  );
+});
+
+// ---------------------------------------------------------------------------
+// Main ChatCanvas Component
+// ---------------------------------------------------------------------------
+
+const STARTER_PROMPTS: readonly string[] = [
+  "Inspect the current repository architecture and summarize active modules.",
+  "Review modified files for strict TypeScript and security regressions.",
+  "/plan Design a minimal patch with unit test coverage.",
+];
+
+export function ChatCanvas({
+  session,
+  userName,
+  conversationWidth,
+  resolvedTheme = "light",
+  appIcon = "portrait-light",
+  hasLiveEndpoint = true,
+  onConfigureEndpoints,
+  pendingApprovals = [],
+  onRespondApproval,
+  pendingQuestions = [],
+  onRespondQuestion,
+  savedScrollTop,
+  onScrollPositionChange,
+  onForkMessage,
+  onRetryMessage,
+  onEditMessage,
+  onOpenArtifact,
+  onOpenChangesPane,
+  onOpenWorkspaceFile,
+  onOpenExternalUrl,
+  onReadWorkspaceFile,
+  onCancelQueued,
+  onReorderQueued,
+  onQuickPrompt,
+  streamChoreography = true,
+  reducedMotion = false,
+  mascotActive = true,
+  onQuoteSelection,
+  onAskBtwSelection,
+}: ChatCanvasProps) {
+  const { t } = useI18n();
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const lastSessionIdRef = useRef<string | null>(null);
+  const stickToBottomRef = useRef(true);
+  const [showScrollBottomBtn, setShowScrollBottomBtn] = useState(false);
+  const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
+  const copiedMsgTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const selectionCopyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [selectionPill, setSelectionPill] = useState<{
+    readonly text: string;
+    readonly x: number;
+    readonly y: number;
+  } | null>(null);
+  const [selectionCopied, setSelectionCopied] = useState(false);
+
+  useEffect(() => {
+    return () => {
+      if (copiedMsgTimerRef.current) clearTimeout(copiedMsgTimerRef.current);
+      if (selectionCopyTimerRef.current) clearTimeout(selectionCopyTimerRef.current);
+    };
+  }, []);
+
+  const updateSelectionPill = useCallback(() => {
+    if (typeof window === "undefined") return;
+    const sel = window.getSelection();
+    const container = scrollRef.current;
+    if (!sel || sel.isCollapsed || !container) {
+      setSelectionPill(null);
+      return;
+    }
+    const text = sel.toString().trim();
+    if (text.length < 2 || !container.contains(sel.anchorNode)) {
+      setSelectionPill(null);
+      return;
+    }
+    const range = sel.rangeCount > 0 ? sel.getRangeAt(0) : null;
+    const rect = range?.getBoundingClientRect();
+    if (!rect || (rect.width === 0 && rect.height === 0)) {
+      setSelectionPill(null);
+      return;
+    }
+    const x = Math.min(window.innerWidth - 220, Math.max(16, rect.left + rect.width / 2 - 96));
+    const y = Math.max(48, rect.top - 40);
+    setSelectionPill({ text: text.slice(0, 1200), x, y });
+  }, []);
+
+  useEffect(() => {
+    if (!selectionPill) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setSelectionPill(null);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [selectionPill]);
+  const [inspectedAttachment, setInspectedAttachment] = useState<ConversationAttachment | null>(
+    null,
+  );
+  const [greetingVariant] = useState<number>(() => {
+    try {
+      if (typeof window !== "undefined" && window.localStorage) {
+        const stored = Number.parseInt(
+          window.localStorage.getItem("zenshi.homeGreeting.next") ?? "0",
+          10,
+        );
+        const current = Number.isInteger(stored) ? ((stored % 3) + 3) % 3 : 0;
+        window.localStorage.setItem("zenshi.homeGreeting.next", String((current + 1) % 3));
+        return current;
+      }
+    } catch {
+      // Fallback to default greeting 0
+    }
+    return 0;
+  });
+
+  const columnMaxStyle =
+    conversationWidth === "full"
+      ? { maxWidth: "100%" }
+      : conversationWidth === "920px"
+        ? { maxWidth: "920px" }
+        : { maxWidth: "var(--zenshi-col-max)" };
+
+  // Restore saved scrollTop when switching threads
+  useLayoutEffect(() => {
+    const el = scrollRef.current;
+    const currentId = session?.summary.id ?? null;
+    if (!el || currentId === lastSessionIdRef.current) return;
+    lastSessionIdRef.current = currentId;
+    el.scrollTop = savedScrollTop;
+    const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    stickToBottomRef.current = distFromBottom < 72 || savedScrollTop === 0;
+  }, [session?.summary.id, savedScrollTop]);
+
+  // Auto-follow streaming output when user is near the bottom
+  const lastMessage = session?.messages[session.messages.length - 1];
+  const lastContentLen = lastMessage?.content.length ?? 0;
+  const lastThinkingLen = lastMessage?.thinking?.length ?? 0;
+  const lastToolsLen = lastMessage?.toolCalls?.length ?? 0;
+  const messageCount = session?.messages.length ?? 0;
+
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el || !stickToBottomRef.current) return;
+    el.scrollTop = el.scrollHeight;
+  }, [
+    messageCount,
+    lastContentLen,
+    lastThinkingLen,
+    lastToolsLen,
+    pendingApprovals.length,
+    pendingQuestions.length,
+  ]);
+
+  const handleScroll = () => {
+    if (selectionPill) setSelectionPill(null);
+    const el = scrollRef.current;
+    if (!el || !session) return;
+    const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    const nearBottom = distFromBottom < 72;
+    stickToBottomRef.current = nearBottom;
+    setShowScrollBottomBtn(!nearBottom && (session.messages.length ?? 0) > 0);
+    onScrollPositionChange(session.summary.id, el.scrollTop);
+  };
+
+  const handleCopyMessage = useMemo(
+    () => (msg: ChatMessageItem) => {
+      if (typeof navigator !== "undefined" && navigator.clipboard) {
+        void navigator.clipboard.writeText(msg.content);
+      }
+      if (copiedMsgTimerRef.current) clearTimeout(copiedMsgTimerRef.current);
+      setCopiedMsgId(msg.id);
+      copiedMsgTimerRef.current = setTimeout(() => {
+        copiedMsgTimerRef.current = null;
+        setCopiedMsgId(null);
+      }, 1200);
+    },
+    [],
+  );
+
+  const moveQueued = (queuedTurns: readonly QueuedTurnItem[], turnId: string, dir: -1 | 1) => {
+    const idx = queuedTurns.findIndex((q) => q.id === turnId);
+    const target = idx + dir;
+    if (idx < 0 || target < 0 || target >= queuedTurns.length) return;
+    const next = [...queuedTurns];
+    const [item] = next.splice(idx, 1);
+    if (!item) return;
+    next.splice(target, 0, item);
+    onReorderQueued(next.map((q) => q.id));
+  };
+
+  const messages = session?.messages ?? [];
+  const queuedTurns = session?.queuedTurns ?? [];
+  const displayUserName = useMemo(() => {
+    const cleaned = (userName ?? "").trim();
+    if (!cleaned || /^\d+$/.test(cleaned)) return "";
+    return cleaned.split(/\s+/)[0] ?? "";
+  }, [userName]);
+
+  const greetingHeading = useMemo(() => {
+    if (greetingVariant === 1) {
+      return displayUserName
+        ? t("chat.greetingReturnNamed", { name: displayUserName })
+        : t("chat.greetingReturnAnon");
+    }
+    if (greetingVariant === 2) {
+      return displayUserName
+        ? t("chat.greetingNextNamed", { name: displayUserName })
+        : t("chat.greetingNextAnon");
+    }
+    return displayUserName
+      ? t("chat.greetingNamed", { name: displayUserName })
+      : t("chat.greetingAnon");
+  }, [displayUserName, greetingVariant, t]);
+
+  const starterItems = useMemo(
+    () => [
+      {
+        id: "webapp",
+        label: t("chat.starterInspect"),
+        prompt: t("chat.starterInspect"),
+        icon: "globe" as const,
+      },
+      {
+        id: "feature",
+        label: t("chat.starterReview"),
+        prompt: t("chat.starterReview"),
+        icon: "code" as const,
+      },
+      {
+        id: "setup",
+        label: t("chat.starterPlan"),
+        prompt: t("chat.starterPlan"),
+        icon: "brand" as const,
+      },
+    ],
+    [t],
+  );
+  const [dismissedStarterIds, setDismissedStarterIds] = useState<readonly string[]>([]);
+  const visibleStarterItems = useMemo(
+    () => starterItems.filter((item) => !dismissedStarterIds.includes(item.id)),
+    [starterItems, dismissedStarterIds],
+  );
+
+  const userTurnMessages = useMemo(
+    () => messages.filter((m) => m.role === "user"),
+    [messages],
+  );
+
+  return (
+    <div
+      ref={scrollRef}
+      onScroll={handleScroll}
+      onMouseUp={() => setTimeout(updateSelectionPill, 20)}
+      onKeyUp={updateSelectionPill}
+      onWheel={(e) => {
+        if (e.deltaY < -4) {
+          stickToBottomRef.current = false;
+        }
+      }}
+      className="relative z-10 flex min-h-0 flex-1 flex-col overflow-y-auto bg-transparent"
+      data-testid="conversation-view"
+    >
+      {/* Floating Selection Quick-Ask (`/btw` | Quote | Copy) Pill */}
+      {selectionPill ? (
+        <div
+          role="toolbar"
+          aria-label="Selection quick actions"
+          data-testid="selection-quick-ask-pill"
+          onMouseDown={(e) => e.preventDefault()}
+          className="fixed z-40 inline-flex h-8 items-center gap-0.5 rounded-xl border border-zenshi-border-strong bg-zenshi-card px-1 text-xs"
+          style={{
+            left: `${Math.round(selectionPill.x)}px`,
+            top: `${Math.round(selectionPill.y)}px`,
+            boxShadow: "var(--zenshi-shadow-md)",
+          }}
+        >
+          {onAskBtwSelection ? (
+            <button
+              type="button"
+              onClick={() => {
+                const excerpt = selectionPill.text;
+                setSelectionPill(null);
+                window.getSelection()?.removeAllRanges();
+                onAskBtwSelection(excerpt);
+              }}
+              className="inline-flex h-7 items-center gap-1 rounded-md px-2 font-medium text-zenshi-primary transition-colors duration-150 hover:bg-[var(--zenshi-hover)] motion-reduce:transition-none"
+            >
+              <span>{t("chat.askBtwSelection")}</span>
+            </button>
+          ) : null}
+          {onQuoteSelection ? (
+            <button
+              type="button"
+              onClick={() => {
+                const excerpt = selectionPill.text;
+                setSelectionPill(null);
+                window.getSelection()?.removeAllRanges();
+                onQuoteSelection(excerpt);
+              }}
+              className="inline-flex h-7 items-center gap-1 rounded-md px-2 text-zenshi-fg-secondary transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg motion-reduce:transition-none"
+            >
+              <span>{t("chat.quoteSelection")}</span>
+            </button>
+          ) : null}
+          <button
+            type="button"
+            onClick={() => {
+              if (typeof navigator !== "undefined" && navigator.clipboard) {
+                void navigator.clipboard.writeText(selectionPill.text);
+              }
+              if (selectionCopyTimerRef.current) clearTimeout(selectionCopyTimerRef.current);
+              setSelectionCopied(true);
+              selectionCopyTimerRef.current = setTimeout(() => {
+                selectionCopyTimerRef.current = null;
+                setSelectionCopied(false);
+                setSelectionPill(null);
+              }, 700);
+            }}
+            className="inline-flex h-7 items-center gap-1 rounded-md px-2 text-zenshi-fg-secondary transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg motion-reduce:transition-none"
+          >
+            {selectionCopied ? (
+              <Check className="h-3 w-3 text-zenshi-success" aria-hidden="true" />
+            ) : (
+              <Copy className="h-3 w-3" aria-hidden="true" />
+            )}
+            <span>{selectionCopied ? t("chat.copied") : t("chat.copy")}</span>
+          </button>
+        </div>
+      ) : null}
+
+      {/* Right-Gutter Conversation Turn Tick Rail (`>= 3` user turns) */}
+      {userTurnMessages.length >= 3 ? (
+        <nav
+          aria-label="Conversation turns"
+          className="pointer-events-auto fixed right-3 top-1/3 z-10 hidden flex-col items-end gap-0.5 lg:flex"
+        >
+          {userTurnMessages.slice(-12).map((uMsg, tIdx) => (
+            <button
+              key={uMsg.id}
+              type="button"
+              title={uMsg.content.slice(0, 64)}
+              aria-label={`Turn ${tIdx + 1}`}
+              onClick={() => {
+                const target = document.getElementById(`zenshi-msg-${uMsg.id}`);
+                target?.scrollIntoView({ behavior: reducedMotion ? "auto" : "smooth", block: "center" });
+              }}
+              className="group flex h-6 w-6 items-center justify-end px-1"
+            >
+              <span className="h-0.5 w-2.5 rounded-full bg-zenshi-border-strong transition-all duration-150 ease-out group-hover:w-4 group-hover:bg-zenshi-primary motion-reduce:transition-none" />
+            </button>
+          ))}
+        </nav>
+      ) : null}
+
+      {messages.length === 0 ? (
+        <div className="zenshi-stage-enter flex min-h-full flex-1 flex-col px-4 pb-1">
+          {/* Optical 32vh Horizon Spacer */}
+          <div
+            aria-hidden="true"
+            className="-mb-6 min-h-0 shrink"
+            style={{ flexBasis: "clamp(72px, calc(32vh - 66px), 264px)" }}
+          />
+
+          {/* Centered Soft Watermark Star Emblem & Rotating Greeting Hero */}
+          <div
+            className="flex flex-col items-center py-6 select-none"
+            data-testid="home-greeting"
+          >
+            <div className="zenshi-home-watermark flex items-center justify-center">
+              <ZenshiInkMark className="h-28 w-28" iconId="starflower-light" />
+            </div>
+            <h1 className="mt-6 text-center font-display text-3xl font-normal tracking-tight text-zenshi-fg">
+              {greetingHeading}
+            </h1>
+          </div>
+
+          {/* Bottom-Aligned Full-Width Starter Rows Above Composer */}
+          {visibleStarterItems.length > 0 ? (
+            <div className="mx-auto mt-auto w-full pt-4" style={columnMaxStyle}>
+              <div className="flex flex-col gap-0.5">
+                {visibleStarterItems.map((item) => (
+                  <div
+                    key={item.id}
+                    className="group relative flex w-full items-center rounded-xl transition-colors duration-150 ease-out hover:bg-[var(--zenshi-hover)] motion-reduce:transition-none"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => onQuickPrompt(item.prompt)}
+                      className="flex min-w-0 flex-1 items-center gap-3 py-1.5 pr-9 pl-3 text-left text-[13px] text-zenshi-fg-secondary transition-colors duration-150 ease-out group-hover:text-zenshi-fg motion-reduce:transition-none"
+                    >
+                      {item.icon === "globe" ? (
+                        <svg
+                          viewBox="0 0 16 16"
+                          className="h-4 w-4 shrink-0"
+                          aria-hidden="true"
+                        >
+                          <circle cx="8" cy="8" r="6.5" fill="var(--zenshi-spirit-aurora-2)" opacity="0.18" />
+                          <path
+                            d="M8 1.5A6.5 6.5 0 0 1 13.6 4.7H8a3.3 3.3 0 0 0-2.85 1.65L2.37 4.75A6.5 6.5 0 0 1 8 1.5Z"
+                            fill="var(--zenshi-spirit-aurora-5)"
+                          />
+                          <path
+                            d="M2.37 4.75 5.15 6.35A3.3 3.3 0 0 0 8 11.3l-2.78 3.02A6.5 6.5 0 0 1 2.37 4.75Z"
+                            fill="var(--zenshi-spirit-aurora-3)"
+                          />
+                          <path
+                            d="M13.6 4.7A6.5 6.5 0 0 1 5.22 14.32L8 11.3a3.3 3.3 0 0 0 2.85-4.95L13.6 4.7Z"
+                            fill="var(--zenshi-spirit-aurora-4)"
+                          />
+                          <circle cx="8" cy="8" r="2.35" fill="var(--zenshi-primary)" />
+                        </svg>
+                      ) : item.icon === "code" ? (
+                        <svg
+                          viewBox="0 0 16 16"
+                          className="h-4 w-4 shrink-0"
+                          aria-hidden="true"
+                        >
+                          <path
+                            d="M8 1.2C8.45 4.85 11.15 7.55 14.8 8 11.15 8.45 8.45 11.15 8 14.8 7.55 11.15 4.85 8.45 1.2 8 4.85 7.55 7.55 4.85 8 1.2Z"
+                            fill="var(--zenshi-primary)"
+                          />
+                          <path
+                            d="M8 1.2C8.32 3.8 9.6 6.05 11.55 7.2L8 8V1.2Z"
+                            fill="var(--zenshi-spirit-aurora-5)"
+                            opacity="0.85"
+                          />
+                          <path
+                            d="M14.8 8C12.2 8.32 9.95 9.6 8.8 11.55L8 8h6.8Z"
+                            fill="var(--zenshi-spirit-aurora-4)"
+                            opacity="0.85"
+                          />
+                          <path
+                            d="M1.2 8C3.8 8.32 6.05 9.6 7.2 11.55L8 8H1.2Z"
+                            fill="var(--zenshi-spirit-aurora-3)"
+                            opacity="0.85"
+                          />
+                        </svg>
+                      ) : (
+                        <ZenshiInkMark className="h-4 w-4 shrink-0 opacity-75" iconId="starflower-light" />
+                      )}
+                      <span className="truncate">{item.label}</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      aria-label={t("common.cancel")}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setDismissedStarterIds((prev) => [...prev, item.id]);
+                      }}
+                      className="absolute right-1.5 inline-flex h-7 w-7 items-center justify-center rounded-md text-zenshi-muted opacity-0 transition-opacity duration-150 group-hover:opacity-100 focus-visible:opacity-100 hover:text-zenshi-fg motion-reduce:transition-none"
+                    >
+                      <X className="h-3.5 w-3.5" aria-hidden="true" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </div>
+          ) : null}
+        </div>
+      ) : (
+        <div className="mx-auto w-full px-4 pt-5 pb-4" style={columnMaxStyle}>
+          {/* Branch Context Bar when session has multiple branches */}
+          {session && session.branches.length > 1 ? (
+            <div className="mb-4 flex items-center justify-between rounded-md border border-zenshi-border bg-zenshi-surface px-3 py-2 text-xs text-zenshi-muted">
+              <span className="inline-flex items-center gap-2">
+                <GitBranch className="h-3.5 w-3.5 text-zenshi-primary" aria-hidden="true" />
+                <span className="tabular-nums font-medium text-zenshi-fg">
+                  {t("chat.branchesCount", { count: session.branches.length })}
+                </span>
+              </span>
+              <span className="font-mono text-[11px]">
+                {session.summary.leafId ?? "root"}
+              </span>
+            </div>
+          ) : null}
+
+          <div className="space-y-6">
+            {messages.map((msg, idx) => (
+              <ChatMessageRow
+                key={msg.id}
+                msg={msg}
+                isLatestMessage={idx === messages.length - 1}
+                isActiveStreaming={
+                  session?.summary.status === "working" &&
+                  idx === messages.length - 1 &&
+                  msg.role === "assistant"
+                }
+                copied={copiedMsgId === msg.id}
+                resolvedTheme={resolvedTheme}
+                onCopy={handleCopyMessage}
+                onFork={onForkMessage}
+                {...(onRetryMessage ? { onRetry: onRetryMessage } : {})}
+                {...(onEditMessage ? { onEdit: onEditMessage } : {})}
+                onOpenArtifact={onOpenArtifact}
+                {...(onOpenChangesPane ? { onOpenChangesPane } : {})}
+                {...(onOpenWorkspaceFile ? { onOpenWorkspaceFile } : {})}
+                {...(onOpenExternalUrl ? { onOpenExternalUrl } : {})}
+                {...(onReadWorkspaceFile ? { onReadWorkspaceFile } : {})}
+                onInspectAttachment={setInspectedAttachment}
+                streamChoreography={streamChoreography}
+                reducedMotion={reducedMotion}
+              />
+            ))}
+          </div>
+
+          {/* Bidirectional Human-in-the-Loop Tool Approvals */}
+          {pendingApprovals.length > 0 && onRespondApproval ? (
+            <div className="mt-4 space-y-2">
+              {pendingApprovals.map((apr) => (
+                <PendingApprovalBanner
+                  key={apr.requestId}
+                  item={apr}
+                  onRespond={onRespondApproval}
+                />
+              ))}
+            </div>
+          ) : null}
+
+          {/* Interactive Structured Clarification Cards (`ask_question`) */}
+          {pendingQuestions.length > 0 && onRespondQuestion ? (
+            <div className="mt-4 space-y-2">
+              {pendingQuestions.map((qItem) => (
+                <PendingQuestionCard
+                  key={qItem.requestId}
+                  item={qItem}
+                  onRespond={onRespondQuestion}
+                />
+              ))}
+            </div>
+          ) : null}
+
+          {/* Mid-Turn Queued Message Pills with Reorder & Cancel */}
+          {queuedTurns.length > 0 ? (
+            <div
+              className="mt-4 space-y-2 border-t border-zenshi-border pt-3"
+              aria-label="Queued mid-turn messages"
+              data-testid="queued-turns-list"
+            >
+              <div className="text-[11px] font-semibold tracking-wider text-zenshi-muted uppercase">
+                {t("chat.queuedTitle", { count: queuedTurns.length })}
+              </div>
+              {queuedTurns.map((item, idx) => (
+                <div
+                  key={item.id}
+                  className="flex items-center justify-between gap-2 rounded-md border border-zenshi-border bg-zenshi-card px-3 py-2 text-xs"
+                >
+                  <div className="flex min-w-0 items-center gap-2">
+                    <span
+                      className={`shrink-0 rounded-md px-2 py-0.5 text-[11px] font-medium ${
+                        item.mode === "steer"
+                          ? "bg-[var(--zenshi-warning-soft)] text-zenshi-warning"
+                          : "bg-[var(--zenshi-accent-soft)] text-zenshi-primary"
+                      }`}
+                    >
+                      {item.mode === "steer" ? t("composer.steer") : t("composer.followUp")}
+                    </span>
+                  <span className="truncate text-zenshi-fg-secondary">{item.text}</span>
+                </div>
+                <div className="flex shrink-0 items-center gap-1">
+                  <button
+                    type="button"
+                    disabled={idx === 0}
+                    onClick={() => moveQueued(queuedTurns, item.id, -1)}
+                    aria-label="Move queued message up"
+                    className="inline-flex h-7 w-7 items-center justify-center rounded-md text-zenshi-muted transition-colors duration-150 ease-out hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg disabled:opacity-35 motion-reduce:transition-none"
+                  >
+                    <ArrowUp className="h-3 w-3" aria-hidden="true" />
+                  </button>
+                  <button
+                    type="button"
+                    disabled={idx === queuedTurns.length - 1}
+                    onClick={() => moveQueued(queuedTurns, item.id, 1)}
+                    aria-label="Move queued message down"
+                    className="inline-flex h-7 w-7 items-center justify-center rounded-md text-zenshi-muted transition-colors duration-150 ease-out hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg disabled:opacity-35 motion-reduce:transition-none"
+                  >
+                    <ArrowDown className="h-3 w-3" aria-hidden="true" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onCancelQueued(item.id)}
+                    aria-label="Cancel queued message"
+                    className="inline-flex h-7 w-7 items-center justify-center rounded-md text-zenshi-muted transition-colors duration-150 ease-out hover:bg-[var(--zenshi-danger-soft)] hover:text-zenshi-danger motion-reduce:transition-none"
+                  >
+                    <X className="h-3 w-3" aria-hidden="true" />
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        ) : null}
+        </div>
+      )}
+
+      {/* Semantic Turn-State Bottom Horizon Wash (0 opacity when idle, bound strictly to live turn state) */}
+      {showScrollBottomBtn && messages.length > 0 ? (
+        <div className="pointer-events-none sticky inset-x-0 bottom-3 z-20 flex justify-center">
+          <button
+            type="button"
+            data-testid="chat-scroll-to-bottom"
+            onClick={() => {
+              const el = scrollRef.current;
+              if (!el) return;
+              stickToBottomRef.current = true;
+              setShowScrollBottomBtn(false);
+              el.scrollTo({
+                top: el.scrollHeight,
+                behavior: reducedMotion ? "auto" : "smooth",
+              });
+            }}
+            aria-label="Scroll to latest message"
+            className="pointer-events-auto inline-flex h-7 items-center gap-1 rounded-full border border-zenshi-border-strong bg-zenshi-card px-3 text-xs text-zenshi-fg-secondary transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg motion-reduce:transition-none"
+            style={{ boxShadow: "var(--zenshi-shadow-sm)" }}
+          >
+            <ArrowDown className="h-3.5 w-3.5" aria-hidden="true" />
+          </button>
+        </div>
+      ) : null}
+
+      {/* Sent Attachment Lightbox / Text Inspector */}
+      {inspectedAttachment ? (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={inspectedAttachment.name}
+          data-state="open"
+          onClick={() => setInspectedAttachment(null)}
+          className="zenshi-scrim fixed inset-0 z-50 flex items-center justify-center p-6"
+          style={{ backgroundColor: "var(--zenshi-scrim)" }}
+        >
+          <div
+            data-state="open"
+            onClick={(e) => e.stopPropagation()}
+            className="zenshi-dialog max-h-[82vh] w-full max-w-2xl overflow-hidden rounded-2xl border border-zenshi-border-strong bg-zenshi-card p-4"
+            style={{ boxShadow: "var(--zenshi-shadow-md)" }}
+          >
+            <div className="mb-3 flex items-center justify-between gap-2">
+              <span className="truncate font-mono text-xs font-medium text-zenshi-fg">
+                {inspectedAttachment.name}
+              </span>
+              <button
+                type="button"
+                onClick={() => setInspectedAttachment(null)}
+                aria-label={t("common.cancel")}
+                className="inline-flex h-7 w-7 items-center justify-center rounded-md text-zenshi-muted hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg"
+              >
+                <X className="h-4 w-4" aria-hidden="true" />
+              </button>
+            </div>
+            {inspectedAttachment.previewDataUrl ? (
+              <div className="flex max-h-[68vh] items-center justify-center overflow-auto rounded-md bg-zenshi-surface p-2">
+                <img
+                  src={inspectedAttachment.previewDataUrl}
+                  alt={inspectedAttachment.name}
+                  className="max-h-[64vh] max-w-full object-contain"
+                />
+              </div>
+            ) : (
+              <pre className="max-h-[66vh] overflow-auto rounded-md border border-zenshi-border bg-zenshi-surface p-3 font-mono text-xs text-zenshi-fg-secondary">
+                {inspectedAttachment.textContent ??
+                  inspectedAttachment.path ??
+                  inspectedAttachment.name}
+              </pre>
+            )}
+          </div>
+        </div>
+      ) : null}
+    </div>
+  );
+}

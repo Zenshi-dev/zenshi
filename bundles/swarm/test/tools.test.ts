@@ -1,0 +1,178 @@
+import fsp from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { SwarmRuntime } from "../src/coordinator.js";
+import { SWARM_BUNDLE_MANIFEST, createSwarmTools } from "../src/tools.js";
+
+const tempDirs: string[] = [];
+
+async function makeTempDir(): Promise<string> {
+  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), "zenshi-swarm-tools-"));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(async () => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()!;
+    await fsp.rm(dir, { recursive: true, force: true });
+  }
+});
+
+describe("Swarm plugin tool suite", () => {
+  it("exposes manifest and executes swarm, post_message, read_board, and swarm_wait tools", async () => {
+    const dir = await makeTempDir();
+    const runtime = new SwarmRuntime({
+      repoRoot: dir,
+      stateDir: path.join(dir, "state"),
+      defaultModel: "model-alpha",
+      availableModels: ["model-alpha", "model-beta"],
+      boardPollIntervalMs: 25,
+    });
+    await runtime.init();
+
+    expect(SWARM_BUNDLE_MANIFEST.id).toBe("@zenshi/bundle-swarm");
+    expect(SWARM_BUNDLE_MANIFEST.apiVersion).toBe("1.0");
+
+    const tools = createSwarmTools(runtime);
+    const byName = new Map(tools.map((t) => [t.schema.name, t]));
+    expect([...byName.keys()]).toEqual(["swarm", "post_message", "read_board", "swarm_wait"]);
+
+    const swarmTool = byName.get("swarm")!;
+    const postTool = byName.get("post_message")!;
+    const readTool = byName.get("read_board")!;
+    const waitTool = byName.get("swarm_wait")!;
+
+    const ctx = { cwd: dir, agentName: "coordinator" };
+
+    const titleRes = await swarmTool.execute({ action: "title", title: "Tool Suite Run" }, ctx);
+    expect(titleRes.isError).toBe(false);
+
+    const modelsRes = await swarmTool.execute({ action: "models" }, ctx);
+    expect(JSON.parse(modelsRes.content)).toEqual({ models: ["model-alpha", "model-beta"] });
+
+    // Spawn sharded worker group (builder-1, builder-2)
+    const addRes = await swarmTool.execute(
+      {
+        action: "add",
+        name: "builder",
+        brief: "Implement assigned slice",
+        workspace: "inherit",
+        tasks: ["slice-a", "slice-b"],
+      },
+      ctx,
+    );
+    expect(addRes.isError).toBe(false);
+    expect(addRes.metadata?.added).toEqual(["builder-1", "builder-2"]);
+
+    // Switch model across group by base name
+    const switchRes = await swarmTool.execute(
+      { action: "model", name: "builder", model: "model-beta" },
+      ctx,
+    );
+    expect(switchRes.isError).toBe(false);
+    expect(switchRes.metadata?.updated).toEqual(["builder-1", "builder-2"]);
+
+    // Start swarm_wait for builder-1, then post a mention to wake it
+    const readBefore = await readTool.execute({}, { cwd: dir, agentName: "builder-1" });
+    const headBefore = Number(readBefore.metadata?.head ?? 0);
+
+    const waitPromise = waitTool.execute(
+      { since: headBefore, mentions_only: true },
+      { cwd: dir, agentName: "builder-1" },
+    );
+
+    const postRes = await postTool.execute(
+      { text: "@builder-1 please verify your build" },
+      ctx,
+    );
+    expect(postRes.isError).toBe(false);
+
+    const waited = await waitPromise;
+    expect(waited.isError).toBe(false);
+    const parsedWait = JSON.parse(waited.content) as { messages: Array<{ text: string }> };
+    expect(parsedWait.messages.some((m) => m.text.includes("please verify your build"))).toBe(true);
+
+    // Status and kill
+    const statusRes = await swarmTool.execute({ action: "status" }, ctx);
+    expect(statusRes.isError).toBe(false);
+    expect(JSON.parse(statusRes.content).title).toBe("Tool Suite Run");
+
+    const killRes = await swarmTool.execute({ action: "kill", name: "builder-2" }, ctx);
+    expect(killRes.isError).toBe(false);
+
+    // Enforce hierarchical ownership: builder-1 cannot change swarm title or kill coordinator-added sibling,
+    // but CAN spawn, switch model on, and kill its own helper, and subscribe to topic channels.
+    const workerCtx = { cwd: dir, agentName: "builder-1" };
+    const unauthorizedTitle = await swarmTool.execute(
+      { action: "title", title: "Hijacked" },
+      workerCtx,
+    );
+    expect(unauthorizedTitle.isError).toBe(true);
+
+    // Spawn helper seeded with builder-1 context subscribed to #api-sync
+    const helperAdd = await swarmTool.execute(
+      {
+        action: "add",
+        name: "sub-helper",
+        brief: "Check types",
+        fork: "builder-1",
+        channels: ["api-sync"],
+      },
+      workerCtx,
+    );
+    expect(helperAdd.isError).toBe(false);
+    const parsedHelpers = JSON.parse(helperAdd.content) as Array<{
+      name: string;
+      forkedFrom?: string;
+      channels?: string[];
+    }>;
+    expect(parsedHelpers[0]?.forkedFrom).toBe("builder-1");
+    expect(parsedHelpers[0]?.channels).toEqual(["api-sync"]);
+
+    // Refuse @#main channel broadcast, allow @#api-sync wakeup
+    const badBroadcast = await postTool.execute({ text: "@#main wake everyone" }, ctx);
+    expect(badBroadcast.isError).toBe(true);
+
+    const headBeforeChan = (await runtime.board.getHead());
+    const chanWait = waitTool.execute(
+      { since: headBeforeChan, mentions_only: true },
+      { cwd: dir, agentName: "sub-helper" },
+    );
+    const chanPost = await postTool.execute(
+      { text: "@#api-sync schema updated", channel: "api-sync" },
+      ctx,
+    );
+    expect(chanPost.isError).toBe(false);
+    const chanWoke = await chanWait;
+    expect(chanWoke.isError).toBe(false);
+    expect(chanWoke.content).toContain("schema updated");
+
+    // Coordinator cannot be killed by helper, and builder-1 cannot be killed by sub-helper
+    const unauthorizedKill = await swarmTool.execute(
+      { action: "kill", name: "builder-1" },
+      { cwd: dir, agentName: "sub-helper" },
+    );
+    expect(unauthorizedKill.isError).toBe(true);
+
+    // Owner builder-1 CAN switch model and kill its own helper
+    const helperModel = await swarmTool.execute(
+      { action: "model", name: "sub-helper", model: "model-beta" },
+      workerCtx,
+    );
+    expect(helperModel.isError).toBe(false);
+
+    const helperKill = await swarmTool.execute(
+      { action: "kill", name: "sub-helper" },
+      workerCtx,
+    );
+    expect(helperKill.isError).toBe(false);
+
+    // Group base-name kill from coordinator kills remaining active group members (builder-1)
+    const groupKill = await swarmTool.execute({ action: "kill", name: "builder" }, ctx);
+    expect(groupKill.isError).toBe(false);
+
+    await runtime.dispose();
+  });
+});

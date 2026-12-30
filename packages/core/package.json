@@ -1,0 +1,29 @@
+{
+  "name": "@zenshi/core",
+  "version": "0.1.0",
+  "description": "Zenshi ultra-lean 4-primitive coding agent kernel with prefix-stable prompt caching",
+  "author": "koko <kokozenshii0308@gmail.com>",
+  "license": "Apache-2.0",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "@zenshi/source": "./src/index.ts",
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "dependencies": {
+    "@zenshi/ai": "workspace:*",
+    "@zenshi/session": "workspace:*"
+  },
+  "scripts": {
+    "build": "tsc -b tsconfig.json",
+    "typecheck": "tsc -b tsconfig.json && tsc -p tsconfig.json --noEmit",
+    "test": "vitest run --config ../../vitest.config.ts --root ."
+  }
+}

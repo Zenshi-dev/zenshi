@@ -1,0 +1,1239 @@
+import { StringDecoder } from "node:string_decoder";
+import type { Readable, Writable } from "node:stream";
+import { SecretMasker, type ModelEndpoint, type ReasoningEffort, type RoutingGroup } from "@zenshi/ai";
+import { buildSessionContext } from "@zenshi/session";
+import {
+  createAgentSession,
+  type AgentSessionHandle,
+  type ApprovalDecision,
+  type BrowserToolActionRequest,
+  type BrowserToolActionResponse,
+  type CreateAgentSessionOptions,
+  type CreateWebToolsOptions,
+  type ExecutionSandboxPolicy,
+  type PromptImageInput,
+  type QuestionInteractionRequest,
+  type ToolApprovalRequest,
+} from "./sdk.js";
+
+/**
+ * JSON-RPC 2.0 request frame (used in both Client->Server and Server->Client directions).
+ */
+export interface JsonRpcRequest {
+  readonly jsonrpc: "2.0";
+  readonly id?: string | number | null;
+  readonly method: string;
+  readonly params?: Record<string, unknown>;
+}
+
+/**
+ * JSON-RPC 2.0 response frame.
+ */
+export interface JsonRpcResponse {
+  readonly jsonrpc: "2.0";
+  readonly id: string | number | null;
+  readonly result?: unknown;
+  readonly error?: {
+    readonly code: number;
+    readonly message: string;
+    readonly data?: unknown;
+  };
+}
+
+/**
+ * JSON-RPC 2.0 push notification frame.
+ */
+export interface JsonRpcNotification {
+  readonly jsonrpc: "2.0";
+  readonly method: string;
+  readonly params?: unknown;
+}
+
+export interface RpcServerOptions {
+  readonly input?: Readable;
+  readonly output?: Writable;
+  readonly defaultSessionOptions?: CreateAgentSessionOptions;
+  /** Optional custom factory (useful for deterministic testing or custom host bindings). */
+  readonly sessionFactory?: (opts: CreateAgentSessionOptions) => Promise<AgentSessionHandle>;
+  /** Timeout for bidirectional server-initiated requests such as tool approvals (default 120s). */
+  readonly clientRequestTimeoutMs?: number;
+}
+
+export interface RpcServerHandle {
+  /** Resolves once the input stream ends and all in-flight RPC requests complete. */
+  readonly closed: Promise<void>;
+  /** Stop the server and close all managed sessions. */
+  stop(): Promise<void>;
+}
+
+const ERR_PARSE = -32700;
+const ERR_INVALID_REQUEST = -32600;
+const ERR_METHOD_NOT_FOUND = -32601;
+const ERR_INVALID_PARAMS = -32602;
+const ERR_INTERNAL = -32603;
+
+interface ManagedSession {
+  readonly handle: AgentSessionHandle;
+  readonly unsubscribeEvents: () => void;
+  unsubscribeTelemetry?: () => void;
+}
+
+interface PendingClientCall {
+  readonly resolve: (value: unknown) => void;
+  readonly reject: (error: Error) => void;
+  readonly timer: ReturnType<typeof setTimeout>;
+}
+
+/**
+ * Start a bidirectional JSON-RPC 2.0 App-Server (`zenshi app-server` / `zenshi --mode rpc`).
+ *
+ * Supports:
+ * - Client -> Server requests:
+ *   `session.create`, `session.getDetail`, `session.list`, `session.prompt`,
+ *   `session.steer`, `session.followUp`, `session.abort`, `session.fork`,
+ *   `session.tree`, `session.compact`, `session.setModel`,
+ *   `router.listGroups`, `router.setGroup`, `router.configure`,
+ *   `skills.list`, `skills.reload`
+ * - Server -> Client push notifications:
+ *   `session.event` (stream deltas, tool calls, diffs, compaction, usage, lifecycle)
+ *   `route:dispatch`, `route:hop`, `route:failover`, `route:complete`, `route:error`
+ * - Server -> Client bidirectional requests:
+ *   `approval.request` (pauses tool execution until client responds with `{ decision }`)
+ */
+export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle {
+  const input = options.input ?? process.stdin;
+  const output = options.output ?? process.stdout;
+  const createSession = options.sessionFactory ?? createAgentSession;
+  const clientRequestTimeoutMs = options.clientRequestTimeoutMs ?? 120_000;
+
+  const sessions = new Map<string, ManagedSession>();
+  let activeSessionId: string | null = null;
+  let sharedEndpoints: readonly ModelEndpoint[] | undefined = options.defaultSessionOptions?.endpoints;
+  let sharedGroups: readonly RoutingGroup[] | undefined = options.defaultSessionOptions?.groups;
+  let sharedActiveGroupId: string | undefined = options.defaultSessionOptions?.group;
+  let sharedSecretMasker: SecretMasker | undefined = options.defaultSessionOptions?.secretMasker;
+  let sharedLocalPluginDirs: readonly string[] | undefined =
+    options.defaultSessionOptions?.localPluginDirs;
+
+  const inFlight = new Set<Promise<void>>();
+  const pendingClientCalls = new Map<string, PendingClientCall>();
+  let nextServerReqSeq = 1;
+  let stopped = false;
+
+  const sendFrame = (frame: JsonRpcRequest | JsonRpcResponse | JsonRpcNotification): void => {
+    if (!output.writableEnded) {
+      output.write(`${JSON.stringify(frame)}\n`);
+    }
+  };
+
+  const sendResult = (id: string | number | null, result: unknown): void => {
+    sendFrame({ jsonrpc: "2.0", id, result });
+  };
+
+  const sendError = (
+    id: string | number | null,
+    code: number,
+    message: string,
+    data?: unknown,
+  ): void => {
+    sendFrame({
+      jsonrpc: "2.0",
+      id,
+      error: { code, message, ...(data !== undefined ? { data } : {}) },
+    });
+  };
+
+  const sendNotification = (method: string, params: unknown): void => {
+    sendFrame({ jsonrpc: "2.0", method, params });
+  };
+
+  /**
+   * Issue a server-initiated JSON-RPC 2.0 request back to the connected client
+   * (e.g., human-in-the-loop command/file approval) and await the client's response.
+   */
+  const sendClientRequest = <T = unknown>(
+    method: string,
+    params: Record<string, unknown>,
+  ): Promise<T> => {
+    if (output.writableEnded || stopped) {
+      return Promise.reject(new Error("RPC client transport closed."));
+    }
+    const reqId = `srv_${nextServerReqSeq++}`;
+    // Human approvals wait for the user (cancelled only via abort); other calls keep the bounded timeout.
+    const requestTimeoutMs = method.startsWith("approval") ? 24 * 60 * 60 * 1000 : clientRequestTimeoutMs;
+    return new Promise<T>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        pendingClientCalls.delete(reqId);
+        reject(new Error(`Client request "${method}" timed out after ${requestTimeoutMs}ms.`));
+      }, requestTimeoutMs);
+      timer.unref();
+
+      pendingClientCalls.set(reqId, {
+        resolve: (val) => resolve(val as T),
+        reject,
+        timer,
+      });
+
+      sendFrame({
+        jsonrpc: "2.0",
+        id: reqId,
+        method,
+        params,
+      });
+    });
+  };
+
+  const bindTelemetry = (managed: ManagedSession): void => {
+    managed.unsubscribeTelemetry?.();
+    const unsub = managed.handle.telemetry?.onAny((record) => {
+      sendNotification(record.type, {
+        sessionId: managed.handle.sessionId,
+        ...record.payload,
+      });
+    });
+    if (unsub !== undefined) {
+      managed.unsubscribeTelemetry = unsub;
+    }
+  };
+
+  const registerSession = (handle: AgentSessionHandle): ManagedSession => {
+    const unsubscribeEvents = handle.subscribe((event) => {
+      sendNotification("session.event", {
+        sessionId: handle.sessionId,
+        event,
+      });
+    });
+
+    const managed: ManagedSession = {
+      handle,
+      unsubscribeEvents,
+    };
+    bindTelemetry(managed);
+    sessions.set(handle.sessionId, managed);
+    activeSessionId = handle.sessionId;
+    return managed;
+  };
+
+  const resolveSession = (params: Record<string, unknown>): AgentSessionHandle => {
+    const requestedId =
+      typeof params["sessionId"] === "string" ? params["sessionId"] : activeSessionId;
+    if (!requestedId) {
+      throw Object.assign(new Error("No active session. Call session.create first."), {
+        rpcCode: ERR_INVALID_PARAMS,
+      });
+    }
+    const found = sessions.get(requestedId);
+    if (!found) {
+      throw Object.assign(new Error(`Unknown sessionId "${requestedId}".`), {
+        rpcCode: ERR_INVALID_PARAMS,
+      });
+    }
+    return found.handle;
+  };
+
+  const requestClientQuestion = async (
+    req: QuestionInteractionRequest,
+  ): Promise<Readonly<Record<string, readonly string[]>> | null> => {
+    try {
+      const res = await sendClientRequest<{
+        readonly answers?: Readonly<Record<string, readonly string[]>>;
+      }>("question.request", {
+        requestId: req.requestId,
+        sessionId: req.sessionId,
+        questions: req.questions,
+      });
+      return res?.answers ?? null;
+    } catch {
+      return null;
+    }
+  };
+
+  const requestClientBrowser = async (
+    req: BrowserToolActionRequest,
+    boundSessionId?: string,
+  ): Promise<BrowserToolActionResponse> => {
+    return await sendClientRequest<BrowserToolActionResponse>("browser.request", {
+      ...(boundSessionId ? { sessionId: boundSessionId } : {}),
+      ...req,
+    });
+  };
+
+  const requestClientApproval = async (req: ToolApprovalRequest): Promise<ApprovalDecision> => {
+    try {
+      const res = await sendClientRequest<{ readonly decision?: string }>("approval.request", {
+        requestId: req.requestId,
+        ...(req.sessionId !== undefined ? { sessionId: req.sessionId } : {}),
+        toolCallId: req.toolCallId,
+        toolName: req.toolName,
+        args: req.args,
+        cwd: req.cwd,
+        reason: req.reason,
+        ...(req.previewDiff !== undefined ? { previewDiff: req.previewDiff } : {}),
+        ...(req.approvalScopeLabel !== undefined
+          ? { approvalScopeLabel: req.approvalScopeLabel }
+          : {}),
+      });
+      const d = res?.decision;
+      if (d === "accept" || d === "acceptForSession" || d === "decline") {
+        return d;
+      }
+      return "decline";
+    } catch {
+      return "decline";
+    }
+  };
+
+  const dispatchMethod = async (
+    method: string,
+    params: Record<string, unknown>,
+  ): Promise<unknown> => {
+    switch (method) {
+      case "session.create": {
+        const approvalPolicy =
+          params["approvalPolicy"] === "ask" ||
+          params["approvalPolicy"] === "read-only" ||
+          params["approvalPolicy"] === "always-proceed"
+            ? params["approvalPolicy"]
+            : undefined;
+        const reasoningEffort =
+          params["reasoningEffort"] === "none" ||
+          params["reasoningEffort"] === "low" ||
+          params["reasoningEffort"] === "medium" ||
+          params["reasoningEffort"] === "high" ||
+          params["reasoningEffort"] === "max"
+            ? (params["reasoningEffort"] as ReasoningEffort)
+            : undefined;
+        const paramEndpoints = Array.isArray(params["endpoints"])
+          ? (params["endpoints"] as readonly ModelEndpoint[])
+          : sharedEndpoints;
+        const paramGroups = Array.isArray(params["groups"])
+          ? (params["groups"] as readonly RoutingGroup[])
+          : sharedGroups;
+
+        const execPolicyParam =
+          typeof params["executionPolicy"] === "object" && params["executionPolicy"] !== null
+            ? (params["executionPolicy"] as ExecutionSandboxPolicy)
+            : undefined;
+        const disabledCapabilities = Array.isArray(params["disabledCapabilities"])
+          ? params["disabledCapabilities"].filter((x): x is string => typeof x === "string")
+          : undefined;
+        const localPluginDirs = Array.isArray(params["localPluginDirs"])
+          ? params["localPluginDirs"].filter((x): x is string => typeof x === "string")
+          : sharedLocalPluginDirs;
+        const webOptionsParam =
+          typeof params["webOptions"] === "object" && params["webOptions"] !== null
+            ? (params["webOptions"] as CreateWebToolsOptions)
+            : undefined;
+        if (typeof params["secretMaskingEnabled"] === "boolean") {
+          sharedSecretMasker = params["secretMaskingEnabled"] ? new SecretMasker() : undefined;
+        }
+        if (Array.isArray(params["localPluginDirs"])) {
+          sharedLocalPluginDirs = localPluginDirs;
+        }
+
+        // Per-session lexical binding prevents multi-session concurrency cross-talk!
+        const sessionBinding = { id: "" };
+
+        const merged: CreateAgentSessionOptions = {
+          enableSearchTools: params["enableSearchTools"] !== false,
+          enableWebTools: params["enableWebTools"] !== false,
+          enableMcpTools: params["enableMcpTools"] !== false,
+          enableKnowledgeTools: params["enableKnowledgeTools"] !== false,
+          autoMemory: params["autoMemory"] !== false,
+          enableLocalPlugins: params["enableLocalPlugins"] !== false,
+          enableOrchestrationTools: params["enableOrchestrationTools"] !== false,
+          onSubagentUpdate: (subagent) => {
+            sendNotification("subagent.updated", {
+              ...subagent,
+              ...(sessionBinding.id ? { parentSessionId: sessionBinding.id } : {}),
+            });
+          },
+          onQuestionRequest: requestClientQuestion,
+          onBackgroundTaskUpdate: (task) => {
+            sendNotification("task.updated", task);
+          },
+          onSwarmUpdate: (swarmCwd) => {
+            sendNotification("swarm.updated", { cwd: swarmCwd });
+          },
+          onTodoUpdate: (todoSnap) => {
+            sendNotification("todo.updated", {
+              ...(sessionBinding.id ? { sessionId: sessionBinding.id } : {}),
+              ...todoSnap,
+            });
+          },
+          onGoalUpdate: (goalSnap) => {
+            sendNotification("goal.updated", {
+              ...goalSnap,
+              ...(sessionBinding.id ? { sessionId: sessionBinding.id } : {}),
+            });
+          },
+          onCheckpointUpdate: (checkpoints) => {
+            sendNotification("checkpoint.updated", {
+              ...(sessionBinding.id ? { sessionId: sessionBinding.id } : {}),
+              checkpoints,
+            });
+          },
+          onExecutionPolicyChanged: (nextPolicy, meta) => {
+            sendNotification("execution.policy_changed", {
+              ...(sessionBinding.id ? { sessionId: sessionBinding.id } : {}),
+              policy: nextPolicy.policy,
+              ...(meta?.planFilePath ? { planFilePath: meta.planFilePath } : {}),
+              ...(meta?.planSummary ? { planSummary: meta.planSummary } : {}),
+            });
+          },
+          ...(params["enableBrowserTool"] === true
+            ? {
+                onBrowserRequest: (req) => requestClientBrowser(req, sessionBinding.id || undefined),
+              }
+            : {}),
+          ...options.defaultSessionOptions,
+          ...(paramEndpoints !== undefined ? { endpoints: paramEndpoints } : {}),
+          ...(paramGroups !== undefined ? { groups: paramGroups } : {}),
+          ...(sharedActiveGroupId !== undefined ? { group: sharedActiveGroupId } : {}),
+          ...(typeof params["cwd"] === "string" ? { cwd: params["cwd"] } : {}),
+          ...(typeof params["model"] === "string" ? { model: params["model"] } : {}),
+          ...(typeof params["group"] === "string" ? { group: params["group"] } : {}),
+          ...(typeof params["sessionFile"] === "string"
+            ? { sessionFile: params["sessionFile"] }
+            : {}),
+          ...(typeof params["baseUrl"] === "string" ? { baseUrl: params["baseUrl"] } : {}),
+          ...(typeof params["apiKey"] === "string" ? { apiKey: params["apiKey"] } : {}),
+          ...(typeof params["extensionsDir"] === "string"
+            ? { extensionsDir: params["extensionsDir"] }
+            : {}),
+          ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
+          ...(disabledCapabilities !== undefined ? { disabledCapabilities } : {}),
+          ...(localPluginDirs !== undefined ? { localPluginDirs } : {}),
+          ...(webOptionsParam !== undefined ? { webOptions: webOptionsParam } : {}),
+          ...(sharedSecretMasker !== undefined ? { secretMasker: sharedSecretMasker } : {}),
+          ...(execPolicyParam !== undefined
+            ? {
+                executionPolicy: execPolicyParam,
+                onApprovalRequest: requestClientApproval,
+              }
+            : {}),
+          ...(approvalPolicy !== undefined
+            ? {
+                approvalPolicy,
+                onApprovalRequest: requestClientApproval,
+              }
+            : {}),
+        };
+        const handle = await createSession(merged);
+        sessionBinding.id = handle.sessionId;
+        registerSession(handle);
+        return {
+          sessionId: handle.sessionId,
+          cwd: handle.cwd,
+          model: handle.agent.model,
+          leafId: handle.session.getLeafId(),
+          prefixHash: handle.agent.stablePrefix.prefixHash,
+          ...(typeof handle.getMcpStatus === "function"
+            ? { mcpStatus: handle.getMcpStatus() }
+            : {}),
+        };
+      }
+
+      case "session.list": {
+        return {
+          activeSessionId,
+          sessions: [...sessions.values()].map(({ handle }) => {
+            const stats = handle.getStats();
+            return {
+              sessionId: handle.sessionId,
+              cwd: handle.cwd,
+              model: handle.agent.model,
+              leafId: handle.session.getLeafId(),
+              branchCount: handle.listBranches().length,
+              turns: stats.turns,
+              toolCalls: stats.toolCalls,
+              cacheHitRatio: stats.cacheHitRatio,
+              usage: stats.usage,
+            };
+          }),
+        };
+      }
+
+      case "session.getDetail": {
+        const handle = resolveSession(params);
+        const ctx = buildSessionContext(handle.session);
+        const stats = handle.getStats();
+        return {
+          sessionId: handle.sessionId,
+          cwd: handle.cwd,
+          model: handle.agent.model,
+          leafId: handle.session.getLeafId(),
+          branches: handle.listBranches(),
+          messages: ctx.messages,
+          estimatedContextTokens: handle.agent.getEstimatedContextTokens(),
+          activeCompaction: ctx.activeCompaction,
+          stats,
+        };
+      }
+
+      case "session.getContextBreakdown": {
+        const handle = resolveSession(params);
+        return handle.getContextBreakdown();
+      }
+
+      case "session.setExecutionPolicy": {
+        const handle = resolveSession(params);
+        const policyObj = params["executionPolicy"] as ExecutionSandboxPolicy | undefined;
+        if (policyObj && typeof policyObj === "object") {
+          handle.updateExecutionPolicy(policyObj);
+        }
+        return { ok: true };
+      }
+
+      case "session.prompt": {
+        const promptText =
+          typeof params["prompt"] === "string"
+            ? params["prompt"]
+            : typeof params["text"] === "string"
+              ? params["text"]
+              : undefined;
+        const rawImages = Array.isArray(params["images"]) ? params["images"] : [];
+        const images: PromptImageInput[] = rawImages
+          .filter(
+            (img): img is Record<string, unknown> =>
+              typeof img === "object" &&
+              img !== null &&
+              typeof (img as Record<string, unknown>)["mimeType"] === "string" &&
+              typeof (img as Record<string, unknown>)["base64"] === "string",
+          )
+          .map((img) => ({
+            mimeType: String(img["mimeType"]),
+            base64: String(img["base64"]),
+          }));
+
+        if ((!promptText || promptText.trim().length === 0) && images.length === 0) {
+          throw Object.assign(new Error("session.prompt requires a non-empty 'prompt' string or image attachment."), {
+            rpcCode: ERR_INVALID_PARAMS,
+          });
+        }
+        const handle = resolveSession(params);
+        const summary = await handle.prompt(
+          promptText ?? "",
+          images.length > 0 ? { images } : undefined,
+        );
+        return summary;
+      }
+
+      case "session.btw": {
+        const question = typeof params["question"] === "string" ? params["question"].trim() : "";
+        if (!question) {
+          throw Object.assign(new Error("session.btw requires a non-empty 'question' string."), {
+            rpcCode: ERR_INVALID_PARAMS,
+          });
+        }
+        const handle = resolveSession(params);
+        const answer = await handle.askSideQuestion(question);
+        return { sessionId: handle.sessionId, answer };
+      }
+
+      case "session.checkpoints": {
+        const handle = resolveSession(params);
+        return {
+          sessionId: handle.sessionId,
+          checkpoints: handle.listCheckpoints(),
+        };
+      }
+
+      case "session.rollback": {
+        const handle = resolveSession(params);
+        const res = handle.rollback({
+          ...(typeof params["count"] === "number" ? { count: params["count"] } : {}),
+          ...(typeof params["checkpointId"] === "string"
+            ? { checkpointId: params["checkpointId"] }
+            : {}),
+          ...(typeof params["forceAll"] === "boolean" ? { forceAll: params["forceAll"] } : {}),
+        });
+        return {
+          sessionId: handle.sessionId,
+          ...res,
+          checkpoints: handle.listCheckpoints(),
+        };
+      }
+
+      case "session.undo": {
+        const handle = resolveSession(params);
+        const turns = typeof params["turns"] === "number" ? params["turns"] : 1;
+        const undone = handle.undo(turns);
+        const ctx = buildSessionContext(handle.session);
+        return {
+          sessionId: handle.sessionId,
+          ...undone,
+          branches: handle.listBranches(),
+          messages: ctx.messages,
+          checkpoints: handle.listCheckpoints(),
+        };
+      }
+
+      case "session.getState": {
+        const handle = resolveSession(params);
+        return {
+          sessionId: handle.sessionId,
+          goal: handle.getGoalSnapshot(),
+          todo: handle.getTodoSnapshot(),
+          checkpoints: handle.listCheckpoints(),
+          ...(typeof handle.getMcpStatus === "function"
+            ? { mcpStatus: handle.getMcpStatus() }
+            : {}),
+        };
+      }
+
+      case "mcp.status": {
+        const handle = resolveSession(params);
+        return typeof handle.getMcpStatus === "function"
+          ? handle.getMcpStatus()
+          : { connectedServers: [], toolCount: 0, errors: {} };
+      }
+
+      case "mcp.listResources": {
+        const serverFilter =
+          typeof params["server"] === "string" && params["server"].trim().length > 0
+            ? params["server"].trim()
+            : undefined;
+        if (typeof params["sessionId"] === "string" || (activeSessionId && sessions.has(activeSessionId))) {
+          const handle = resolveSession(params);
+          const resources =
+            typeof handle.listMcpResources === "function"
+              ? await handle.listMcpResources(serverFilter)
+              : [];
+          return { resources };
+        }
+        const fallbackCwd =
+          typeof params["cwd"] === "string" ? params["cwd"] : options.defaultSessionOptions?.cwd;
+        if (!fallbackCwd) {
+          return { resources: [] };
+        }
+        const temp = await createSession({
+          ...options.defaultSessionOptions,
+          cwd: fallbackCwd,
+          enableMcpTools: true,
+        });
+        try {
+          const resources =
+            typeof temp.listMcpResources === "function"
+              ? await temp.listMcpResources(serverFilter)
+              : [];
+          return { resources };
+        } finally {
+          await temp.close();
+        }
+      }
+
+      case "mcp.readResource": {
+        const server = typeof params["server"] === "string" ? params["server"].trim() : "";
+        const uri = typeof params["uri"] === "string" ? params["uri"].trim() : "";
+        if (!server || !uri) {
+          throw Object.assign(
+            new Error("mcp.readResource requires non-empty 'server' and 'uri' strings."),
+            { rpcCode: ERR_INVALID_PARAMS },
+          );
+        }
+        if (typeof params["sessionId"] === "string" || (activeSessionId && sessions.has(activeSessionId))) {
+          const handle = resolveSession(params);
+          return await handle.readMcpResource(server, uri);
+        }
+        const fallbackCwd =
+          typeof params["cwd"] === "string" ? params["cwd"] : options.defaultSessionOptions?.cwd;
+        if (!fallbackCwd) {
+          const handle = resolveSession(params);
+          return await handle.readMcpResource(server, uri);
+        }
+        const temp = await createSession({
+          ...options.defaultSessionOptions,
+          cwd: fallbackCwd,
+          enableMcpTools: true,
+        });
+        try {
+          return await temp.readMcpResource(server, uri);
+        } finally {
+          await temp.close();
+        }
+      }
+
+      case "session.steer": {
+        const text =
+          typeof params["instruction"] === "string"
+            ? params["instruction"]
+            : typeof params["text"] === "string"
+              ? params["text"]
+              : typeof params["prompt"] === "string"
+                ? params["prompt"]
+                : undefined;
+        if (!text || text.trim().length === 0) {
+          throw Object.assign(new Error("session.steer requires 'instruction' or 'text'."), {
+            rpcCode: ERR_INVALID_PARAMS,
+          });
+        }
+        const handle = resolveSession(params);
+        handle.steer(text);
+        return {
+          ok: true,
+          sessionId: handle.sessionId,
+          pendingSteeringCount: handle.agent.pendingSteeringCount,
+        };
+      }
+
+      case "session.followUp": {
+        const text =
+          typeof params["instruction"] === "string"
+            ? params["instruction"]
+            : typeof params["text"] === "string"
+              ? params["text"]
+              : typeof params["prompt"] === "string"
+                ? params["prompt"]
+                : undefined;
+        if (!text || text.trim().length === 0) {
+          throw Object.assign(new Error("session.followUp requires 'instruction' or 'text'."), {
+            rpcCode: ERR_INVALID_PARAMS,
+          });
+        }
+        const handle = resolveSession(params);
+        handle.followUp(text);
+        return {
+          ok: true,
+          sessionId: handle.sessionId,
+          pendingFollowUpCount: handle.agent.pendingFollowUpCount,
+        };
+      }
+
+      case "session.abort": {
+        const handle = resolveSession(params);
+        handle.abort();
+        return { ok: true, sessionId: handle.sessionId };
+      }
+
+      case "session.dispose": {
+        const requestedId =
+          typeof params["sessionId"] === "string" ? params["sessionId"].trim() : "";
+        if (!requestedId) {
+          throw Object.assign(new Error("session.dispose requires 'sessionId'."), {
+            rpcCode: ERR_INVALID_PARAMS,
+          });
+        }
+        const managed = sessions.get(requestedId);
+        if (!managed) {
+          return { ok: true, sessionId: requestedId, disposed: false };
+        }
+        sessions.delete(requestedId);
+        managed.unsubscribeEvents();
+        managed.unsubscribeTelemetry?.();
+        managed.handle.abort();
+        await managed.handle.close();
+        if (activeSessionId === requestedId) {
+          const remaining = [...sessions.keys()];
+          activeSessionId = remaining.length > 0 ? remaining[remaining.length - 1]! : null;
+        }
+        return { ok: true, sessionId: requestedId, disposed: true };
+      }
+
+      case "session.listQueued": {
+        const handle = resolveSession(params);
+        return {
+          sessionId: handle.sessionId,
+          ...handle.listQueuedTurns(),
+        };
+      }
+
+      case "session.cancelQueued": {
+        const handle = resolveSession(params);
+        const mode =
+          params["mode"] === "steer" || params["mode"] === "queue" ? params["mode"] : undefined;
+        const index = typeof params["index"] === "number" ? params["index"] : undefined;
+        const text = typeof params["text"] === "string" ? params["text"] : undefined;
+        const removed = handle.cancelQueuedTurn({
+          ...(mode !== undefined ? { mode } : {}),
+          ...(index !== undefined ? { index } : {}),
+          ...(text !== undefined ? { text } : {}),
+        });
+        return {
+          ok: true,
+          sessionId: handle.sessionId,
+          removed,
+          ...handle.listQueuedTurns(),
+        };
+      }
+
+      case "session.reorderQueued": {
+        const handle = resolveSession(params);
+        if (Array.isArray(params["steering"]) || Array.isArray(params["followUp"])) {
+          const next = handle.replaceQueuedTurns({
+            ...(Array.isArray(params["steering"])
+              ? {
+                  steering: params["steering"].filter((s): s is string => typeof s === "string"),
+                }
+              : {}),
+            ...(Array.isArray(params["followUp"])
+              ? {
+                  followUp: params["followUp"].filter((s): s is string => typeof s === "string"),
+                }
+              : {}),
+          });
+          return { ok: true, sessionId: handle.sessionId, ...next };
+        }
+        if (Array.isArray(params["items"])) {
+          const nextSteering: string[] = [];
+          const nextFollowUp: string[] = [];
+          for (const rawItem of params["items"]) {
+            if (typeof rawItem === "string") {
+              nextFollowUp.push(rawItem);
+            } else if (typeof rawItem === "object" && rawItem !== null) {
+              const rec = rawItem as Record<string, unknown>;
+              const txt = typeof rec["text"] === "string" ? rec["text"] : "";
+              if (!txt.trim()) continue;
+              if (rec["mode"] === "steer") nextSteering.push(txt);
+              else nextFollowUp.push(txt);
+            }
+          }
+          const next = handle.replaceQueuedTurns({
+            steering: nextSteering,
+            followUp: nextFollowUp,
+          });
+          return { ok: true, sessionId: handle.sessionId, ...next };
+        }
+        if (typeof params["fromIndex"] === "number" && typeof params["toIndex"] === "number") {
+          const current = handle.listQueuedTurns();
+          const targetMode = params["mode"] === "steer" ? "steer" : "queue";
+          const arr = targetMode === "steer" ? [...current.steering] : [...current.followUp];
+          const from = params["fromIndex"];
+          const to = params["toIndex"];
+          if (from >= 0 && from < arr.length && to >= 0 && to < arr.length && from !== to) {
+            const [moved] = arr.splice(from, 1);
+            if (moved !== undefined) arr.splice(to, 0, moved);
+          }
+          const next = handle.replaceQueuedTurns(
+            targetMode === "steer" ? { steering: arr } : { followUp: arr },
+          );
+          return { ok: true, sessionId: handle.sessionId, ...next };
+        }
+        return {
+          ok: true,
+          sessionId: handle.sessionId,
+          ...handle.listQueuedTurns(),
+        };
+      }
+
+      case "session.fork": {
+        const rawEntryId = params["entryId"];
+        if (rawEntryId !== null && typeof rawEntryId !== "string") {
+          throw Object.assign(new Error("session.fork requires 'entryId' (string or null)."), {
+            rpcCode: ERR_INVALID_PARAMS,
+          });
+        }
+        const handle = resolveSession(params);
+        const leafId = handle.fork(rawEntryId);
+        const ctx = buildSessionContext(handle.session);
+        return {
+          sessionId: handle.sessionId,
+          leafId,
+          branches: handle.listBranches(),
+          messages: ctx.messages,
+        };
+      }
+
+      case "session.tree": {
+        const handle = resolveSession(params);
+        return {
+          sessionId: handle.sessionId,
+          leafId: handle.session.getLeafId(),
+          branches: handle.listBranches(),
+          tree: handle.getTree(),
+        };
+      }
+
+      case "session.compact": {
+        const handle = resolveSession(params);
+        const rawInstructions =
+          typeof params["customInstructions"] === "string"
+            ? params["customInstructions"].trim()
+            : typeof params["instructions"] === "string"
+              ? params["instructions"].trim()
+              : "";
+        const entry = await handle.compact({
+          ...(typeof params["keepRecentTokens"] === "number"
+            ? { keepRecentTokens: params["keepRecentTokens"] }
+            : {}),
+          useLlm: typeof params["useLlm"] === "boolean" ? params["useLlm"] : true,
+          ...(typeof params["allowFullCompaction"] === "boolean"
+            ? { allowFullCompaction: params["allowFullCompaction"] }
+            : {}),
+          ...(rawInstructions.length > 0 ? { customInstructions: rawInstructions } : {}),
+        });
+        return {
+          sessionId: handle.sessionId,
+          compacted: entry !== null,
+          entry,
+          estimatedContextTokens: handle.agent.getEstimatedContextTokens(),
+        };
+      }
+
+      case "session.setModel": {
+        const nextModel =
+          typeof params["model"] === "string"
+            ? params["model"]
+            : typeof params["groupId"] === "string"
+              ? params["groupId"]
+              : undefined;
+        if (!nextModel || nextModel.trim().length === 0) {
+          throw Object.assign(new Error("session.setModel requires 'model'."), {
+            rpcCode: ERR_INVALID_PARAMS,
+          });
+        }
+        const handle = resolveSession(params);
+        await handle.setModel(nextModel, { reason: "rpc:session.setModel" });
+        return {
+          ok: true,
+          sessionId: handle.sessionId,
+          activeModel: handle.agent.model,
+        };
+      }
+
+      case "router.listGroups": {
+        const handle = resolveSession(params);
+        return {
+          sessionId: handle.sessionId,
+          activeModel: handle.agent.model,
+          groups: handle.listGroups(),
+          endpoints: handle.router
+            ? handle.router.listEndpoints().map((ep) => ({
+                id: ep.id,
+                label: ep.label,
+                dialect: ep.dialect,
+                model: ep.model,
+                tier: ep.tier,
+                billing: ep.billing,
+                enabled: ep.enabled !== false,
+              }))
+            : [],
+        };
+      }
+
+      case "router.setGroup": {
+        const groupId =
+          typeof params["groupId"] === "string"
+            ? params["groupId"]
+            : typeof params["group"] === "string"
+              ? params["group"]
+              : undefined;
+        if (!groupId || groupId.trim().length === 0) {
+          throw Object.assign(new Error("router.setGroup requires 'groupId'."), {
+            rpcCode: ERR_INVALID_PARAMS,
+          });
+        }
+        sharedActiveGroupId = groupId;
+        const handle = resolveSession(params);
+        await handle.setGroup(groupId);
+        return {
+          ok: true,
+          sessionId: handle.sessionId,
+          activeModel: handle.agent.model,
+        };
+      }
+
+      case "session.setReasoningEffort": {
+        const effortRaw = params["reasoningEffort"];
+        const effort: ReasoningEffort | undefined =
+          effortRaw === "none" ||
+          effortRaw === "low" ||
+          effortRaw === "medium" ||
+          effortRaw === "high" ||
+          effortRaw === "max"
+            ? effortRaw
+            : undefined;
+        if (!effort) {
+          throw Object.assign(
+            new Error(
+              "session.setReasoningEffort requires 'reasoningEffort' (none|low|medium|high|max).",
+            ),
+            { rpcCode: ERR_INVALID_PARAMS },
+          );
+        }
+        const handle = resolveSession(params);
+        handle.agent.setReasoningEffort(effort);
+        return {
+          ok: true,
+          sessionId: handle.sessionId,
+          reasoningEffort: handle.agent.reasoningEffort,
+        };
+      }
+
+      case "router.configure": {
+        if (!Array.isArray(params["endpoints"]) || !Array.isArray(params["groups"])) {
+          throw Object.assign(
+            new Error("router.configure requires 'endpoints' and 'groups' arrays."),
+            { rpcCode: ERR_INVALID_PARAMS },
+          );
+        }
+        const endpoints = params["endpoints"] as readonly ModelEndpoint[];
+        const groups = params["groups"] as readonly RoutingGroup[];
+        const activeGroupId =
+          typeof params["activeGroupId"] === "string" ? params["activeGroupId"] : undefined;
+
+        sharedEndpoints = endpoints;
+        sharedGroups = groups;
+        if (activeGroupId !== undefined) {
+          sharedActiveGroupId = activeGroupId;
+        }
+        const secretMaskingUpdated = typeof params["secretMaskingEnabled"] === "boolean";
+        if (secretMaskingUpdated) {
+          sharedSecretMasker = params["secretMaskingEnabled"] ? new SecretMasker() : undefined;
+        }
+
+        for (const managed of sessions.values()) {
+          await managed.handle.reconfigureRouter({
+            endpoints,
+            groups,
+            ...(activeGroupId !== undefined ? { activeGroupId } : {}),
+            ...(secretMaskingUpdated ? { secretMasker: sharedSecretMasker ?? null } : {}),
+          });
+          bindTelemetry(managed);
+        }
+
+        return {
+          ok: true,
+          endpointCount: endpoints.length,
+          groupCount: groups.length,
+          activeGroupId: sharedActiveGroupId ?? groups[0]?.id,
+        };
+      }
+
+      case "router.health": {
+        const active =
+          (activeSessionId ? sessions.get(activeSessionId) : undefined) ??
+          sessions.values().next().value;
+        return {
+          endpoints: active ? active.handle.getRouterHealth() : [],
+        };
+      }
+
+      case "router.clearCooldown": {
+        const endpointId =
+          typeof params["endpointId"] === "string" ? params["endpointId"].trim() : "";
+        if (!endpointId) {
+          throw Object.assign(
+            new Error("router.clearCooldown requires 'endpointId'."),
+            { rpcCode: ERR_INVALID_PARAMS },
+          );
+        }
+        for (const managed of sessions.values()) {
+          managed.handle.clearEndpointCooldown(endpointId);
+        }
+        return { ok: true, endpointId };
+      }
+
+      case "skills.list": {
+        if (activeSessionId && sessions.has(activeSessionId)) {
+          const skills = await sessions.get(activeSessionId)!.handle.listSkills();
+          return { skills };
+        }
+        const temp = await createSession({
+          ...options.defaultSessionOptions,
+          ...(typeof params["cwd"] === "string" ? { cwd: params["cwd"] } : {}),
+        });
+        try {
+          const skills = await temp.listSkills();
+          return { skills };
+        } finally {
+          await temp.close();
+        }
+      }
+
+      case "skills.reload": {
+        if (sessions.size > 0) {
+          let latestList: Awaited<ReturnType<AgentSessionHandle["reloadSkills"]>> = [];
+          for (const managed of sessions.values()) {
+            latestList = await managed.handle.reloadSkills();
+          }
+          return { ok: true, count: latestList.length, skills: latestList };
+        }
+        const temp = await createSession({
+          ...options.defaultSessionOptions,
+          enableSkills: true,
+          ...(typeof params["cwd"] === "string" ? { cwd: params["cwd"] } : {}),
+        });
+        try {
+          const list = await temp.reloadSkills();
+          return { ok: true, count: list.length, skills: list };
+        } finally {
+          await temp.close();
+        }
+      }
+
+      case "tasks.list": {
+        const allTasks = [...sessions.values()].flatMap((m) => m.handle.listBackgroundTasks());
+        return { tasks: allTasks };
+      }
+
+      case "tasks.sendInput": {
+        const taskId = typeof params["taskId"] === "string" ? params["taskId"] : "";
+        const inputStr = typeof params["input"] === "string" ? params["input"] : "";
+        let ok = false;
+        for (const m of sessions.values()) {
+          if (m.handle.sendBackgroundTaskInput(taskId, inputStr)) {
+            ok = true;
+            break;
+          }
+        }
+        return { ok };
+      }
+
+      case "tasks.kill": {
+        const taskId = typeof params["taskId"] === "string" ? params["taskId"] : "";
+        let ok = false;
+        for (const m of sessions.values()) {
+          if (await m.handle.killBackgroundTask(taskId)) {
+            ok = true;
+            break;
+          }
+        }
+        return { ok };
+      }
+
+      default:
+        throw Object.assign(new Error(`Method not found: ${method}`), {
+          rpcCode: ERR_METHOD_NOT_FOUND,
+        });
+    }
+  };
+
+  const handleLine = (rawLine: string): void => {
+    const trimmed = rawLine.trim();
+    if (trimmed.length === 0) return;
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      sendError(null, ERR_PARSE, `Invalid JSON: ${msg}`);
+      return;
+    }
+
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+      sendError(null, ERR_INVALID_REQUEST, "JSON-RPC payload must be an object.");
+      return;
+    }
+
+    const obj = parsed as Record<string, unknown>;
+
+    // Handle Client -> Server JSON-RPC response frames (resolving pending server-initiated requests)
+    if (
+      obj["jsonrpc"] === "2.0" &&
+      typeof obj["id"] === "string" &&
+      !("method" in obj) &&
+      ("result" in obj || "error" in obj)
+    ) {
+      const pending = pendingClientCalls.get(obj["id"]);
+      if (pending) {
+        pendingClientCalls.delete(obj["id"]);
+        clearTimeout(pending.timer);
+        if (obj["error"] && typeof obj["error"] === "object") {
+          const errMsg =
+            typeof (obj["error"] as Record<string, unknown>)["message"] === "string"
+              ? ((obj["error"] as Record<string, unknown>)["message"] as string)
+              : "Client rejected server request";
+          pending.reject(new Error(errMsg));
+        } else {
+          pending.resolve(obj["result"]);
+        }
+      }
+      return;
+    }
+
+    const req = parsed as Partial<JsonRpcRequest>;
+    const hasId = req.id !== undefined;
+    const id = req.id ?? null;
+
+    if (req.jsonrpc !== "2.0" || typeof req.method !== "string" || req.method.length === 0) {
+      if (hasId) sendError(id, ERR_INVALID_REQUEST, "Missing jsonrpc '2.0' or valid 'method'.");
+      return;
+    }
+
+    const params: Record<string, unknown> =
+      typeof req.params === "object" && req.params !== null && !Array.isArray(req.params)
+        ? req.params
+        : {};
+
+    const task = (async () => {
+      try {
+        const result = await dispatchMethod(req.method!, params);
+        if (hasId) sendResult(id, result);
+      } catch (err) {
+        const rpcCode =
+          typeof (err as { rpcCode?: unknown }).rpcCode === "number"
+            ? ((err as { rpcCode: number }).rpcCode)
+            : ERR_INTERNAL;
+        const msg = err instanceof Error ? err.message : String(err);
+        if (hasId) sendError(id, rpcCode, msg);
+      }
+    })();
+
+    inFlight.add(task);
+    void task.finally(() => {
+      inFlight.delete(task);
+    });
+  };
+
+  const decoder = new StringDecoder("utf8");
+  let buffer = "";
+
+  const rejectPendingClientCalls = (reason: string): void => {
+    for (const [id, entry] of pendingClientCalls.entries()) {
+      clearTimeout(entry.timer);
+      entry.reject(new Error(reason));
+      pendingClientCalls.delete(id);
+    }
+  };
+
+  const cleanupSessions = async (): Promise<void> => {
+    rejectPendingClientCalls("RPC server shutting down.");
+    for (const managed of sessions.values()) {
+      managed.unsubscribeEvents();
+      managed.unsubscribeTelemetry?.();
+      managed.handle.abort();
+      await managed.handle.close();
+    }
+    sessions.clear();
+  };
+
+  const closed = new Promise<void>((resolve) => {
+    const onData = (chunk: Buffer | string): void => {
+      buffer += typeof chunk === "string" ? chunk : decoder.write(chunk);
+      let nl = buffer.indexOf("\n");
+      while (nl !== -1) {
+        const line = buffer.slice(0, nl);
+        buffer = buffer.slice(nl + 1);
+        handleLine(line);
+        nl = buffer.indexOf("\n");
+      }
+    };
+
+    const onEnd = (): void => {
+      buffer += decoder.end();
+      if (buffer.trim().length > 0) {
+        handleLine(buffer);
+        buffer = "";
+      }
+      void Promise.allSettled([...inFlight])
+        .then(() => cleanupSessions())
+        .finally(resolve);
+    };
+
+    input.on("data", onData);
+    input.once("end", onEnd);
+    input.once("close", onEnd);
+  });
+
+  return {
+    closed,
+    async stop() {
+      if (stopped) return;
+      stopped = true;
+      await Promise.allSettled([...inFlight]);
+      await cleanupSessions();
+    },
+  };
+}

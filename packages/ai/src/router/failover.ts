@@ -1,0 +1,922 @@
+/**
+ * Automatic failover classification and pre-commit retry orchestration.
+ *
+ * Detects HTTP 429 rate limits, quota exhaustion, 5xx / overload faults,
+ * authentication rotation errors, network failures, and connect/TTFT timeouts
+ * BEFORE tokens are committed to the stream consumer, seamlessly switching to
+ * the next healthy node while emitting real-time `route:*` telemetry events.
+ */
+
+import {
+  EMPTY_USAGE,
+  estimateUsageCostUsd,
+  type GenerationRequest,
+  type ReasoningEffort,
+  type StreamErrorInfo,
+  type StreamEvent,
+  type TokenUsage,
+} from "../ir.js";
+import { parseSseStream } from "../sse.js";
+import type { RouteTelemetryBus } from "../telemetry.js";
+import { getTranslator } from "../translators/index.js";
+import {
+  parseRetryAfterMs,
+  resolveWireModel,
+  type AccountPool,
+} from "./pool.js";
+import {
+  extractQuotaWindowHeaders,
+  isAnthropicOAuthToken,
+  isGeminiOAuthToken,
+  resolveEndpointRuntimeAuth,
+} from "./subscription-auth.js";
+import { resolveEndpointFetch } from "./transport.js";
+import type { ModelEndpoint } from "./types.js";
+
+export interface FailoverExecutionOptions {
+  readonly reqId: string;
+  readonly groupId: string;
+  readonly strategy: string;
+  readonly selectionReason: string;
+  readonly candidates: readonly ModelEndpoint[];
+  readonly decisionSteps?: readonly string[];
+  readonly matchedRuleId?: string;
+  readonly effortOverride?: ReasoningEffort;
+  readonly cacheAffinityHit?: boolean;
+  readonly maxAttempts?: number;
+  readonly request: GenerationRequest;
+  readonly pool: AccountPool;
+  readonly telemetry: RouteTelemetryBus;
+  readonly fetchImpl: typeof globalThis.fetch;
+  readonly hasCustomFetch?: boolean;
+  readonly defaultTtftTimeoutMs: number;
+  /** Scale pre-first-token timeout automatically for medium/high/max reasoningEffort when endpoint.ttftTimeoutMs is unset. */
+  readonly adaptiveReasoningTtft?: boolean;
+  /** Bounded pre-commit retries for transient 429/5xx/network/TTFT faults after distinct candidates are tried (default: 0 when unset). */
+  readonly maxTransientRetries?: number;
+  readonly defaultRequestTimeoutMs?: number;
+  readonly cacheAffinityKey?: string;
+  readonly cacheAffinityTtlMs?: number;
+  readonly signal?: AbortSignal;
+}
+
+const QUOTA_TEXT_REGEX =
+  /\b(?:quota|rate[\s_-]?limit|insufficient_quota|credit|billing|resource_exhausted|too many requests|overloaded)\b/i;
+
+function resolveEffectiveTtftTimeoutMs(
+  endpoint: ModelEndpoint,
+  defaultTtftTimeoutMs: number,
+  adaptiveReasoningTtft: boolean | undefined,
+  request: GenerationRequest,
+): number {
+  if (endpoint.ttftTimeoutMs !== undefined) {
+    return endpoint.ttftTimeoutMs;
+  }
+  if (!adaptiveReasoningTtft) {
+    return defaultTtftTimeoutMs;
+  }
+  switch (request.reasoningEffort) {
+    case "max":
+      return Math.max(defaultTtftTimeoutMs, 120_000);
+    case "high":
+      return Math.max(defaultTtftTimeoutMs, 90_000);
+    case "medium":
+      return Math.max(defaultTtftTimeoutMs, 60_000);
+    default:
+      return defaultTtftTimeoutMs;
+  }
+}
+
+function isTransientSameNodeRetryable(error: StreamErrorInfo): boolean {
+  if (!error.retryable) return false;
+  return (
+    error.code === "UPSTREAM_SERVER_ERROR" ||
+    error.code === "RATE_LIMITED" ||
+    error.code === "NETWORK_ERROR" ||
+    error.code === "TTFT_TIMEOUT" ||
+    error.code === "SERVER_OVERLOADED"
+  );
+}
+
+function waitWithAbort(delayMs: number, signal?: AbortSignal): Promise<boolean> {
+  if (delayMs <= 0) return Promise.resolve(!signal?.aborted);
+  if (signal?.aborted) return Promise.resolve(false);
+  return new Promise<boolean>((resolve) => {
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      resolve(false);
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve(true);
+    }, delayMs);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+export class TtftTimeoutError extends Error {
+  readonly timeoutMs: number;
+
+  constructor(timeoutMs: number) {
+    super(`TTFT timeout exceeded after ${timeoutMs}ms`);
+    this.name = "TtftTimeoutError";
+    this.timeoutMs = timeoutMs;
+  }
+}
+
+export class RequestTimeoutError extends Error {
+  readonly timeoutMs: number;
+
+  constructor(timeoutMs: number) {
+    super(`Request timeout exceeded after ${timeoutMs}ms`);
+    this.name = "RequestTimeoutError";
+    this.timeoutMs = timeoutMs;
+  }
+}
+
+/** Classify a non-2xx HTTP response into a structured `StreamErrorInfo`. */
+export function classifyHttpFailure(
+  statusCode: number,
+  bodyText: string,
+  headers: Headers,
+  now: number,
+): StreamErrorInfo {
+  const retryAfterMs = parseRetryAfterMs(headers.get("retry-after"), now);
+  const compactBody = bodyText.trim().slice(0, 300);
+  const detail = compactBody.length > 0 ? `: ${compactBody}` : "";
+
+  if (statusCode === 429) {
+    if (/(?:insufficient_quota|billing_hard_limit|quota_exceeded|plan_limit|exceeded your current quota)/i.test(bodyText)) {
+      return {
+        code: "QUOTA_EXHAUSTED",
+        message: `HTTP 429 quota/billing exhausted${detail}`,
+        statusCode,
+        retryable: true,
+        ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+      };
+    }
+    return {
+      code: "RATE_LIMITED",
+      message: `HTTP 429 rate limited${detail}`,
+      statusCode,
+      retryable: true,
+      ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+    };
+  }
+
+  if (statusCode === 402 || (statusCode === 403 && QUOTA_TEXT_REGEX.test(bodyText))) {
+    return {
+      code: "QUOTA_EXHAUSTED",
+      message: `HTTP ${statusCode} quota exhausted${detail}`,
+      statusCode,
+      retryable: true,
+      ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+    };
+  }
+
+  if (statusCode === 401 || statusCode === 403) {
+    return {
+      code: "AUTH_ERROR",
+      message: `HTTP ${statusCode} authentication failed${detail}`,
+      statusCode,
+      retryable: true,
+    };
+  }
+
+  if (statusCode === 408 || statusCode === 529 || (statusCode >= 500 && statusCode <= 599)) {
+    return {
+      code: "UPSTREAM_SERVER_ERROR",
+      message: `HTTP ${statusCode} upstream server fault${detail}`,
+      statusCode,
+      retryable: true,
+      ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+    };
+  }
+
+  return {
+    code: "BAD_REQUEST",
+    message: `HTTP ${statusCode} request rejected${detail}`,
+    statusCode,
+    retryable: false,
+  };
+}
+
+/** Classify a thrown runtime / fetch / timeout exception into `StreamErrorInfo`. */
+export function classifyThrownFailure(
+  err: unknown,
+  callerSignal?: AbortSignal,
+): StreamErrorInfo {
+  if (callerSignal?.aborted) {
+    return {
+      code: "ABORTED",
+      message: "Request aborted by caller",
+      retryable: false,
+      cause: err,
+    };
+  }
+
+  if (err instanceof TtftTimeoutError) {
+    return {
+      code: "TTFT_TIMEOUT",
+      message: err.message,
+      retryable: true,
+      cause: err,
+    };
+  }
+
+  if (err instanceof RequestTimeoutError) {
+    return {
+      code: "REQUEST_TIMEOUT",
+      message: err.message,
+      retryable: true,
+      cause: err,
+    };
+  }
+
+  const message = err instanceof Error ? err.message : String(err);
+  return {
+    code: "NETWORK_ERROR",
+    message: message || "Upstream transport failure",
+    retryable: true,
+    cause: err,
+  };
+}
+
+function isSubstantiveCommitEvent(event: StreamEvent): boolean {
+  return (
+    event.type === "text_delta" ||
+    event.type === "thinking_delta" ||
+    event.type === "tool_call_start"
+  );
+}
+
+const SAFE_TOOL_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
+
+/**
+ * Normalize cross-provider message history before wire encoding so mid-session
+ * failover or model switches (e.g. OpenAI Responses 450-char tool IDs -> Anthropic/Gemini,
+ * unsigned interrupted thinking blocks -> Anthropic, or error tool-result images -> Anthropic)
+ * never trigger upstream HTTP 400 validation errors.
+ */
+export function sanitizeRequestForDialect(
+  request: GenerationRequest,
+  dialect: GenerationRequest["model"] extends string ? string : never,
+): GenerationRequest {
+  const idMap = new Map<string, string>();
+  let nextSeq = 1;
+  const resolveSafeId = (rawId: string): string => {
+    if (SAFE_TOOL_ID_RE.test(rawId)) return rawId;
+    let mapped = idMap.get(rawId);
+    if (!mapped) {
+      const cleaned = rawId.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 48);
+      mapped = `call_${cleaned || "id"}_${nextSeq++}`;
+      idMap.set(rawId, mapped);
+    }
+    return mapped;
+  };
+
+  let changed = false;
+  const nextMessages: GenerationRequest["messages"][number][] = [];
+
+  for (const msg of request.messages) {
+    let msgChanged = false;
+    const nextParts: typeof msg.content[number][] = [];
+    const trailingUserImages: typeof msg.content[number][] = [];
+
+    for (const part of msg.content) {
+      if (part.type === "tool_call") {
+        const safeId = resolveSafeId(part.id);
+        if (safeId !== part.id) {
+          msgChanged = true;
+          nextParts.push({ ...part, id: safeId });
+        } else {
+          nextParts.push(part);
+        }
+      } else if (part.type === "tool_result") {
+        const safeId = resolveSafeId(part.toolCallId);
+        let nextContent = part.content;
+        if (
+          dialect === "anthropic-messages" &&
+          part.isError === true &&
+          Array.isArray(part.content) &&
+          part.content.some((p) => p.type === "image")
+        ) {
+          // Anthropic rejects images inside `is_error: true` tool_result blocks
+          msgChanged = true;
+          const textOnly = part.content.filter((p) => p.type === "text");
+          for (const img of part.content) {
+            if (img.type === "image") trailingUserImages.push(img);
+          }
+          nextContent =
+            textOnly.length > 0 ? textOnly : [{ type: "text", text: "(tool error)" }];
+        }
+        if (safeId !== part.toolCallId || nextContent !== part.content) {
+          msgChanged = true;
+          nextParts.push({ ...part, toolCallId: safeId, content: nextContent });
+        } else {
+          nextParts.push(part);
+        }
+      } else if (part.type === "thinking" && dialect === "anthropic-messages" && !part.signature && !part.redacted) {
+        // Unsigned thinking blocks (e.g. from OpenAI/Gemini or interrupted streams) 400 on Anthropic
+        msgChanged = true;
+        if (part.thinking.trim().length > 0) {
+          nextParts.push({ type: "text", text: part.thinking });
+        }
+      } else {
+        nextParts.push(part);
+      }
+    }
+
+    if (msgChanged) {
+      changed = true;
+      nextMessages.push({
+        ...msg,
+        content: nextParts.length > 0 ? nextParts : [{ type: "text", text: "" }],
+      });
+    } else {
+      nextMessages.push(msg);
+    }
+
+    if (trailingUserImages.length > 0) {
+      changed = true;
+      nextMessages.push({
+        role: "user",
+        content: trailingUserImages,
+      });
+    }
+  }
+
+  return changed ? { ...request, messages: nextMessages } : request;
+}
+
+/**
+ * Execute a streaming IR request across ordered candidate endpoints with
+ * automatic pre-commit failover and full `route:*` telemetry emission.
+ */
+export async function* executeWithFailover(
+  options: FailoverExecutionOptions,
+): AsyncIterable<StreamEvent> {
+  const {
+    reqId,
+    groupId,
+    strategy,
+    selectionReason,
+    candidates,
+    request,
+    pool,
+    telemetry,
+    fetchImpl,
+    defaultTtftTimeoutMs,
+    defaultRequestTimeoutMs,
+    signal: callerSignal,
+  } = options;
+
+  const dispatchTime = pool.now();
+  telemetry.emit("route:dispatch", {
+    reqId,
+    groupId,
+    strategy,
+    ...(options.decisionSteps && options.decisionSteps.length > 0
+      ? { decisionSteps: options.decisionSteps }
+      : {}),
+    timestamp: dispatchTime,
+  });
+
+  if (callerSignal?.aborted) {
+    const errorInfo: StreamErrorInfo = {
+      code: "ABORTED",
+      message: "Request aborted by caller",
+      retryable: false,
+    };
+    telemetry.emit("route:error", { reqId, error: errorInfo.message, timestamp: pool.now() });
+    yield { type: "error", error: errorInfo };
+    return;
+  }
+
+  const distinctAttempts = Math.min(
+    candidates.length,
+    Math.max(1, options.maxAttempts ?? candidates.length),
+  );
+  const maxTransientRetries = Math.max(0, options.maxTransientRetries ?? 0);
+
+  if (candidates.length === 0) {
+    const message = `No available endpoints for route "${groupId}"`;
+    telemetry.emit("route:error", { reqId, error: message, timestamp: pool.now() });
+    yield {
+      type: "error",
+      error: { code: "NO_ENDPOINTS", message, retryable: false },
+    };
+    return;
+  }
+
+  const orderedCandidates = candidates.slice(0, distinctAttempts);
+  let transientRetriesUsed = 0;
+  const triedKeysByEndpoint = new Map<string, Set<string>>();
+
+  const estimateReservationUsd = (endpoint: ModelEndpoint): number => {
+    if (
+      endpoint.dailyBudgetUsd === undefined &&
+      endpoint.monthlyBudgetUsd === undefined
+    ) {
+      return 0;
+    }
+    if (!endpoint.pricing) {
+      return 0;
+    }
+    const chars = request.messages.reduce((sum, m) => {
+      for (const p of m.content) {
+        if (p.type === "text") sum += p.text.length;
+      }
+      return sum;
+    }, 0);
+    const estInputTokens = Math.max(64, Math.ceil(chars / 4));
+    const estOutputTokens = Math.min(2048, request.maxOutputTokens ?? 512);
+    return estimateUsageCostUsd(
+      { input: estInputTokens, output: estOutputTokens },
+      endpoint.pricing,
+    );
+  };
+
+  const isKeyRotatableFailure = (err: StreamErrorInfo): boolean =>
+    err.code === "AUTH_ERROR" ||
+    err.code === "RATE_LIMITED" ||
+    err.code === "QUOTA_EXHAUSTED" ||
+    err.statusCode === 401 ||
+    err.statusCode === 402 ||
+    err.statusCode === 403 ||
+    err.statusCode === 429;
+
+  const isCompatFallbackFailure = (err: StreamErrorInfo): boolean =>
+    err.statusCode === 422 ||
+    (err.statusCode === 400 &&
+      /(?:unsupported|unknown\s+param|unrecognized\s+request\s+argument|not\s+supported|context_length_exceeded|model.*not\s+found|does\s+not\s+support)/i.test(
+        err.message,
+      ));
+
+  let lastError: StreamErrorInfo = {
+    code: "NO_ENDPOINTS",
+    message: `All candidate endpoints failed for route "${groupId}"`,
+    retryable: false,
+  };
+
+  for (let attemptIdx = 0; ; attemptIdx += 1) {
+    const endpoint = orderedCandidates[attemptIdx % orderedCandidates.length]!;
+    const attemptStart = pool.now();
+    let triedKeys = triedKeysByEndpoint.get(endpoint.id);
+    if (!triedKeys) {
+      triedKeys = new Set<string>();
+      triedKeysByEndpoint.set(endpoint.id, triedKeys);
+    }
+    const acquiredApiKey = pool.acquireApiKey(endpoint.id, attemptStart, triedKeys);
+    if (acquiredApiKey) {
+      triedKeys.add(acquiredApiKey);
+    }
+    const endpointWithKey: ModelEndpoint =
+      acquiredApiKey !== undefined ? { ...endpoint, apiKey: acquiredApiKey } : endpoint;
+    const wireModel = resolveWireModel(endpoint);
+    const endpointFetch = resolveEndpointFetch(
+      endpoint,
+      fetchImpl,
+      Boolean(options.hasCustomFetch),
+    );
+    const reservedUsd = pool.reserveBudget(
+      endpoint.id,
+      estimateReservationUsd(endpoint),
+      attemptStart,
+    );
+    let budgetReconciled = false;
+    const reconcileOnce = (actualUsd: number, when: number = pool.now()): void => {
+      if (budgetReconciled) return;
+      budgetReconciled = true;
+      pool.reconcileBudget(endpoint.id, reservedUsd, actualUsd, when);
+    };
+
+    if (attemptIdx === 0 && triedKeys.size <= 1) {
+      telemetry.emit("route:hop", {
+        reqId,
+        fromNode: "router",
+        toNode: endpoint.id,
+        reason: selectionReason,
+        ...(options.decisionSteps && options.decisionSteps.length > 0
+          ? { decisionSteps: options.decisionSteps }
+          : {}),
+        timestamp: attemptStart,
+      });
+    }
+
+    const attemptController = new AbortController();
+    let timeoutError: Error | undefined;
+
+    const onCallerAbort = (): void => {
+      attemptController.abort(callerSignal?.reason);
+    };
+    callerSignal?.addEventListener("abort", onCallerAbort, { once: true });
+
+    const ttftTimeoutMs = resolveEffectiveTtftTimeoutMs(
+      endpoint,
+      defaultTtftTimeoutMs,
+      options.adaptiveReasoningTtft,
+      request,
+    );
+    const hardPreCommitDeadlineMs =
+      ttftTimeoutMs > 0 ? attemptStart + ttftTimeoutMs * 3 : Number.POSITIVE_INFINITY;
+    const reqTimeoutMs = endpoint.requestTimeoutMs ?? defaultRequestTimeoutMs;
+
+    let ttftTimer: ReturnType<typeof setTimeout> | undefined;
+    let requestTimer: ReturnType<typeof setTimeout> | undefined;
+
+    const armTtftWatchdog = (): void => {
+      if (ttftTimeoutMs <= 0) return;
+      if (ttftTimer !== undefined) {
+        clearTimeout(ttftTimer);
+        ttftTimer = undefined;
+      }
+      const remainingHardBudget = hardPreCommitDeadlineMs - pool.now();
+      const windowMs = Math.min(ttftTimeoutMs, Math.max(1, remainingHardBudget));
+      ttftTimer = setTimeout(() => {
+        timeoutError = new TtftTimeoutError(ttftTimeoutMs);
+        attemptController.abort(timeoutError);
+      }, windowMs);
+    };
+
+    if (ttftTimeoutMs > 0) {
+      armTtftWatchdog();
+    }
+
+    if (reqTimeoutMs !== undefined && reqTimeoutMs > 0) {
+      requestTimer = setTimeout(() => {
+        timeoutError = new RequestTimeoutError(reqTimeoutMs);
+        attemptController.abort(timeoutError);
+      }, reqTimeoutMs);
+    }
+
+    const clearTtftTimer = (): void => {
+      if (ttftTimer !== undefined) {
+        clearTimeout(ttftTimer);
+        ttftTimer = undefined;
+      }
+    };
+
+    const clearAllTimers = (): void => {
+      clearTtftTimer();
+      if (requestTimer !== undefined) {
+        clearTimeout(requestTimer);
+        requestTimer = undefined;
+      }
+    };
+
+    pool.markRequestStart(endpoint.id, attemptStart);
+    let hasCommittedOutput = false;
+    let emittedRouteSelected = false;
+    let ttftMs: number | undefined;
+    let finalUsage: TokenUsage = EMPTY_USAGE;
+    let attemptError: StreamErrorInfo | undefined;
+
+    try {
+      const translator = getTranslator(endpoint.dialect);
+      const sanitizedReq = sanitizeRequestForDialect(request, endpoint.dialect);
+      const runtimeAuth = await resolveEndpointRuntimeAuth(
+        endpointWithKey,
+        endpointFetch,
+        pool.now(),
+        attemptController.signal,
+      );
+      const authModeHeader =
+        (endpoint.dialect === "anthropic-messages" &&
+          isAnthropicOAuthToken(runtimeAuth.apiKey, endpoint.billing)) ||
+        (endpoint.dialect === "gemini" &&
+          isGeminiOAuthToken(runtimeAuth.apiKey, endpoint.billing))
+          ? { "x-zenshi-auth-mode": "oauth" }
+          : undefined;
+      const mergedHeaders =
+        runtimeAuth.headers || authModeHeader
+          ? { ...runtimeAuth.headers, ...authModeHeader }
+          : undefined;
+      const outboundReq = translator.encodeRequest(
+        { ...sanitizedReq, stream: true },
+        {
+          baseUrl: runtimeAuth.baseUrl,
+          model: wireModel,
+          ...(runtimeAuth.apiKey !== undefined ? { apiKey: runtimeAuth.apiKey } : {}),
+          ...(mergedHeaders !== undefined ? { headers: mergedHeaders } : {}),
+          ...(endpoint.pricing !== undefined ? { pricing: endpoint.pricing } : {}),
+        },
+      );
+
+      const response = await endpointFetch(outboundReq.url, {
+        method: outboundReq.method,
+        headers: outboundReq.headers,
+        body: JSON.stringify(outboundReq.body),
+        signal: attemptController.signal,
+      });
+
+      const responseNow = pool.now();
+      pool.recordQuotaWindow(
+        endpoint.id,
+        extractQuotaWindowHeaders(response.headers, responseNow),
+      );
+
+      if (!response.ok) {
+        const bodyText = await response.text().catch(() => "");
+        attemptError = classifyHttpFailure(response.status, bodyText, response.headers, responseNow);
+      } else {
+        const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
+        const decodeCtx = {
+          model: endpoint.model,
+          ...(endpoint.pricing !== undefined ? { pricing: endpoint.pricing } : {}),
+        };
+
+        let eventStream: AsyncIterable<StreamEvent>;
+        if (contentType.includes("application/json") || !response.body) {
+          const jsonBody: unknown = await response.json();
+          const decodedEvents = translator.decodeJsonResponse(jsonBody, decodeCtx);
+          eventStream = (async function* () {
+            for (const ev of decodedEvents) {
+              yield ev;
+            }
+          })();
+        } else {
+          const rawSseStream = parseSseStream(response.body, {
+            signal: attemptController.signal,
+          });
+          const livenessSseStream = (async function* () {
+            for await (const frame of rawSseStream) {
+              if (ttftMs === undefined && pool.now() < hardPreCommitDeadlineMs) {
+                armTtftWatchdog();
+              }
+              yield frame;
+            }
+          })();
+          eventStream = translator.decodeStream(livenessSseStream, decodeCtx);
+        }
+
+        for await (const event of eventStream) {
+          if (event.type === "error") {
+            if (!hasCommittedOutput && event.error.retryable) {
+              attemptError = event.error;
+              break;
+            }
+            // Post-commit or non-retryable upstream stream error.
+            clearAllTimers();
+            pool.recordFailure(endpoint.id, {
+              ...(event.error.statusCode !== undefined
+                ? { statusCode: event.error.statusCode }
+                : {}),
+              code: event.error.code,
+              reason: event.error.message,
+              ...(acquiredApiKey !== undefined ? { apiKey: acquiredApiKey } : {}),
+              ...(event.error.retryAfterMs !== undefined
+                ? { retryAfterMs: event.error.retryAfterMs }
+                : {}),
+            });
+            reconcileOnce(
+              finalUsage.estimatedCostUsd > 0
+                ? finalUsage.estimatedCostUsd
+                : estimateUsageCostUsd(finalUsage, endpoint.pricing),
+            );
+            telemetry.emit("route:error", {
+              reqId,
+              error: event.error.message,
+              timestamp: pool.now(),
+            });
+            yield event;
+            return;
+          }
+
+          if (ttftMs === undefined) {
+            clearTtftTimer();
+            ttftMs = Math.max(0, pool.now() - attemptStart);
+          }
+
+          if (!emittedRouteSelected) {
+            emittedRouteSelected = true;
+            yield {
+              type: "route_selected",
+              reqId,
+              groupId,
+              nodeId: endpoint.id,
+              model: endpoint.model,
+              dialect: endpoint.dialect,
+              strategy,
+              attempt: attemptIdx + 1,
+              ...(options.decisionSteps && options.decisionSteps.length > 0
+                ? { decisionSteps: options.decisionSteps }
+                : {}),
+              timestamp: pool.now(),
+            };
+          }
+
+          if (isSubstantiveCommitEvent(event)) {
+            hasCommittedOutput = true;
+          }
+
+          if (event.type === "usage") {
+            finalUsage = event.usage;
+          } else if (event.type === "done") {
+            if (event.usage) {
+              finalUsage = event.usage;
+            }
+            clearAllTimers();
+            const completeTime = pool.now();
+            const durationMs = Math.max(0, completeTime - attemptStart);
+            const actualCost =
+              finalUsage.estimatedCostUsd > 0
+                ? finalUsage.estimatedCostUsd
+                : estimateUsageCostUsd(finalUsage, endpoint.pricing);
+            reconcileOnce(actualCost, completeTime);
+            pool.recordSuccess(endpoint.id, durationMs, completeTime, {
+              ...(ttftMs !== undefined ? { ttftMs } : {}),
+              outputTokens: finalUsage.output,
+              ...(acquiredApiKey !== undefined ? { apiKey: acquiredApiKey } : {}),
+            });
+            if (options.cacheAffinityKey) {
+              pool.recordSessionAffinity(
+                options.cacheAffinityKey,
+                endpoint.id,
+                options.cacheAffinityTtlMs ?? 300_000,
+                completeTime,
+              );
+            }
+            telemetry.emit("route:complete", {
+              reqId,
+              targetNode: endpoint.id,
+              ttftMs: ttftMs ?? durationMs,
+              durationMs,
+              usage: finalUsage,
+              timestamp: completeTime,
+            });
+            yield event;
+            return;
+          }
+
+          yield event;
+        }
+
+        // Stream ended cleanly without an explicit `done` or failure.
+        if (!attemptError) {
+          clearAllTimers();
+          const completeTime = pool.now();
+          const durationMs = Math.max(0, completeTime - attemptStart);
+          const actualCost =
+            finalUsage.estimatedCostUsd > 0
+              ? finalUsage.estimatedCostUsd
+              : estimateUsageCostUsd(finalUsage, endpoint.pricing);
+          reconcileOnce(actualCost, completeTime);
+          pool.recordSuccess(endpoint.id, durationMs, completeTime, {
+            ...(ttftMs !== undefined ? { ttftMs } : {}),
+            outputTokens: finalUsage.output,
+            ...(acquiredApiKey !== undefined ? { apiKey: acquiredApiKey } : {}),
+          });
+          if (options.cacheAffinityKey) {
+            pool.recordSessionAffinity(
+              options.cacheAffinityKey,
+              endpoint.id,
+              options.cacheAffinityTtlMs ?? 300_000,
+              completeTime,
+            );
+          }
+          telemetry.emit("route:complete", {
+            reqId,
+            targetNode: endpoint.id,
+            ttftMs: ttftMs ?? durationMs,
+            durationMs,
+            usage: finalUsage,
+            timestamp: completeTime,
+          });
+          return;
+        }
+      }
+    } catch (err) {
+      const effectiveErr = timeoutError ?? err;
+      attemptError = classifyThrownFailure(effectiveErr, callerSignal);
+    } finally {
+      clearAllTimers();
+      callerSignal?.removeEventListener("abort", onCallerAbort);
+      reconcileOnce(
+        hasCommittedOutput
+          ? finalUsage.estimatedCostUsd > 0
+            ? finalUsage.estimatedCostUsd
+            : estimateUsageCostUsd(finalUsage, endpoint.pricing)
+          : 0,
+      );
+      pool.markRequestEnd(endpoint.id);
+    }
+
+    // Handle attempt failure.
+    if (attemptError) {
+      lastError = attemptError;
+
+      if (attemptError.code !== "ABORTED") {
+        pool.recordFailure(endpoint.id, {
+          ...(attemptError.statusCode !== undefined
+            ? { statusCode: attemptError.statusCode }
+            : {}),
+          code: attemptError.code,
+          reason: attemptError.message,
+          ...(acquiredApiKey !== undefined ? { apiKey: acquiredApiKey } : {}),
+          ...(attemptError.retryAfterMs !== undefined
+            ? { retryAfterMs: attemptError.retryAfterMs }
+            : {}),
+        });
+      }
+
+      // 1. Rotate across healthy sibling API keys on the same endpoint before failing over.
+      if (
+        !hasCommittedOutput &&
+        isKeyRotatableFailure(attemptError) &&
+        pool.hasHealthyUntriedKey(endpoint.id, triedKeys, pool.now())
+      ) {
+        telemetry.emit("route:hop", {
+          reqId,
+          fromNode: endpoint.id,
+          toNode: endpoint.id,
+          reason: `key_rotation:${attemptError.code}`,
+          timestamp: pool.now(),
+        });
+        attemptIdx -= 1; // Retry same endpoint slot with next healthy key
+        continue;
+      }
+
+      const hasUnusedDistinctCandidate = attemptIdx + 1 < orderedCandidates.length;
+      if (
+        !hasCommittedOutput &&
+        (attemptError.retryable || isCompatFallbackFailure(attemptError)) &&
+        hasUnusedDistinctCandidate
+      ) {
+        const nextEndpoint = orderedCandidates[attemptIdx + 1]!;
+        const failoverTime = pool.now();
+        telemetry.emit("route:failover", {
+          reqId,
+          failedNode: endpoint.id,
+          nextNode: nextEndpoint.id,
+          ...(attemptError.statusCode !== undefined
+            ? { statusCode: attemptError.statusCode }
+            : {}),
+          reason: attemptError.message,
+          timestamp: failoverTime,
+        });
+        telemetry.emit("route:hop", {
+          reqId,
+          fromNode: endpoint.id,
+          toNode: nextEndpoint.id,
+          reason: isCompatFallbackFailure(attemptError)
+            ? `compat_failover:http_${attemptError.statusCode}`
+            : `failover:${attemptError.code}`,
+          timestamp: failoverTime,
+        });
+        continue;
+      }
+
+      if (
+        !hasCommittedOutput &&
+        transientRetriesUsed < maxTransientRetries &&
+        isTransientSameNodeRetryable(attemptError) &&
+        !callerSignal?.aborted
+      ) {
+        transientRetriesUsed += 1;
+        const baseBackoffMs = Math.min(
+          6_000,
+          attemptError.retryAfterMs !== undefined
+            ? Math.min(attemptError.retryAfterMs, 6_000)
+            : 750 * 2 ** (transientRetriesUsed - 1),
+        );
+        const okToProceed = await waitWithAbort(baseBackoffMs, callerSignal);
+        if (!okToProceed) {
+          const abortedInfo = classifyThrownFailure(callerSignal?.reason, callerSignal);
+          telemetry.emit("route:error", {
+            reqId,
+            error: abortedInfo.message,
+            timestamp: pool.now(),
+          });
+          yield { type: "error", error: abortedInfo };
+          return;
+        }
+        const nextEndpoint = orderedCandidates[(attemptIdx + 1) % orderedCandidates.length]!;
+        const retryTime = pool.now();
+        telemetry.emit("route:hop", {
+          reqId,
+          fromNode: endpoint.id,
+          toNode: nextEndpoint.id,
+          reason: `transient_retry_${transientRetriesUsed}:${attemptError.code}`,
+          timestamp: retryTime,
+        });
+        continue;
+      }
+
+      telemetry.emit("route:error", {
+        reqId,
+        error: attemptError.message,
+        timestamp: pool.now(),
+      });
+      yield { type: "error", error: attemptError };
+      return;
+    }
+  }
+
+  telemetry.emit("route:error", {
+    reqId,
+    error: lastError.message,
+    timestamp: pool.now(),
+  });
+  yield { type: "error", error: lastError };
+}

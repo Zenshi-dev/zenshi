@@ -1,0 +1,687 @@
+import path from "node:path";
+import {
+  SwarmBoard,
+  isDoneMessage,
+  type BoardMessage,
+  type ReadBoardOptions,
+  type ReadBoardResult,
+  type WaitForMentionOptions,
+} from "./board.js";
+import {
+  MemberRosterStore,
+  validateWorkerName,
+  type SwarmChannelRecord,
+  type SwarmMemberRecord,
+  type WorkspaceMode,
+} from "./members.js";
+import { StallMonitor, type StallMonitorOptions } from "./monitor.js";
+import { PlanStateStore, type PlanGoal, type SwarmPlanState } from "./plan-state.js";
+import {
+  GitWorktreeIsolator,
+  type CleanupWorkspaceOptions,
+  type CleanupWorkspaceResult,
+  type ProvisionedWorkspace,
+} from "./worktree.js";
+
+export interface WorkerContext {
+  readonly name: string;
+  readonly brief: string;
+  readonly workspaceMode: WorkspaceMode;
+  readonly workspacePath: string;
+  readonly branchName?: string;
+  readonly model?: string;
+  readonly group?: string;
+  readonly board: SwarmBoard;
+  readonly roster: MemberRosterStore;
+  readonly plan: PlanStateStore;
+  readonly signal: AbortSignal;
+  postMessage(
+    text: string,
+    options?: { readonly channel?: string; readonly replyTo?: number },
+  ): Promise<BoardMessage>;
+  readBoard(options?: ReadBoardOptions): Promise<ReadBoardResult>;
+  waitForMention(
+    since: number,
+    options?: Omit<WaitForMentionOptions, "group">,
+  ): Promise<readonly BoardMessage[]>;
+}
+
+export type WorkerExecutor = (ctx: WorkerContext) => Promise<void>;
+
+export interface SwarmRuntimeOptions {
+  readonly repoRoot: string;
+  readonly stateDir: string;
+  readonly title?: string;
+  readonly initialGoal?: PlanGoal;
+  readonly defaultModel?: string;
+  readonly availableModels?: readonly string[];
+  readonly branchPrefix?: string;
+  readonly workerExecutor?: WorkerExecutor;
+  readonly boardPollIntervalMs?: number;
+}
+
+export interface AddMemberOptions {
+  readonly name: string;
+  readonly brief: string;
+  readonly workspace?: WorkspaceMode;
+  readonly model?: string;
+  readonly role?: string;
+  readonly addedBy?: string;
+  readonly fork?: string;
+  readonly channels?: readonly string[];
+  readonly baseRef?: string;
+  readonly n?: number;
+  readonly tasks?: readonly string[];
+  readonly executor?: WorkerExecutor;
+}
+
+export interface KillMemberOptions extends CleanupWorkspaceOptions {
+  readonly reason?: string;
+  readonly caller?: string;
+}
+
+export interface SwarmStatusSnapshot {
+  readonly title: string;
+  readonly head: number;
+  readonly members: readonly SwarmMemberRecord[];
+  readonly channels: readonly SwarmChannelRecord[];
+  readonly plan: SwarmPlanState;
+  readonly monitorRunning: boolean;
+}
+
+interface RunningWorkerHandle {
+  readonly controller: AbortController;
+  readonly completion: Promise<void>;
+}
+
+/**
+ * SwarmRuntime coordinates file-backed board messaging (`board.jsonl`), roster
+ * tracking (`members.json`), overview plan truth (`plan.json`), Git worktree
+ * workspace isolation, optional in-process worker execution, and stall monitoring.
+ */
+export class SwarmRuntime {
+  public readonly repoRoot: string;
+  public readonly stateDir: string;
+  public readonly board: SwarmBoard;
+  public readonly roster: MemberRosterStore;
+  public readonly plan: PlanStateStore;
+  public readonly worktrees: GitWorktreeIsolator;
+  public readonly availableModels: readonly string[];
+
+  private readonly defaultModel: string;
+  private readonly defaultExecutor?: WorkerExecutor;
+  private readonly workspaces = new Map<string, ProvisionedWorkspace>();
+  private readonly runningWorkers = new Map<string, RunningWorkerHandle>();
+  private readonly doneWaiters = new Set<() => void>();
+  private monitor: StallMonitor | undefined;
+  private initialized = false;
+
+  public constructor(options: SwarmRuntimeOptions) {
+    this.repoRoot = path.resolve(options.repoRoot);
+    this.stateDir = path.resolve(options.stateDir);
+    this.defaultModel = options.defaultModel ?? "default";
+    this.availableModels = options.availableModels ?? [this.defaultModel];
+    this.defaultExecutor = options.workerExecutor;
+
+    this.board = new SwarmBoard({
+      filePath: path.join(this.stateDir, "board.jsonl"),
+      pollIntervalMs: options.boardPollIntervalMs,
+    });
+    this.roster = new MemberRosterStore(path.join(this.stateDir, "members.json"));
+    this.plan = new PlanStateStore(path.join(this.stateDir, "plan.json"));
+    this.worktrees = new GitWorktreeIsolator({
+      repoRoot: this.repoRoot,
+      branchPrefix: options.branchPrefix,
+    });
+  }
+
+  public async init(title?: string, initialGoal?: PlanGoal): Promise<void> {
+    if (this.initialized) {
+      return;
+    }
+    await this.board.init();
+    await this.roster.init(title);
+    await this.plan.init(initialGoal);
+
+    const existingCoordinator = await this.roster.getMember("coordinator");
+    if (!existingCoordinator) {
+      await this.roster.upsertMember({
+        name: "coordinator",
+        role: "coordinator",
+        state: "working",
+        workspaceMode: "inherit",
+        workspacePath: this.repoRoot,
+        model: this.defaultModel,
+      });
+    }
+    this.initialized = true;
+  }
+
+  public async setTitle(title: string, caller = "coordinator"): Promise<void> {
+    await this.init();
+    if (caller.trim().toLowerCase() !== "coordinator") {
+      throw new Error(`Only "coordinator" may set the swarm title (caller: "${caller}").`);
+    }
+    await this.roster.setTitle(title);
+  }
+
+  public getWorkspaceHandle(name: string): ProvisionedWorkspace | undefined {
+    return this.workspaces.get(name);
+  }
+
+  public async addMember(options: AddMemberOptions): Promise<readonly SwarmMemberRecord[]> {
+    await this.init();
+    const workspaceMode: WorkspaceMode = options.workspace ?? "inherit";
+    const addedBy = options.addedBy ?? "coordinator";
+    const model = options.model ?? this.defaultModel;
+    const executor = options.executor ?? this.defaultExecutor;
+
+    let forkedFrom: string | undefined;
+    if (options.fork !== undefined && options.fork.trim().length > 0) {
+      const candidateFork = options.fork.trim().toLowerCase();
+      if (candidateFork !== "coordinator") {
+        const forkSource = await this.roster.getMember(candidateFork);
+        if (!forkSource) {
+          throw new Error(`Cannot fork from unknown member "${options.fork}".`);
+        }
+      }
+      forkedFrom = candidateFork;
+    }
+
+    const initialChannels = options.channels
+      ? [...new Set(options.channels.map((c) => c.trim().toLowerCase().replace(/^#/, "")).filter(Boolean))]
+      : undefined;
+
+    const specs: { readonly name: string; readonly brief: string; readonly group?: string }[] = [];
+    if (options.tasks && options.tasks.length > 0) {
+      for (let i = 0; i < options.tasks.length; i += 1) {
+        const memberName = `${options.name}-${i + 1}`;
+        validateWorkerName(memberName);
+        specs.push({
+          name: memberName,
+          brief: `${options.brief}\nSlice target: ${options.tasks[i]!}`,
+          group: options.name,
+        });
+      }
+    } else if (options.n !== undefined && options.n > 1) {
+      for (let i = 1; i <= options.n; i += 1) {
+        const memberName = `${options.name}-${i}`;
+        validateWorkerName(memberName);
+        specs.push({
+          name: memberName,
+          brief: options.brief,
+          group: options.name,
+        });
+      }
+    } else {
+      validateWorkerName(options.name);
+      specs.push({
+        name: options.name,
+        brief: options.brief,
+      });
+    }
+
+    const created: SwarmMemberRecord[] = [];
+    for (const spec of specs) {
+      const existing = await this.roster.getMember(spec.name);
+      if (existing) {
+        throw new Error(`Swarm member "${spec.name}" already exists (state: ${existing.state}).`);
+      }
+
+      const provisioned = await this.worktrees.provision({
+        name: spec.name,
+        mode: workspaceMode,
+        baseRef: options.baseRef,
+      });
+      this.workspaces.set(spec.name, provisioned);
+
+      const record = await this.roster.upsertMember({
+        name: spec.name,
+        role: options.role ?? "worker",
+        state: executor ? "working" : "waiting",
+        workspaceMode,
+        workspacePath: provisioned.workspacePath,
+        ...(provisioned.branchName !== undefined ? { branchName: provisioned.branchName } : {}),
+        model,
+        ...(spec.group !== undefined ? { group: spec.group } : {}),
+        brief: spec.brief,
+        addedBy,
+        ...(forkedFrom !== undefined ? { forkedFrom } : {}),
+        ...(initialChannels && initialChannels.length > 0 ? { channels: initialChannels } : {}),
+      });
+
+      if (initialChannels) {
+        for (const ch of initialChannels) {
+          await this.roster.upsertChannel({
+            name: ch,
+            createdBy: addedBy,
+            subscribers: [spec.name],
+          });
+        }
+      }
+
+      const forkTag = forkedFrom ? ` (context:@${forkedFrom})` : "";
+      await this.board.append({
+        agent: addedBy,
+        text: `@${spec.name}${forkTag} ${spec.brief}`,
+        kind: "brief",
+      });
+
+      if (executor) {
+        this.launchWorker(record, spec.brief, executor);
+      }
+
+      created.push(record);
+    }
+
+    return created;
+  }
+
+  private launchWorker(
+    record: SwarmMemberRecord,
+    brief: string,
+    executor: WorkerExecutor,
+  ): void {
+    const controller = new AbortController();
+    const ctx: WorkerContext = {
+      name: record.name,
+      brief,
+      workspaceMode: record.workspaceMode,
+      workspacePath: record.workspacePath,
+      ...(record.branchName !== undefined ? { branchName: record.branchName } : {}),
+      ...(record.model !== undefined ? { model: record.model } : {}),
+      ...(record.group !== undefined ? { group: record.group } : {}),
+      board: this.board,
+      roster: this.roster,
+      plan: this.plan,
+      signal: controller.signal,
+      postMessage: (text, opts) => this.postMessage(record.name, text, opts),
+      readBoard: (opts) => this.readBoard(record.name, opts),
+      waitForMention: (since, opts) =>
+        this.waitForMention(record.name, since, {
+          ...opts,
+          ...(record.group !== undefined ? { group: record.group } : {}),
+          signal: opts?.signal
+            ? AbortSignal.any([controller.signal, opts.signal])
+            : controller.signal,
+        }),
+    };
+
+    const completion = (async () => {
+      try {
+        await executor(ctx);
+      } catch (err) {
+        if (!controller.signal.aborted) {
+          const msg = err instanceof Error ? err.message : String(err);
+          await this.board
+            .append({
+              agent: record.name,
+              text: `@coordinator Worker "${record.name}" exited with error: ${msg}`,
+              kind: "system",
+            })
+            .catch(() => undefined);
+        }
+      } finally {
+        this.runningWorkers.delete(record.name);
+        const current = await this.roster.getMember(record.name).catch(() => undefined);
+        if (current && current.state !== "killed") {
+          await this.roster.updateState(record.name, "waiting").catch(() => undefined);
+        }
+      }
+    })();
+
+    this.runningWorkers.set(record.name, { controller, completion });
+  }
+
+  public async waitForWorker(name: string): Promise<void> {
+    const running = this.runningWorkers.get(name);
+    if (running) {
+      await running.completion;
+    }
+  }
+
+  public async waitForAllWorkers(): Promise<void> {
+    await Promise.all([...this.runningWorkers.values()].map((entry) => entry.completion));
+  }
+
+  public async postMessage(
+    agent: string,
+    text: string,
+    options: { readonly channel?: string; readonly replyTo?: number } = {},
+  ): Promise<BoardMessage> {
+    await this.init();
+    const message = await this.board.append({
+      agent,
+      text,
+      channel: options.channel,
+      replyTo: options.replyTo,
+    });
+    await this.roster.markPosted(agent, message.seq);
+
+    if (message.kind === "done" || isDoneMessage(message.text)) {
+      for (const notify of this.doneWaiters) {
+        notify();
+      }
+    }
+    return message;
+  }
+
+  public async readBoard(
+    agent: string,
+    options: ReadBoardOptions = {},
+  ): Promise<ReadBoardResult> {
+    await this.init();
+    const result = await this.board.readBoard(options);
+    const highestSeen = result.messages[result.messages.length - 1]?.seq;
+    if (highestSeen !== undefined) {
+      await this.roster.markRead(agent, highestSeen);
+    }
+    return result;
+  }
+
+  public async waitForMention(
+    agent: string,
+    since: number,
+    options?: WaitForMentionOptions | AbortSignal,
+  ): Promise<readonly BoardMessage[]> {
+    await this.init();
+    const member = await this.roster.getMember(agent);
+    if (member && member.state !== "killed") {
+      await this.roster.updateState(agent, "waiting", { waitSince: since });
+    }
+
+    const normalizedOpts: WaitForMentionOptions =
+      options !== undefined && "aborted" in options
+        ? { signal: options }
+        : (options ?? {});
+
+    try {
+      const latestMember = (await this.roster.getMember(agent)) ?? member;
+      const messages = await this.board.waitForMention(agent, since, {
+        ...normalizedOpts,
+        ...(latestMember?.group !== undefined && normalizedOpts.group === undefined
+          ? { group: latestMember.group }
+          : {}),
+        ...(latestMember?.channels !== undefined && normalizedOpts.channels === undefined
+          ? { channels: latestMember.channels }
+          : {}),
+      });
+      const lastSeq = messages[messages.length - 1]?.seq;
+      if (lastSeq !== undefined) {
+        await this.roster.markRead(agent, lastSeq);
+      }
+      const afterMember = await this.roster.getMember(agent);
+      if (afterMember && afterMember.state !== "killed") {
+        await this.roster.updateState(agent, "working", { waitSince: null });
+      }
+      return messages;
+    } catch (err) {
+      const afterMember = await this.roster.getMember(agent).catch(() => undefined);
+      if (afterMember && afterMember.state !== "killed") {
+        await this.roster.updateState(agent, "stopped", { waitSince: null }).catch(() => undefined);
+      }
+      throw err;
+    }
+  }
+
+  public async switchModel(
+    targetName: string | undefined,
+    model: string,
+    reason?: string,
+    caller = "coordinator",
+  ): Promise<readonly SwarmMemberRecord[]> {
+    await this.init();
+    const members = await this.roster.listMembers();
+    const normalizedCaller = caller.trim().toLowerCase();
+    const isCoordinator = normalizedCaller === "coordinator";
+    const target = targetName ?? caller;
+
+    let matched: SwarmMemberRecord[];
+    if (target === "all") {
+      matched = members.filter(
+        (m) =>
+          m.state !== "killed" &&
+          m.name !== "coordinator" &&
+          (isCoordinator || m.addedBy?.toLowerCase() === normalizedCaller),
+      );
+    } else {
+      const exact = members.find((m) => m.name === target);
+      if (exact) {
+        matched = [exact];
+      } else {
+        matched = members.filter(
+          (m) =>
+            m.state !== "killed" &&
+            (m.group === target ||
+              (m.name.startsWith(`${target}-`) &&
+                /^\d+$/.test(m.name.slice(target.length + 1)))),
+        );
+      }
+    }
+
+    if (matched.length === 0) {
+      throw new Error(`No active swarm member or group matches "${target}".`);
+    }
+
+    for (const member of matched) {
+      if (
+        !isCoordinator &&
+        member.name.toLowerCase() !== normalizedCaller &&
+        member.addedBy?.toLowerCase() !== normalizedCaller
+      ) {
+        throw new Error(
+          `Worker "${caller}" may only switch models for itself or helpers it added (unauthorized target "${member.name}").`,
+        );
+      }
+      if (member.state === "killed") {
+        throw new Error(`Cannot switch model for killed member "${member.name}".`);
+      }
+      if (
+        member.state === "working" &&
+        member.name.toLowerCase() !== normalizedCaller &&
+        this.runningWorkers.has(member.name)
+      ) {
+        throw new Error(
+          `Cannot switch model for actively working member "${member.name}"; wait until it is waiting or stopped.`,
+        );
+      }
+    }
+
+    const updated: SwarmMemberRecord[] = [];
+    for (const member of matched) {
+      const next = await this.roster.updateState(member.name, member.state, { model });
+      updated.push(next);
+    }
+
+    const suffix = reason ? ` (${reason})` : "";
+    await this.board.append({
+      agent: caller,
+      text: `Switched model for ${updated.map((m) => `@${m.name}`).join(", ")} to "${model}"${suffix}.`,
+      kind: "system",
+    });
+
+    return updated;
+  }
+
+  public async killMember(
+    name: string,
+    options: KillMemberOptions = {},
+  ): Promise<CleanupWorkspaceResult | undefined> {
+    await this.init();
+    const caller = (options.caller ?? "coordinator").trim().toLowerCase();
+    const isCoordinator = caller === "coordinator";
+    const exact = await this.roster.getMember(name);
+
+    let targets: SwarmMemberRecord[];
+    if (exact) {
+      targets = [exact];
+    } else {
+      const all = await this.roster.listMembers();
+      targets = all.filter(
+        (m) =>
+          m.state !== "killed" &&
+          (m.group === name ||
+            (m.name.startsWith(`${name}-`) && /^\d+$/.test(m.name.slice(name.length + 1)))),
+      );
+      if (targets.length === 0) {
+        throw new Error(`Unknown swarm member "${name}".`);
+      }
+    }
+
+    for (const member of targets) {
+      if (!isCoordinator && member.addedBy?.toLowerCase() !== caller) {
+        throw new Error(
+          `Worker "${options.caller ?? caller}" may only kill helpers it added ("${member.name}" was added by "${member.addedBy ?? "coordinator"}").`,
+        );
+      }
+    }
+
+    let lastCleanup: CleanupWorkspaceResult | undefined;
+    for (const member of targets) {
+      const running = this.runningWorkers.get(member.name);
+      if (running) {
+        running.controller.abort();
+        await running.completion.catch(() => undefined);
+      }
+
+      const handle =
+        this.workspaces.get(member.name) ??
+        (member.workspaceMode !== "inherit"
+          ? {
+              name: member.name,
+              mode: member.workspaceMode,
+              repoRoot: this.repoRoot,
+              workspacePath: member.workspacePath,
+              ...(member.branchName !== undefined ? { branchName: member.branchName } : {}),
+              includedFiles: [],
+              rejectedIncludePatterns: [],
+            }
+          : undefined);
+
+      if (handle) {
+        lastCleanup = await this.worktrees.cleanup(handle, options);
+        this.workspaces.delete(member.name);
+      }
+
+      await this.roster.markKilled(member.name);
+    }
+
+    return lastCleanup;
+  }
+
+  public async manageChannel(input: {
+    readonly op: "create" | "subscribe" | "unsubscribe" | "list" | "archive";
+    readonly channel?: string;
+    readonly topic?: string;
+    readonly targetMember?: string;
+    readonly caller?: string;
+  }): Promise<readonly SwarmChannelRecord[] | SwarmChannelRecord> {
+    await this.init();
+    const caller = (input.caller ?? "coordinator").trim().toLowerCase();
+    if (input.op === "list") {
+      return await this.roster.listChannels();
+    }
+    const ch = input.channel?.trim();
+    if (!ch) {
+      throw new Error(`Channel operation "${input.op}" requires a non-empty "channel".`);
+    }
+    if (input.op === "create") {
+      const subs = input.targetMember ? [input.targetMember] : caller !== "coordinator" ? [caller] : [];
+      return await this.roster.upsertChannel({
+        name: ch,
+        ...(input.topic !== undefined ? { topic: input.topic } : {}),
+        createdBy: caller,
+        subscribers: subs,
+      });
+    }
+    if (input.op === "archive") {
+      const existing = (await this.roster.listChannels()).find(
+        (item) => item.name === ch.toLowerCase().replace(/^#/, ""),
+      );
+      if (!existing) {
+        throw new Error(`Unknown channel "#${ch.replace(/^#/, "")}".`);
+      }
+      if (caller !== "coordinator" && existing.createdBy.toLowerCase() !== caller) {
+        throw new Error(`Only "coordinator" or channel creator "${existing.createdBy}" can archive "#${existing.name}".`);
+      }
+      return await this.roster.upsertChannel({
+        name: existing.name,
+        archived: true,
+      });
+    }
+    const targetMember = (input.targetMember ?? caller).trim().toLowerCase();
+    if (caller !== "coordinator" && targetMember !== caller) {
+      const targetRec = await this.roster.getMember(targetMember);
+      if (!targetRec || targetRec.addedBy?.toLowerCase() !== caller) {
+        throw new Error(
+          `Worker "${caller}" can only manage channel subscriptions for itself or helpers it added.`,
+        );
+      }
+    }
+    return await this.roster.setChannelSubscription(ch, targetMember, input.op === "subscribe");
+  }
+
+  public startMonitor(
+    options: Omit<StallMonitorOptions, "board" | "roster"> = {},
+  ): StallMonitor {
+    if (this.monitor) {
+      this.monitor.stop();
+    }
+    this.monitor = new StallMonitor({
+      ...options,
+      board: this.board,
+      roster: this.roster,
+    });
+    this.monitor.start();
+    return this.monitor;
+  }
+
+  public stopMonitor(): void {
+    if (this.monitor) {
+      this.monitor.stop();
+      this.monitor = undefined;
+    }
+  }
+
+  public async getStatus(): Promise<SwarmStatusSnapshot> {
+    await this.init();
+    const [rosterFile, head, plan] = await Promise.all([
+      this.roster.load(),
+      this.board.getHead(),
+      this.plan.readSnapshot(),
+    ]);
+    return {
+      title: rosterFile.title,
+      head,
+      members: Object.values(rosterFile.members),
+      channels: Object.values(rosterFile.channels ?? {}),
+      plan,
+      monitorRunning: this.monitor?.isRunning() ?? false,
+    };
+  }
+
+  public async dispose(options: { readonly cleanupWorktrees?: boolean } = {}): Promise<void> {
+    this.stopMonitor();
+
+    // Abort and settle every running in-process worker.
+    const active = [...this.runningWorkers.values()];
+    for (const worker of active) {
+      worker.controller.abort();
+    }
+    await Promise.allSettled(active.map((worker) => worker.completion));
+    this.runningWorkers.clear();
+
+    if (options.cleanupWorktrees) {
+      const remaining = [...this.workspaces.values()];
+      for (const handle of remaining) {
+        if (handle.mode !== "inherit") {
+          await this.worktrees.cleanup(handle).catch(() => undefined);
+        }
+      }
+      this.workspaces.clear();
+    }
+
+    this.doneWaiters.clear();
+    this.board.dispose();
+  }
+}

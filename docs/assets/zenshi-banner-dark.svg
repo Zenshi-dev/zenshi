@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 360" width="1280" height="360" role="img" aria-label="Zenshi — Local-first coding agent and desktop workbench">
+  <defs>
+    <radialGradient id="glowLeftD" cx="22%" cy="108%" r="58%">
+      <stop offset="0%" stop-color="#3B82F6" stop-opacity="0.24"/>
+      <stop offset="55%" stop-color="#1D4ED8" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#111215" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glowRightD" cx="82%" cy="104%" r="52%">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.18"/>
+      <stop offset="60%" stop-color="#0284C7" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#111215" stop-opacity="0"/>
+    </radialGradient>
+    <pattern id="dotsD" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="1" cy="1" r="0.9" fill="#F2F3F6" fill-opacity="0.06"/>
+    </pattern>
+  </defs>
+  <rect width="1280" height="360" rx="20" fill="#111215"/>
+  <rect width="1280" height="360" rx="20" fill="url(#dotsD)"/>
+  <rect width="1280" height="360" rx="20" fill="url(#glowLeftD)"/>
+  <rect width="1280" height="360" rx="20" fill="url(#glowRightD)"/>
+  <rect x="0.75" y="0.75" width="1278.5" height="358.5" rx="19.25" fill="none" stroke="#F2F3F6" stroke-opacity="0.10" stroke-width="1.5"/>
+
+  <g transform="translate(476, 114)">
+    <g transform="translate(0, 6) scale(0.92)" fill="#F2F3F6">
+      <polygon points="44,0 49.4,28.8 72.3,10.3 58.6,36.2 87.3,36.4 61.5,48.6 82.1,68.2 53.5,60.3 55.2,89.0 44,62.8 32.8,89.0 34.5,60.3 5.9,68.2 26.5,48.6 0.7,36.4 29.4,36.2 15.7,10.3 38.6,28.8"/>
+    </g>
+    <text x="108" y="64" font-family="'Segoe UI Variable Display','Segoe UI',Inter,-apple-system,BlinkMacSystemFont,sans-serif" font-size="64" font-weight="600" letter-spacing="-0.035em" fill="#F2F3F6">Zenshi</text>
+  </g>
+
+  <text x="640" y="228" text-anchor="middle" font-family="'Segoe UI Variable Text','Segoe UI',Inter,-apple-system,BlinkMacSystemFont,sans-serif" font-size="20" font-weight="400" letter-spacing="-0.01em" fill="#C7CBD6">Local-first coding agent, 15-strategy router &amp; modular desktop workbench</text>
+
+  <g transform="translate(640, 272)" font-family="'JetBrains Mono','Cascadia Mono',ui-monospace,monospace" font-size="12.5" fill="#A6ACB9">
+    <rect x="-252" y="-16" width="504" height="30" rx="15" fill="#1C1E23" fill-opacity="0.82" stroke="#F2F3F6" stroke-opacity="0.12"/>
+    <text x="0" y="3.5" text-anchor="middle">4-Primitive Kernel  ·  4 Dialects  ·  30 Locales  ·  Apache-2.0</text>
+  </g>
+</svg>

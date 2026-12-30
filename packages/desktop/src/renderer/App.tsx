@@ -1,0 +1,3417 @@
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { ArrowDown, ArrowUp, CornerDownLeft, Search, X } from "lucide-react";
+import {
+  appendSegmentTextDelta,
+  appendSegmentThinkingDelta,
+  appendSegmentToolCall,
+  freezeTrailingThinkingSegment,
+  resolveExecutionPresetPatch,
+  type AppIconId,
+  ApprovalDecisionType,
+  ArtifactSummary,
+  AuxPaneTabId,
+  BackgroundTaskItem,
+  BrowserSnapshotState,
+  ChatMessageItem,
+  ContextMentionCandidate,
+  ConversationAttachment,
+  DesktopBootstrapPayload,
+  DesktopCheckpointItem,
+  DesktopGoalSnapshot,
+  DesktopSettings,
+  ExecutionPolicyMode,
+  LocalAuthStatus,
+  LocaleMode,
+  PendingQuestionRequest,
+  PendingToolApprovalItem,
+  PluginCatalogItem,
+  ProjectWorkspace,
+  ReasoningEffort,
+  ResolvedTheme,
+  RouteTraceRecord,
+  ScheduledTaskItem,
+  SessionDetail,
+  SessionSummary,
+  SettingsTabId,
+  SidebarSectionId,
+  SlashCommandItem,
+  SubagentItem,
+  SwarmOverviewSnapshot,
+  TerminalSessionInfo,
+  ThemeMode,
+  WindowInfo,
+  WorkspaceGitStatus,
+} from "../shared/contracts.js";
+import { getDesktopClient, type ZenshiDesktopClient } from "./lib/client.js";
+import {
+  getLocaleDescriptor,
+  I18nProvider,
+  parseLocaleArg,
+  resolveLocale,
+  translateMessage,
+  type TranslationKey,
+} from "./lib/i18n.js";
+import {
+  DAYLIGHT_WAVE_PALETTE,
+  NIGHT_WAVE_PALETTE,
+  SAKURA_WAVE_PALETTE,
+  spawnLiquidWave,
+  sweepThemeWithLiquid,
+} from "./lib/liquid-fx.js";
+import { playApprovalNeededCue, playCompletionCue } from "./lib/sound-cues.js";
+import { applyStudioThemeToRoot } from "../shared/theme-presets.js";
+import { ChatCanvas } from "./components/chat/ChatCanvas.js";
+import { SessionProgressBar } from "./components/chat/SessionProgressBar.js";
+import {
+  TitleBar,
+  ZenshiInkMark,
+  type CelestialSkyVariant,
+} from "./components/chrome/TitleBar.js";
+import type { CommandPaletteCategory } from "./components/command-palette/CommandPalette.js";
+import {
+  clearThreadDraftText,
+  Composer,
+  createThreadDraftMap,
+  DEFAULT_SLASH_COMMANDS,
+  getDraftSessionIds,
+  getThreadDraft,
+  resolveSubmissionAction,
+  updateThreadDraft,
+  updateThreadScroll,
+  type MidTurnMode,
+  type ThreadDraftMap,
+} from "./components/composer/Composer.js";
+import { TooltipLayer } from "./components/common/TooltipLayer.js";
+import { OnboardingGate } from "./components/onboarding/OnboardingGate.js";
+import {
+  type PluginsTopTabId,
+  Sidebar,
+  type SplitDirection,
+} from "./components/sidebar/Sidebar.js";
+
+const LazyAuxPane = lazy(async () => {
+  const m = await import("./components/aux-pane/AuxPane.js");
+  return { default: m.AuxPane };
+});
+const LazySettingsView = lazy(async () => {
+  const m = await import("./components/settings/SettingsView.js");
+  return { default: m.SettingsView };
+});
+const LazyCommandPalette = lazy(async () => {
+  const m = await import("./components/command-palette/CommandPalette.js");
+  return { default: m.CommandPalette };
+});
+const LazyScheduledTasksPanel = lazy(async () => {
+  const m = await import("./components/sidebar/AutomationsView.js");
+  return { default: m.AutomationsView };
+});
+const LazyPluginsPanel = lazy(async () => {
+  const m = await import("./components/sidebar/PluginsView.js");
+  return { default: m.PluginsView };
+});
+
+const SIDEBAR_MIN_WIDTH = 200;
+const SIDEBAR_MAX_WIDTH = 420;
+const SIDEBAR_DEFAULT_WIDTH = 260;
+
+const AUX_DEFAULT_WIDTH = 440;
+
+interface NavHistoryEntry {
+  readonly section: SidebarSectionId;
+  readonly sessionId: string | null;
+  readonly scheduledTaskId?: string | null;
+  readonly pluginsTopTab?: PluginsTopTabId;
+  readonly selectedPluginId?: string | null;
+}
+
+function clamp(value: number, min: number, max: number): number {
+  return Math.min(max, Math.max(min, value));
+}
+
+function resolveInitialTheme(): ResolvedTheme {
+  if (typeof document !== "undefined") {
+    if (document.documentElement.classList.contains("dark")) return "dark";
+    if (document.documentElement.classList.contains("light")) return "light";
+  }
+  return "light";
+}
+
+function mergeSessionSummary(
+  list: readonly SessionSummary[],
+  updated: SessionSummary,
+): readonly SessionSummary[] {
+  const exists = list.some((s) => s.id === updated.id);
+  if (!exists) return [updated, ...list];
+  return list.map((s) => (s.id === updated.id ? updated : s));
+}
+
+function upsertMessage(
+  messages: readonly ChatMessageItem[],
+  incoming: ChatMessageItem,
+): readonly ChatMessageItem[] {
+  const exists = messages.some((m) => m.id === incoming.id);
+  if (!exists) return [...messages, incoming];
+  return messages.map((m) => (m.id === incoming.id ? incoming : m));
+}
+
+export interface AppProps {
+  readonly client?: ZenshiDesktopClient;
+}
+
+export function App({ client: injectedClient }: AppProps = {}) {
+  const client = useMemo(() => injectedClient ?? getDesktopClient(), [injectedClient]);
+
+  // Core workbench state loaded via system.getBootstrap
+  const [bootLoaded, setBootLoaded] = useState(false);
+  const [bootError, setBootError] = useState<string | null>(null);
+  const [authStatus, setAuthStatus] = useState<LocalAuthStatus | null>(null);
+  const [userName, setUserName] = useState<string>("");
+  const [projects, setProjects] = useState<readonly ProjectWorkspace[]>([]);
+  const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
+  const [sessions, setSessions] = useState<readonly SessionSummary[]>([]);
+  const [activeSession, setActiveSession] = useState<SessionDetail | null>(null);
+  const activeSessionRef = useRef<SessionDetail | null>(null);
+  activeSessionRef.current = activeSession;
+  const mentionDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [settings, setSettings] = useState<DesktopSettings | null>(null);
+  const activeLocale = resolveLocale(settings?.appearance.locale ?? "system");
+  const tApp = useCallback(
+    (key: TranslationKey, vars?: Readonly<Record<string, string | number>>) =>
+      translateMessage(activeLocale, key, vars),
+    [activeLocale],
+  );
+  const [plugins, setPlugins] = useState<readonly PluginCatalogItem[]>([]);
+  const [slashCommands, setSlashCommands] = useState<readonly SlashCommandItem[]>(
+    DEFAULT_SLASH_COMMANDS,
+  );
+  const [scheduledTasks, setScheduledTasks] = useState<readonly ScheduledTaskItem[]>([]);
+  const [swarm, setSwarm] = useState<SwarmOverviewSnapshot | null>(null);
+  const [subagents, setSubagents] = useState<readonly SubagentItem[]>([]);
+  const [backgroundTasks, setBackgroundTasks] = useState<readonly BackgroundTaskItem[]>([]);
+  const [terminals, setTerminals] = useState<readonly TerminalSessionInfo[]>([]);
+  const [artifacts, setArtifacts] = useState<readonly ArtifactSummary[]>([]);
+  const [gitStatus, setGitStatus] = useState<WorkspaceGitStatus | null>(null);
+  const [routeTraces, setRouteTraces] = useState<readonly RouteTraceRecord[]>([]);
+  const [browserState, setBrowserState] = useState<BrowserSnapshotState | null>(null);
+  const [pendingApprovals, setPendingApprovals] = useState<readonly PendingToolApprovalItem[]>([]);
+  const [pendingQuestions, setPendingQuestions] = useState<readonly PendingQuestionRequest[]>([]);
+  const [goalBySession, setGoalBySession] = useState<Readonly<Record<string, DesktopGoalSnapshot>>>({});
+  const [checkpointsBySession, setCheckpointsBySession] = useState<
+    Readonly<Record<string, readonly DesktopCheckpointItem[]>>
+  >({});
+
+  // Adaptive 60fps requestAnimationFrame streaming token pacer + thinking stopwatch + real-time live tok/s meter
+  const pendingDeltasRef = useRef<
+    Map<string, { sessionId: string; messageId: string; delta: string; thinkingDelta: string }>
+  >(new Map());
+  const thinkingStartByMsgRef = useRef<Map<string, number>>(new Map());
+  const deltaRafRef = useRef<number | null>(null);
+  const liveStreamSpeedRef = useRef<
+    Map<
+      string,
+      {
+        dispatchAt: number;
+        firstDeltaAt: number | null;
+        estTokens: number;
+        emaTps: number;
+        lastUiPushAt: number;
+      }
+    >
+  >(new Map());
+  const [liveSpeedBySession, setLiveSpeedBySession] = useState<
+    Readonly<Record<string, { readonly ttftMs?: number; readonly tps?: number }>>
+  >({});
+  const [windowInfo, setWindowInfo] = useState<WindowInfo>(() => ({
+    platform:
+      typeof navigator !== "undefined" && /Mac/i.test(navigator.platform) ? "darwin" : "win32",
+    isMaximized: false,
+    isFullScreen: false,
+    zoomLevel: 0,
+    resolvedTheme: resolveInitialTheme(),
+  }));
+
+  // Layout & Navigation state (AuxPane starts closed so empty/normal canvas matches clean 2-pane focus)
+  const [viewportWidth, setViewportWidth] = useState<number>(() =>
+    typeof window !== "undefined" ? window.innerWidth : 1440,
+  );
+  const isCompactSidebar = viewportWidth < 960;
+  const isCompactAux = viewportWidth < 860;
+  const [sidebarOpen, setSidebarOpen] = useState(() =>
+    typeof window !== "undefined" ? window.innerWidth >= 960 : true,
+  );
+  const [sidebarWidth, setSidebarWidth] = useState(SIDEBAR_DEFAULT_WIDTH);
+  const [auxPaneOpen, setAuxPaneOpen] = useState(false);
+  const [auxPaneWidth, setAuxPaneWidth] = useState(AUX_DEFAULT_WIDTH);
+  const [auxPaneTab, setAuxPaneTab] = useState<AuxPaneTabId>("launcher");
+  const [selectedArtifactId, setSelectedArtifactId] = useState<string | null>(null);
+  const [selectedAuxPluginId, setSelectedAuxPluginId] = useState<string | null>(null);
+  const [activeSection, setActiveSection] = useState<SidebarSectionId>("chat");
+  const [selectedScheduledTaskId, setSelectedScheduledTaskId] = useState<string | null>(null);
+  const [pluginsTopTab, setPluginsTopTab] = useState<PluginsTopTabId>("browse");
+  const [selectedPluginId, setSelectedPluginId] = useState<string | null>(null);
+  const [settingsModalOpen, setSettingsModalOpen] = useState(false);
+  const [settingsTab, setSettingsTab] = useState<SettingsTabId>("general");
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
+  const [commandPaletteCategory, setCommandPaletteCategory] = useState<
+    "all" | CommandPaletteCategory
+  >("all");
+  const [paletteFiles, setPaletteFiles] = useState<readonly ContextMentionCandidate[]>([]);
+  const [requestedEditorFile, setRequestedEditorFile] = useState<{
+    readonly path: string;
+    readonly line?: number;
+    readonly nonce: number;
+  } | null>(null);
+  const [navHistory, setNavHistory] = useState<readonly NavHistoryEntry[]>([]);
+  const [navIndex, setNavIndex] = useState<number>(-1);
+
+  // Per-thread draft & scroll position preservation + composer state
+  const [threadDrafts, setThreadDrafts] = useState<ThreadDraftMap>(() =>
+    createThreadDraftMap(),
+  );
+  const [idleReasoningEffort, setIdleReasoningEffort] = useState<ReasoningEffort>("medium");
+  const [midTurnMode, setMidTurnMode] = useState<MidTurnMode>("followUp");
+  const [contextCandidates, setContextCandidates] = useState<
+    readonly ContextMentionCandidate[]
+  >([]);
+  const [statusNotice, setStatusNotice] = useState<string | null>(null);
+  const [splitPane, setSplitPane] = useState<{
+    readonly sessionId: string;
+    readonly direction: SplitDirection;
+  } | null>(null);
+  const [splitSession, setSplitSession] = useState<SessionDetail | null>(null);
+  const [auraSettlePhase, setAuraSettlePhase] = useState<"idle" | "complete" | "error-halted">(
+    "idle",
+  );
+  const prevSessionStatusRef = useRef<string | null>(null);
+  const settingsRef = useRef<DesktopSettings | null>(null);
+  settingsRef.current = settings;
+
+  // Ctrl+F in-conversation find bar state & Quick Entry spotlight state
+  const [findBarOpen, setFindBarOpen] = useState(false);
+  const [findQuery, setFindQuery] = useState("");
+  const [findCursor, setFindCursor] = useState(0);
+  const findInputRef = useRef<HTMLInputElement | null>(null);
+  const [quickEntryDraft, setQuickEntryDraft] = useState("");
+  const [quickEntrySubmitting, setQuickEntrySubmitting] = useState(false);
+  const isQuickEntryWindow = useMemo(
+    () =>
+      typeof window !== "undefined" &&
+      new URLSearchParams(window.location.search).get("quickEntry") === "1",
+    [],
+  );
+
+  // Sidebar sash resize drag state (AuxPane owns its own resize sash)
+  const [draggingSidebarSash, setDraggingSidebarSash] = useState(false);
+  const dragOriginRef = useRef<{ startX: number; startWidth: number }>({
+    startX: 0,
+    startWidth: 0,
+  });
+
+  const activeSessionId = activeSession?.summary.id ?? null;
+  const activeSessionIdRef = useRef<string | null>(null);
+  activeSessionIdRef.current = activeSessionId;
+
+  const activeProject = useMemo(
+    () => (activeProjectId ? (projects.find((p) => p.id === activeProjectId) ?? null) : null),
+    [projects, activeProjectId],
+  );
+
+  const pushNavEntry = useCallback((entry: NavHistoryEntry) => {
+    setNavHistory((prev) => {
+      const sliced = navIndex >= 0 ? prev.slice(0, navIndex + 1) : prev;
+      const top = sliced[sliced.length - 1];
+      if (
+        top &&
+        top.section === entry.section &&
+        top.sessionId === entry.sessionId &&
+        (top.scheduledTaskId ?? null) === (entry.scheduledTaskId ?? null) &&
+        (top.pluginsTopTab ?? "browse") === (entry.pluginsTopTab ?? "browse") &&
+        (top.selectedPluginId ?? null) === (entry.selectedPluginId ?? null)
+      ) {
+        return sliced;
+      }
+      const next = [...sliced, entry].slice(-40);
+      setNavIndex(next.length - 1);
+      return next;
+    });
+  }, [navIndex]);
+
+  const showNotice = useCallback((message: string) => {
+    setStatusNotice(message);
+  }, []);
+
+  useEffect(() => {
+    if (!statusNotice) return;
+    const timer = setTimeout(() => setStatusNotice(null), 2600);
+    return () => clearTimeout(timer);
+  }, [statusNotice]);
+
+  // Pause background CSS shimmer & halo animations when window loses OS focus
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof document === "undefined") return;
+    const onBlur = () => {
+      document.documentElement.dataset.windowBlurred = "true";
+    };
+    const onFocus = () => {
+      document.documentElement.dataset.windowBlurred = "false";
+    };
+    window.addEventListener("blur", onBlur);
+    window.addEventListener("focus", onFocus);
+    return () => {
+      window.removeEventListener("blur", onBlur);
+      window.removeEventListener("focus", onFocus);
+    };
+  }, []);
+
+  // Keep resolvedTheme synchronized whenever SettingsView or slash commands invoke client.applyTheme
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onThemeChange = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ theme?: ResolvedTheme }>).detail;
+      if (detail?.theme === "light" || detail?.theme === "dark") {
+        setWindowInfo((prev) =>
+          prev.resolvedTheme === detail.theme ? prev : { ...prev, resolvedTheme: detail.theme! },
+        );
+      }
+    };
+    window.addEventListener("themechange", onThemeChange);
+    return () => window.removeEventListener("themechange", onThemeChange);
+  }, []);
+
+  // Apply reduced-motion, optical surface palette, and Dual-Mode Studio Theme Engine tokens
+  useEffect(() => {
+    if (typeof document === "undefined" || !settings) return;
+    document.documentElement.dataset.reducedMotion = settings.appearance.reducedMotion
+      ? "true"
+      : "false";
+    document.documentElement.dataset.palette = settings.appearance.surfacePalette ?? "default";
+    applyStudioThemeToRoot(
+      document.documentElement,
+      windowInfo.resolvedTheme,
+      settings.appearance,
+    );
+  }, [settings, windowInfo.resolvedTheme]);
+
+  // Pre-warm lazy secondary chunks during idle time after first paint so modals/tabs open in 0ms
+  useEffect(() => {
+    if (!bootLoaded || typeof window === "undefined") return;
+    const timer = setTimeout(() => {
+      void import("./components/settings/SettingsView.js");
+      void import("./components/command-palette/CommandPalette.js");
+      void import("./components/aux-pane/AuxPane.js");
+      void import("./components/sidebar/PluginsView.js");
+      void import("./components/sidebar/AutomationsView.js");
+    }, 180);
+    return () => clearTimeout(timer);
+  }, [bootLoaded]);
+
+  // Initial bootstrap + single-bus event stream subscriptions
+  useEffect(() => {
+    let cancelled = false;
+
+    const applyBootstrap = (boot: DesktopBootstrapPayload) => {
+      if (cancelled) return;
+      if (boot.auth) {
+        setAuthStatus(boot.auth);
+      }
+      setUserName(
+        boot.auth?.currentUser?.displayName ??
+          boot.settings.appearance.displayName ??
+          boot.userName ??
+          "",
+      );
+      setProjects(boot.projects);
+      const savedProjectId = boot.activeSession?.summary.projectId || null;
+      const validSavedProject =
+        savedProjectId && boot.projects.some((p) => p.id === savedProjectId)
+          ? savedProjectId
+          : null;
+      setActiveProjectId(validSavedProject);
+      setSessions(boot.sessions);
+      setActiveSession(boot.activeSession);
+      const initialEntry: NavHistoryEntry = {
+        section: "chat",
+        sessionId: boot.activeSession?.summary.id ?? null,
+      };
+      setNavHistory([initialEntry]);
+      setNavIndex(0);
+      setSettings(boot.settings);
+      if (boot.settings.appearance.midTurnDefault) {
+        setMidTurnMode(boot.settings.appearance.midTurnDefault);
+      }
+      setPlugins(boot.plugins);
+      setSlashCommands(
+        boot.slashCommands.length > 0 ? boot.slashCommands : DEFAULT_SLASH_COMMANDS,
+      );
+      setScheduledTasks(boot.scheduledTasks);
+      setSwarm(boot.swarm);
+      setSubagents(boot.subagents);
+      setBackgroundTasks(boot.backgroundTasks);
+      setTerminals(boot.terminals);
+      setArtifacts(boot.artifacts);
+      setSelectedArtifactId(boot.artifacts[0]?.id ?? null);
+      setGitStatus(boot.gitStatus);
+      setRouteTraces(boot.routeTraces);
+      if (boot.browser) {
+        setBrowserState(boot.browser);
+      }
+      setWindowInfo(boot.windowInfo);
+      setBootLoaded(true);
+
+      void client.applyTheme(boot.settings.appearance.theme);
+    };
+
+    client
+      .invoke("system.getBootstrap", {})
+      .then(applyBootstrap)
+      .catch((err: unknown) => {
+        if (!cancelled) {
+          setBootError(err instanceof Error ? err.message : String(err));
+        }
+      });
+
+    const unsubscribers: Array<() => void> = [
+      client.on("window:state", (info) => {
+        setWindowInfo(info);
+      }),
+      client.on("settings:updated", (nextSettings) => {
+        setSettings(nextSettings);
+        if (nextSettings.appearance.midTurnDefault) {
+          setMidTurnMode(nextSettings.appearance.midTurnDefault);
+        }
+        void client.applyTheme(nextSettings.appearance.theme);
+      }),
+      client.on("auth:updated", (nextAuth) => {
+        setAuthStatus(nextAuth);
+        if (nextAuth.currentUser?.displayName) {
+          setUserName(nextAuth.currentUser.displayName);
+        }
+      }),
+      client.on("session:updated", ({ session }) => {
+        setSessions((prev) => mergeSessionSummary(prev, session));
+        setActiveSession((prev) =>
+          prev && prev.summary.id === session.id ? { ...prev, summary: session } : prev,
+        );
+        setSplitSession((prev) =>
+          prev && prev.summary.id === session.id ? { ...prev, summary: session } : prev,
+        );
+      }),
+      client.on("session:message", ({ sessionId, message }) => {
+        if (message.artifacts && message.artifacts.length > 0) {
+          setArtifacts((prev) => {
+            const ids = new Set(prev.map((a) => a.id));
+            const fresh = message.artifacts!.filter((a) => !ids.has(a.id));
+            return fresh.length > 0 ? [...fresh, ...prev] : prev;
+          });
+        }
+        setActiveSession((prev) => {
+          if (!prev || prev.summary.id !== sessionId) return prev;
+          return {
+            ...prev,
+            messages: upsertMessage(prev.messages, message),
+          };
+        });
+        setSplitSession((prev) => {
+          if (!prev || prev.summary.id !== sessionId) return prev;
+          return {
+            ...prev,
+            messages: upsertMessage(prev.messages, message),
+          };
+        });
+      }),
+      client.on("session:delta", ({ sessionId, messageId, delta, thinkingDelta }) => {
+        const nowTs = Date.now();
+        const key = `${sessionId}::${messageId}`;
+        if (thinkingDelta && !thinkingStartByMsgRef.current.has(messageId)) {
+          thinkingStartByMsgRef.current.set(messageId, nowTs);
+        }
+
+        // Real-time streaming tok/s & TTFT estimation while the turn is in flight
+        const combinedChunk = `${delta}${thinkingDelta ?? ""}`;
+        if (combinedChunk.length > 0) {
+          let cjkCount = 0;
+          for (let ci = 0; ci < combinedChunk.length; ci += 1) {
+            const cp = combinedChunk.charCodeAt(ci);
+            if (
+              (cp >= 0x3400 && cp <= 0x9fff) ||
+              (cp >= 0x3040 && cp <= 0x30ff) ||
+              (cp >= 0xac00 && cp <= 0xd7af)
+            ) {
+              cjkCount += 1;
+            }
+          }
+          const chunkTokens = Math.max(
+            0.25,
+            cjkCount * 0.64 + (combinedChunk.length - cjkCount) * 0.27,
+          );
+          let meter = liveStreamSpeedRef.current.get(sessionId);
+          if (!meter) {
+            meter = {
+              dispatchAt: nowTs - 120,
+              firstDeltaAt: nowTs,
+              estTokens: 0,
+              emaTps: 0,
+              lastUiPushAt: 0,
+            };
+            liveStreamSpeedRef.current.set(sessionId, meter);
+          }
+          const isFirstToken = meter.firstDeltaAt === null;
+          if (meter.firstDeltaAt === null) {
+            meter.firstDeltaAt = nowTs;
+          }
+          meter.estTokens += chunkTokens;
+          const genSec = Math.max(0.16, (nowTs - meter.firstDeltaAt) / 1000);
+          const instTps = meter.estTokens / genSec;
+          meter.emaTps = meter.emaTps > 0 ? meter.emaTps * 0.45 + instTps * 0.55 : instTps;
+          if (isFirstToken || nowTs - meter.lastUiPushAt >= 160) {
+            meter.lastUiPushAt = nowTs;
+            const snapTtft = Math.max(10, meter.firstDeltaAt - meter.dispatchAt);
+            const snapTps = meter.emaTps;
+            setLiveSpeedBySession((prev) => ({
+              ...prev,
+              [sessionId]: { ttftMs: snapTtft, tps: snapTps },
+            }));
+          }
+        }
+        const existing = pendingDeltasRef.current.get(key);
+        if (existing) {
+          existing.delta += delta;
+          if (thinkingDelta) existing.thinkingDelta += thinkingDelta;
+        } else {
+          pendingDeltasRef.current.set(key, {
+            sessionId,
+            messageId,
+            delta,
+            thinkingDelta: thinkingDelta ?? "",
+          });
+        }
+
+        const sliceSafeUtf16 = (str: string, maxUnits: number): string => {
+          if (str.length <= maxUnits) return str;
+          let end = maxUnits;
+          const code = str.charCodeAt(end - 1);
+          if (code >= 0xd800 && code <= 0xdbff && end < str.length) {
+            end += 1;
+          }
+          return str.slice(0, end);
+        };
+
+        const flushDeltas = (drainAll = false): void => {
+          deltaRafRef.current = null;
+          if (pendingDeltasRef.current.size === 0) return;
+
+          const frameSlices: Array<{
+            sessionId: string;
+            messageId: string;
+            delta: string;
+            thinkingDelta: string;
+          }> = [];
+
+          for (const [entryKey, buf] of pendingDeltasRef.current.entries()) {
+            const textBudget = drainAll
+              ? buf.delta.length
+              : Math.max(8, Math.ceil(buf.delta.length * 0.34));
+            const thinkBudget = drainAll
+              ? buf.thinkingDelta.length
+              : Math.max(12, Math.ceil(buf.thinkingDelta.length * 0.42));
+
+            const outDelta = sliceSafeUtf16(buf.delta, textBudget);
+            const outThink = sliceSafeUtf16(buf.thinkingDelta, thinkBudget);
+            buf.delta = buf.delta.slice(outDelta.length);
+            buf.thinkingDelta = buf.thinkingDelta.slice(outThink.length);
+
+            if (outDelta.length > 0 || outThink.length > 0) {
+              frameSlices.push({
+                sessionId: buf.sessionId,
+                messageId: buf.messageId,
+                delta: outDelta,
+                thinkingDelta: outThink,
+              });
+            }
+            if (buf.delta.length === 0 && buf.thinkingDelta.length === 0) {
+              pendingDeltasRef.current.delete(entryKey);
+            }
+          }
+
+          if (frameSlices.length > 0) {
+            const applySlices = (prev: SessionDetail | null): SessionDetail | null => {
+              if (!prev) return prev;
+              const relevant = frameSlices.filter((b) => b.sessionId === prev.summary.id);
+              if (relevant.length === 0) return prev;
+              const byMsg = new Map(relevant.map((b) => [b.messageId, b]));
+              return {
+                ...prev,
+                messages: prev.messages.map((m) => {
+                  const hit = byMsg.get(m.id);
+                  if (!hit) return m;
+                  const startedMs = thinkingStartByMsgRef.current.get(m.id) ?? m.createdAt;
+                  const freezeThink =
+                    hit.delta.length > 0 &&
+                    Boolean(m.thinking || hit.thinkingDelta) &&
+                    m.thinkingDurationMs === undefined
+                      ? Math.max(1000, Date.now() - startedMs)
+                      : m.thinkingDurationMs;
+                  let nextSegments = m.segments;
+                  if (hit.thinkingDelta) {
+                    nextSegments = appendSegmentThinkingDelta(
+                      nextSegments,
+                      m.id,
+                      hit.thinkingDelta,
+                    );
+                  }
+                  if (hit.delta) {
+                    nextSegments = appendSegmentTextDelta(nextSegments, m.id, hit.delta);
+                  }
+                  return {
+                    ...m,
+                    content: `${m.content}${hit.delta}`,
+                    ...(hit.thinkingDelta
+                      ? { thinking: `${m.thinking ?? ""}${hit.thinkingDelta}` }
+                      : {}),
+                    ...(nextSegments && nextSegments.length > 0 ? { segments: nextSegments } : {}),
+                    ...(freezeThink !== undefined ? { thinkingDurationMs: freezeThink } : {}),
+                  };
+                }),
+              };
+            };
+            setActiveSession(applySlices);
+            setSplitSession(applySlices);
+          }
+
+          if (
+            pendingDeltasRef.current.size > 0 &&
+            typeof window !== "undefined" &&
+            typeof window.requestAnimationFrame === "function"
+          ) {
+            deltaRafRef.current = window.requestAnimationFrame(() => flushDeltas(false));
+          }
+        };
+
+        if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
+          if (deltaRafRef.current === null) {
+            deltaRafRef.current = window.requestAnimationFrame(() => flushDeltas(false));
+          }
+        } else {
+          flushDeltas(true);
+        }
+      }),
+      client.on("approval:requested", (item) => {
+        setPendingApprovals((prev) => [
+          ...prev.filter((p) => p.requestId !== item.requestId),
+          item,
+        ]);
+        const curApp = settingsRef.current?.appearance;
+        if ((curApp?.soundCues ?? true) && !curApp?.reducedMotion) {
+          playApprovalNeededCue();
+        }
+      }),
+      client.on("approval:resolved", ({ requestId }) => {
+        setPendingApprovals((prev) => prev.filter((p) => p.requestId !== requestId));
+      }),
+      client.on("question:requested", (item) => {
+        setPendingQuestions((prev) => [
+          ...prev.filter((q) => q.requestId !== item.requestId),
+          item,
+        ]);
+        const curApp = settingsRef.current?.appearance;
+        if ((curApp?.soundCues ?? true) && !curApp?.reducedMotion) {
+          playApprovalNeededCue();
+        }
+      }),
+      client.on("question:resolved", ({ requestId }) => {
+        setPendingQuestions((prev) => prev.filter((q) => q.requestId !== requestId));
+      }),
+      client.on("subagent:updated", (sub) => {
+        setSubagents((prev) => {
+          const exists = prev.some((s) => s.id === sub.id);
+          return exists ? prev.map((s) => (s.id === sub.id ? sub : s)) : [sub, ...prev];
+        });
+      }),
+      client.on("browser:updated", (nextBrowser) => {
+        setBrowserState(nextBrowser);
+        if (nextBrowser.url !== "about:blank" && nextBrowser.cursor) {
+          setAuxPaneTab("browser");
+          setAuxPaneOpen(true);
+        }
+      }),
+      client.on("session:tool", ({ sessionId, messageId, toolCall }) => {
+        const applyTool = (prev: SessionDetail | null): SessionDetail | null => {
+          if (!prev || prev.summary.id !== sessionId) return prev;
+          return {
+            ...prev,
+            messages: prev.messages.map((m) => {
+              if (m.id !== messageId) return m;
+              const existing = m.toolCalls ?? [];
+              const found = existing.some((tc) => tc.id === toolCall.id);
+              const nextCalls = found
+                ? existing.map((tc) => (tc.id === toolCall.id ? toolCall : tc))
+                : [...existing, toolCall];
+              const nextSegments = appendSegmentToolCall(m.segments, m.id, toolCall.id);
+              return {
+                ...m,
+                toolCalls: nextCalls,
+                ...(nextSegments.length > 0 ? { segments: nextSegments } : {}),
+              };
+            }),
+          };
+        };
+        setActiveSession(applyTool);
+        setSplitSession(applyTool);
+      }),
+      client.on("session:done", ({ sessionId, messageId, usage }) => {
+        const pendingKey = `${sessionId}::${messageId}`;
+        const leftover = pendingDeltasRef.current.get(pendingKey);
+        if (leftover) {
+          pendingDeltasRef.current.delete(pendingKey);
+        }
+        const startedMs = thinkingStartByMsgRef.current.get(messageId);
+        thinkingStartByMsgRef.current.delete(messageId);
+
+        const applyDone = (prev: SessionDetail | null): SessionDetail | null => {
+          if (!prev || prev.summary.id !== sessionId) return prev;
+          return {
+            ...prev,
+            messages: prev.messages.map((m) => {
+              if (m.id !== messageId) return m;
+              const nextContent = leftover ? `${m.content}${leftover.delta}` : m.content;
+              const nextThinking =
+                leftover && leftover.thinkingDelta
+                  ? `${m.thinking ?? ""}${leftover.thinkingDelta}`
+                  : m.thinking;
+              let nextSegments = m.segments;
+              if (leftover?.thinkingDelta) {
+                nextSegments = appendSegmentThinkingDelta(
+                  nextSegments,
+                  m.id,
+                  leftover.thinkingDelta,
+                );
+              }
+              if (leftover?.delta) {
+                nextSegments = appendSegmentTextDelta(nextSegments, m.id, leftover.delta);
+              }
+              nextSegments = freezeTrailingThinkingSegment(nextSegments);
+              const finalThinkMs =
+                m.thinkingDurationMs ??
+                (nextThinking
+                  ? Math.max(1000, Date.now() - (startedMs ?? m.createdAt))
+                  : undefined);
+              return {
+                ...m,
+                content: nextContent,
+                ...(nextThinking !== undefined ? { thinking: nextThinking } : {}),
+                ...(nextSegments && nextSegments.length > 0 ? { segments: nextSegments } : {}),
+                ...(finalThinkMs !== undefined ? { thinkingDurationMs: finalThinkMs } : {}),
+                ...(usage ? { usage } : {}),
+              };
+            }),
+          };
+        };
+        setActiveSession(applyDone);
+        setSplitSession(applyDone);
+      }),
+      client.on("session:queue", ({ sessionId, queuedTurns }) => {
+        setActiveSession((prev) =>
+          prev && prev.summary.id === sessionId ? { ...prev, queuedTurns } : prev,
+        );
+      }),
+      client.on("swarm:updated", (snapshot) => {
+        setSwarm(snapshot);
+      }),
+      client.on("task:updated", (task) => {
+        setBackgroundTasks((prev) => {
+          const exists = prev.some((t) => t.id === task.id);
+          return exists ? prev.map((t) => (t.id === task.id ? task : t)) : [task, ...prev];
+        });
+      }),
+      client.on("execution:policyChanged", ({ policy }) => {
+        setSettings((prev) =>
+          prev
+            ? {
+                ...prev,
+                execution: { ...prev.execution, policy },
+              }
+            : prev,
+        );
+      }),
+      client.on("goal:updated", (snap) => {
+        setGoalBySession((prev) => ({ ...prev, [snap.sessionId]: snap }));
+      }),
+      client.on("checkpoint:updated", ({ sessionId, checkpoints }) => {
+        setCheckpointsBySession((prev) => ({ ...prev, [sessionId]: checkpoints }));
+      }),
+      client.on("scheduled:updated", (updatedTask) => {
+        setScheduledTasks((prev) =>
+          prev.some((t) => t.id === updatedTask.id)
+            ? prev.map((t) => (t.id === updatedTask.id ? updatedTask : t))
+            : [updatedTask, ...prev],
+        );
+      }),
+      client.on("slashCommands:updated", (nextSlash) => {
+        setSlashCommands(nextSlash);
+      }),
+      client.on("git:updated", (nextGit) => {
+        setGitStatus(nextGit);
+      }),
+      client.on("terminal:exit", ({ terminalId, exitCode }) => {
+        setTerminals((prev) =>
+          prev.map((t) =>
+            t.id === terminalId
+              ? {
+                  ...t,
+                  status: "exited",
+                  ...(exitCode !== null ? { exitCode } : {}),
+                }
+              : t,
+          ),
+        );
+      }),
+      client.on("route:dispatch", (payload) => {
+        if (payload.reqId.startsWith("sim-") || payload.sourceId === "route-simulator") {
+          return;
+        }
+        const sid = payload.sourceId ?? activeSessionIdRef.current ?? "workbench";
+        liveStreamSpeedRef.current.set(sid, {
+          dispatchAt: payload.timestamp || Date.now(),
+          firstDeltaAt: null,
+          estTokens: 0,
+          emaTps: 0,
+          lastUiPushAt: 0,
+        });
+        setRouteTraces((prev) => [
+          {
+            reqId: payload.reqId,
+            sourceId: sid,
+            groupId: payload.groupId,
+            strategy: payload.strategy,
+            status: "inflight",
+            failovers: 0,
+            timestamp: payload.timestamp,
+          },
+          ...prev.slice(0, 99),
+        ]);
+      }),
+      client.on("route:failover", (payload) => {
+        setRouteTraces((prev) =>
+          prev.map((r) =>
+            r.reqId === payload.reqId
+              ? { ...r, failovers: r.failovers + 1, reason: payload.reason }
+              : r,
+          ),
+        );
+      }),
+      client.on("route:complete", (payload) => {
+        setRouteTraces((prev) => {
+          let matchedSourceId: string | undefined;
+          const next = prev.map((r) => {
+            if (r.reqId !== payload.reqId) return r;
+            matchedSourceId = r.sourceId;
+            return {
+              ...r,
+              targetNode: payload.targetNode,
+              status: "complete" as const,
+              ttftMs: payload.ttftMs,
+              durationMs: payload.durationMs,
+              usage: payload.usage,
+              ...(payload.savedUsd !== undefined ? { savedUsd: payload.savedUsd } : {}),
+            };
+          });
+          const outTok = payload.usage?.outputTokens ?? 0;
+          const genSec = Math.max(
+            0.05,
+            ((payload.durationMs ?? 0) - (payload.ttftMs ?? 0)) / 1000,
+          );
+          if (matchedSourceId && outTok > 0 && genSec > 0.05) {
+            const exactTps = outTok / genSec;
+            const exactTtft = payload.ttftMs;
+            setLiveSpeedBySession((sp) => ({
+              ...sp,
+              [matchedSourceId!]: {
+                ...(exactTtft && exactTtft > 0 ? { ttftMs: exactTtft } : {}),
+                tps: exactTps,
+              },
+            }));
+          }
+          return next;
+        });
+      }),
+      client.on("route:error", (payload) => {
+        setRouteTraces((prev) =>
+          prev.map((r) =>
+            r.reqId === payload.reqId
+              ? { ...r, status: "error", error: payload.error }
+              : r,
+          ),
+        );
+      }),
+    ];
+
+    return () => {
+      cancelled = true;
+      if (
+        deltaRafRef.current !== null &&
+        typeof window !== "undefined" &&
+        typeof window.cancelAnimationFrame === "function"
+      ) {
+        window.cancelAnimationFrame(deltaRafRef.current);
+        deltaRafRef.current = null;
+      }
+      for (const unsub of unsubscribers) unsub();
+    };
+  }, [client]);
+
+  // Drag-resizable sash for Left Sidebar (AuxPane owns its own resize sash)
+  useEffect(() => {
+    if (!draggingSidebarSash) return;
+
+    const handlePointerMove = (event: PointerEvent) => {
+      const deltaX = event.clientX - dragOriginRef.current.startX;
+      setSidebarWidth(
+        clamp(
+          dragOriginRef.current.startWidth + deltaX,
+          SIDEBAR_MIN_WIDTH,
+          SIDEBAR_MAX_WIDTH,
+        ),
+      );
+    };
+
+    const handlePointerUp = () => {
+      setDraggingSidebarSash(false);
+    };
+
+    window.addEventListener("pointermove", handlePointerMove);
+    window.addEventListener("pointerup", handlePointerUp);
+    return () => {
+      window.removeEventListener("pointermove", handlePointerMove);
+      window.removeEventListener("pointerup", handlePointerUp);
+    };
+  }, [draggingSidebarSash]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    let wasCompact = window.innerWidth < 960;
+    const onResize = () => {
+      const w = window.innerWidth;
+      setViewportWidth(w);
+      const nowCompact = w < 960;
+      if (nowCompact && !wasCompact) {
+        setSidebarOpen(false);
+      } else if (!nowCompact && wasCompact) {
+        setSidebarOpen(true);
+      }
+      wasCompact = nowCompact;
+    };
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
+
+  // Global keyboard shortcuts (Cmd/Ctrl+K, Cmd/Ctrl+P, Cmd/Ctrl+B, Cmd/Ctrl+J)
+  useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent) => {
+      const mod = event.ctrlKey || event.metaKey;
+      if (!mod) return;
+      const key = event.key.toLowerCase();
+      if (key === "k") {
+        event.preventDefault();
+        setCommandPaletteCategory("all");
+        setCommandPaletteOpen((v) => !v);
+      } else if (key === "p" && !event.shiftKey) {
+        event.preventDefault();
+        setCommandPaletteCategory("file");
+        setCommandPaletteOpen(true);
+      } else if (key === "b" && !event.shiftKey) {
+        event.preventDefault();
+        setSidebarOpen((v) => !v);
+      } else if (key === "j" && !event.shiftKey) {
+        event.preventDefault();
+        setAuxPaneOpen((v) => !v);
+      } else if (key === "n" && !event.shiftKey && !event.altKey) {
+        event.preventDefault();
+        window.dispatchEvent(new CustomEvent("zenshi:new-conversation"));
+      } else if (key === "," && !event.shiftKey && !event.altKey) {
+        event.preventDefault();
+        setSettingsTab("general");
+        setSettingsModalOpen((v) => !v);
+      } else if (key === "f" && !event.shiftKey && !event.altKey) {
+        event.preventDefault();
+        setFindBarOpen(true);
+        requestAnimationFrame(() => {
+          findInputRef.current?.focus();
+          findInputRef.current?.select();
+        });
+      } else if (key === "a" && event.shiftKey && !event.altKey) {
+        event.preventDefault();
+        setActiveSection("scheduled");
+      } else if (key === "x" && event.shiftKey && !event.altKey) {
+        event.preventDefault();
+        setActiveSection("plugins");
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, []);
+
+  useEffect(() => {
+    if (!findBarOpen) return;
+    const onFindEscape = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setFindBarOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onFindEscape);
+    return () => window.removeEventListener("keydown", onFindEscape);
+  }, [findBarOpen]);
+
+  // Handlers
+  const handleSelectCelestialMode = useCallback(
+    (
+      variant: CelestialSkyVariant,
+      origin?: { readonly clientX: number; readonly clientY: number },
+    ) => {
+      const nextThemeMode: ThemeMode = variant === "dark" ? "dark" : "light";
+      const currentPalette = settings?.appearance.surfacePalette ?? "default";
+      const nextPalette =
+        variant === "sakura"
+          ? ("sakura" as const)
+          : variant === "dark"
+            ? currentPalette === "obsidian" || currentPalette === "warm"
+              ? currentPalette
+              : ("default" as const)
+            : currentPalette === "sakura" ||
+                currentPalette === "obsidian" ||
+                currentPalette === "warm"
+              ? ("default" as const)
+              : currentPalette;
+
+      const sourceVariant: CelestialSkyVariant =
+        windowInfo.resolvedTheme === "dark"
+          ? "dark"
+          : (settings?.appearance.surfacePalette ?? "default") === "sakura"
+            ? "sakura"
+            : "light";
+      if (sourceVariant === variant) return;
+
+      sweepThemeWithLiquid(
+        origin,
+        variant,
+        () => {
+          void client.applyTheme(nextThemeMode);
+          if (typeof document !== "undefined") {
+            document.documentElement.classList.toggle("dark", nextThemeMode === "dark");
+            document.documentElement.dataset.theme = nextThemeMode;
+            document.documentElement.dataset.palette = nextPalette;
+            if (settings) {
+              applyStudioThemeToRoot(document.documentElement, nextThemeMode, {
+                ...settings.appearance,
+                theme: nextThemeMode,
+                surfacePalette: nextPalette,
+              });
+            }
+          }
+          setWindowInfo((prev) => ({ ...prev, resolvedTheme: nextThemeMode }));
+          if (settings) {
+            const nextAppearance = {
+              ...settings.appearance,
+              theme: nextThemeMode,
+              surfacePalette: nextPalette,
+            };
+            setSettings({ ...settings, appearance: nextAppearance });
+            void client
+              .invoke("settings.update", { patch: { appearance: nextAppearance } })
+              .then((updated) => setSettings(updated))
+              .catch(() => {});
+          }
+        },
+        sourceVariant,
+      );
+    },
+    [client, settings, windowInfo.resolvedTheme],
+  );
+
+  const handleSelectThemeSystem = useCallback(() => {
+    void client.applyTheme("system").then((resolved) => {
+      setWindowInfo((prev) => ({ ...prev, resolvedTheme: resolved }));
+    });
+    if (settings) {
+      const nextAppearance = { ...settings.appearance, theme: "system" as const };
+      setSettings({ ...settings, appearance: nextAppearance });
+      void client
+        .invoke("settings.update", { patch: { appearance: nextAppearance } })
+        .then((updated) => setSettings(updated))
+        .catch(() => {});
+    }
+  }, [client, settings]);
+
+  const handleSelectSurfacePalette = useCallback(
+    (
+      palette: NonNullable<DesktopSettings["appearance"]["surfacePalette"]>,
+      origin?: { readonly clientX: number; readonly clientY: number },
+    ) => {
+      if (!settings) return;
+      const nextThemeMode: ThemeMode =
+        palette === "obsidian" || palette === "warm" ? "dark" : "light";
+      const targetVariant: CelestialSkyVariant =
+        palette === "sakura"
+          ? "sakura"
+          : nextThemeMode === "dark"
+            ? "dark"
+            : "light";
+
+      const sourceVariant: CelestialSkyVariant =
+        windowInfo.resolvedTheme === "dark"
+          ? "dark"
+          : (settings.appearance.surfacePalette ?? "default") === "sakura"
+            ? "sakura"
+            : "light";
+      const nextResolved: ResolvedTheme = nextThemeMode === "dark" ? "dark" : "light";
+      const presetPatch =
+        palette === "default"
+          ? { lightThemePreset: "Default Light" }
+          : palette === "crystal"
+            ? { lightThemePreset: "Crystal Daylight" }
+            : palette === "alabaster"
+              ? { lightThemePreset: "Warm Alabaster" }
+              : palette === "sakura"
+                ? { lightThemePreset: "Sakura Daylight" }
+                : palette === "obsidian"
+                  ? { darkThemePreset: "Obsidian Deep" }
+                  : { darkThemePreset: "Warm Charcoal" };
+
+      sweepThemeWithLiquid(
+        origin,
+        targetVariant,
+        () => {
+          void client.applyTheme(nextThemeMode).then((resolved) => {
+            setWindowInfo((prev) => ({ ...prev, resolvedTheme: resolved }));
+          });
+          setWindowInfo((prev) => ({ ...prev, resolvedTheme: nextResolved }));
+          const nextAppearance = {
+            ...settings.appearance,
+            ...presetPatch,
+            theme: nextThemeMode,
+            surfacePalette: palette,
+          };
+          if (typeof document !== "undefined") {
+            document.documentElement.classList.toggle("dark", nextResolved === "dark");
+            document.documentElement.dataset.theme = nextResolved;
+            document.documentElement.dataset.palette = palette;
+            applyStudioThemeToRoot(document.documentElement, nextResolved, nextAppearance);
+          }
+          setSettings({ ...settings, appearance: nextAppearance });
+          void client
+            .invoke("settings.update", { patch: { appearance: nextAppearance } })
+            .then((updated) => setSettings(updated))
+            .catch(() => {});
+        },
+        sourceVariant,
+      );
+    },
+    [client, settings, windowInfo.resolvedTheme],
+  );
+
+  const handleTriggerLiquidWave = useCallback(
+    (origin?: { readonly clientX: number; readonly clientY: number }) => {
+      if (typeof window === "undefined") return;
+      const isDark = windowInfo.resolvedTheme === "dark";
+      const isSakura = !isDark && settings?.appearance.surfacePalette === "sakura";
+      const x = origin?.clientX ?? window.innerWidth - 76;
+      const y = origin?.clientY ?? 28;
+      spawnLiquidWave(x, y, isDark, {
+        mode: "center",
+        palette: isSakura
+          ? SAKURA_WAVE_PALETTE
+          : isDark
+            ? NIGHT_WAVE_PALETTE
+            : DAYLIGHT_WAVE_PALETTE,
+      });
+    },
+    [settings?.appearance.surfacePalette, windowInfo.resolvedTheme],
+  );
+
+  const handleToggleTheme = useCallback(() => {
+    const nextVariant: CelestialSkyVariant =
+      windowInfo.resolvedTheme === "dark" ? "light" : "dark";
+    handleSelectCelestialMode(nextVariant);
+  }, [handleSelectCelestialMode, windowInfo.resolvedTheme]);
+
+  const handleSelectLanguage = useCallback(
+    (nextLocale: LocaleMode) => {
+      if (!settings) return;
+      const nextAppearance = { ...settings.appearance, locale: nextLocale };
+      setSettings({ ...settings, appearance: nextAppearance });
+      void client
+        .invoke("settings.update", { patch: { appearance: nextAppearance } })
+        .then((updated) => setSettings(updated))
+        .catch(() => {});
+      const resolved = resolveLocale(nextLocale);
+      showNotice(`${getLocaleDescriptor(resolved).nativeName} (${resolved})`);
+    },
+    [client, settings, showNotice],
+  );
+
+  const handleToggleLanguage = useCallback(() => {
+    if (!settings) return;
+    const currentResolved = resolveLocale(settings.appearance.locale);
+    handleSelectLanguage(currentResolved === "zh-CN" ? "en-US" : "zh-CN");
+  }, [handleSelectLanguage, settings]);
+
+  const handleSelectProject = useCallback(
+    (projectId: string | null) => {
+      setActiveProjectId(projectId);
+      const project = projectId ? projects.find((p) => p.id === projectId) : undefined;
+      const curSession = activeSessionRef.current;
+      if (curSession && curSession.messages.length === 0) {
+        void client
+          .invoke("session.setWorkspace", {
+            sessionId: curSession.summary.id,
+            projectId: project?.id ?? null,
+            ...(project ? { cwd: project.path } : {}),
+          })
+          .then((updatedSummary) => {
+            setSessions((prev) => mergeSessionSummary(prev, updatedSummary));
+            setActiveSession((prev) =>
+              prev && prev.summary.id === updatedSummary.id
+                ? { ...prev, summary: updatedSummary }
+                : prev,
+            );
+          })
+          .catch(() => {});
+      }
+      if (!project) {
+        setGitStatus(null);
+        return;
+      }
+      void client
+        .invoke("projects.gitStatus", { cwd: project.path })
+        .then((status) => setGitStatus(status))
+        .catch(() => {});
+    },
+    [client, projects],
+  );
+
+  const handleOpenProjectPath = useCallback(
+    (path: string) => {
+      void client
+        .invoke("projects.open", { path })
+        .then((ws) => {
+          setProjects((prev) => [ws, ...prev.filter((p) => p.id !== ws.id)]);
+          setActiveProjectId(ws.id);
+          const curSession = activeSessionRef.current;
+          if (curSession && curSession.messages.length === 0) {
+            void client
+              .invoke("session.setWorkspace", {
+                sessionId: curSession.summary.id,
+                projectId: ws.id,
+                cwd: ws.path,
+              })
+              .then((updatedSummary) => {
+                setSessions((prev) => mergeSessionSummary(prev, updatedSummary));
+                setActiveSession((prev) =>
+                  prev && prev.summary.id === updatedSummary.id
+                    ? { ...prev, summary: updatedSummary }
+                    : prev,
+                );
+              })
+              .catch(() => {});
+          }
+          return client.invoke("projects.gitStatus", { cwd: ws.path });
+        })
+        .then((status) => setGitStatus(status))
+        .catch((err: unknown) => {
+          showNotice(err instanceof Error ? err.message : tApp("notice.openWorkspaceFailed"));
+        });
+    },
+    [client, showNotice, tApp],
+  );
+
+  const handlePickProjectFolder = useCallback(async (): Promise<string | null> => {
+    try {
+      const res = await client.invoke("projects.pickDirectory", {});
+      if (res.path) {
+        handleOpenProjectPath(res.path);
+        return res.path;
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }, [client, handleOpenProjectPath]);
+
+  const handleCreateWorktree = useCallback(async (): Promise<void> => {
+    if (!activeProject?.path) return;
+    try {
+      const res = await client.invoke("projects.createWorktree", { cwd: activeProject.path });
+      if (res.ok && res.project) {
+        const ws = res.project;
+        setProjects((prev) => [ws, ...prev.filter((p) => p.id !== ws.id)]);
+        setActiveProjectId(ws.id);
+        const curSession = activeSessionRef.current;
+        if (curSession && curSession.messages.length === 0) {
+          const updatedSummary = await client.invoke("session.setWorkspace", {
+            sessionId: curSession.summary.id,
+            projectId: ws.id,
+            cwd: ws.path,
+          });
+          setSessions((prev) => mergeSessionSummary(prev, updatedSummary));
+          setActiveSession((prev) =>
+            prev && prev.summary.id === updatedSummary.id
+              ? { ...prev, summary: updatedSummary }
+              : prev,
+          );
+        }
+        const status = await client.invoke("projects.gitStatus", { cwd: ws.path });
+        setGitStatus(status);
+        showNotice(
+          activeLocale.startsWith("zh")
+            ? `已切换至隔离 Worktree: ${res.branch}`
+            : `Switched to isolated worktree: ${res.branch}`,
+        );
+      }
+    } catch (err) {
+      showNotice(err instanceof Error ? err.message : "Failed to create git worktree");
+    }
+  }, [activeLocale, activeProject?.path, client, showNotice]);
+
+  const handleSelectAppIcon = useCallback(
+    (nextIcon: AppIconId) => {
+      if (!settings) return;
+      const nextAppearance = { ...settings.appearance, appIcon: nextIcon };
+      setSettings({ ...settings, appearance: nextAppearance });
+      void client
+        .invoke("settings.update", { patch: { appearance: nextAppearance } })
+        .then((updated) => setSettings(updated))
+        .catch(() => {});
+    },
+    [client, settings],
+  );
+
+  const handleSelectSection = useCallback(
+    (section: SidebarSectionId) => {
+      if (section === "settings") {
+        setSettingsTab("general");
+        setSettingsModalOpen(true);
+        return;
+      }
+      setActiveSection(section);
+      if (section === "scheduled") {
+        setSelectedScheduledTaskId(null);
+        pushNavEntry({ section: "scheduled", sessionId: activeSessionId, scheduledTaskId: null });
+      } else if (section === "plugins") {
+        setSelectedPluginId(null);
+        pushNavEntry({
+          section: "plugins",
+          sessionId: activeSessionId,
+          pluginsTopTab,
+          selectedPluginId: null,
+        });
+      } else {
+        pushNavEntry({ section, sessionId: activeSessionId });
+      }
+    },
+    [activeSessionId, pluginsTopTab, pushNavEntry],
+  );
+
+  const handleSelectSession = useCallback(
+    (sessionId: string) => {
+      setActiveSection("chat");
+      pushNavEntry({ section: "chat", sessionId });
+      void client
+        .invoke("session.get", { sessionId })
+        .then((detail) => {
+          setActiveSession(detail);
+          const matchingProj = projects.some((p) => p.id === detail.summary.projectId)
+            ? detail.summary.projectId
+            : null;
+          setActiveProjectId(matchingProj);
+        })
+        .catch((err: unknown) => {
+          showNotice(err instanceof Error ? err.message : tApp("notice.loadSessionFailed"));
+        });
+    },
+    [activeProjectId, client, pushNavEntry, showNotice, tApp],
+  );
+
+  const handleTogglePinSession = useCallback(
+    (sessionId: string) => {
+      void client
+        .invoke("session.togglePin", { sessionId })
+        .then((updated) => {
+          setSessions((prev) => mergeSessionSummary(prev, updated));
+          setActiveSession((prev) =>
+            prev && prev.summary.id === updated.id ? { ...prev, summary: updated } : prev,
+          );
+        })
+        .catch(() => {});
+    },
+    [client],
+  );
+
+  const handleToggleArchiveSession = useCallback(
+    (sessionId: string, archived?: boolean) => {
+      void client
+        .invoke("session.toggleArchive", {
+          sessionId,
+          ...(archived !== undefined ? { archived } : {}),
+        })
+        .then(async (updated) => {
+          setSessions((prev) => mergeSessionSummary(prev, updated));
+          setActiveSession((prev) =>
+            prev && prev.summary.id === updated.id ? { ...prev, summary: updated } : prev,
+          );
+          if (updated.archived && splitPane?.sessionId === sessionId) {
+            setSplitPane(null);
+            setSplitSession(null);
+          }
+          if (updated.archived && activeSessionId === sessionId) {
+            const nextOpen = sessions.find((s) => s.id !== sessionId && !s.archived);
+            if (nextOpen) {
+              const detail = await client.invoke("session.get", { sessionId: nextOpen.id });
+              setActiveSession(detail);
+            }
+          }
+        })
+        .catch(() => {});
+    },
+    [activeSessionId, client, sessions, splitPane?.sessionId],
+  );
+
+  const handleToggleUnreadSession = useCallback(
+    (sessionId: string, unread?: boolean) => {
+      void client
+        .invoke("session.toggleUnread", {
+          sessionId,
+          ...(unread !== undefined ? { unread } : {}),
+        })
+        .then((updated) => {
+          setSessions((prev) => mergeSessionSummary(prev, updated));
+          setActiveSession((prev) =>
+            prev && prev.summary.id === updated.id ? { ...prev, summary: updated } : prev,
+          );
+        })
+        .catch(() => {});
+    },
+    [client],
+  );
+
+  const handleCopySessionMeta = useCallback(
+    (label: string, value: string) => {
+      if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+        void navigator.clipboard.writeText(value).catch(() => {});
+      }
+      showNotice(`${label}: ${value}`);
+    },
+    [showNotice],
+  );
+
+  const handleStopSession = useCallback(
+    (sessionId: string) => {
+      void client.invoke("session.abort", { sessionId }).catch(() => {});
+    },
+    [client],
+  );
+
+  const handleSplitSession = useCallback(
+    (sessionId: string, action: "right" | "down" | "replace-new" | "remove") => {
+      if (action === "remove") {
+        setSplitPane(null);
+        setSplitSession(null);
+        return;
+      }
+      setActiveSection("chat");
+      if (action === "replace-new") {
+        void client
+          .invoke("session.create", {
+            ...(activeProject ? { projectId: activeProject.id, cwd: activeProject.path } : {}),
+            ...(settings ? { groupId: settings.routing.activeGroupId } : {}),
+          })
+          .then((detail) => {
+            setSessions((prev) => mergeSessionSummary(prev, detail.summary));
+            setSplitPane((prev) => ({
+              sessionId: detail.summary.id,
+              direction: prev?.direction ?? "horizontal",
+            }));
+            setSplitSession(detail);
+          })
+          .catch(() => {});
+        return;
+      }
+      const direction: SplitDirection = action === "down" ? "vertical" : "horizontal";
+      setSplitPane({ sessionId, direction });
+      void client
+        .invoke("session.get", { sessionId })
+        .then((detail) => setSplitSession(detail))
+        .catch(() => {});
+    },
+    [activeProject, client, settings],
+  );
+
+  const handleRenameSession = useCallback(
+    (sessionId: string, title: string) => {
+      void client
+        .invoke("session.rename", { sessionId, title })
+        .then((updated) => {
+          setSessions((prev) => mergeSessionSummary(prev, updated));
+          setActiveSession((prev) =>
+            prev && prev.summary.id === updated.id ? { ...prev, summary: updated } : prev,
+          );
+          setSplitSession((prev) =>
+            prev && prev.summary.id === updated.id ? { ...prev, summary: updated } : prev,
+          );
+        })
+        .catch(() => {});
+    },
+    [client],
+  );
+
+  const handleDuplicateSession = useCallback(
+    (sessionId: string, openInSplit?: SplitDirection) => {
+      void client
+        .invoke("session.duplicate", { sessionId })
+        .then((detail) => {
+          setSessions((prev) => mergeSessionSummary(prev, detail.summary));
+          setActiveSection("chat");
+          if (openInSplit) {
+            setSplitPane({ sessionId: detail.summary.id, direction: openInSplit });
+            setSplitSession(detail);
+          } else {
+            setActiveSession(detail);
+            pushNavEntry({ section: "chat", sessionId: detail.summary.id });
+          }
+          showNotice(tApp("notice.forkedTitle", { title: detail.summary.title }));
+        })
+        .catch((err: unknown) => {
+          showNotice(err instanceof Error ? err.message : tApp("notice.forkSessionFailed"));
+        });
+    },
+    [client, pushNavEntry, showNotice, tApp],
+  );
+
+  const handleExportSession = useCallback(
+    (sessionId: string) => {
+      void client
+        .invoke("session.exportMarkdown", { sessionId })
+        .then((res) => {
+          if (res.ok && res.filePath) {
+            showNotice(tApp("notice.exportedTo", { path: res.filePath }));
+          }
+        })
+        .catch((err: unknown) => {
+          showNotice(err instanceof Error ? err.message : tApp("notice.exportFailed"));
+        });
+    },
+    [client, showNotice, tApp],
+  );
+
+  const handleSearchSessions = useCallback(
+    async (query: string) => {
+      return await client.invoke("session.search", { query });
+    },
+    [client],
+  );
+
+  const handleChangeExecutionPolicy = useCallback(
+    (policy: ExecutionPolicyMode) => {
+      if (!settings) return;
+      const presetPatch = resolveExecutionPresetPatch(policy);
+      if (activeProject && settings.projectOverrides[activeProject.id]?.execution) {
+        const prevOverride = settings.projectOverrides[activeProject.id]!;
+        const nextOverride = {
+          ...prevOverride,
+          execution: {
+            ...(prevOverride.execution ?? {}),
+            ...presetPatch,
+          },
+        };
+        setSettings({
+          ...settings,
+          projectOverrides: {
+            ...settings.projectOverrides,
+            [activeProject.id]: nextOverride,
+          },
+        });
+        void client
+          .invoke("settings.updateProjectOverride", { override: nextOverride })
+          .then((updated) => setSettings(updated))
+          .catch(() => {});
+        return;
+      }
+      const nextExec = { ...settings.execution, ...presetPatch };
+      setSettings({ ...settings, execution: nextExec });
+      void client
+        .invoke("settings.update", { patch: { execution: nextExec } })
+        .then((updated) => setSettings(updated))
+        .catch(() => {});
+    },
+    [activeProject, client, settings],
+  );
+
+  const handleNewConversation = useCallback(
+    (projectId?: string) => {
+      const targetProject =
+        projectId !== undefined
+          ? (projects.find((p) => p.id === projectId) ?? activeProject)
+          : activeProject;
+      void client
+        .invoke("session.create", {
+          ...(targetProject ? { projectId: targetProject.id, cwd: targetProject.path } : {}),
+          ...(settings ? { groupId: settings.routing.activeGroupId } : {}),
+        })
+        .then((detail) => {
+          setActiveSession(detail);
+          setSessions((prev) => mergeSessionSummary(prev, detail.summary));
+          setActiveSection("chat");
+          pushNavEntry({ section: "chat", sessionId: detail.summary.id });
+        })
+        .catch((err: unknown) => {
+          showNotice(err instanceof Error ? err.message : tApp("notice.createSessionFailed"));
+        });
+    },
+    [client, projects, activeProject, settings, pushNavEntry, showNotice, tApp],
+  );
+
+  useEffect(() => {
+    const onNewConversation = () => handleNewConversation();
+    window.addEventListener("zenshi:new-conversation", onNewConversation);
+    return () => window.removeEventListener("zenshi:new-conversation", onNewConversation);
+  }, [handleNewConversation]);
+
+  const handleOpenSettings = useCallback(
+    (tab: SettingsTabId = "general") => {
+      setSettingsTab(tab);
+      setSettingsModalOpen(true);
+    },
+    [],
+  );
+
+  const applyNavTarget = useCallback(
+    (target: NavHistoryEntry) => {
+      setActiveSection(target.section);
+      setSelectedScheduledTaskId(target.scheduledTaskId ?? null);
+      if (target.pluginsTopTab) setPluginsTopTab(target.pluginsTopTab);
+      setSelectedPluginId(target.selectedPluginId ?? null);
+      if (target.sessionId && target.sessionId !== activeSessionId) {
+        void client
+          .invoke("session.get", { sessionId: target.sessionId })
+          .then((detail) => setActiveSession(detail))
+          .catch(() => {});
+      }
+    },
+    [activeSessionId, client],
+  );
+
+  const handleGoBack = useCallback(() => {
+    if (navIndex <= 0) return;
+    const nextIdx = navIndex - 1;
+    const target = navHistory[nextIdx];
+    if (!target) return;
+    setNavIndex(nextIdx);
+    applyNavTarget(target);
+  }, [applyNavTarget, navHistory, navIndex]);
+
+  const handleGoForward = useCallback(() => {
+    if (navIndex < 0 || navIndex >= navHistory.length - 1) return;
+    const nextIdx = navIndex + 1;
+    const target = navHistory[nextIdx];
+    if (!target) return;
+    setNavIndex(nextIdx);
+    applyNavTarget(target);
+  }, [applyNavTarget, navHistory, navIndex]);
+
+  const handleOpenAuxTab = useCallback((tab: AuxPaneTabId) => {
+    setAuxPaneTab(tab);
+    setAuxPaneOpen(true);
+  }, []);
+
+  const handleOpenWorkspaceFile = useCallback(
+    (rawPath: string, line = 1) => {
+      let cleanPath = rawPath.trim().replace(/^file:\/\/\/?/i, "");
+      const rootDir = (activeProject?.path ?? activeSessionRef.current?.summary.cwd ?? "").replace(
+        /\\/g,
+        "/",
+      );
+      const normClean = cleanPath.replace(/\\/g, "/");
+      if (rootDir && normClean.toLowerCase().startsWith(`${rootDir.toLowerCase()}/`)) {
+        cleanPath = normClean.slice(rootDir.length + 1);
+      } else {
+        cleanPath = normClean.replace(/^\.\//, "");
+      }
+      setActiveSection("chat");
+      setRequestedEditorFile({ path: cleanPath, line: Math.max(1, line), nonce: Date.now() });
+      setAuxPaneTab("editor");
+      setAuxPaneOpen(true);
+    },
+    [activeProject?.path],
+  );
+
+  const handleReadWorkspaceFile = useCallback(
+    async (rawPath: string): Promise<string | null> => {
+      const cwd = activeProject?.path ?? activeSessionRef.current?.summary.cwd;
+      if (!cwd) return null;
+      let cleanPath = rawPath.trim().replace(/^file:\/\/\/?/i, "").replace(/\\/g, "/");
+      const normRoot = cwd.replace(/\\/g, "/");
+      if (cleanPath.toLowerCase().startsWith(`${normRoot.toLowerCase()}/`)) {
+        cleanPath = cleanPath.slice(normRoot.length + 1);
+      }
+      try {
+        const doc = await client.invoke("workspace.readFile", { cwd, filePath: cleanPath });
+        return doc.isBinary ? null : doc.content;
+      } catch {
+        return null;
+      }
+    },
+    [activeProject?.path, client],
+  );
+
+  useEffect(() => {
+    if (!commandPaletteOpen) return;
+    const cwd = activeProject?.path ?? activeSessionRef.current?.summary.cwd;
+    if (!cwd) return;
+    void client
+      .invoke("projects.listContextCandidates", { cwd, query: "" })
+      .then((list) => setPaletteFiles(list.filter((c) => c.kind === "file")))
+      .catch(() => {});
+  }, [commandPaletteOpen, client, activeProject?.path]);
+
+  const handleRefreshGit = useCallback(() => {
+    const cwd = activeProject?.path ?? activeSession?.summary.cwd;
+    if (!cwd) return;
+    void client
+      .invoke("projects.gitStatus", { cwd })
+      .then((status) => setGitStatus(status))
+      .catch(() => {});
+  }, [client, activeProject?.path, activeSession?.summary.cwd]);
+
+  const handleRefreshSwarm = useCallback(() => {
+    const cwd = activeProject?.path ?? activeSession?.summary.cwd;
+    void client
+      .invoke("swarm.getOverview", cwd ? { cwd } : {})
+      .then((snapshot) => setSwarm(snapshot))
+      .catch(() => {});
+  }, [client, activeProject?.path, activeSession?.summary.cwd]);
+
+  const handleQueryMentions = useCallback(
+    (query: string) => {
+      const cwd = activeProject?.path ?? activeSessionRef.current?.summary.cwd;
+      if (!cwd) {
+        setContextCandidates([]);
+        return;
+      }
+      if (mentionDebounceRef.current) {
+        clearTimeout(mentionDebounceRef.current);
+      }
+      mentionDebounceRef.current = setTimeout(() => {
+        void client
+          .invoke("projects.listContextCandidates", { cwd, query })
+          .then((list) => setContextCandidates(list))
+          .catch(() => {});
+      }, 100);
+    },
+    [client, activeProject?.path],
+  );
+
+  const handleDraftChange = useCallback(
+    (text: string) => {
+      if (!activeSessionId) return;
+      setThreadDrafts((prev) => updateThreadDraft(prev, activeSessionId, text));
+    },
+    [activeSessionId],
+  );
+
+  const handleAttachmentsChange = useCallback(
+    (nextAttachments: readonly ConversationAttachment[]) => {
+      if (!activeSessionId) return;
+      setThreadDrafts((prev) => {
+        const cur = getThreadDraft(prev, activeSessionId);
+        return updateThreadDraft(prev, activeSessionId, cur.text, nextAttachments);
+      });
+    },
+    [activeSessionId],
+  );
+
+  const handleScrollPositionChange = useCallback((sessionId: string, scrollTop: number) => {
+    setThreadDrafts((prev) => updateThreadScroll(prev, sessionId, scrollTop));
+  }, []);
+
+  // Local workbench slash-command dispatch before sending normal prompt turns
+  const executeSlashOrPrompt = useCallback(
+    async (text: string, attachments: readonly ConversationAttachment[]) => {
+      const trimmed = text.trim();
+      const firstWord = trimmed.split(/\s+/)[0]?.toLowerCase() ?? "";
+      const argText = trimmed.slice(firstWord.length).trim();
+
+      if (firstWord === "/lang" || firstWord === "/language") {
+        if (settings) {
+          const parsed = argText === "system" ? "system" : parseLocaleArg(argText);
+          const nextLocale: LocaleMode =
+            parsed ??
+            (resolveLocale(settings.appearance.locale) === "zh-CN" ? "en-US" : "zh-CN");
+          handleSelectLanguage(nextLocale);
+          if (activeSessionId) {
+            setThreadDrafts((prev) => clearThreadDraftText(prev, activeSessionId));
+          }
+        }
+        return;
+      }
+
+      if (firstWord === "/browser") {
+        setAuxPaneTab("browser");
+        setAuxPaneOpen(true);
+        if (argText) {
+          await client.invoke("browser.act", { action: "navigate", url: argText });
+        }
+        if (activeSessionId) {
+          setThreadDrafts((prev) => clearThreadDraftText(prev, activeSessionId));
+        }
+        return;
+      }
+
+      if (firstWord === "/theme") {
+        const mode: ThemeMode =
+          argText === "light" || argText === "dark" || argText === "system"
+            ? argText
+            : windowInfo.resolvedTheme === "dark"
+              ? "light"
+              : "dark";
+        const resolved = await client.applyTheme(mode);
+        setWindowInfo((prev) => ({ ...prev, resolvedTheme: resolved }));
+        if (settings) {
+          const updated = await client.invoke("settings.update", {
+            patch: { appearance: { ...settings.appearance, theme: mode } },
+          });
+          setSettings(updated);
+        }
+        if (activeSessionId) {
+          setThreadDrafts((prev) => clearThreadDraftText(prev, activeSessionId));
+        }
+        const modeLabel =
+          mode === "light"
+            ? tApp("settings.theme.light")
+            : mode === "dark"
+              ? tApp("settings.theme.dark")
+              : tApp("settings.theme.system");
+        showNotice(tApp("notice.themeSwitched", { mode: modeLabel }));
+        return;
+      }
+
+      if (firstWord === "/plugin") {
+        setActiveSection("plugins");
+        if (activeSessionId) {
+          setThreadDrafts((prev) => clearThreadDraftText(prev, activeSessionId));
+        }
+        return;
+      }
+
+      if (firstWord === "/layout") {
+        if (argText === "sidebar") setSidebarOpen((v) => !v);
+        else setAuxPaneOpen((v) => !v);
+        if (activeSessionId) {
+          setThreadDrafts((prev) => clearThreadDraftText(prev, activeSessionId));
+        }
+        return;
+      }
+
+      let targetSession = activeSessionRef.current;
+      if (!targetSession) {
+        targetSession = await client.invoke("session.create", {
+          ...(activeProject ? { projectId: activeProject.id, cwd: activeProject.path } : {}),
+        });
+        activeSessionRef.current = targetSession;
+        setActiveSession(targetSession);
+        setSessions((prev) => mergeSessionSummary(prev, targetSession!.summary));
+      }
+
+      const sid = targetSession.summary.id;
+      const isStreaming = targetSession.summary.status === "working";
+
+      if (firstWord === "/compact" && !isStreaming) {
+        const res = await client.invoke("session.compact", {
+          sessionId: sid,
+          ...(argText ? { customInstructions: argText } : {}),
+        });
+        const refreshed = await client.invoke("session.get", { sessionId: sid }).catch(() => null);
+        if (refreshed) {
+          activeSessionRef.current = refreshed;
+          setActiveSession(refreshed);
+        }
+        setThreadDrafts((prev) => clearThreadDraftText(prev, sid));
+        showNotice(res.summary ?? tApp("notice.sessionCompacted"));
+        return;
+      }
+
+      if (firstWord === "/fork" && !isStreaming) {
+        const forked = await client.invoke("session.fork", {
+          sessionId: sid,
+          entryId: argText || targetSession.summary.leafId,
+        });
+        activeSessionRef.current = forked;
+        setActiveSession(forked);
+        setThreadDrafts((prev) => clearThreadDraftText(prev, sid));
+        showNotice(tApp("notice.forkedBranches", { count: forked.branches.length }));
+        return;
+      }
+
+      const action = resolveSubmissionAction({
+        isStreaming,
+        midTurnMode,
+        text: trimmed,
+        attachmentsCount: attachments.length,
+      });
+
+      if (action === "noop") return;
+
+      setThreadDrafts((prev) => clearThreadDraftText(prev, sid));
+
+      try {
+        if (action === "steer") {
+          const res = await client.invoke("session.steer", {
+            sessionId: sid,
+            instruction: trimmed,
+          });
+          setActiveSession((prev) =>
+            prev && prev.summary.id === sid ? { ...prev, queuedTurns: res.queuedTurns } : prev,
+          );
+          return;
+        }
+
+        if (action === "followUp") {
+          const res = await client.invoke("session.followUp", {
+            sessionId: sid,
+            instruction: trimmed,
+          });
+          setActiveSession((prev) =>
+            prev && prev.summary.id === sid ? { ...prev, queuedTurns: res.queuedTurns } : prev,
+          );
+          return;
+        }
+
+        await client.invoke("session.prompt", {
+          sessionId: sid,
+          prompt: trimmed,
+          ...(attachments.length > 0 ? { attachments } : {}),
+        });
+      } catch (err) {
+        // Keep the user's words: put the draft back and say why the send failed.
+        setThreadDrafts((prev) => updateThreadDraft(prev, sid, text, attachments));
+        showNotice(err instanceof Error ? err.message : tApp("notice.sendFailed"));
+      }
+    },
+    [
+      activeProject,
+      activeSession,
+      activeSessionId,
+      client,
+      midTurnMode,
+      settings,
+      showNotice,
+      tApp,
+      windowInfo.resolvedTheme,
+    ],
+  );
+
+  const handleForkMessage = useCallback(
+    (messageId: string) => {
+      if (!activeSessionId) return;
+      void client
+        .invoke("session.fork", { sessionId: activeSessionId, entryId: messageId })
+        .then((forked) => {
+          activeSessionRef.current = forked;
+          setActiveSession(forked);
+          showNotice(tApp("notice.forkedBranches", { count: forked.branches.length }));
+        })
+        .catch((err: unknown) => {
+          showNotice(err instanceof Error ? err.message : tApp("notice.forkFailed"));
+        });
+    },
+    [activeSessionId, client, showNotice, tApp],
+  );
+
+  const handleDeleteSession = useCallback(
+    (sessionId: string) => {
+      void client
+        .invoke("session.delete", { sessionId })
+        .then(async () => {
+          const remaining = sessions.filter((s) => s.id !== sessionId);
+          setSessions(remaining);
+          if (splitPane?.sessionId === sessionId) {
+            setSplitPane(null);
+            setSplitSession(null);
+          }
+          if (activeSessionId === sessionId) {
+            if (remaining[0]) {
+              const next = await client.invoke("session.get", { sessionId: remaining[0].id });
+              setActiveSession(next);
+            } else {
+              handleNewConversation();
+            }
+          }
+        })
+        .catch(() => {});
+    },
+    [activeSessionId, client, handleNewConversation, sessions, splitPane?.sessionId],
+  );
+
+  const handleRetryMessage = useCallback(
+    (assistantMsgId: string) => {
+      const cur = activeSessionRef.current;
+      if (!cur || !activeSessionId) return;
+      const idx = cur.messages.findIndex((m) => m.id === assistantMsgId);
+      const prevUser =
+        idx > 0
+          ? [...cur.messages.slice(0, idx)].reverse().find((m) => m.role === "user")
+          : [...cur.messages].reverse().find((m) => m.role === "user");
+      if (!prevUser) return;
+      void client
+        .invoke("session.fork", { sessionId: activeSessionId, entryId: prevUser.parentId })
+        .then((forked) => {
+          activeSessionRef.current = forked;
+          setActiveSession(forked);
+          setSessions((prev) => mergeSessionSummary(prev, forked.summary));
+          return executeSlashOrPrompt(prevUser.content, prevUser.attachments ?? []);
+        })
+        .catch((err: unknown) => {
+          showNotice(err instanceof Error ? err.message : tApp("notice.retryFailed"));
+        });
+    },
+    [activeSessionId, client, executeSlashOrPrompt, showNotice, tApp],
+  );
+
+  const handleEditMessage = useCallback(
+    (userMsgId: string, newContent: string) => {
+      const cur = activeSessionRef.current;
+      if (!cur || !activeSessionId) return;
+      const targetMsg = cur.messages.find((m) => m.id === userMsgId);
+      if (!targetMsg) return;
+      void client
+        .invoke("session.fork", { sessionId: activeSessionId, entryId: targetMsg.parentId })
+        .then((forked) => {
+          activeSessionRef.current = forked;
+          setActiveSession(forked);
+          setSessions((prev) => mergeSessionSummary(prev, forked.summary));
+          return executeSlashOrPrompt(newContent, targetMsg.attachments ?? []);
+        })
+        .catch((err: unknown) => {
+          showNotice(err instanceof Error ? err.message : tApp("notice.editResendFailed"));
+        });
+    },
+    [activeSessionId, client, executeSlashOrPrompt, showNotice, tApp],
+  );
+
+  const handleCancelQueued = useCallback(
+    (turnId: string) => {
+      if (!activeSessionId) return;
+      void client
+        .invoke("session.cancelQueued", { sessionId: activeSessionId, turnId })
+        .then((res) => {
+          setActiveSession((prev) =>
+            prev && prev.summary.id === activeSessionId
+              ? { ...prev, queuedTurns: res.queuedTurns }
+              : prev,
+          );
+        })
+        .catch(() => {});
+    },
+    [activeSessionId, client],
+  );
+
+  const handleReorderQueued = useCallback(
+    (orderedIds: readonly string[]) => {
+      if (!activeSessionId) return;
+      void client
+        .invoke("session.reorderQueued", { sessionId: activeSessionId, orderedIds })
+        .then((res) => {
+          setActiveSession((prev) =>
+            prev && prev.summary.id === activeSessionId
+              ? { ...prev, queuedTurns: res.queuedTurns }
+              : prev,
+          );
+        })
+        .catch(() => {});
+    },
+    [activeSessionId, client],
+  );
+
+  const handleRespondApproval = useCallback(
+    (requestId: string, decision: ApprovalDecisionType) => {
+      setPendingApprovals((prev) => prev.filter((p) => p.requestId !== requestId));
+      void client.invoke("session.respondApproval", { requestId, decision }).catch(() => {});
+    },
+    [client],
+  );
+
+  const handleRespondQuestion = useCallback(
+    (requestId: string, answers: Readonly<Record<string, readonly string[]>>) => {
+      setPendingQuestions((prev) => prev.filter((q) => q.requestId !== requestId));
+      void client.invoke("session.respondQuestion", { requestId, answers }).catch(() => {});
+    },
+    [client],
+  );
+
+  const handleOpenArtifact = useCallback((artifact: ArtifactSummary) => {
+    setArtifacts((prev) =>
+      prev.some((a) => a.id === artifact.id) ? prev : [artifact, ...prev],
+    );
+    setSelectedArtifactId(artifact.id);
+    setAuxPaneTab("artifacts");
+    setAuxPaneOpen(true);
+  }, []);
+
+  const handleSelectSlashFromPalette = useCallback(
+    (commandName: string) => {
+      setActiveSection("chat");
+      if (activeSessionId) {
+        setThreadDrafts((prev) => updateThreadDraft(prev, activeSessionId, `${commandName} `));
+      }
+    },
+    [activeSessionId],
+  );
+
+  // Derived counters & active records
+  const activeDraft = getThreadDraft(threadDrafts, activeSessionId);
+  const threadDraftIds = useMemo(() => getDraftSessionIds(threadDrafts), [threadDrafts]);
+
+  const activeAgentCount = useMemo(() => {
+    const workingSessions = sessions.filter((s) => s.status === "working").length;
+    const workingSwarm =
+      workingSessions > 0
+        ? (swarm?.members.filter((m) => m.state === "working").length ?? 0)
+        : 0;
+    const runningSubagents = subagents.filter((s) => s.status === "running").length;
+    return workingSessions + workingSwarm + runningSubagents;
+  }, [sessions, swarm, subagents]);
+
+  const activeGroupId =
+    activeSession?.summary.groupId ?? settings?.routing.activeGroupId ?? "";
+  const activeRoutingGroupLabel = useMemo(() => {
+    const found = settings?.routing.groups.find((g) => g.id === activeGroupId);
+    return found?.label ?? "Smart Router";
+  }, [settings, activeGroupId]);
+
+  const enabledPluginsCount = useMemo(
+    () => plugins.filter((p) => p.installed && p.enabled).length,
+    [plugins],
+  );
+
+  const hasLiveEndpoint = useMemo(
+    () =>
+      Boolean(
+        settings?.routing.endpoints.some(
+          (ep) =>
+            ep.enabled &&
+            (Boolean(ep.hasApiKey) ||
+              ep.billing === "local" ||
+              ep.billing === "subscription" ||
+              ep.baseUrl.includes("127.0.0.1") ||
+              ep.baseUrl.includes("localhost")),
+        ),
+      ),
+    [settings?.routing.endpoints],
+  );
+
+  const currentSessionStatus = activeSession?.summary.status ?? null;
+  useEffect(() => {
+    const prev = prevSessionStatusRef.current;
+    prevSessionStatusRef.current = currentSessionStatus;
+    if (prev === "working" && currentSessionStatus && currentSessionStatus !== "working") {
+      const nextPhase = currentSessionStatus === "error" ? "error-halted" : "complete";
+      setAuraSettlePhase(nextPhase);
+      if (
+        nextPhase === "complete" &&
+        (settingsRef.current?.appearance.soundCues ?? true) &&
+        !settingsRef.current?.appearance.reducedMotion
+      ) {
+        playCompletionCue();
+      }
+      const timer = setTimeout(() => setAuraSettlePhase("idle"), 1600);
+      return () => clearTimeout(timer);
+    }
+    return undefined;
+  }, [currentSessionStatus]);
+
+  const findMatchedMsgIds = useMemo(() => {
+    const q = findQuery.trim().toLowerCase();
+    if (!findBarOpen || !q || !activeSession) return [];
+    const ids: string[] = [];
+    for (const m of activeSession.messages) {
+      const hay = `${m.content}\n${m.thinking ?? ""}\n${m.compaction?.summary ?? ""}`.toLowerCase();
+      if (hay.includes(q)) {
+        ids.push(m.id);
+      }
+    }
+    return ids;
+  }, [activeSession, findBarOpen, findQuery]);
+
+  const jumpToFindMatch = useCallback(
+    (delta: 1 | -1) => {
+      if (findMatchedMsgIds.length === 0) return;
+      const nextIdx =
+        (findCursor + delta + findMatchedMsgIds.length) % findMatchedMsgIds.length;
+      setFindCursor(nextIdx);
+      const targetId = findMatchedMsgIds[nextIdx];
+      if (targetId && typeof document !== "undefined") {
+        document.getElementById(`zenshi-msg-${targetId}`)?.scrollIntoView({
+          behavior: settingsRef.current?.appearance.reducedMotion ? "auto" : "smooth",
+          block: "center",
+        });
+      }
+    },
+    [findCursor, findMatchedMsgIds],
+  );
+
+  if (isQuickEntryWindow) {
+    const isZhQuick = activeLocale.startsWith("zh");
+    const submitQuickEntry = async () => {
+      const clean = quickEntryDraft.trim();
+      if (!clean || quickEntrySubmitting) return;
+      setQuickEntrySubmitting(true);
+      try {
+        await client.invoke("quickEntry.submit", { prompt: clean });
+        setQuickEntryDraft("");
+      } finally {
+        setQuickEntrySubmitting(false);
+      }
+    };
+    return (
+      <main
+        data-testid="quick-entry-spotlight"
+        className="zenshi-drag-region flex h-full w-full flex-col justify-between rounded-xl border border-zenshi-border-strong bg-zenshi-card px-4 py-3 text-zenshi-fg"
+      >
+        <div className="zenshi-no-drag flex items-center gap-2.5">
+          <ZenshiInkMark
+            className="h-5 w-5 shrink-0"
+            iconId={settings?.appearance.appIcon ?? "starflower-light"}
+          />
+          <input
+            type="text"
+            value={quickEntryDraft}
+            onChange={(e) => setQuickEntryDraft(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && !e.shiftKey) {
+                e.preventDefault();
+                void submitQuickEntry();
+              } else if (e.key === "Escape") {
+                e.preventDefault();
+                void client.window.close();
+              }
+            }}
+            placeholder={
+              isZhQuick ? "随时向 Zenshi 提问或派发编码任务…" : "Ask Zenshi or dispatch a task…"
+            }
+            aria-label="Quick entry prompt"
+            className="zenshi-bare-input h-8 min-w-0 flex-1 bg-transparent text-sm text-zenshi-fg placeholder:text-[var(--zenshi-placeholder)]"
+            autoFocus
+          />
+          <button
+            type="button"
+            disabled={!quickEntryDraft.trim() || quickEntrySubmitting}
+            onClick={() => void submitQuickEntry()}
+            aria-label="Send quick prompt"
+            className="inline-flex h-7 items-center gap-1 rounded-full bg-zenshi-primary px-2.5 text-xs font-medium text-zenshi-primary-fg disabled:opacity-40"
+          >
+            <CornerDownLeft className="h-3.5 w-3.5" aria-hidden="true" />
+          </button>
+        </div>
+        <div className="flex items-center justify-between text-[11px] text-zenshi-muted">
+          <span>{activeProject?.name ?? "Zenshi Quick Entry"}</span>
+          <span>Enter · Esc</span>
+        </div>
+      </main>
+    );
+  }
+
+  const activeSessionNeedsDecision = useMemo(
+    () =>
+      pendingApprovals.some((a) => !activeSessionId || a.sessionId === activeSessionId) ||
+      pendingQuestions.some((q) => !activeSessionId || q.sessionId === activeSessionId),
+    [activeSessionId, pendingApprovals, pendingQuestions],
+  );
+
+  const auraPhase = useMemo(() => {
+    if (activeSessionNeedsDecision) return "awaiting-decision";
+    if (currentSessionStatus === "working") return "running";
+    if (currentSessionStatus === "error") return "error-halted";
+    return auraSettlePhase;
+  }, [activeSessionNeedsDecision, auraSettlePhase, currentSessionStatus]);
+
+  const conversationWidth = settings?.appearance.conversationWidth ?? "760px";
+
+  if (bootError) {
+    return (
+      <main className="flex h-full w-full items-center justify-center bg-zenshi-bg p-6 text-zenshi-fg">
+        <div className="max-w-md rounded-lg border border-zenshi-border-strong bg-zenshi-card p-6">
+          <h1 className="font-display text-base font-semibold text-zenshi-danger">
+            Failed to initialize Zenshi Desktop
+          </h1>
+          <p className="mt-2 font-mono text-xs text-zenshi-muted">{bootError}</p>
+        </div>
+      </main>
+    );
+  }
+
+  if (!bootLoaded || !settings || !swarm || !gitStatus) {
+    return (
+      <main className="flex h-full w-full items-center justify-center bg-zenshi-bg text-zenshi-fg">
+        <ZenshiInkMark
+          className="h-16 w-16 opacity-20"
+          iconId={settings?.appearance.appIcon ?? "portrait-light"}
+        />
+      </main>
+    );
+  }
+
+  const skipOnboardingQuery =
+    typeof window !== "undefined" &&
+    new URLSearchParams(window.location.search).get("skipOnboarding") === "1";
+
+  if (authStatus && !authStatus.authenticated && !skipOnboardingQuery) {
+    return (
+      <I18nProvider mode={settings.appearance.locale ?? "system"}>
+        <OnboardingGate
+          authStatus={authStatus}
+          platform={windowInfo.platform}
+          isMaximized={windowInfo.isMaximized}
+          resolvedTheme={windowInfo.resolvedTheme}
+          themeMode={settings.appearance.theme}
+          appIcon={settings.appearance.appIcon ?? "portrait-light"}
+          onSelectTheme={(mode) => {
+            void client.applyTheme(mode).then((resolved) => {
+              setWindowInfo((prev) => ({ ...prev, resolvedTheme: resolved }));
+            });
+            const nextAppearance = { ...settings.appearance, theme: mode };
+            setSettings({ ...settings, appearance: nextAppearance });
+            void client
+              .invoke("settings.update", { patch: { appearance: nextAppearance } })
+              .then((updated) => setSettings(updated))
+              .catch(() => {});
+          }}
+          onSelectLanguage={handleSelectLanguage}
+          onRegister={async (input) => {
+            const nextAuth = await client.invoke("auth.register", {
+              username: input.username,
+              password: input.password,
+              theme: input.theme,
+            });
+            setAuthStatus(nextAuth);
+            if (nextAuth.currentUser?.displayName) {
+              setUserName(nextAuth.currentUser.displayName);
+            }
+            if (input.layoutPreset) {
+              const appearancePatch = {
+                theme: input.theme,
+                layoutPreset: input.layoutPreset,
+                conversationWidth:
+                  input.layoutPreset === "knowledge"
+                    ? ("760px" as const)
+                    : ("920px" as const),
+              };
+              setSettings({ ...settings, appearance: { ...settings.appearance, ...appearancePatch } });
+              void client
+                .invoke("settings.update", { patch: { appearance: appearancePatch } })
+                .then((updated) => setSettings(updated))
+                .catch(() => {});
+            }
+          }}
+          onLogin={async (input) => {
+            const nextAuth = await client.invoke("auth.login", input);
+            setAuthStatus(nextAuth);
+            if (nextAuth.currentUser?.displayName) {
+              setUserName(nextAuth.currentUser.displayName);
+            }
+          }}
+          onMinimize={() => {
+            void client.window.minimize();
+          }}
+          onToggleMaximize={() => {
+            void (windowInfo.isMaximized
+              ? client.window.unmaximize()
+              : client.window.maximize());
+          }}
+          onClose={() => {
+            void client.window.close();
+          }}
+        />
+        <TooltipLayer />
+      </I18nProvider>
+    );
+  }
+
+  return (
+    <I18nProvider mode={settings.appearance.locale ?? "system"}>
+      <div
+        className="flex h-full w-full flex-col overflow-hidden bg-zenshi-bg text-zenshi-fg"
+        data-testid="page-container"
+      >
+      {/* Frameless Minimal Top Bar */}
+      <TitleBar
+        platform={windowInfo.platform}
+        isMaximized={windowInfo.isMaximized}
+        resolvedTheme={windowInfo.resolvedTheme}
+        themeMode={settings.appearance.theme}
+        surfacePalette={settings.appearance.surfacePalette ?? "default"}
+        appIcon={settings.appearance.appIcon ?? "portrait-light"}
+        sidebarOpen={sidebarOpen}
+        auxPaneOpen={auxPaneOpen}
+        {...(activeProject?.name ? { projectName: activeProject.name } : {})}
+        {...(activeProject?.gitBranch ? { gitBranch: activeProject.gitBranch } : {})}
+        activeSection={activeSection}
+        {...(activeSession?.summary.title
+          ? { activeThreadTitle: activeSession.summary.title }
+          : {})}
+        activeAgentCount={activeAgentCount}
+        canGoBack={navIndex > 0}
+        canGoForward={navIndex >= 0 && navIndex < navHistory.length - 1}
+        onGoBack={handleGoBack}
+        onGoForward={handleGoForward}
+        onNewConversation={() => handleNewConversation()}
+        onOpenSettings={() => handleOpenSettings("general")}
+        onSelectAppIcon={handleSelectAppIcon}
+        onToggleSidebar={() => setSidebarOpen((v) => !v)}
+        onToggleAuxPane={() =>
+          setAuxPaneOpen((wasOpen) => {
+            if (!wasOpen) {
+              setAuxPaneTab("launcher");
+            }
+            return !wasOpen;
+          })
+        }
+        onToggleTheme={handleToggleTheme}
+        onSelectCelestialMode={handleSelectCelestialMode}
+        onSelectThemeSystem={handleSelectThemeSystem}
+        onSelectSurfacePalette={handleSelectSurfacePalette}
+        onTriggerLiquidWave={handleTriggerLiquidWave}
+        onToggleLanguage={handleToggleLanguage}
+        onSelectLanguage={handleSelectLanguage}
+        onOpenCommandPalette={() => {
+          setCommandPaletteCategory("all");
+          setCommandPaletteOpen(true);
+        }}
+        onClickActiveAgents={() => {
+          const runningSub = subagents.find((s) => s.status === "running");
+          if (runningSub) {
+            if (runningSub.parentSessionId && runningSub.parentSessionId !== activeSessionId) {
+              setActiveSection("chat");
+              void handleSelectSession(runningSub.parentSessionId);
+            }
+            handleOpenAuxTab("subagents");
+            return;
+          }
+          const hasWorkingSwarm = Boolean(
+            swarm?.members.some((m) => m.state === "working"),
+          );
+          if (hasWorkingSwarm) {
+            handleOpenAuxTab("swarm");
+            return;
+          }
+          const workingSession =
+            sessions.find((s) => s.status === "working" && s.id !== activeSessionId) ??
+            sessions.find((s) => s.status === "working");
+          if (workingSession) {
+            setActiveSection("chat");
+            if (workingSession.id !== activeSessionId) {
+              void handleSelectSession(workingSession.id);
+            }
+            return;
+          }
+          handleOpenAuxTab("subagents");
+        }}
+        onMinimize={() => {
+          void client.window.minimize();
+        }}
+        onToggleMaximize={() => {
+          void (windowInfo.isMaximized
+            ? client.window.unmaximize()
+            : client.window.maximize());
+        }}
+        onClose={() => {
+          void client.window.close();
+        }}
+      />
+
+      {/* Resizable Workbench Body: Seamless Outer Shell + Inset Rounded Primary Canvas Card */}
+      <div className="relative flex min-h-0 flex-1 overflow-hidden">
+        {/* Transparent drag shield preventing iframe/webview event capture during sidebar sash drag */}
+        {draggingSidebarSash ? (
+          <div
+            className="fixed inset-0 z-40 cursor-col-resize"
+            data-testid="sash-drag-shield"
+          />
+        ) : null}
+
+        {/* Left Sidebar (docked on desktop >= 960px, slide-over drawer on compact widths / 200% zoom) */}
+        {isCompactSidebar && sidebarOpen ? (
+          <div
+            className="fixed inset-0 z-30"
+            style={{ backgroundColor: "var(--zenshi-scrim)" }}
+            onClick={() => setSidebarOpen(false)}
+            aria-hidden="true"
+          />
+        ) : null}
+        <div
+          className={
+            isCompactSidebar
+              ? "fixed top-10 bottom-0 left-0 z-40 flex shadow-xl"
+              : "flex h-full shrink-0"
+          }
+        >
+          <Sidebar
+            open={sidebarOpen}
+            widthPx={isCompactSidebar ? Math.min(264, Math.max(220, viewportWidth - 48)) : sidebarWidth}
+            projects={projects}
+            activeProjectId={activeProjectId}
+            sessions={sessions}
+            activeSessionId={activeSessionId}
+            splitSessionId={splitPane?.sessionId ?? null}
+            activeSection={activeSection}
+            activeRoutingGroupLabel={activeRoutingGroupLabel}
+            scheduledTasksCount={scheduledTasks.length}
+            enabledPluginsCount={enabledPluginsCount}
+            threadDraftIds={threadDraftIds}
+            pendingApprovals={pendingApprovals}
+            onRespondApproval={handleRespondApproval}
+            onNewConversation={(pid) => {
+              handleNewConversation(pid);
+              if (isCompactSidebar) setSidebarOpen(false);
+            }}
+            onSelectProject={handleSelectProject}
+            onOpenProjectPath={handleOpenProjectPath}
+            onSelectSession={(sid) => {
+              handleSelectSession(sid);
+              if (isCompactSidebar) setSidebarOpen(false);
+            }}
+            onTogglePinSession={handleTogglePinSession}
+            onToggleArchiveSession={handleToggleArchiveSession}
+            onToggleUnreadSession={handleToggleUnreadSession}
+            onRenameSession={handleRenameSession}
+            onDuplicateSession={handleDuplicateSession}
+            onSplitSession={handleSplitSession}
+            onCopySessionMeta={handleCopySessionMeta}
+            onStopSession={handleStopSession}
+            onExportSession={handleExportSession}
+            onDeleteSession={handleDeleteSession}
+            onSearchSessions={handleSearchSessions}
+            onSelectSection={(sec) => {
+              handleSelectSection(sec);
+              if (isCompactSidebar && sec !== "settings") setSidebarOpen(false);
+            }}
+            onOpenSettingsTab={(tab) => {
+              handleOpenSettings(tab);
+              if (isCompactSidebar) setSidebarOpen(false);
+            }}
+          />
+        </div>
+
+        {/* Sidebar Resize Sash */}
+        {sidebarOpen && !isCompactSidebar ? (
+          <div
+            role="separator"
+            aria-orientation="vertical"
+            aria-label="Resize sidebar"
+            onPointerDown={(e) => {
+              dragOriginRef.current = { startX: e.clientX, startWidth: sidebarWidth };
+              setDraggingSidebarSash(true);
+            }}
+            onDoubleClick={() => setSidebarWidth(SIDEBAR_DEFAULT_WIDTH)}
+            className="w-1 shrink-0 cursor-col-resize bg-transparent transition-colors duration-150 ease-out hover:bg-zenshi-primary motion-reduce:transition-none"
+          />
+        ) : null}
+
+        {/* Unified Inset Rounded Sheet Hosting Both Center Canvas & Right AuxPane Launcher */}
+        <div
+          className={`zenshi-inset-shell relative mr-2 mb-2 flex min-w-0 flex-1 overflow-hidden ${
+            sidebarOpen && !isCompactSidebar ? "" : "ml-2"
+          }`}
+        >
+          <main className="relative flex min-w-0 flex-1 flex-col overflow-hidden bg-zenshi-card">
+          {activeSection === "chat" ? (
+            <>
+              {(() => {
+                const isHomeEmpty = (activeSession?.messages.length ?? 0) === 0;
+                const activeWp = isHomeEmpty
+                  ? settings.appearance.homeWallpaper
+                  : (settings.appearance.chatWallpaper ?? settings.appearance.homeWallpaper);
+                if (!activeWp) return null;
+                return (
+                  <img
+                    src={activeWp}
+                    alt=""
+                    aria-hidden="true"
+                    data-testid="ambient-theme-wallpaper"
+                    className={`pointer-events-none absolute inset-0 z-0 h-full w-full object-cover select-none ${
+                      isHomeEmpty ? "zenshi-wallpaper-home" : "zenshi-wallpaper-chat"
+                    }`}
+                    style={{ opacity: settings.appearance.wallpaperOpacity ?? 0.28 }}
+                  />
+                );
+              })()}
+              <div
+                className="zenshi-conv-aura-host"
+                data-aura-phase={auraPhase}
+                data-testid="conv-horizon-aura"
+                aria-hidden="true"
+              />
+              <div
+                className={`relative z-10 flex min-h-0 flex-1 overflow-hidden ${
+                  splitPane && splitSession
+                    ? splitPane.direction === "vertical"
+                      ? "flex-col divide-y divide-zenshi-border"
+                      : "flex-row divide-x divide-zenshi-border"
+                    : "flex-col"
+                }`}
+              >
+              <div className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+              {findBarOpen ? (
+                <div
+                  role="search"
+                  data-testid="conversation-find-bar"
+                  className="absolute top-3 right-5 z-30 flex h-9 items-center gap-1.5 rounded-xl border border-zenshi-border-strong bg-zenshi-card px-2.5 text-xs"
+                  style={{ boxShadow: "var(--zenshi-shadow-md)" }}
+                >
+                  <Search className="h-3.5 w-3.5 shrink-0 text-zenshi-muted" aria-hidden="true" />
+                  <input
+                    ref={findInputRef}
+                    type="text"
+                    value={findQuery}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setFindQuery(val);
+                      setFindCursor(0);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === "Escape") {
+                        e.preventDefault();
+                        setFindBarOpen(false);
+                      } else if (e.key === "Enter") {
+                        e.preventDefault();
+                        jumpToFindMatch(e.shiftKey ? -1 : 1);
+                      }
+                    }}
+                    placeholder={
+                      activeLocale.startsWith("zh") ? "在当前会话中查找…" : "Find in conversation…"
+                    }
+                    aria-label="Find in conversation"
+                    className="zenshi-bare-input h-7 w-44 bg-transparent text-xs text-zenshi-fg placeholder:text-[var(--zenshi-placeholder)]"
+                  />
+                  <span className="min-w-9 text-right font-mono text-[11px] tabular-nums text-zenshi-muted">
+                    {findQuery.trim()
+                      ? `${findMatchedMsgIds.length > 0 ? Math.min(findCursor + 1, findMatchedMsgIds.length) : 0}/${findMatchedMsgIds.length}`
+                      : "0/0"}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={findMatchedMsgIds.length === 0}
+                    onClick={() => jumpToFindMatch(-1)}
+                    aria-label="Previous match"
+                    className="inline-flex h-6 w-6 items-center justify-center rounded-md text-zenshi-muted hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg disabled:opacity-35"
+                  >
+                    <ArrowUp className="h-3.5 w-3.5" aria-hidden="true" />
+                  </button>
+                  <button
+                    type="button"
+                    disabled={findMatchedMsgIds.length === 0}
+                    onClick={() => jumpToFindMatch(1)}
+                    aria-label="Next match"
+                    className="inline-flex h-6 w-6 items-center justify-center rounded-md text-zenshi-muted hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg disabled:opacity-35"
+                  >
+                    <ArrowDown className="h-3.5 w-3.5" aria-hidden="true" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setFindBarOpen(false)}
+                    aria-label="Close find bar"
+                    className="inline-flex h-6 w-6 items-center justify-center rounded-md text-zenshi-muted hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg"
+                  >
+                    <X className="h-3.5 w-3.5" aria-hidden="true" />
+                  </button>
+                </div>
+              ) : null}
+              <ChatCanvas
+                session={activeSession}
+                userName={settings.appearance.displayName ?? userName}
+                {...(activeProject?.name ? { projectName: activeProject.name } : {})}
+                {...(activeProject?.gitBranch ? { gitBranch: activeProject.gitBranch } : {})}
+                conversationWidth={conversationWidth}
+                resolvedTheme={windowInfo.resolvedTheme}
+                appIcon={settings.appearance.appIcon ?? "portrait-light"}
+                hasLiveEndpoint={hasLiveEndpoint}
+                onConfigureEndpoints={() => handleOpenSettings("models-routing")}
+                pendingApprovals={pendingApprovals.filter(
+                  (a) => !activeSessionId || a.sessionId === activeSessionId,
+                )}
+                onRespondApproval={handleRespondApproval}
+                pendingQuestions={pendingQuestions.filter(
+                  (q) => !activeSessionId || q.sessionId === activeSessionId,
+                )}
+                onRespondQuestion={handleRespondQuestion}
+                savedScrollTop={activeDraft.scrollTop}
+                onScrollPositionChange={handleScrollPositionChange}
+                onForkMessage={handleForkMessage}
+                onRetryMessage={handleRetryMessage}
+                onEditMessage={handleEditMessage}
+                onOpenArtifact={handleOpenArtifact}
+                onOpenChangesPane={() => handleOpenAuxTab("files")}
+                onOpenWorkspaceFile={handleOpenWorkspaceFile}
+                onOpenExternalUrl={(url) => {
+                  void client.invoke("shell.openExternal", { url }).catch(() => {});
+                }}
+                onReadWorkspaceFile={handleReadWorkspaceFile}
+                onCancelQueued={handleCancelQueued}
+                onReorderQueued={handleReorderQueued}
+                onQuickPrompt={(prompt) => {
+                  void executeSlashOrPrompt(prompt, []);
+                }}
+                streamChoreography={settings.appearance.streamChoreography ?? true}
+                reducedMotion={settings.appearance.reducedMotion}
+                mascotActive={(settings.appearance.mascotStyle ?? "obsidian") !== "off"}
+                onQuoteSelection={(excerpt) => {
+                  const quoted = excerpt
+                    .split(/\r?\n/)
+                    .map((l) => `> ${l}`)
+                    .join("\n");
+                  const next = activeDraft.text.trim()
+                    ? `${activeDraft.text.trim()}\n\n${quoted}\n\n`
+                    : `${quoted}\n\n`;
+                  handleDraftChange(next);
+                  const inputEl = document.querySelector<HTMLTextAreaElement>(
+                    '[data-testid="agent-input-box"]',
+                  );
+                  inputEl?.focus();
+                }}
+                onAskBtwSelection={(excerpt) => {
+                  const compact = excerpt.replace(/\s+/g, " ").slice(0, 220);
+                  handleDraftChange(`/btw "${compact}" `);
+                  const inputEl = document.querySelector<HTMLTextAreaElement>(
+                    '[data-testid="agent-input-box"]',
+                  );
+                  inputEl?.focus();
+                }}
+              />
+              </div>
+
+              {splitPane && splitSession ? (
+                <div
+                  data-testid="split-conversation-pane"
+                  className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-zenshi-bg/40"
+                >
+                  <div className="flex h-9 shrink-0 items-center justify-between border-b border-zenshi-border px-3 text-xs">
+                    <span className="truncate font-medium text-zenshi-fg">
+                      {splitSession.summary.title}
+                    </span>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const prevMainId = activeSessionId;
+                          handleSelectSession(splitSession.summary.id);
+                          if (prevMainId && prevMainId !== splitSession.summary.id) {
+                            handleSplitSession(
+                              prevMainId,
+                              splitPane.direction === "vertical" ? "down" : "right",
+                            );
+                          }
+                        }}
+                        className="rounded-md px-2 py-0.5 text-[11px] text-zenshi-muted transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg motion-reduce:transition-none"
+                      >
+                        {resolveLocale(settings.appearance.locale).startsWith("zh")
+                          ? "设为主视图"
+                          : "Focus"}
+                      </button>
+                      <button
+                        type="button"
+                        aria-label="Close split view"
+                        onClick={() => {
+                          setSplitPane(null);
+                          setSplitSession(null);
+                        }}
+                        className="inline-flex h-6 w-6 items-center justify-center rounded-md text-zenshi-muted transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg motion-reduce:transition-none"
+                      >
+                        ×
+                      </button>
+                    </div>
+                  </div>
+                  <ChatCanvas
+                    session={splitSession}
+                    userName={settings.appearance.displayName ?? userName}
+                    conversationWidth="full"
+                    resolvedTheme={windowInfo.resolvedTheme}
+                    appIcon={settings.appearance.appIcon ?? "portrait-light"}
+                    hasLiveEndpoint={hasLiveEndpoint}
+                    onConfigureEndpoints={() => handleOpenSettings("models-routing")}
+                    pendingApprovals={pendingApprovals.filter(
+                      (a) => a.sessionId === splitSession.summary.id,
+                    )}
+                    onRespondApproval={handleRespondApproval}
+                    pendingQuestions={pendingQuestions.filter(
+                      (q) => q.sessionId === splitSession.summary.id,
+                    )}
+                    onRespondQuestion={handleRespondQuestion}
+                    savedScrollTop={getThreadDraft(threadDrafts, splitSession.summary.id).scrollTop}
+                    onScrollPositionChange={handleScrollPositionChange}
+                    onForkMessage={(msgId) => {
+                      void client
+                        .invoke("session.fork", {
+                          sessionId: splitSession.summary.id,
+                          entryId: msgId,
+                        })
+                        .then((forked) => setSplitSession(forked))
+                        .catch(() => {});
+                    }}
+                    onCancelQueued={(turnId) => {
+                      void client
+                        .invoke("session.cancelQueued", {
+                          sessionId: splitSession.summary.id,
+                          turnId,
+                        })
+                        .then((res) =>
+                          setSplitSession((prev) =>
+                            prev && prev.summary.id === splitSession.summary.id
+                              ? { ...prev, queuedTurns: res.queuedTurns }
+                              : prev,
+                          ),
+                        )
+                        .catch(() => {});
+                    }}
+                    onReorderQueued={(orderedIds) => {
+                      void client
+                        .invoke("session.reorderQueued", {
+                          sessionId: splitSession.summary.id,
+                          orderedIds,
+                        })
+                        .then((res) =>
+                          setSplitSession((prev) =>
+                            prev && prev.summary.id === splitSession.summary.id
+                              ? { ...prev, queuedTurns: res.queuedTurns }
+                              : prev,
+                          ),
+                        )
+                        .catch(() => {});
+                    }}
+                    onOpenArtifact={handleOpenArtifact}
+                    onOpenWorkspaceFile={handleOpenWorkspaceFile}
+                    onOpenExternalUrl={(url) => {
+                      void client.invoke("shell.openExternal", { url }).catch(() => {});
+                    }}
+                    onReadWorkspaceFile={handleReadWorkspaceFile}
+                    onQuickPrompt={(prompt) => {
+                      handleSelectSession(splitSession.summary.id);
+                      void executeSlashOrPrompt(prompt, []);
+                    }}
+                    streamChoreography={settings.appearance.streamChoreography ?? true}
+                    reducedMotion={settings.appearance.reducedMotion}
+                    mascotActive={false}
+                  />
+                </div>
+              ) : null}
+              </div>
+
+              <SessionProgressBar
+                widthPreset={conversationWidth}
+                {...(activeSessionId && goalBySession[activeSessionId]
+                  ? { goal: goalBySession[activeSessionId] }
+                  : {})}
+                checkpoints={
+                  (activeSessionId ? checkpointsBySession[activeSessionId] : undefined) ?? []
+                }
+                onGoalCommand={(cmd) => {
+                  void executeSlashOrPrompt(cmd, []);
+                }}
+                onRollbackLatest={() => {
+                  if (!activeSessionId) return;
+                  void client
+                    .invoke("session.rollback", { sessionId: activeSessionId, count: 1 })
+                    .then((res) => {
+                      if (res.ok) {
+                        const total = res.restoredFiles.length + res.deletedNewFiles.length;
+                        showNotice(tApp("notice.rolledBackFiles", { count: total }));
+                        handleRefreshGit();
+                      }
+                    });
+                }}
+              />
+
+              <Composer
+                session={activeSession?.summary ?? null}
+                sessions={sessions}
+                terminals={terminals}
+                projects={projects}
+                activeProject={activeProject}
+                executionPolicy={
+                  (activeProject
+                    ? settings.projectOverrides[activeProject.id]?.execution?.policy
+                    : undefined) ?? settings.execution.policy
+                }
+                conversationWidth={conversationWidth}
+                draftText={activeDraft.text}
+                attachments={activeDraft.attachments}
+                slashCommands={slashCommands}
+                contextCandidates={contextCandidates}
+                endpoints={settings.routing.endpoints}
+                routingGroups={settings.routing.groups}
+                activeGroupId={activeGroupId}
+                reasoningEffort={activeSession?.summary.reasoningEffort ?? idleReasoningEffort}
+                sendKey={settings.appearance.sendKey ?? "enter"}
+                isStreaming={activeSession?.summary.status === "working"}
+                mascotStyle={settings.appearance.mascotStyle ?? "obsidian"}
+                smoothCaret={settings.appearance.smoothCaret ?? true}
+                reducedMotion={settings.appearance.reducedMotion}
+                isThinking={Boolean(
+                  activeSession?.summary.status === "working" &&
+                    (() => {
+                      const tailMsg =
+                        activeSession.messages[activeSession.messages.length - 1];
+                      if (tailMsg?.role !== "assistant") return false;
+                      const tailSeg = tailMsg.segments?.[tailMsg.segments.length - 1];
+                      if (tailSeg) {
+                        return tailSeg.kind === "thinking" && tailSeg.durationMs === undefined;
+                      }
+                      return !tailMsg.content;
+                    })(),
+                )}
+                hasError={
+                  activeSession?.summary.status === "error" ||
+                  Boolean(
+                    activeSession?.summary.status === "working" &&
+                      activeSession.messages[
+                        activeSession.messages.length - 1
+                      ]?.toolCalls?.some((tc) => tc.status === "error"),
+                  )
+                }
+                hasPendingApproval={
+                  pendingApprovals.some(
+                    (a) => !activeSessionId || a.sessionId === activeSessionId,
+                  ) ||
+                  pendingQuestions.some(
+                    (q) => !activeSessionId || q.sessionId === activeSessionId,
+                  )
+                }
+                {...(() => {
+                  const lastMsg = activeSession?.messages[activeSession.messages.length - 1];
+                  const runningTc = lastMsg?.toolCalls?.find((tc) => tc.status === "running");
+                  return runningTc ? { activeToolName: runningTc.name } : {};
+                })()}
+                activeGoalRunning={Boolean(
+                  activeSessionId && goalBySession[activeSessionId]?.status === "active",
+                )}
+                swarmWorkerCount={
+                  (swarm?.members.filter((m) => m.name !== "coordinator").length ?? 0) +
+                  subagents.filter((s) => s.status === "running").length
+                }
+                latestRouteTrace={
+                  routeTraces.find(
+                    (r) => !activeSessionId || r.sourceId === activeSessionId,
+                  ) ??
+                  routeTraces[0] ??
+                  null
+                }
+                liveStreamSpeed={
+                  activeSessionId ? (liveSpeedBySession[activeSessionId] ?? null) : null
+                }
+                midTurnMode={midTurnMode}
+                onDraftChange={handleDraftChange}
+                onAttachmentsChange={handleAttachmentsChange}
+                onMidTurnModeChange={setMidTurnMode}
+                onQueryMentions={handleQueryMentions}
+                onSubmit={(text, atts) => {
+                  void executeSlashOrPrompt(text, atts);
+                }}
+                onAbort={() => {
+                  if (!activeSessionId) return;
+                  void client.invoke("session.abort", { sessionId: activeSessionId });
+                }}
+                onChangeGroup={(groupId) => {
+                  if (!activeSessionId) {
+                    const nextRouting = { ...settings.routing, activeGroupId: groupId };
+                    setSettings({ ...settings, routing: nextRouting });
+                    void client.updateRouting(nextRouting).catch(() => {});
+                    return;
+                  }
+                  void client
+                    .invoke("session.setGroup", { sessionId: activeSessionId, groupId })
+                    .then((summary) => {
+                      setSessions((prev) => mergeSessionSummary(prev, summary));
+                      setActiveSession((prev) =>
+                        prev && prev.summary.id === summary.id ? { ...prev, summary } : prev,
+                      );
+                    });
+                }}
+                onChangeReasoningEffort={(reasoningEffort: ReasoningEffort) => {
+                  setIdleReasoningEffort(reasoningEffort);
+                  if (!activeSessionId) return;
+                  void client
+                    .invoke("session.setReasoningEffort", {
+                      sessionId: activeSessionId,
+                      reasoningEffort,
+                    })
+                    .then((summary) => {
+                      setSessions((prev) => mergeSessionSummary(prev, summary));
+                      setActiveSession((prev) =>
+                        prev && prev.summary.id === summary.id ? { ...prev, summary } : prev,
+                      );
+                    });
+                }}
+                onOpenRoutingSettings={() => handleOpenSettings("models-routing")}
+                onOpenUsageSettings={() => handleOpenSettings("usage")}
+                onRefreshModels={() => {
+                  void client
+                    .invoke("router.getConfig", {})
+                    .then((routing) => {
+                      setSettings((prev) => (prev ? { ...prev, routing } : prev));
+                    })
+                    .catch(() => {});
+                }}
+                onSelectProject={handleSelectProject}
+                onPickProjectFolder={handlePickProjectFolder}
+                onPickFiles={() => client.invoke("projects.pickFiles", {})}
+                onPickFolderAttachment={() => client.invoke("projects.pickFolderAttachment", {})}
+                onOpenBrowser={() => {
+                  setAuxPaneOpen(true);
+                  setAuxPaneTab("browser");
+                }}
+                onCaptureScreenshot={async () => {
+                  const res = await client.invoke("computer.capturePreview", { maxSources: 1 });
+                  const first = res.sources[0];
+                  if (!first) return null;
+                  return {
+                    id: `att-screen-${Date.now().toString(36)}`,
+                    kind: "image",
+                    chipKind: "image",
+                    name: `${first.name.slice(0, 24) || "screenshot"}.png`,
+                    mimeType: "image/png",
+                    previewDataUrl: first.dataUrl,
+                  };
+                }}
+                onListMcpResources={() =>
+                  client.invoke("mcp.listResources", {
+                    ...(activeSessionId ? { sessionId: activeSessionId } : {}),
+                  })
+                }
+                onReadMcpResource={(server, uri) =>
+                  client.invoke("mcp.readResource", {
+                    server,
+                    uri,
+                    ...(activeSessionId ? { sessionId: activeSessionId } : {}),
+                  })
+                }
+                onOpenProjectPath={handleOpenProjectPath}
+                onCreateWorktree={handleCreateWorktree}
+                onChangeExecutionPolicy={handleChangeExecutionPolicy}
+                onOpenExecutionSettings={() => handleOpenSettings("execution-permissions")}
+                onTranscribeVoice={(audioWavBase64, voiceLocale) =>
+                  client.invoke("voice.transcribe", {
+                    audioWavBase64,
+                    locale: voiceLocale,
+                    engine: settings.appearance.voiceEngine ?? "auto",
+                  })
+                }
+                onNotice={showNotice}
+                onInspectContext={async () => {
+                  if (!activeSessionId) return null;
+                  return await client
+                    .invoke("session.getContextBreakdown", { sessionId: activeSessionId })
+                    .catch(() => null);
+                }}
+                onCompactSession={() => {
+                  void executeSlashOrPrompt("/compact", []);
+                }}
+              />
+            </>
+          ) : activeSection === "scheduled" ? (
+            <Suspense fallback={null}>
+              <LazyScheduledTasksPanel
+              tasks={scheduledTasks}
+              projects={projects}
+              activeProjectId={activeProjectId}
+              activeModelLabel={activeRoutingGroupLabel}
+              runLogs={backgroundTasks}
+              selectedTaskId={selectedScheduledTaskId}
+              onSelectTask={(taskId) => {
+                setSelectedScheduledTaskId(taskId);
+                pushNavEntry({
+                  section: "scheduled",
+                  sessionId: activeSessionId,
+                  scheduledTaskId: taskId,
+                });
+              }}
+              onSetupInChat={(draftPrompt) => {
+                setActiveSection("chat");
+                pushNavEntry({ section: "chat", sessionId: activeSessionId });
+                if (activeSessionId) {
+                  setThreadDrafts((prev) => updateThreadDraft(prev, activeSessionId, draftPrompt));
+                }
+              }}
+              onCreateTask={async (input) => {
+                const created = await client.invoke("scheduled.create", input);
+                setScheduledTasks((prev) => [created, ...prev]);
+              }}
+              onUpdateTask={async (input) => {
+                const updated = await client.invoke("scheduled.update", input);
+                setScheduledTasks((prev) => prev.map((t) => (t.id === updated.id ? updated : t)));
+              }}
+              onToggleTask={async (id, enabled) => {
+                const updated = await client.invoke("scheduled.toggle", { id, enabled });
+                setScheduledTasks((prev) => prev.map((t) => (t.id === id ? updated : t)));
+              }}
+              onRunNow={async (id) => {
+                const res = await client.invoke("scheduled.runNow", { id });
+                setScheduledTasks((prev) => prev.map((t) => (t.id === id ? res.task : t)));
+                showNotice(tApp("notice.triggeredTask", { name: res.task.name }));
+              }}
+              onDeleteTask={async (id) => {
+                await client.invoke("scheduled.delete", { id });
+                setScheduledTasks((prev) => prev.filter((t) => t.id !== id));
+              }}
+            />
+            </Suspense>
+          ) : (
+            <Suspense fallback={null}>
+              <LazyPluginsPanel
+              plugins={plugins}
+              client={client}
+              {...(activeProject?.path ? { activeCwd: activeProject.path } : {})}
+              activeTopTab={pluginsTopTab}
+              onChangeTopTab={(tab) => {
+                setPluginsTopTab(tab);
+                setSelectedPluginId(null);
+                pushNavEntry({
+                  section: "plugins",
+                  sessionId: activeSessionId,
+                  pluginsTopTab: tab,
+                  selectedPluginId: null,
+                });
+              }}
+              selectedPluginId={selectedPluginId}
+              onSelectPlugin={(pluginId) => {
+                setSelectedPluginId(pluginId);
+                pushNavEntry({
+                  section: "plugins",
+                  sessionId: activeSessionId,
+                  pluginsTopTab,
+                  selectedPluginId: pluginId,
+                });
+              }}
+              onOpenInAuxPane={(plugin) => {
+                setSelectedAuxPluginId(plugin.id);
+                setActiveSection("chat");
+                setAuxPaneTab(plugin.id === "zenshi.bundle.swarm" ? "swarm" : "plugin-view");
+                setAuxPaneOpen(true);
+                pushNavEntry({ section: "chat", sessionId: activeSessionId });
+              }}
+              onPluginUpserted={(saved) => {
+                setPlugins((prev) => [saved, ...prev.filter((p) => p.id !== saved.id)]);
+                showNotice(tApp("notice.savedItem", { name: saved.name }));
+              }}
+              onTogglePlugin={async (id, enabled) => {
+                const updated = await client.invoke("plugins.toggle", { id, enabled });
+                setPlugins((prev) => prev.map((p) => (p.id === id ? updated : p)));
+              }}
+              onUninstallPlugin={async (id) => {
+                const updated = await client.invoke("plugins.uninstall", { id });
+                if (updated === null) {
+                  setPlugins((prev) => prev.filter((p) => p.id !== id));
+                  setSelectedPluginId(null);
+                } else {
+                  setPlugins((prev) => prev.map((p) => (p.id === id ? updated : p)));
+                }
+              }}
+              onInstallLocal={async (path, kind) => {
+                try {
+                  const installed = await client.invoke("plugins.installLocal", {
+                    path,
+                    ...(kind ? { kind } : {}),
+                  });
+                  setPlugins((prev) => [
+                    installed,
+                    ...prev.filter((p) => p.id !== installed.id),
+                  ]);
+                  showNotice(tApp("notice.addedItem", { name: installed.name }));
+                } catch (err) {
+                  showNotice(err instanceof Error ? err.message : tApp("notice.addExtensionFailed"));
+                  throw err;
+                }
+              }}
+            />
+            </Suspense>
+          )}
+          </main>
+
+          {/* Right Unified-Sheet Omnibox Launcher & Auxiliary Pane */}
+          {auxPaneOpen && activeSection === "chat" ? (
+            <Suspense fallback={null}>
+              <LazyAuxPane
+                open={auxPaneOpen && activeSection === "chat"}
+            compactOverlay={isCompactAux}
+            activeTab={auxPaneTab}
+            onTabChange={setAuxPaneTab}
+            onClose={() => setAuxPaneOpen(false)}
+            widthPx={auxPaneWidth}
+            onWidthChange={setAuxPaneWidth}
+            resolvedTheme={windowInfo.resolvedTheme}
+            swarm={swarm}
+            subagents={subagents}
+            tasks={backgroundTasks}
+            artifacts={artifacts}
+            selectedArtifactId={selectedArtifactId}
+            onSelectArtifact={setSelectedArtifactId}
+            plugins={plugins}
+            selectedAuxPluginId={selectedAuxPluginId}
+            onSelectAuxPlugin={(pluginId) => {
+              setSelectedAuxPluginId(pluginId);
+              setAuxPaneTab(pluginId === "zenshi.bundle.swarm" ? "swarm" : "plugin-view");
+            }}
+            onOpenPluginDetail={(pluginId) => {
+              setActiveSection("plugins");
+              setSelectedPluginId(pluginId);
+              pushNavEntry({
+                section: "plugins",
+                sessionId: activeSessionId,
+                pluginsTopTab,
+                selectedPluginId: pluginId,
+              });
+            }}
+            browserState={browserState}
+            onBrowserStateChange={setBrowserState}
+            onOpenPlugins={() => {
+              setPluginsTopTab("browse");
+              handleSelectSection("plugins");
+            }}
+            onOpenFileQuickSearch={() => {
+              setCommandPaletteCategory("file");
+              setCommandPaletteOpen(true);
+            }}
+            requestedEditorFile={requestedEditorFile}
+            onAskSideQuestion={async (question) => {
+              const sid = activeSessionIdRef.current;
+              if (!sid) {
+                return tApp("notice.selectSessionFirst");
+              }
+              const res = await client.invoke("session.btw", {
+                sessionId: sid,
+                question,
+              });
+              return res.answer;
+            }}
+            onSubmitBrowserAnnotations={({ prompt, attachments }) => {
+              setActiveSection("chat");
+              if (activeSessionId) {
+                setThreadDrafts((prev) => {
+                  const cur = getThreadDraft(prev, activeSessionId);
+                  const mergedText = prompt.trim()
+                    ? cur.text.trim()
+                      ? `${cur.text.trim()}\n\n${prompt.trim()}`
+                      : prompt.trim()
+                    : cur.text;
+                  return updateThreadDraft(prev, activeSessionId, mergedText, [
+                    ...cur.attachments,
+                    ...attachments,
+                  ]);
+                });
+              }
+              showNotice(tApp("notice.attachedWireframe"));
+            }}
+            gitStatus={gitStatus}
+            terminals={terminals}
+            client={client}
+            {...(activeProject?.path ? { activeCwd: activeProject.path } : {})}
+            onRefreshGit={handleRefreshGit}
+            onRefreshSwarm={handleRefreshSwarm}
+          />
+            </Suspense>
+          ) : null}
+        </div>
+      </div>
+
+      {/* Centered Floating Settings Modal Overlay */}
+      {settingsModalOpen ? (
+        <Suspense fallback={null}>
+          <LazySettingsView
+            open={settingsModalOpen}
+        modal={true}
+        currentUser={authStatus?.currentUser ?? null}
+        onLogout={() => {
+          setSettingsModalOpen(false);
+          void client.invoke("auth.logout", {}).then((nextAuth) => {
+            setAuthStatus(nextAuth);
+            setUserName("");
+          });
+        }}
+        client={client}
+        settings={settings}
+        projects={projects}
+        activeProjectId={activeProjectId}
+        sessions={sessions}
+        initialRouteTraces={routeTraces}
+        plugins={plugins}
+        activeTab={settingsTab}
+        onTabChange={setSettingsTab}
+        onSettingsChange={(next) => {
+          setSettings(next);
+          void client.applyTheme(next.appearance.theme);
+        }}
+        onTrySkillInChat={(slashPrompt) => {
+          setActiveSection("chat");
+          if (activeSessionId) {
+            handleDraftChange(slashPrompt);
+          }
+        }}
+        onClose={() => setSettingsModalOpen(false)}
+      />
+        </Suspense>
+      ) : null}
+
+      {/* Global Cmd/Ctrl+K & Ctrl+P Command Palette */}
+      {commandPaletteOpen ? (
+        <Suspense fallback={null}>
+          <LazyCommandPalette
+            open={commandPaletteOpen}
+        initialCategory={commandPaletteCategory}
+        workspaceFiles={paletteFiles}
+        onQueryWorkspaceFiles={(q) => {
+          const cwd = activeProject?.path ?? activeSession?.summary.cwd;
+          if (!cwd) return;
+          void client
+            .invoke("projects.listContextCandidates", { cwd, query: q })
+            .then((list) => setPaletteFiles(list.filter((c) => c.kind === "file")))
+            .catch(() => {});
+        }}
+        onOpenWorkspaceFile={(relPath) => handleOpenWorkspaceFile(relPath)}
+        onClose={() => setCommandPaletteOpen(false)}
+        sessions={sessions}
+        projects={projects}
+        slashCommands={slashCommands}
+        activeSessionId={activeSessionId}
+        onNewConversation={() => handleNewConversation()}
+        onSelectSession={handleSelectSession}
+        onSelectProject={handleSelectProject}
+        onSelectSlashCommand={handleSelectSlashFromPalette}
+        onOpenSettings={handleOpenSettings}
+        onOpenAuxTab={handleOpenAuxTab}
+        onToggleTheme={handleToggleTheme}
+        onToggleSidebar={() => setSidebarOpen((v) => !v)}
+        onToggleAuxPane={() =>
+          setAuxPaneOpen((wasOpen) => {
+            if (!wasOpen) {
+              setAuxPaneTab("launcher");
+            }
+            return !wasOpen;
+          })
+        }
+      />
+        </Suspense>
+      ) : null}
+
+      {/* Lightweight Toast Status Banner */}
+      {statusNotice ? (
+        <div
+          role="status"
+          aria-live="polite"
+          data-testid="toast-notification"
+          className="fixed right-4 bottom-4 z-50 rounded-md border border-zenshi-border-strong bg-zenshi-card px-3 py-2 text-xs text-zenshi-fg"
+          style={{ boxShadow: "var(--zenshi-shadow-md)" }}
+        >
+          {statusNotice}
+        </div>
+      ) : null}
+      <TooltipLayer />
+      </div>
+    </I18nProvider>
+  );
+}
+
+export default App;

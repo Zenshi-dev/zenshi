@@ -1,0 +1,1500 @@
+import type {
+  ContentPart as AiContentPart,
+  GenerationRequest,
+  Message as AiMessage,
+  ReasoningEffort,
+  RouteSelectedEvent,
+  StopReason,
+  StreamErrorInfo,
+  StreamEvent,
+  TokenUsage as AiTokenUsage,
+  ToolDefinition,
+} from "@zenshi/ai";
+import {
+  clampMaxTokensToContextWindow,
+  createTokenUsage,
+  EMPTY_USAGE,
+  inferModelCapabilities,
+  isProviderContextOverflowError,
+} from "@zenshi/ai";
+import {
+  buildSessionContext,
+  createExtractiveSummary,
+  DEFAULT_KEEP_RECENT_TOKENS,
+  DEFAULT_RESERVE_TOKENS,
+  estimateTextTokens,
+  runCompaction,
+  shouldCompact,
+  slimStaleToolResults,
+  stripCompactionAnalysisScratchpad,
+  type CompactionEntry,
+  type CompactionSummarizer,
+  type ContextMessage,
+  type MessageContentPart as SessionContentPart,
+  type SessionStore,
+  type TokenUsage as SessionTokenUsage,
+  type ToolCallRecord,
+} from "@zenshi/session";
+import type { OutputBudgetOptions } from "./output-budget.js";
+import { createLocalTrustGuard, type ToolGuard } from "./policy.js";
+import { buildStablePromptPrefix, type StablePromptPrefix } from "./prompt.js";
+import {
+  createToolRegistry,
+  type CoreTool,
+  type ToolExecutionContext,
+  type ToolResult,
+} from "./tools/index.js";
+
+/**
+ * Streaming LLM function accepted by the core loop (satisfied directly by
+ * `SmartRouter.stream` or custom/mock providers in tests and SDK hosts).
+ */
+export type StreamGeneratorFn = (
+  request: GenerationRequest,
+  options?: { readonly signal?: AbortSignal },
+) => AsyncIterable<StreamEvent>;
+
+/**
+ * Structured events yielded by {@link runAgentLoop}.
+ */
+export type AgentEvent =
+  | { readonly type: "agent_start"; readonly sessionId: string; readonly model: string }
+  | { readonly type: "turn_start"; readonly turnIndex: number; readonly prefixHash: string }
+  | { readonly type: "route_selected"; readonly route: RouteSelectedEvent }
+  | { readonly type: "text_delta"; readonly text: string }
+  | { readonly type: "thinking_delta"; readonly thinking: string; readonly signature?: string }
+  | { readonly type: "tool_call_start"; readonly id: string; readonly name: string }
+  | {
+      readonly type: "tool_execution_start";
+      readonly id: string;
+      readonly name: string;
+      readonly args: Readonly<Record<string, unknown>>;
+    }
+  | {
+      readonly type: "tool_output_delta";
+      readonly id: string;
+      readonly name: string;
+      readonly chunk: string;
+      readonly stream: "stdout" | "stderr";
+    }
+  | {
+      readonly type: "tool_execution_end";
+      readonly id: string;
+      readonly name: string;
+      readonly result: ToolResult;
+      readonly durationMs: number;
+    }
+  | {
+      readonly type: "tool_skipped";
+      readonly id: string;
+      readonly name: string;
+      readonly reason: string;
+    }
+  | { readonly type: "steering_injected"; readonly text: string }
+  | { readonly type: "followup_started"; readonly text: string }
+  | {
+      readonly type: "compaction_start";
+      readonly reason: "manual" | "auto" | "overflow";
+      readonly customInstructions?: string;
+    }
+  | {
+      readonly type: "compaction";
+      readonly entry: CompactionEntry;
+      readonly tokensBefore: number;
+      readonly tokensAfter: number;
+      readonly reason?: "manual" | "auto" | "overflow";
+      readonly keptEntryCount?: number;
+    }
+  | { readonly type: "usage"; readonly usage: AiTokenUsage; readonly ttftMs?: number }
+  | {
+      readonly type: "turn_end";
+      readonly turnIndex: number;
+      readonly stopReason: StopReason;
+      readonly text: string;
+      readonly toolCallCount: number;
+      readonly usage: AiTokenUsage;
+      readonly ttftMs?: number;
+    }
+  | { readonly type: "error"; readonly error: StreamErrorInfo }
+  | { readonly type: "agent_end"; readonly summary: AgentRunSummary };
+
+/**
+ * Final summary emitted on `agent_end`.
+ */
+export interface AgentRunSummary {
+  readonly sessionId: string;
+  readonly leafId: string | null;
+  readonly turns: number;
+  readonly toolCalls: number;
+  readonly stopReason: StopReason;
+  readonly finalText: string;
+  readonly usage: AiTokenUsage;
+  readonly lastTtftMs?: number;
+  readonly cacheHitRatio: number;
+  readonly prefixHash: string;
+  /** True post-run context window occupancy (system prefix + active branch tokens). */
+  readonly estimatedContextTokens?: number;
+}
+
+/**
+ * Multimodal image attachment passed alongside a user prompt.
+ */
+export interface PromptImageInput {
+  readonly mimeType: string;
+  readonly base64: string;
+}
+
+/**
+ * Turn-settlement snapshot passed to {@link AgentLoopConfig.onStopGate} when the
+ * model emits a plain-text completion with no further tool calls.
+ */
+export interface StopGateContext {
+  readonly sessionId: string;
+  readonly cwd: string;
+  readonly turnIndex: number;
+  readonly totalTurns: number;
+  readonly assistantText: string;
+  /** Workspace file paths mutated by `write` or `edit` that have not yet been followed by a passing `bash` run. */
+  readonly unverifiedMutatedPaths: readonly string[];
+  /** All file paths mutated by `write` or `edit` during this `runAgentLoop` invocation. */
+  readonly allMutatedPaths: readonly string[];
+  /** Whether at least one `bash` command exited cleanly (`isError === false`) after the latest file mutation. */
+  readonly verifiedSinceLastMutation: boolean;
+  readonly signal?: AbortSignal;
+}
+
+/**
+ * Verdict returned by {@link AgentLoopConfig.onStopGate}.
+ */
+export interface StopGateDecision {
+  readonly continueTurn: boolean;
+  readonly continuePrompt?: string;
+  readonly reason?: string;
+}
+
+/**
+ * Configuration for {@link runAgentLoop}.
+ */
+export interface AgentLoopConfig {
+  readonly session: SessionStore;
+  readonly cwd: string;
+  readonly model: string;
+  readonly streamFn: StreamGeneratorFn;
+  readonly prompt?: string;
+  readonly promptImages?: readonly PromptImageInput[];
+  readonly stablePrefix?: StablePromptPrefix;
+  readonly extraTools?: readonly CoreTool[];
+  /**
+   * Callable tools whose full JSON schemas stay out of the LLM prompt until
+   * activated via `getActiveDeferredToolNames()` (preserving the core KV cache prefix).
+   */
+  readonly deferredTools?: readonly CoreTool[];
+  readonly getActiveDeferredToolNames?: () => ReadonlySet<string>;
+  readonly toolGuard?: ToolGuard;
+  readonly outputBudget?: OutputBudgetOptions;
+  readonly maxTurns?: number;
+  readonly maxOutputTokens?: number;
+  readonly temperature?: number;
+  readonly reasoningEffort?: ReasoningEffort;
+  readonly contextWindow?: number;
+  readonly reserveTokens?: number;
+  readonly keepRecentTokens?: number;
+  readonly autoCompact?: boolean;
+  readonly compactionSummarizer?: CompactionSummarizer;
+  readonly signal?: AbortSignal;
+  readonly hasSteering?: () => boolean;
+  readonly drainSteering?: () => readonly string[];
+  readonly dequeueFollowUp?: () => string | undefined;
+  /**
+   * Optional pre-compaction hook (`PreCompact`). May veto proactive compaction
+   * (`blocked: true`) or inject custom focus instructions.
+   */
+  readonly onBeforeCompaction?: (info: {
+    readonly reason: "manual" | "auto" | "overflow";
+    readonly customInstructions?: string;
+  }) =>
+    | Promise<{ readonly blocked?: boolean; readonly customInstructions?: string } | void>
+    | { readonly blocked?: boolean; readonly customInstructions?: string }
+    | void;
+  /**
+   * Optional hook invoked right after context compaction commits so active task
+   * lists, recent files, skills, plan mode, or standing goal contracts can be
+   * re-injected as a user message without mutating the cached system prompt prefix.
+   */
+  readonly onAfterCompaction?: (
+    entry: CompactionEntry,
+    info?: {
+      readonly reason: "manual" | "auto" | "overflow";
+      readonly keptEntryCount: number;
+      readonly customInstructions?: string;
+    },
+  ) => Promise<string | undefined> | string | undefined;
+  /**
+   * Optional turn-end stop gate (backing `/goal` quality gates, judge loops,
+   * lifecycle `Stop` hooks, and `verify-on-stop` checks).
+   */
+  readonly onStopGate?: (ctx: StopGateContext) => Promise<StopGateDecision | void>;
+  /**
+   * Optional request-level metadata forwarded to `@zenshi/ai` `SmartRouter`
+   * (e.g. `isSubagent`, `role`, `parentSessionId`) for condition rules and
+   * dual-model Orchestrator dispatch.
+   */
+  readonly requestMetadata?: Readonly<Record<string, string>>;
+  readonly onToolOutputDelta?: (event: {
+    readonly type: "tool_output_delta";
+    readonly id: string;
+    readonly name: string;
+    readonly chunk: string;
+    readonly stream: "stdout" | "stderr";
+  }) => void;
+  /**
+   * Optional per-tool execution context provider (used for sandbox process isolation,
+   * secret env scrubbing, and `bash({ run_in_background: true })` delegation).
+   */
+  readonly toolContextProvider?: (tc: {
+    readonly id: string;
+    readonly name: string;
+    readonly args: Readonly<Record<string, unknown>>;
+  }) =>
+    | Partial<
+        Pick<
+          ToolExecutionContext,
+          "envOverrides" | "isolateProcess" | "kernelSandbox" | "spawnBackgroundTask"
+        >
+      >
+    | undefined;
+}
+
+const DEFAULT_MAX_TURNS = 40;
+const MAX_RETAINED_OUTBOUND_TOOL_IMAGES = 3;
+
+const CONTEXT_OVERFLOW_ERROR_RE =
+  /(?:context_length_exceeded|prompt is too long|maximum context length|context window|input (?:is )?too long|exceeds the maximum number of tokens|request too large|payload too large|413\b.*too large|token limit exceeded|reduce the length of the messages)/i;
+
+/**
+ * Keep only the newest `keepNewest` inline base64 images inside historical `role: "tool"`
+ * wire messages so multi-step browser/screenshot sessions never accumulate 100K+ image tokens
+ * or trigger HTTP 413 payload errors, while leaving the durable JSONL store untouched.
+ */
+function evictStaleOutboundToolImages(
+  messages: readonly AiMessage[],
+  keepNewest = MAX_RETAINED_OUTBOUND_TOOL_IMAGES,
+): readonly AiMessage[] {
+  let totalToolImages = 0;
+  for (const msg of messages) {
+    if (msg.role !== "tool") continue;
+    for (const part of msg.content) {
+      if (part.type === "tool_result" && Array.isArray(part.content)) {
+        for (const sub of part.content) {
+          if (sub.type === "image") totalToolImages += 1;
+        }
+      }
+    }
+  }
+  if (totalToolImages <= keepNewest) return messages;
+
+  let toDrop = totalToolImages - keepNewest;
+  return messages.map((msg) => {
+    if (toDrop <= 0 || msg.role !== "tool") return msg;
+    let mutated = false;
+    const nextParts = msg.content.map((part) => {
+      if (toDrop <= 0 || part.type !== "tool_result" || !Array.isArray(part.content)) {
+        return part;
+      }
+      const nextNested: Array<
+        | { readonly type: "text"; readonly text: string }
+        | {
+            readonly type: "image";
+            readonly source:
+              | { readonly type: "base64"; readonly mediaType: string; readonly data: string }
+              | { readonly type: "url"; readonly url: string };
+          }
+      > = [];
+      let droppedHere = 0;
+      for (const sub of part.content) {
+        if (sub.type === "image" && toDrop > 0) {
+          toDrop -= 1;
+          droppedHere += 1;
+          mutated = true;
+        } else {
+          nextNested.push(sub);
+        }
+      }
+      if (droppedHere > 0) {
+        nextNested.push({
+          type: "text",
+          text: `[${droppedHere} earlier tool image(s) omitted from active wire context to preserve token budget]`,
+        });
+      }
+      return { ...part, content: nextNested };
+    });
+    return mutated ? { ...msg, content: nextParts } : msg;
+  });
+}
+
+/**
+ * Convert a deterministic `@zenshi/session` {@link ContextMessage} into an
+ * `@zenshi/ai` {@link AiMessage} without injecting volatile metadata.
+ */
+export function contextMessageToAiMessage(msg: ContextMessage): AiMessage {
+  if (msg.role === "tool_result") {
+    const toolCallId = msg.toolCallId ?? "unknown";
+    const textContent = msg.content
+      .map((p) => (p.type === "text" ? p.text : p.type === "tool_result" ? String(p.content) : ""))
+      .join("");
+    const nestedImages = msg.content.filter((p) => p.type === "image");
+    const contentPayload: string | readonly ({ type: "text"; text: string } | { type: "image"; source: { type: "base64"; mediaType: string; data: string } })[] =
+      nestedImages.length > 0
+        ? [
+            { type: "text", text: textContent },
+            ...nestedImages.map((img) => ({
+              type: "image" as const,
+              source: { type: "base64" as const, mediaType: img.mimeType, data: img.data },
+            })),
+          ]
+        : textContent;
+
+    return {
+      role: "tool",
+      content: [
+        {
+          type: "tool_result",
+          toolCallId,
+          ...(msg.toolName !== undefined ? { name: msg.toolName } : {}),
+          content: contentPayload,
+          ...(msg.isError !== undefined ? { isError: msg.isError } : {}),
+        },
+      ],
+    };
+  }
+
+  const parts: AiContentPart[] = [];
+  const seenToolCallIds = new Set<string>();
+
+  for (const part of msg.content) {
+    if (part.type === "text") {
+      parts.push({ type: "text", text: part.text });
+    } else if (part.type === "image") {
+      parts.push({
+        type: "image",
+        source: { type: "base64", mediaType: part.mimeType, data: part.data },
+        ...(part.detail !== undefined ? { detail: part.detail } : {}),
+      });
+    } else if (part.type === "thinking") {
+      parts.push({
+        type: "thinking",
+        thinking: part.thinking,
+        ...(part.signature !== undefined ? { signature: part.signature } : {}),
+      });
+    } else if (part.type === "tool_call") {
+      seenToolCallIds.add(part.id);
+      const argsObj =
+        typeof part.arguments === "string" ? undefined : (part.arguments as Readonly<Record<string, unknown>>);
+      parts.push({
+        type: "tool_call",
+        id: part.id,
+        name: part.name,
+        argumentsJson: typeof part.arguments === "string" ? part.arguments : JSON.stringify(part.arguments),
+        ...(argsObj !== undefined ? { arguments: argsObj } : {}),
+      });
+    }
+  }
+
+  if (msg.toolCalls) {
+    for (const tc of msg.toolCalls) {
+      if (seenToolCallIds.has(tc.id)) continue;
+      const argsObj =
+        typeof tc.arguments === "string" ? undefined : (tc.arguments as Readonly<Record<string, unknown>>);
+      parts.push({
+        type: "tool_call",
+        id: tc.id,
+        name: tc.name,
+        argumentsJson: typeof tc.arguments === "string" ? tc.arguments : JSON.stringify(tc.arguments),
+        ...(argsObj !== undefined ? { arguments: argsObj } : {}),
+      });
+    }
+  }
+
+  return {
+    role: msg.role === "assistant" ? "assistant" : "user",
+    content: parts.length > 0 ? parts : [{ type: "text", text: "" }],
+  };
+}
+
+function toSessionUsage(usage: AiTokenUsage): SessionTokenUsage {
+  return {
+    inputTokens: usage.input,
+    outputTokens: usage.output,
+    cacheReadTokens: usage.cacheRead,
+    cacheWriteTokens: usage.cacheWrite,
+    reasoningTokens: usage.reasoningTokens,
+    totalTokens: usage.input + usage.output,
+    estimatedCostUsd: usage.estimatedCostUsd,
+  };
+}
+
+function addUsage(a: AiTokenUsage, b: AiTokenUsage): AiTokenUsage {
+  return createTokenUsage({
+    input: a.input + b.input,
+    output: a.output + b.output,
+    cacheRead: a.cacheRead + b.cacheRead,
+    cacheWrite: a.cacheWrite + b.cacheWrite,
+    reasoningTokens: a.reasoningTokens + b.reasoningTokens,
+    estimatedCostUsd: Number((a.estimatedCostUsd + b.estimatedCostUsd).toFixed(8)),
+  });
+}
+
+export const STRUCTURED_COMPACTION_SYSTEM_PROMPT = [
+  "You are summarizing an active software engineering session into a zero-amnesia technical handoff.",
+  "Respond with text only — NEVER call or emit any tools.",
+  "",
+  "First, draft a concise chronological review inside <analysis>...</analysis> tags (this scratchpad will be stripped before entering context).",
+  "Then emit the complete technical handoff inside <summary>...</summary> tags using ALL NINE exact Markdown sections below:",
+  "",
+  "## 1. Primary Request and Intent",
+  "Capture the user's overarching objective, acceptance criteria, and any explicit style or architectural constraints.",
+  "",
+  "## 2. Key Technical Concepts",
+  "List frameworks, protocols, runtime invariants, design tokens, and domain rules governing the codebase.",
+  "",
+  "## 3. Files and Code Sections",
+  "Enumerate every inspected, created, or modified file with exact paths, key symbol names, why each file matters, and critical code/diff details.",
+  "",
+  "## 4. Errors and Fixes",
+  "Record exact compiler/test/runtime errors encountered, their root causes, how they were resolved, and any direct user corrections.",
+  "",
+  "## 5. Problem Solving",
+  "Summarize verified architectural decisions, rejected approaches (so they are not repeated), and remaining technical constraints.",
+  "",
+  "## 6. All User Messages",
+  "Provide a chronological ledger of every non-tool-result user message and refinement so no earlier user requirement or preference is forgotten.",
+  "",
+  "## 7. Pending Tasks",
+  "List every unfinished deliverable or verification step.",
+  "",
+  "## 8. Current Work",
+  "Detail precisely what was being worked on immediately prior to compaction, including verbatim quotes from the most recent request/work and the latest test/build pass-fail ledger.",
+  "",
+  "## 9. Next Immediate Step",
+  "State the single concrete next action to execute immediately upon resuming, directly aligned with the latest user request.",
+  "",
+  "If <previous_summary> is provided, merge its still-relevant facts with the newly compacted turns without losing earlier user messages or modified file paths.",
+  "If <compact_instructions> is provided, give extra weight and detail to the requested focus area.",
+].join("\n");
+
+function trimCompactionTranscriptHead(input: string, keepRatio: number): string {
+  const openTag = "<conversation_to_summarize>\n";
+  const closeTag = "\n</conversation_to_summarize>";
+  const start = input.indexOf(openTag);
+  const end = input.lastIndexOf(closeTag);
+  if (start === -1 || end === -1 || end <= start + openTag.length) {
+    const keepChars = Math.max(4_000, Math.floor(input.length * keepRatio));
+    return input.slice(-keepChars);
+  }
+  const body = input.slice(start + openTag.length, end);
+  const keepChars = Math.max(4_000, Math.floor(body.length * keepRatio));
+  if (body.length <= keepChars) return input;
+  const tailSlice = body.slice(-keepChars);
+  const newlineSnap = tailSlice.indexOf("\n[");
+  const cleanTail = newlineSnap >= 0 ? tailSlice.slice(newlineSnap + 1) : tailSlice;
+  return `${input.slice(0, start + openTag.length)}[... oldest turns omitted to fit compaction window ...]\n${cleanTail}${input.slice(end)}`;
+}
+
+/**
+ * Create an LLM-backed compaction summarizer that explicitly sets
+ * `enablePromptCache: false` so one-off compaction calls never pollute or
+ * evict the active session's hot KV prefix cache.
+ *
+ * Includes `<analysis>` scratchpad stripping and a 2-step retry ladder for
+ * context-overflow head trimming and partial `max_tokens` preservation.
+ */
+export function createLlmCompactionSummarizer(
+  streamFn: StreamGeneratorFn,
+  modelOrGetter: string | (() => string),
+  getMetadata?: () => Readonly<Record<string, string>> | undefined,
+): CompactionSummarizer {
+  return async (preparation) => {
+    const targetModel = typeof modelOrGetter === "function" ? modelOrGetter() : modelOrGetter;
+
+    const runAttempt = async (
+      promptText: string,
+      maxOutputTokens: number,
+    ): Promise<
+      | { readonly kind: "ok"; readonly summary: string; readonly stopReason: StopReason }
+      | { readonly kind: "overflow" }
+      | { readonly kind: "failed" }
+    > => {
+      const request: GenerationRequest = {
+        model: targetModel,
+        system: STRUCTURED_COMPACTION_SYSTEM_PROMPT,
+        messages: [
+          {
+            role: "user",
+            content: [{ type: "text", text: promptText }],
+          },
+        ],
+        maxOutputTokens,
+        reasoningEffort: "low",
+        enablePromptCache: false,
+        metadata: {
+          ...(getMetadata?.() ?? {}),
+          isCompaction: "true",
+          purpose: "compaction",
+        },
+      };
+
+      const chunks: string[] = [];
+      let stopReason: StopReason = "end_turn";
+      try {
+        for await (const event of streamFn(request)) {
+          if (event.type === "text_delta") chunks.push(event.text);
+          else if (event.type === "done") stopReason = event.stopReason;
+          else if (event.type === "error") {
+            if (isProviderContextOverflowError(`${event.error.code} ${event.error.message}`)) {
+              return { kind: "overflow" };
+            }
+            return { kind: "failed" };
+          }
+        }
+        const stripped = stripCompactionAnalysisScratchpad(chunks.join(""));
+        if (stripped.length === 0) return { kind: "failed" };
+        if (stopReason === "max_tokens" && stripped.length < 320) {
+          return { kind: "failed" };
+        }
+        return { kind: "ok", summary: stripped, stopReason };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (isProviderContextOverflowError(msg)) {
+          return { kind: "overflow" };
+        }
+        return { kind: "failed" };
+      }
+    };
+
+    const first = await runAttempt(preparation.compactionInputText, 8_192);
+    if (first.kind === "ok") return first.summary;
+
+    if (first.kind === "overflow" && preparation.compactionInputText.length > 8_000) {
+      const trimmedInput = trimCompactionTranscriptHead(preparation.compactionInputText, 0.6);
+      const second = await runAttempt(trimmedInput, 6_144);
+      if (second.kind === "ok") return second.summary;
+    }
+
+    return createExtractiveSummary(preparation);
+  };
+}
+
+/**
+ * Transparent async-generator core agent loop (~350 LOC).
+ *
+ * Guarantees:
+ * - Zero hidden LLM calls.
+ * - Byte-identical prompt prefix + explicit KV cache breakpoints on every turn.
+ * - `stopReason === "max_tokens"` tool-call refusal (never executes truncated calls).
+ * - Steering interrupts at the active tool boundary (skips remaining queued tools
+ *   with valid synthetic skipped tool_results) and injects immediately.
+ * - Follow-up messages queue cleanly until the active run settles.
+ */
+export async function* runAgentLoop(
+  config: AgentLoopConfig,
+): AsyncGenerator<AgentEvent, AgentRunSummary, void> {
+  const { session, cwd, model, streamFn } = config;
+  const maxTurns = Math.max(1, config.maxTurns ?? DEFAULT_MAX_TURNS);
+  const coreToolRegistry = createToolRegistry(config.extraTools);
+  const coreToolSchemas = Array.from(coreToolRegistry.values()).map((t) => t.schema);
+  const deferredList = (config.deferredTools ?? []).filter(
+    (t) => !coreToolRegistry.has(t.schema.name),
+  );
+  const toolRegistry = createToolRegistry([
+    ...(config.extraTools ?? []),
+    ...deferredList,
+  ]);
+  const toolGuard = config.toolGuard ?? createLocalTrustGuard();
+  const contextWindow =
+    config.contextWindow ?? inferModelCapabilities(model).contextWindow;
+  const reserveTokens = config.reserveTokens ?? DEFAULT_RESERVE_TOKENS;
+  const keepRecentTokens = config.keepRecentTokens ?? DEFAULT_KEEP_RECENT_TOKENS;
+
+  const stablePrefix =
+    config.stablePrefix ??
+    buildStablePromptPrefix({
+      cwd,
+      platform: process.platform,
+      tools: coreToolSchemas,
+    });
+
+  // Attach explicit cache breakpoint on the final core tool schema for KV cache alignment.
+  const coreAiTools: ToolDefinition[] = coreToolSchemas.map((schema, idx) => ({
+    name: schema.name,
+    description: schema.description,
+    parameters: schema.parameters,
+    ...(idx === coreToolSchemas.length - 1 ? { cacheControl: stablePrefix.cacheControl } : {}),
+  }));
+  const buildTurnAiTools = (): ToolDefinition[] => {
+    if (deferredList.length === 0) return coreAiTools;
+    const activeNames = config.getActiveDeferredToolNames?.();
+    if (!activeNames || activeNames.size === 0) return coreAiTools;
+    const activatedDefs: ToolDefinition[] = [];
+    for (const dt of deferredList) {
+      if (activeNames.has(dt.schema.name)) {
+        activatedDefs.push({
+          name: dt.schema.name,
+          description: dt.schema.description,
+          parameters: dt.schema.parameters,
+        });
+      }
+    }
+    return activatedDefs.length > 0 ? [...coreAiTools, ...activatedDefs] : coreAiTools;
+  };
+
+  const sessionId = session.getHeader().sessionId;
+  yield { type: "agent_start", sessionId, model };
+
+  const hasPromptText = config.prompt !== undefined && config.prompt.length > 0;
+  const hasPromptImages = config.promptImages !== undefined && config.promptImages.length > 0;
+  if (hasPromptText || hasPromptImages) {
+    const initialParts: SessionContentPart[] = [];
+    if (hasPromptText) {
+      initialParts.push({ type: "text", text: config.prompt! });
+    }
+    if (hasPromptImages) {
+      for (const img of config.promptImages!) {
+        if (img.base64 && img.mimeType) {
+          initialParts.push({
+            type: "image",
+            mimeType: img.mimeType,
+            data: img.base64,
+          });
+        }
+      }
+    }
+    if (initialParts.length > 0) {
+      await session.appendMessage({
+        role: "user",
+        content: initialParts,
+      });
+    }
+  }
+
+  let totalUsage: AiTokenUsage = EMPTY_USAGE;
+  let totalTurns = 0;
+  let totalToolCalls = 0;
+  let lastStopReason: StopReason = "end_turn";
+  let lastAssistantText = "";
+  let lastTtftMs: number | undefined;
+  const allMutatedPaths = new Set<string>();
+  const unverifiedMutatedPaths = new Set<string>();
+  let verifiedSinceLastMutation = true;
+  let overflowCompactionRetried = false;
+  let lastObservedInputTokens = 0;
+  let consecutiveAutoCompactFailures = 0;
+  const MAX_CONSECUTIVE_AUTOCOMPACT_FAILURES = 3;
+
+  const estimateActiveDeferredToolTokens = (): number => {
+    if (deferredList.length === 0) return 0;
+    const activeNames = config.getActiveDeferredToolNames?.();
+    if (!activeNames || activeNames.size === 0) return 0;
+    let total = 0;
+    for (const dt of deferredList) {
+      if (activeNames.has(dt.schema.name)) {
+        total += estimateTextTokens(
+          `${dt.schema.name}\n${dt.schema.description}\n${JSON.stringify(dt.schema.parameters)}`,
+        );
+      }
+    }
+    return total;
+  };
+
+  outerLoop: while (totalTurns < maxTurns) {
+    if (config.signal?.aborted) {
+      lastStopReason = "cancelled";
+      break;
+    }
+
+    // Auto-compaction check before issuing a new model request (with 3-strike thrashing circuit breaker)
+    if (
+      config.autoCompact !== false &&
+      consecutiveAutoCompactFailures < MAX_CONSECUTIVE_AUTOCOMPACT_FAILURES
+    ) {
+      const preCtx = buildSessionContext(session, undefined, {
+        systemPrefix: stablePrefix.systemPrompt,
+      });
+      const estimatedOccupancy =
+        preCtx.estimatedTokens + stablePrefix.estimatedTokens + estimateActiveDeferredToolTokens();
+      const effectiveContextTokens = Math.max(lastObservedInputTokens, estimatedOccupancy);
+      if (
+        shouldCompact({
+          contextTokens: effectiveContextTokens,
+          contextWindow,
+          reserveTokens,
+        })
+      ) {
+        const preHook = await config.onBeforeCompaction?.({ reason: "auto" });
+        if (!preHook?.blocked) {
+          yield {
+            type: "compaction_start",
+            reason: "auto",
+            ...(preHook?.customInstructions
+              ? { customInstructions: preHook.customInstructions }
+              : {}),
+          };
+          const summarizer = config.compactionSummarizer ?? createExtractiveSummary;
+          const compacted = await runCompaction(session.getBranch(), summarizer, {
+            keepRecentTokens,
+            preservedPrefixHash: stablePrefix.prefixHash,
+            ...(preHook?.customInstructions
+              ? { customInstructions: preHook.customInstructions }
+              : {}),
+          });
+          if (compacted) {
+            const tokensAfter =
+              compacted.entry.tokensAfter ?? compacted.preparation.keptTokens;
+            if (tokensAfter < compacted.preparation.tokensBefore) {
+              consecutiveAutoCompactFailures = 0;
+            } else {
+              consecutiveAutoCompactFailures += 1;
+            }
+            lastObservedInputTokens = 0;
+            const entry = await session.appendCompaction(compacted.entry);
+            yield {
+              type: "compaction",
+              entry,
+              tokensBefore: compacted.preparation.tokensBefore,
+              tokensAfter,
+              reason: "auto",
+              keptEntryCount: compacted.preparation.keptEntries.length,
+            };
+            if (config.onAfterCompaction) {
+              const restoredNote = await config.onAfterCompaction(entry, {
+                reason: "auto",
+                keptEntryCount: compacted.preparation.keptEntries.length,
+                ...(preHook?.customInstructions
+                  ? { customInstructions: preHook.customInstructions }
+                  : {}),
+              });
+              if (restoredNote && restoredNote.trim().length > 0) {
+                await session.appendMessage({
+                  role: "user",
+                  content: [{ type: "text", text: restoredNote.trim() }],
+                });
+              }
+            }
+          } else {
+            consecutiveAutoCompactFailures += 1;
+          }
+        }
+      }
+    }
+
+    const turnIndex = totalTurns;
+    totalTurns += 1;
+    yield { type: "turn_start", turnIndex, prefixHash: stablePrefix.prefixHash };
+
+    const sessionCtx = buildSessionContext(session, undefined, {
+      systemPrefix: stablePrefix.systemPrompt,
+    });
+
+    const stickyCacheKey = `${sessionId.slice(0, 24)}:${stablePrefix.prefixHash.slice(0, 39)}`;
+    // Tier-1 Micro-Compaction: slim bulky stale tool outputs on transient wire messages
+    // once context passes 55% of the active window, delaying expensive full compaction.
+    const wireContextMessages =
+      sessionCtx.estimatedTokens + stablePrefix.estimatedTokens > Math.floor(contextWindow * 0.55)
+        ? slimStaleToolResults(sessionCtx.messages, {
+            keepRecentToolResults: 6,
+            minCharsToSlim: 2_400,
+          }).messages
+        : sessionCtx.messages;
+    const outboundMessages = evictStaleOutboundToolImages(
+      wireContextMessages.map(contextMessageToAiMessage),
+    );
+    const clampedMaxOut =
+      config.maxOutputTokens !== undefined
+        ? clampMaxTokensToContextWindow(
+            contextWindow,
+            sessionCtx.estimatedTokens,
+            config.maxOutputTokens,
+          )
+        : undefined;
+    const request: GenerationRequest = {
+      model,
+      system: [
+        {
+          type: "text",
+          text: stablePrefix.systemPrompt,
+          cacheControl: stablePrefix.cacheControl,
+        },
+      ],
+      messages: outboundMessages,
+      tools: buildTurnAiTools(),
+      enablePromptCache: true,
+      promptCacheKey: stickyCacheKey,
+      ...(clampedMaxOut !== undefined ? { maxOutputTokens: clampedMaxOut } : {}),
+      ...(config.temperature !== undefined ? { temperature: config.temperature } : {}),
+      ...(config.reasoningEffort !== undefined ? { reasoningEffort: config.reasoningEffort } : {}),
+      metadata: {
+        ...(config.requestMetadata ?? {}),
+        workspace: config.cwd,
+      },
+    };
+
+    const turnStartMs = Date.now();
+    let turnTtftMs: number | undefined;
+    const textChunks: string[] = [];
+    const thinkingChunks: string[] = [];
+    let thinkingSignature: string | undefined;
+    const pendingToolCalls: Array<{
+      readonly id: string;
+      readonly name: string;
+      readonly arguments: Readonly<Record<string, unknown>>;
+      readonly parseError?: string;
+    }> = [];
+    let turnUsage: AiTokenUsage = EMPTY_USAGE;
+    let turnStopReason: StopReason = "end_turn";
+    let turnError: StreamErrorInfo | undefined;
+    let resolvedModel = model;
+
+    let onStreamAbort: (() => void) | undefined;
+    try {
+      const iterable = streamFn(
+        request,
+        config.signal ? { signal: config.signal } : undefined,
+      );
+      const iterator = iterable[Symbol.asyncIterator]();
+
+      const abortPromise: Promise<IteratorResult<StreamEvent>> | undefined = config.signal
+        ? new Promise<IteratorResult<StreamEvent>>((resolve) => {
+            if (config.signal!.aborted) {
+              resolve({ done: true, value: undefined });
+              return;
+            }
+            onStreamAbort = () => resolve({ done: true, value: undefined });
+            config.signal!.addEventListener("abort", onStreamAbort, { once: true });
+          })
+        : undefined;
+
+      while (true) {
+        if (config.signal?.aborted) {
+          turnStopReason = "cancelled";
+          void iterator.return?.();
+          break;
+        }
+        const nextResult = abortPromise
+          ? await Promise.race([iterator.next(), abortPromise])
+          : await iterator.next();
+        if (config.signal?.aborted) {
+          turnStopReason = "cancelled";
+          void iterator.return?.();
+          break;
+        }
+        if (nextResult.done) break;
+        const event = nextResult.value;
+        switch (event.type) {
+          case "route_selected":
+            resolvedModel = event.model;
+            yield { type: "route_selected", route: event };
+            break;
+          case "text_delta":
+            if (turnTtftMs === undefined) turnTtftMs = Date.now() - turnStartMs;
+            textChunks.push(event.text);
+            yield { type: "text_delta", text: event.text };
+            break;
+          case "thinking_delta":
+            if (turnTtftMs === undefined) turnTtftMs = Date.now() - turnStartMs;
+            thinkingChunks.push(event.thinking);
+            if (event.signature) thinkingSignature = event.signature;
+            yield {
+              type: "thinking_delta",
+              thinking: event.thinking,
+              ...(event.signature !== undefined ? { signature: event.signature } : {}),
+            };
+            break;
+          case "tool_call_start":
+            if (turnTtftMs === undefined) turnTtftMs = Date.now() - turnStartMs;
+            yield { type: "tool_call_start", id: event.id, name: event.name };
+            break;
+          case "tool_call_delta":
+            break;
+          case "tool_call_end":
+            pendingToolCalls.push({
+              id: event.id,
+              name: event.name,
+              arguments: event.arguments,
+              ...(event.parseError !== undefined ? { parseError: event.parseError } : {}),
+            });
+            break;
+          case "usage":
+            turnUsage = event.usage;
+            yield {
+              type: "usage",
+              usage: event.usage,
+              ...(turnTtftMs !== undefined ? { ttftMs: turnTtftMs } : {}),
+            };
+            break;
+          case "done":
+            turnStopReason = event.stopReason;
+            if (event.usage) turnUsage = event.usage;
+            if (event.model) resolvedModel = event.model;
+            break;
+          case "error":
+            turnError = event.error;
+            turnStopReason = "error";
+            break;
+        }
+      }
+    } catch (err) {
+      if (config.signal?.aborted) {
+        turnStopReason = "cancelled";
+      } else {
+        const msg = err instanceof Error ? err.message : String(err);
+        turnError = { code: "STREAM_EXCEPTION", message: msg, retryable: false, cause: err };
+        turnStopReason = "error";
+      }
+    } finally {
+      if (config.signal && onStreamAbort) {
+        config.signal.removeEventListener("abort", onStreamAbort);
+      }
+    }
+
+    const assistantText = textChunks.join("");
+    const assistantThinking = thinkingChunks.join("");
+    totalUsage = addUsage(totalUsage, turnUsage);
+    if (turnUsage.input > 0 || turnUsage.cacheRead > 0) {
+      lastObservedInputTokens = Math.max(turnUsage.input, turnUsage.cacheRead);
+    }
+    lastStopReason = turnStopReason;
+    if (turnTtftMs !== undefined) lastTtftMs = turnTtftMs;
+    if (assistantText.length > 0) lastAssistantText = assistantText;
+
+    // Reactive Context-Overflow Recovery: if provider rejected with token/payload overflow,
+    // automatically compact historical context and retry seamlessly without leaking a raw
+    // "prompt is too long" error bubble or appending a corrupt partial turn!
+    if (
+      turnError &&
+      !overflowCompactionRetried &&
+      config.autoCompact !== false &&
+      !config.signal?.aborted &&
+      isProviderContextOverflowError(`${turnError.code} ${turnError.message}`)
+    ) {
+      overflowCompactionRetried = true;
+      const preHook = await config.onBeforeCompaction?.({ reason: "overflow" });
+      yield {
+        type: "compaction_start",
+        reason: "overflow",
+        ...(preHook?.customInstructions ? { customInstructions: preHook.customInstructions } : {}),
+      };
+      const summarizer = config.compactionSummarizer ?? createExtractiveSummary;
+      const emergencyKeep = Math.min(8_000, Math.max(1, Math.floor(keepRecentTokens / 3)));
+      let compacted = await runCompaction(session.getBranch(), summarizer, {
+        keepRecentTokens: emergencyKeep,
+        preservedPrefixHash: stablePrefix.prefixHash,
+        ...(preHook?.customInstructions ? { customInstructions: preHook.customInstructions } : {}),
+      }).catch(() => null);
+      if (!compacted && emergencyKeep > 1) {
+        compacted = await runCompaction(session.getBranch(), summarizer, {
+          keepRecentTokens: 1,
+          preservedPrefixHash: stablePrefix.prefixHash,
+          ...(preHook?.customInstructions
+            ? { customInstructions: preHook.customInstructions }
+            : {}),
+        }).catch(() => null);
+      }
+      if (!compacted) {
+        compacted = await runCompaction(session.getBranch(), summarizer, {
+          keepRecentTokens: 0,
+          allowFullCompaction: true,
+          preservedPrefixHash: stablePrefix.prefixHash,
+          ...(preHook?.customInstructions
+            ? { customInstructions: preHook.customInstructions }
+            : {}),
+        }).catch(() => null);
+      }
+      if (compacted) {
+        lastObservedInputTokens = 0;
+        const entry = await session.appendCompaction(compacted.entry);
+        yield {
+          type: "compaction",
+          entry,
+          tokensBefore: compacted.preparation.tokensBefore,
+          tokensAfter: entry.tokensAfter ?? compacted.preparation.keptTokens,
+          reason: "overflow",
+          keptEntryCount: compacted.preparation.keptEntries.length,
+        };
+        if (config.onAfterCompaction) {
+          const restoredNote = await config.onAfterCompaction(entry, {
+            reason: "overflow",
+            keptEntryCount: compacted.preparation.keptEntries.length,
+            ...(preHook?.customInstructions
+              ? { customInstructions: preHook.customInstructions }
+              : {}),
+          });
+          if (restoredNote && restoredNote.trim().length > 0) {
+            await session.appendMessage({
+              role: "user",
+              content: [{ type: "text", text: restoredNote.trim() }],
+            });
+          }
+        }
+        continue outerLoop;
+      }
+    }
+
+    if (turnError) {
+      yield { type: "error", error: turnError };
+    } else {
+      overflowCompactionRetried = false;
+      consecutiveAutoCompactFailures = 0;
+    }
+    const assistantParts: SessionContentPart[] = [];
+    if (assistantThinking.length > 0) {
+      assistantParts.push({
+        type: "thinking",
+        thinking: assistantThinking,
+        ...(thinkingSignature !== undefined ? { signature: thinkingSignature } : {}),
+      });
+    }
+    if (assistantText.length > 0) {
+      assistantParts.push({ type: "text", text: assistantText });
+    }
+    const toolCallRecords: ToolCallRecord[] = pendingToolCalls.map((tc) => ({
+      id: tc.id,
+      name: tc.name,
+      arguments: { ...tc.arguments },
+    }));
+
+    if (assistantParts.length > 0 || toolCallRecords.length > 0) {
+      await session.appendMessage({
+        role: "assistant",
+        content: assistantParts.length > 0 ? assistantParts : [{ type: "text", text: "" }],
+        ...(toolCallRecords.length > 0 ? { toolCalls: toolCallRecords } : {}),
+        usage: toSessionUsage(turnUsage),
+        model: resolvedModel,
+        stopReason: turnStopReason,
+      });
+    }
+
+    if (turnError || turnStopReason === "error" || turnStopReason === "cancelled") {
+      yield {
+        type: "turn_end",
+        turnIndex,
+        stopReason: turnStopReason,
+        text: assistantText,
+        toolCallCount: 0,
+        usage: turnUsage,
+        ...(turnTtftMs !== undefined ? { ttftMs: turnTtftMs } : {}),
+      };
+      break outerLoop;
+    }
+
+    // Refuse potentially truncated tool calls when output hit max_tokens
+    if (pendingToolCalls.length > 0 && turnStopReason === "max_tokens") {
+      for (const tc of pendingToolCalls) {
+        const refusalText =
+          "Refused to execute tool call because the assistant response was truncated (stopReason=max_tokens). Retry with a complete tool call.";
+        const refusalResult: ToolResult = { content: refusalText, isError: true };
+        await session.appendMessage({
+          role: "tool_result",
+          toolCallId: tc.id,
+          toolName: tc.name,
+          isError: true,
+          content: [{ type: "text", text: refusalText }],
+        });
+        yield {
+          type: "tool_execution_end",
+          id: tc.id,
+          name: tc.name,
+          result: refusalResult,
+          durationMs: 0,
+        };
+      }
+      yield {
+        type: "turn_end",
+        turnIndex,
+        stopReason: turnStopReason,
+        text: assistantText,
+        toolCallCount: pendingToolCalls.length,
+        usage: turnUsage,
+        ...(turnTtftMs !== undefined ? { ttftMs: turnTtftMs } : {}),
+      };
+      continue outerLoop;
+    }
+
+    // Execute tool calls with parallel batching for concurrency="parallel" tools
+    // (sequential pre-check -> concurrent execution -> source-order commit) and
+    // Steering boundary interruption support.
+    let executedCount = 0;
+    let steeredMidBatch = false;
+    let cursor = 0;
+
+    while (cursor < pendingToolCalls.length) {
+      const firstTc = pendingToolCalls[cursor]!;
+
+      if (steeredMidBatch || (cursor > 0 && config.hasSteering?.())) {
+        steeredMidBatch = true;
+        const skipReason = "Skipped remaining queued tool call due to user steering instruction.";
+        await session.appendMessage({
+          role: "tool_result",
+          toolCallId: firstTc.id,
+          toolName: firstTc.name,
+          isError: true,
+          content: [{ type: "text", text: skipReason }],
+        });
+        yield { type: "tool_skipped", id: firstTc.id, name: firstTc.name, reason: skipReason };
+        cursor += 1;
+        continue;
+      }
+
+      if (config.signal?.aborted) {
+        const abortReason = "Tool execution cancelled by abort signal.";
+        await session.appendMessage({
+          role: "tool_result",
+          toolCallId: firstTc.id,
+          toolName: firstTc.name,
+          isError: true,
+          content: [{ type: "text", text: abortReason }],
+        });
+        yield { type: "tool_skipped", id: firstTc.id, name: firstTc.name, reason: abortReason };
+        lastStopReason = "cancelled";
+        cursor += 1;
+        continue;
+      }
+
+      // Collect consecutive parallel-eligible tool calls into one concurrent batch;
+      // otherwise run a single sequential slot.
+      const isToolParallel = (
+        tool: CoreTool | undefined,
+        args: Readonly<Record<string, unknown>>,
+      ): boolean =>
+        tool?.isConcurrencySafe ? tool.isConcurrencySafe(args) : tool?.concurrency === "parallel";
+
+      const firstTool = toolRegistry.get(firstTc.name);
+      const isFirstParallel = isToolParallel(firstTool, firstTc.arguments);
+      let batchEnd = cursor + 1;
+      if (isFirstParallel) {
+        while (batchEnd < pendingToolCalls.length) {
+          const nextTc = pendingToolCalls[batchEnd]!;
+          const nextTool = toolRegistry.get(nextTc.name);
+          if (!isToolParallel(nextTool, nextTc.arguments)) break;
+          batchEnd += 1;
+        }
+      }
+
+      const batchSlice = pendingToolCalls.slice(cursor, batchEnd);
+      cursor = batchEnd;
+
+      // Phase 1: Sequential pre-validation & ToolGuard.beforeToolCall in strict source order
+      interface PreparedToolSlot {
+        readonly tc: (typeof pendingToolCalls)[number];
+        readonly tool: CoreTool | undefined;
+        readonly effectiveArgs: Record<string, unknown>;
+        readonly hookCtx: {
+          readonly toolCallId: string;
+          readonly toolName: string;
+          readonly args: Record<string, unknown>;
+          readonly cwd: string;
+          readonly turnIndex: number;
+          readonly signal?: AbortSignal;
+        };
+        readonly immediateError?: ToolResult;
+      }
+
+      const preparedBatch: PreparedToolSlot[] = [];
+      for (const tc of batchSlice) {
+        const tool = toolRegistry.get(tc.name);
+        let effectiveArgs: Record<string, unknown> = { ...tc.arguments };
+
+        yield {
+          type: "tool_execution_start",
+          id: tc.id,
+          name: tc.name,
+          args: effectiveArgs,
+        };
+
+        const hookCtx = {
+          toolCallId: tc.id,
+          toolName: tc.name,
+          args: effectiveArgs,
+          cwd,
+          turnIndex,
+          ...(config.signal !== undefined ? { signal: config.signal } : {}),
+        };
+
+        if (!tool) {
+          preparedBatch.push({
+            tc,
+            tool: undefined,
+            effectiveArgs,
+            hookCtx,
+            immediateError: {
+              content: `Unknown tool "${tc.name}". Available tools: ${Array.from(toolRegistry.keys()).join(", ")}.`,
+              isError: true,
+            },
+          });
+          continue;
+        }
+
+        if (tc.parseError) {
+          preparedBatch.push({
+            tc,
+            tool,
+            effectiveArgs,
+            hookCtx,
+            immediateError: {
+              content: `Invalid JSON arguments for tool "${tc.name}": ${tc.parseError}`,
+              isError: true,
+            },
+          });
+          continue;
+        }
+
+        let deniedReason: string | undefined;
+        if (toolGuard.beforeToolCall) {
+          try {
+            const decision = await toolGuard.beforeToolCall(hookCtx);
+            if (decision?.action === "deny") {
+              deniedReason = decision.reason ?? `Tool "${tc.name}" denied by policy.`;
+            } else if (decision?.action === "modify" && decision.modifiedArgs) {
+              effectiveArgs = { ...decision.modifiedArgs };
+            }
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            deniedReason = `ToolGuard error (fail-closed): ${msg}`;
+          }
+        }
+
+        if (deniedReason !== undefined) {
+          preparedBatch.push({
+            tc,
+            tool,
+            effectiveArgs,
+            hookCtx,
+            immediateError: { content: deniedReason, isError: true },
+          });
+        } else {
+          preparedBatch.push({
+            tc,
+            tool,
+            effectiveArgs,
+            hookCtx: { ...hookCtx, args: effectiveArgs },
+          });
+        }
+      }
+
+      // Phase 2: Concurrent execution across the prepared batch via Promise.all
+      const outcomes = await Promise.all(
+        preparedBatch.map(async (slot) => {
+          const startedAt = Date.now();
+          if (slot.immediateError || !slot.tool) {
+            return {
+              slot,
+              result: slot.immediateError ?? { content: "Tool unavailable.", isError: true },
+              durationMs: 0,
+            };
+          }
+
+          let result: ToolResult;
+          try {
+            const extraCtx = config.toolContextProvider?.({
+              id: slot.tc.id,
+              name: slot.tc.name,
+              args: slot.effectiveArgs,
+            });
+            result = await slot.tool.execute(slot.effectiveArgs, {
+              ...(extraCtx ?? {}),
+              cwd,
+              ...(config.signal !== undefined ? { signal: config.signal } : {}),
+              ...(config.outputBudget !== undefined ? { outputBudget: config.outputBudget } : {}),
+              ...(config.onToolOutputDelta !== undefined
+                ? {
+                    onOutputDelta: (chunk: string, stream: "stdout" | "stderr") => {
+                      config.onToolOutputDelta?.({
+                        type: "tool_output_delta",
+                        id: slot.tc.id,
+                        name: slot.tc.name,
+                        chunk,
+                        stream,
+                      });
+                    },
+                  }
+                : {}),
+            });
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            result = { content: `Tool "${slot.tc.name}" threw error: ${msg}`, isError: true };
+          }
+
+          const durationMs = Date.now() - startedAt;
+          if (toolGuard.afterToolCall) {
+            try {
+              const modifiedResult = await toolGuard.afterToolCall({
+                ...slot.hookCtx,
+                result,
+                durationMs,
+              });
+              if (modifiedResult) result = modifiedResult;
+            } catch {
+              // Preserve tool result if after-hook fails
+            }
+          }
+
+          return { slot, result, durationMs };
+        }),
+      );
+
+      // Phase 3: Commit tool_result entries & emit events in deterministic source order
+      for (const { slot, result, durationMs } of outcomes) {
+        executedCount += 1;
+        totalToolCalls += 1;
+
+        if (!result.isError) {
+          if (slot.tc.name === "write" || slot.tc.name === "edit") {
+            const targetPath =
+              typeof slot.effectiveArgs["path"] === "string"
+                ? slot.effectiveArgs["path"].trim()
+                : "";
+            if (targetPath) {
+              allMutatedPaths.add(targetPath);
+              unverifiedMutatedPaths.add(targetPath);
+              verifiedSinceLastMutation = false;
+            }
+          } else if (slot.tc.name === "bash") {
+            unverifiedMutatedPaths.clear();
+            verifiedSinceLastMutation = true;
+          }
+        }
+
+        const resultParts: SessionContentPart[] = [{ type: "text", text: result.content }];
+        if (result.images) {
+          for (const img of result.images) {
+            resultParts.push({
+              type: "image",
+              mimeType: img.mimeType,
+              data: img.base64,
+            });
+          }
+        }
+
+        await session.appendMessage({
+          role: "tool_result",
+          toolCallId: slot.tc.id,
+          toolName: slot.tc.name,
+          isError: result.isError,
+          content: resultParts,
+        });
+
+        yield {
+          type: "tool_execution_end",
+          id: slot.tc.id,
+          name: slot.tc.name,
+          result,
+          durationMs,
+        };
+      }
+
+      if (config.hasSteering?.()) {
+        steeredMidBatch = true;
+      }
+    }
+
+    yield {
+      type: "turn_end",
+      turnIndex,
+      stopReason: turnStopReason,
+      text: assistantText,
+      toolCallCount: executedCount,
+      usage: turnUsage,
+      ...(turnTtftMs !== undefined ? { ttftMs: turnTtftMs } : {}),
+    };
+
+    if (config.signal?.aborted) {
+      lastStopReason = "cancelled";
+      break outerLoop;
+    }
+
+    // Inject steering instructions immediately before the next turn
+    if (config.hasSteering?.() && config.drainSteering) {
+      const steered = config.drainSteering();
+      if (steered.length > 0) {
+        const merged = steered.join("\n\n");
+        await session.appendMessage({
+          role: "user",
+          content: [{ type: "text", text: merged }],
+        });
+        yield { type: "steering_injected", text: merged };
+        continue outerLoop;
+      }
+    }
+
+    // If tools executed this turn, continue inner loop so model sees tool results
+    if (pendingToolCalls.length > 0) {
+      continue outerLoop;
+    }
+
+    // Current turn settled with no tool calls — check follow-up queue
+    const nextFollowUp = config.dequeueFollowUp?.();
+    if (nextFollowUp !== undefined && nextFollowUp.length > 0) {
+      await session.appendMessage({
+        role: "user",
+        content: [{ type: "text", text: nextFollowUp }],
+      });
+      yield { type: "followup_started", text: nextFollowUp };
+      continue outerLoop;
+    }
+
+    // Evaluate turn-end stop gate (standing /goal loop, quality gates, Stop hooks, verify-on-stop)
+    if (config.onStopGate && !config.signal?.aborted && totalTurns < maxTurns) {
+      const gateDecision = await config.onStopGate({
+        sessionId,
+        cwd,
+        turnIndex,
+        totalTurns,
+        assistantText,
+        unverifiedMutatedPaths: [...unverifiedMutatedPaths],
+        allMutatedPaths: [...allMutatedPaths],
+        verifiedSinceLastMutation,
+        ...(config.signal !== undefined ? { signal: config.signal } : {}),
+      });
+      if (
+        gateDecision &&
+        gateDecision.continueTurn &&
+        gateDecision.continuePrompt &&
+        gateDecision.continuePrompt.trim().length > 0 &&
+        !config.signal?.aborted
+      ) {
+        const nudge = gateDecision.continuePrompt.trim();
+        await session.appendMessage({
+          role: "user",
+          content: [{ type: "text", text: nudge }],
+        });
+        yield { type: "followup_started", text: nudge };
+        continue outerLoop;
+      }
+    }
+
+    break outerLoop;
+  }
+
+  await session.flush();
+
+  const totalInputDenominator = Math.max(totalUsage.input, totalUsage.cacheRead);
+  const cacheHitRatio =
+    totalInputDenominator > 0 ? Number((totalUsage.cacheRead / totalInputDenominator).toFixed(4)) : 0;
+  const finalBranchCtx = buildSessionContext(session);
+  const estimatedContextTokens = stablePrefix.estimatedTokens + finalBranchCtx.estimatedTokens;
+
+  const summary: AgentRunSummary = {
+    sessionId,
+    leafId: session.getLeafId(),
+    turns: totalTurns,
+    toolCalls: totalToolCalls,
+    stopReason: lastStopReason,
+    finalText: lastAssistantText,
+    usage: totalUsage,
+    ...(lastTtftMs !== undefined ? { lastTtftMs } : {}),
+    cacheHitRatio,
+    prefixHash: stablePrefix.prefixHash,
+    estimatedContextTokens,
+  };
+
+  yield { type: "agent_end", summary };
+  return summary;
+}

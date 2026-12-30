@@ -5084,20 +5084,31 @@ class DesktopMainRuntime {
     this.applyAppIcon();
     this.registerQuickEntryShortcut();
 
+    const runAutoUpdateCycle = (): void => {
+      if (this.workspace.getSettings().appearance.autoCheckUpdates === false) return;
+      void this.updater
+        .checkForUpdates()
+        .then((next) => {
+          if (
+            next.status === "available" &&
+            next.isPackaged &&
+            this.workspace.getSettings().appearance.autoCheckUpdates !== false
+          ) {
+            return this.updater.downloadUpdate();
+          }
+          return next;
+        })
+        .catch(() => undefined);
+    };
+
     if (
       this.workspace.getSettings().appearance.autoCheckUpdates !== false &&
       (app.isPackaged || Boolean(process.env["ZENSHI_UPDATE_FEED_URL"]?.trim()))
     ) {
-      const timer = setTimeout(() => {
-        void this.updater.checkForUpdates().catch(() => undefined);
-      }, 3500);
+      const timer = setTimeout(runAutoUpdateCycle, 3500);
       timer.unref();
       if (!this.periodicUpdateTimer) {
-        this.periodicUpdateTimer = setInterval(() => {
-          if (this.workspace.getSettings().appearance.autoCheckUpdates !== false) {
-            void this.updater.checkForUpdates().catch(() => undefined);
-          }
-        }, 6 * 60 * 60 * 1000);
+        this.periodicUpdateTimer = setInterval(runAutoUpdateCycle, 6 * 60 * 60 * 1000);
         this.periodicUpdateTimer.unref();
       }
     }

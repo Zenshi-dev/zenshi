@@ -957,7 +957,10 @@ export const EXTRA_LOCALE_MESSAGES: Readonly<
     "settings.models.applyContext": "套用",
     "settings.models.autoContext": "自動",
     "settings.models.keyModeRoundRobin": "輪詢均衡",
-    "settings.models.keyModeStickyPrimary": "首選優先"
+    "settings.models.keyModeStickyPrimary": "首選優先",
+    "updater.available": "發現新版本 · v{version}",
+    "updater.downloading": "正在下載更新… {pct}%",
+    "updater.restartToUpdate": "重新啟動以更新至 v{version}"
   },
   "ja": {
     "section.chat": "会話",
@@ -1750,7 +1753,10 @@ export const EXTRA_LOCALE_MESSAGES: Readonly<
     "settings.models.applyContext": "Apply",
     "settings.models.autoContext": "Auto",
     "settings.models.keyModeRoundRobin": "Round-robin",
-    "settings.models.keyModeStickyPrimary": "Primary first"
+    "settings.models.keyModeStickyPrimary": "Primary first",
+    "updater.available": "Update available · v{version}",
+    "updater.downloading": "Downloading update… {pct}%",
+    "updater.restartToUpdate": "Restart to update to v{version}"
   },
   "ko": {
     "section.chat": "대화",
@@ -2543,7 +2549,10 @@ export const EXTRA_LOCALE_MESSAGES: Readonly<
     "settings.models.applyContext": "Apply",
     "settings.models.autoContext": "Auto",
     "settings.models.keyModeRoundRobin": "Round-robin",
-    "settings.models.keyModeStickyPrimary": "Primary first"
+    "settings.models.keyModeStickyPrimary": "Primary first",
+    "updater.available": "Update available · v{version}",
+    "updater.downloading": "Downloading update… {pct}%",
+    "updater.restartToUpdate": "Restart to update to v{version}"
   },
   "de": {
     "section.chat": "Unterhaltung",
@@ -3336,7 +3345,10 @@ export const EXTRA_LOCALE_MESSAGES: Readonly<
     "settings.models.applyContext": "Apply",
     "settings.models.autoContext": "Auto",
     "settings.models.keyModeRoundRobin": "Round-robin",
-    "settings.models.keyModeStickyPrimary": "Primary first"
+    "settings.models.keyModeStickyPrimary": "Primary first",
+    "updater.available": "Update available · v{version}",
+    "updater.downloading": "Downloading update… {pct}%",
+    "updater.restartToUpdate": "Restart to update to v{version}"
   },
   "fr": {
     "section.chat": "Conversation",
@@ -4129,7 +4141,10 @@ export const EXTRA_LOCALE_MESSAGES: Readonly<
     "settings.models.applyContext": "Apply",
     "settings.models.autoContext": "Auto",
     "settings.models.keyModeRoundRobin": "Round-robin",
-    "settings.models.keyModeStickyPrimary": "Primary first"
+    "settings.models.keyModeStickyPrimary": "Primary first",
+    "updater.available": "Update available · v{version}",
+    "updater.downloading": "Downloading update… {pct}%",
+    "updater.restartToUpdate": "Restart to update to v{version}"
   },
   "es": {
     "section.chat": "Conversación",
@@ -4922,7 +4937,10 @@ export const EXTRA_LOCALE_MESSAGES: Readonly<
     "settings.models.applyContext": "Apply",
     "settings.models.autoContext": "Auto",
     "settings.models.keyModeRoundRobin": "Round-robin",
-    "settings.models.keyModeStickyPrimary": "Primary first"
+    "settings.models.keyModeStickyPrimary": "Primary first",
+    "updater.available": "Update available · v{version}",
+    "updater.downloading": "Downloading update… {pct}%",
+    "updater.restartToUpdate": "Restart to update to v{version}"
   },
   "es-419": {
     "section.chat": "Conversación",
@@ -5715,7 +5733,10 @@ export const EXTRA_LOCALE_MESSAGES: Readonly<
     "settings.models.applyContext": "Apply",
     "settings.models.autoContext": "Auto",
     "settings.models.keyModeRoundRobin": "Round-robin",
-    "settings.models.keyModeStickyPrimary": "Primary first"
+    "settings.models.keyModeStickyPrimary": "Primary first",
+    "updater.available": "Update available · v{version}",
+    "updater.downloading": "Downloading update… {pct}%",
+    "updater.restartToUpdate": "Restart to update to v{version}"
   },
   "pt-BR": {
     "section.chat": "Conversa",
@@ -6508,7 +6529,10 @@ export const EXTRA_LOCALE_MESSAGES: Readonly<
     "settings.models.applyContext": "Apply",
     "settings.models.autoContext": "Auto",
     "settings.models.keyModeRoundRobin": "Round-robin",
-    "settings.models.keyModeStickyPrimary": "Primary first"
+    "settings.models.keyModeStickyPrimary": "Primary first",
+    "updater.available": "Update available · v{version}",
+    "updater.downloading": "Downloading update… {pct}%",
+    "updater.restartToUpdate": "Restart to update to v{version}"
   },
   "ru": {
     "section.chat": "Чат",
@@ -7301,7 +7325,10 @@ export const EXTRA_LOCALE_MESSAGES: Readonly<
     "settings.models.applyContext": "Apply",
     "settings.models.autoContext": "Auto",
     "settings.models.keyModeRoundRobin": "Round-robin",
-    "settings.models.keyModeStickyPrimary": "Primary first"
+    "settings.models.keyModeStickyPrimary": "Primary first",
+    "updater.available": "Update available · v{version}",
+    "updater.downloading": "Downloading update… {pct}%",
+    "updater.restartToUpdate": "Restart to update to v{version}"
   },
   "it": {
     "section.chat": "Conversazione",
@@ -8094,7 +8121,10 @@ export const EXTRA_LOCALE_MESSAGES: Readonly<
     "settings.models.applyContext": "Apply",
     "settings.models.autoContext": "Auto",
     "settings.models.keyModeRoundRobin": "Round-robin",
-    "settings.models.keyModeStickyPrimary": "Primary first"
+    "settings.models.keyModeStickyPrimary": "Primary first",
+    "updater.available": "Update available · v{version}",
+    "updater.downloading": "Downloading update… {pct}%",
+    "updater.restartToUpdate": "Restart to update to v{version}"
   },
   "nl": {
     "section.chat": "Gesprek",
@@ -8887,7 +8917,10 @@ export const EXTRA_LOCALE_MESSAGES: Readonly<
     "settings.models.applyContext": "Apply",
     "settings.models.autoContext": "Auto",
     "settings.models.keyModeRoundRobin": "Round-robin",
-    "settings.models.keyModeStickyPrimary": "Primary first"
+    "settings.models.keyModeStickyPrimary": "Primary first",
+    "updater.available": "Update available · v{version}",
+    "updater.downloading": "Downloading update… {pct}%",
+    "updater.restartToUpdate": "Restart to update to v{version}"
   },
   "pl": {
     "section.chat": "Rozmowa",
@@ -9680,7 +9713,10 @@ export const EXTRA_LOCALE_MESSAGES: Readonly<
     "settings.models.applyContext": "Apply",
     "settings.models.autoContext": "Auto",
     "settings.models.keyModeRoundRobin": "Round-robin",
-    "settings.models.keyModeStickyPrimary": "Primary first"
+    "settings.models.keyModeStickyPrimary": "Primary first",
+    "updater.available": "Update available · v{version}",
+    "updater.downloading": "Downloading update… {pct}%",
+    "updater.restartToUpdate": "Restart to update to v{version}"
   },
   "tr": {
     "section.chat": "Görüşme",
@@ -10473,7 +10509,10 @@ export const EXTRA_LOCALE_MESSAGES: Readonly<
     "settings.models.applyContext": "Apply",
     "settings.models.autoContext": "Auto",
     "settings.models.keyModeRoundRobin": "Round-robin",
-    "settings.models.keyModeStickyPrimary": "Primary first"
+    "settings.models.keyModeStickyPrimary": "Primary first",
+    "updater.available": "Update available · v{version}",
+    "updater.downloading": "Downloading update… {pct}%",
+    "updater.restartToUpdate": "Restart to update to v{version}"
   },
   "vi": {
     "section.chat": "Cuộc trò chuyện",
@@ -11266,7 +11305,10 @@ export const EXTRA_LOCALE_MESSAGES: Readonly<
     "settings.models.applyContext": "Apply",
     "settings.models.autoContext": "Auto",
     "settings.models.keyModeRoundRobin": "Round-robin",
-    "settings.models.keyModeStickyPrimary": "Primary first"
+    "settings.models.keyModeStickyPrimary": "Primary first",
+    "updater.available": "Update available · v{version}",
+    "updater.downloading": "Downloading update… {pct}%",
+    "updater.restartToUpdate": "Restart to update to v{version}"
   },
   "th": {
     "section.chat": "การสนทนา",
@@ -12059,7 +12101,10 @@ export const EXTRA_LOCALE_MESSAGES: Readonly<
     "settings.models.applyContext": "Apply",
     "settings.models.autoContext": "Auto",
     "settings.models.keyModeRoundRobin": "Round-robin",
-    "settings.models.keyModeStickyPrimary": "Primary first"
+    "settings.models.keyModeStickyPrimary": "Primary first",
+    "updater.available": "Update available · v{version}",
+    "updater.downloading": "Downloading update… {pct}%",
+    "updater.restartToUpdate": "Restart to update to v{version}"
   },
   "id": {
     "section.chat": "Percakapan",
@@ -12852,7 +12897,10 @@ export const EXTRA_LOCALE_MESSAGES: Readonly<
     "settings.models.applyContext": "Apply",
     "settings.models.autoContext": "Auto",
     "settings.models.keyModeRoundRobin": "Round-robin",
-    "settings.models.keyModeStickyPrimary": "Primary first"
+    "settings.models.keyModeStickyPrimary": "Primary first",
+    "updater.available": "Update available · v{version}",
+    "updater.downloading": "Downloading update… {pct}%",
+    "updater.restartToUpdate": "Restart to update to v{version}"
   },
   "ms": {
     "section.chat": "Perbualan",
@@ -13645,7 +13693,10 @@ export const EXTRA_LOCALE_MESSAGES: Readonly<
     "settings.models.applyContext": "Apply",
     "settings.models.autoContext": "Auto",
     "settings.models.keyModeRoundRobin": "Round-robin",
-    "settings.models.keyModeStickyPrimary": "Primary first"
+    "settings.models.keyModeStickyPrimary": "Primary first",
+    "updater.available": "Update available · v{version}",
+    "updater.downloading": "Downloading update… {pct}%",
+    "updater.restartToUpdate": "Restart to update to v{version}"
   },
   "fil": {
     "section.chat": "Pag-uusap",
@@ -14438,7 +14489,10 @@ export const EXTRA_LOCALE_MESSAGES: Readonly<
     "settings.models.applyContext": "Apply",
     "settings.models.autoContext": "Auto",
     "settings.models.keyModeRoundRobin": "Round-robin",
-    "settings.models.keyModeStickyPrimary": "Primary first"
+    "settings.models.keyModeStickyPrimary": "Primary first",
+    "updater.available": "Update available · v{version}",
+    "updater.downloading": "Downloading update… {pct}%",
+    "updater.restartToUpdate": "Restart to update to v{version}"
   },
   "hi": {
     "section.chat": "बातचीत",
@@ -15231,7 +15285,10 @@ export const EXTRA_LOCALE_MESSAGES: Readonly<
     "settings.models.applyContext": "Apply",
     "settings.models.autoContext": "Auto",
     "settings.models.keyModeRoundRobin": "Round-robin",
-    "settings.models.keyModeStickyPrimary": "Primary first"
+    "settings.models.keyModeStickyPrimary": "Primary first",
+    "updater.available": "Update available · v{version}",
+    "updater.downloading": "Downloading update… {pct}%",
+    "updater.restartToUpdate": "Restart to update to v{version}"
   },
   "bn": {
     "section.chat": "কথোপকথন",
@@ -16024,7 +16081,10 @@ export const EXTRA_LOCALE_MESSAGES: Readonly<
     "settings.models.applyContext": "Apply",
     "settings.models.autoContext": "Auto",
     "settings.models.keyModeRoundRobin": "Round-robin",
-    "settings.models.keyModeStickyPrimary": "Primary first"
+    "settings.models.keyModeStickyPrimary": "Primary first",
+    "updater.available": "Update available · v{version}",
+    "updater.downloading": "Downloading update… {pct}%",
+    "updater.restartToUpdate": "Restart to update to v{version}"
   },
   "cs": {
     "section.chat": "Konverzace",
@@ -16817,7 +16877,10 @@ export const EXTRA_LOCALE_MESSAGES: Readonly<
     "settings.models.applyContext": "Apply",
     "settings.models.autoContext": "Auto",
     "settings.models.keyModeRoundRobin": "Round-robin",
-    "settings.models.keyModeStickyPrimary": "Primary first"
+    "settings.models.keyModeStickyPrimary": "Primary first",
+    "updater.available": "Update available · v{version}",
+    "updater.downloading": "Downloading update… {pct}%",
+    "updater.restartToUpdate": "Restart to update to v{version}"
   },
   "fi": {
     "section.chat": "Keskustelu",
@@ -17610,7 +17673,10 @@ export const EXTRA_LOCALE_MESSAGES: Readonly<
     "settings.models.applyContext": "Apply",
     "settings.models.autoContext": "Auto",
     "settings.models.keyModeRoundRobin": "Round-robin",
-    "settings.models.keyModeStickyPrimary": "Primary first"
+    "settings.models.keyModeStickyPrimary": "Primary first",
+    "updater.available": "Update available · v{version}",
+    "updater.downloading": "Downloading update… {pct}%",
+    "updater.restartToUpdate": "Restart to update to v{version}"
   },
   "kk": {
     "section.chat": "Әңгіме",
@@ -18403,7 +18469,10 @@ export const EXTRA_LOCALE_MESSAGES: Readonly<
     "settings.models.applyContext": "Apply",
     "settings.models.autoContext": "Auto",
     "settings.models.keyModeRoundRobin": "Round-robin",
-    "settings.models.keyModeStickyPrimary": "Primary first"
+    "settings.models.keyModeStickyPrimary": "Primary first",
+    "updater.available": "Update available · v{version}",
+    "updater.downloading": "Downloading update… {pct}%",
+    "updater.restartToUpdate": "Restart to update to v{version}"
   },
   "ro": {
     "section.chat": "Conversație",
@@ -19196,7 +19265,10 @@ export const EXTRA_LOCALE_MESSAGES: Readonly<
     "settings.models.applyContext": "Apply",
     "settings.models.autoContext": "Auto",
     "settings.models.keyModeRoundRobin": "Round-robin",
-    "settings.models.keyModeStickyPrimary": "Primary first"
+    "settings.models.keyModeStickyPrimary": "Primary first",
+    "updater.available": "Update available · v{version}",
+    "updater.downloading": "Downloading update… {pct}%",
+    "updater.restartToUpdate": "Restart to update to v{version}"
   },
   "si": {
     "section.chat": "සංවාදය",
@@ -19989,7 +20061,10 @@ export const EXTRA_LOCALE_MESSAGES: Readonly<
     "settings.models.applyContext": "Apply",
     "settings.models.autoContext": "Auto",
     "settings.models.keyModeRoundRobin": "Round-robin",
-    "settings.models.keyModeStickyPrimary": "Primary first"
+    "settings.models.keyModeStickyPrimary": "Primary first",
+    "updater.available": "Update available · v{version}",
+    "updater.downloading": "Downloading update… {pct}%",
+    "updater.restartToUpdate": "Restart to update to v{version}"
   },
   "sv": {
     "section.chat": "Konversation",
@@ -20782,7 +20857,10 @@ export const EXTRA_LOCALE_MESSAGES: Readonly<
     "settings.models.applyContext": "Apply",
     "settings.models.autoContext": "Auto",
     "settings.models.keyModeRoundRobin": "Round-robin",
-    "settings.models.keyModeStickyPrimary": "Primary first"
+    "settings.models.keyModeStickyPrimary": "Primary first",
+    "updater.available": "Update available · v{version}",
+    "updater.downloading": "Downloading update… {pct}%",
+    "updater.restartToUpdate": "Restart to update to v{version}"
   },
   "uk": {
     "section.chat": "Розмова",
@@ -21575,7 +21653,10 @@ export const EXTRA_LOCALE_MESSAGES: Readonly<
     "settings.models.applyContext": "Apply",
     "settings.models.autoContext": "Auto",
     "settings.models.keyModeRoundRobin": "Round-robin",
-    "settings.models.keyModeStickyPrimary": "Primary first"
+    "settings.models.keyModeStickyPrimary": "Primary first",
+    "updater.available": "Update available · v{version}",
+    "updater.downloading": "Downloading update… {pct}%",
+    "updater.restartToUpdate": "Restart to update to v{version}"
   },
   "uz": {
     "section.chat": "Suhbat",
@@ -22368,6 +22449,9 @@ export const EXTRA_LOCALE_MESSAGES: Readonly<
     "settings.models.applyContext": "Apply",
     "settings.models.autoContext": "Auto",
     "settings.models.keyModeRoundRobin": "Round-robin",
-    "settings.models.keyModeStickyPrimary": "Primary first"
+    "settings.models.keyModeStickyPrimary": "Primary first",
+    "updater.available": "Update available · v{version}",
+    "updater.downloading": "Downloading update… {pct}%",
+    "updater.restartToUpdate": "Restart to update to v{version}"
   }
 });

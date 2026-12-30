@@ -7,6 +7,7 @@ import {
   freezeTrailingThinkingSegment,
   resolveExecutionPresetPatch,
   type AppIconId,
+  type AppUpdaterState,
   ApprovalDecisionType,
   ArtifactSummary,
   AuxPaneTabId,
@@ -289,6 +290,7 @@ export function App({ client: injectedClient }: AppProps = {}) {
   // Ctrl+F in-conversation find bar state & Quick Entry spotlight state
   const [findBarOpen, setFindBarOpen] = useState(false);
   const [findQuery, setFindQuery] = useState("");
+  const [updaterState, setUpdaterState] = useState<AppUpdaterState | null>(null);
   const [findCursor, setFindCursor] = useState(0);
   const findInputRef = useRef<HTMLInputElement | null>(null);
   const [quickEntryDraft, setQuickEntryDraft] = useState("");
@@ -470,9 +472,19 @@ export function App({ client: injectedClient }: AppProps = {}) {
         }
       });
 
+    client
+      .invoke("updater.getState", {})
+      .then((st) => {
+        if (!cancelled) setUpdaterState(st);
+      })
+      .catch(() => undefined);
+
     const unsubscribers: Array<() => void> = [
       client.on("window:state", (info) => {
         setWindowInfo(info);
+      }),
+      client.on("updater:state", (nextUpdater) => {
+        setUpdaterState(nextUpdater);
       }),
       client.on("settings:updated", (nextSettings) => {
         setSettings(nextSettings);
@@ -2594,6 +2606,16 @@ export function App({ client: injectedClient }: AppProps = {}) {
             onOpenSettingsTab={(tab) => {
               handleOpenSettings(tab);
               if (isCompactSidebar) setSidebarOpen(false);
+            }}
+            updaterState={updaterState}
+            onDownloadUpdate={() => {
+              void client
+                .invoke("updater.download", {})
+                .then((next) => setUpdaterState(next))
+                .catch(() => undefined);
+            }}
+            onInstallUpdate={() => {
+              void client.invoke("updater.install", {}).catch(() => undefined);
             }}
           />
         </div>

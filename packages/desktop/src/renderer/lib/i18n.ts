@@ -853,6 +853,9 @@ export const EN_US_MESSAGES = Object.freeze({
   "settings.models.autoContext": "Auto",
   "settings.models.keyModeRoundRobin": "Round-robin",
   "settings.models.keyModeStickyPrimary": "Primary first",
+  "updater.available": "Update available · v{version}",
+  "updater.downloading": "Downloading update… {pct}%",
+  "updater.restartToUpdate": "Restart to update to v{version}",
 });
 
 export type TranslationKey = keyof typeof EN_US_MESSAGES;
@@ -1698,6 +1701,9 @@ export const ZH_CN_MESSAGES: Readonly<Record<TranslationKey, string>> = Object.f
   "settings.models.autoContext": "自动",
   "settings.models.keyModeRoundRobin": "轮询均衡",
   "settings.models.keyModeStickyPrimary": "首选优先",
+  "updater.available": "发现新版本 · v{version}",
+  "updater.downloading": "正在下载更新… {pct}%",
+  "updater.restartToUpdate": "重启更新至 v{version}",
 });
 
 const SUPPORTED_CODE_SET = new Set<string>(SUPPORTED_LOCALES.map((l) => l.code));

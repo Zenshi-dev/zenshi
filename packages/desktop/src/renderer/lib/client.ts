@@ -759,16 +759,16 @@ function createBrowserPreviewBridge(): ZenshiDesktopBridge {
   };
 
   let updaterState: AppUpdaterState = {
-    currentVersion: "0.1.2",
+    currentVersion: "0.1.3",
     channel: "stable",
     feedUrl: "https://github.com/koko2376/zenshi/releases/latest/download/latest.yml",
     status: "idle",
     isPackaged: false,
     downloadProgressPct: 0,
     runtime: {
-      activeVersion: "0.1.2",
+      activeVersion: "0.1.3",
       activeEntryPath: "packages/cli/dist/bin.js",
-      lastKnownGoodVersion: "0.1.2",
+      lastKnownGoodVersion: "0.1.3",
       lastKnownGoodEntryPath: "packages/cli/dist/bin.js",
       installedVersions: ["0.1.0"],
       updatedAt: now,

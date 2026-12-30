@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import {
   app,
   BrowserWindow,
+  clipboard,
   dialog,
   globalShortcut,
   ipcMain,
@@ -204,10 +205,24 @@ function buildEngineRouterPayload(routing: RoutingPoolConfig): {
 } {
   let hasLiveEndpoint = false;
   const endpoints = routing.endpoints.map((ep) => {
-    const apiKey = resolveEndpointApiKey(ep.dialect, ep.apiKey);
-    const cleanPoolKeys = Array.isArray(ep.apiKeys)
-      ? ep.apiKeys.map((k) => k.trim()).filter((k) => k.length > 0 && !k.includes("••••"))
+    const enabledEntryKeys = Array.isArray(ep.apiKeyEntries)
+      ? [
+          ...ep.apiKeyEntries.filter((e) => e.enabled !== false && e.isPrimary),
+          ...ep.apiKeyEntries.filter((e) => e.enabled !== false && !e.isPrimary),
+        ]
+          .map((e) => (e.key ?? "").trim())
+          .filter((k) => k.length > 0 && !k.includes("••••"))
       : [];
+    const apiKey =
+      enabledEntryKeys[0] || resolveEndpointApiKey(ep.dialect, ep.apiKey);
+    const cleanPoolKeys = Array.from(
+      new Set([
+        ...enabledEntryKeys,
+        ...(Array.isArray(ep.apiKeys)
+          ? ep.apiKeys.map((k) => k.trim()).filter((k) => k.length > 0 && !k.includes("••••"))
+          : []),
+      ]),
+    );
     const isLocal = ep.billing === "local" || ep.baseUrl.includes("127.0.0.1") || ep.baseUrl.includes("localhost");
     if (ep.enabled && (apiKey || cleanPoolKeys.length > 0 || isLocal)) {
       hasLiveEndpoint = true;
@@ -4115,6 +4130,12 @@ class DesktopMainRuntime {
       },
       "router.simulateRoute": (params) => this.workspace.simulateRoute(params),
       "router.testEndpoint": (params) => this.workspace.testEndpoint(params),
+      "router.copyKeys": (params) => {
+        const keys = this.workspace.getEndpointKeysForCopy(params);
+        if (keys.length === 0) return { ok: false, count: 0 };
+        clipboard.writeText(keys.join("\n"));
+        return { ok: true, count: keys.length };
+      },
       "router.detectSubscriptions": () => this.workspace.detectSubscriptions(),
       "router.connectSubscription": async (params) => {
         const res = this.workspace.connectSubscription(params);

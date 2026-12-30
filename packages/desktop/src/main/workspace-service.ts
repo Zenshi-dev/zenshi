@@ -32,6 +32,7 @@ import {
   ProjectWorkspace,
   ProjectWorktreeInfo,
   ProtocolDialect,
+  ProviderKeyEntry,
   RoutingPoolConfig,
   ScheduledTaskItem,
   SlashCommandItem,
@@ -425,6 +426,240 @@ function maskApiKeyValue(raw: string): string {
   if (clean.includes("••••")) return clean;
   if (clean.length <= 8) return "••••••••";
   return `${clean.slice(0, Math.min(6, clean.length))}••••••${clean.slice(-4)}`;
+}
+
+function isRealSecretValue(raw: string | undefined): raw is string {
+  if (typeof raw !== "string") return false;
+  const clean = raw.trim();
+  return clean.length > 0 && !clean.includes("••••") && !clean.startsWith("enc:");
+}
+
+function normalizeProviderGroupKey(dialect: string, baseUrl: string): string {
+  return `${dialect}::${baseUrl.trim().replace(/\/+$/, "").toLowerCase()}`;
+}
+
+function makeStableKeyEntryId(secret: string): string {
+  const hash = crypto.createHash("sha256").update(secret.trim()).digest("hex").slice(0, 10);
+  return `k-${hash}`;
+}
+
+function extractRealKeyEntries(ep: ModelEndpointConfig): ProviderKeyEntry[] {
+  const result: ProviderKeyEntry[] = [];
+  const seenSecrets = new Set<string>();
+  const pushSecret = (
+    secret: string | undefined,
+    meta?: { id?: string; note?: string; enabled?: boolean; isPrimary?: boolean },
+  ): void => {
+    if (!isRealSecretValue(secret)) return;
+    const clean = secret.trim();
+    if (seenSecrets.has(clean)) return;
+    seenSecrets.add(clean);
+    result.push({
+      id: meta?.id?.trim() || makeStableKeyEntryId(clean),
+      key: clean,
+      keyMasked: maskApiKeyValue(clean),
+      ...(meta?.note?.trim() ? { note: meta.note.trim() } : {}),
+      enabled: meta?.enabled !== false,
+      ...(meta?.isPrimary ? { isPrimary: true } : {}),
+    });
+  };
+
+  if (Array.isArray(ep.apiKeyEntries)) {
+    for (const entry of ep.apiKeyEntries) {
+      pushSecret(entry.key, {
+        id: entry.id,
+        ...(entry.note !== undefined ? { note: entry.note } : {}),
+        ...(entry.enabled !== undefined ? { enabled: entry.enabled } : {}),
+        ...(entry.isPrimary !== undefined ? { isPrimary: entry.isPrimary } : {}),
+      });
+    }
+  }
+  pushSecret(ep.apiKey, { isPrimary: result.every((e) => !e.isPrimary) });
+  if (Array.isArray(ep.apiKeys)) {
+    for (const rawKey of ep.apiKeys) {
+      pushSecret(rawKey);
+    }
+  }
+  return result;
+}
+
+function syncEndpointKeyFields(
+  ep: ModelEndpointConfig,
+  entries: readonly ProviderKeyEntry[],
+): ModelEndpointConfig {
+  const realEntries = entries.filter((e) => isRealSecretValue(e.key));
+  const normalizedEntries: ProviderKeyEntry[] = [];
+  const seen = new Set<string>();
+  let explicitPrimaryIdx = -1;
+
+  for (const entry of realEntries) {
+    const cleanKey = entry.key!.trim();
+    if (seen.has(cleanKey)) continue;
+    seen.add(cleanKey);
+    const enabled = entry.enabled !== false;
+    if (entry.isPrimary && explicitPrimaryIdx === -1 && enabled) {
+      explicitPrimaryIdx = normalizedEntries.length;
+    }
+    normalizedEntries.push({
+      id: entry.id?.trim() || makeStableKeyEntryId(cleanKey),
+      key: cleanKey,
+      keyMasked: maskApiKeyValue(cleanKey),
+      ...(entry.note?.trim() ? { note: entry.note.trim() } : {}),
+      enabled,
+    });
+  }
+
+  const firstEnabledIdx = normalizedEntries.findIndex((e) => e.enabled !== false);
+  const primaryIdx =
+    explicitPrimaryIdx !== -1
+      ? explicitPrimaryIdx
+      : firstEnabledIdx !== -1
+        ? firstEnabledIdx
+        : normalizedEntries.length > 0
+          ? 0
+          : -1;
+
+  const finalizedEntries = normalizedEntries.map((entry, idx) => ({
+    ...entry,
+    isPrimary: idx === primaryIdx,
+  }));
+
+  const enabledKeys = finalizedEntries
+    .filter((e) => e.enabled !== false && e.key)
+    .map((e) => e.key!);
+  const primaryEnabledKey =
+    primaryIdx !== -1 && finalizedEntries[primaryIdx]?.enabled !== false
+      ? finalizedEntries[primaryIdx]?.key
+      : enabledKeys[0];
+  const orderedEnabledKeys = primaryEnabledKey
+    ? [primaryEnabledKey, ...enabledKeys.filter((k) => k !== primaryEnabledKey)]
+    : enabledKeys;
+  const displayMasked =
+    (primaryIdx !== -1 ? finalizedEntries[primaryIdx]?.keyMasked : undefined) ||
+    finalizedEntries[0]?.keyMasked;
+  const hasApiKey = Boolean(primaryEnabledKey || orderedEnabledKeys.length > 0);
+
+  const {
+    apiKey: _omitKey,
+    apiKeys: _omitKeys,
+    apiKeyEntries: _omitEntries,
+    apiKeyMasked: _omitMasked,
+    ...rest
+  } = ep;
+
+  return {
+    ...rest,
+    ...(primaryEnabledKey ? { apiKey: primaryEnabledKey } : {}),
+    ...(orderedEnabledKeys.length > 0 ? { apiKeys: orderedEnabledKeys } : {}),
+    ...(finalizedEntries.length > 0 ? { apiKeyEntries: finalizedEntries } : {}),
+    ...(displayMasked ? { apiKeyMasked: displayMasked } : {}),
+    hasApiKey,
+  };
+}
+
+function consolidateRoutingDuplicates(routing: RoutingPoolConfig): {
+  readonly routing: RoutingPoolConfig;
+  readonly changed: boolean;
+} {
+  const byModelKey = new Map<string, ModelEndpointConfig>();
+  const idRemap = new Map<string, string>();
+  const ordered: ModelEndpointConfig[] = [];
+  let changed = false;
+
+  for (const ep of routing.endpoints) {
+    const dedupKey = `${normalizeProviderGroupKey(ep.dialect, ep.baseUrl)}::${ep.model.trim().toLowerCase()}`;
+    const existing = byModelKey.get(dedupKey);
+    if (!existing) {
+      const normalized = syncEndpointKeyFields(ep, extractRealKeyEntries(ep));
+      byModelKey.set(dedupKey, normalized);
+      ordered.push(normalized);
+      idRemap.set(ep.id, normalized.id);
+      if (normalized.hasApiKey !== ep.hasApiKey) changed = true;
+      continue;
+    }
+
+    changed = true;
+    idRemap.set(ep.id, existing.id);
+    const mergedKeys = [...extractRealKeyEntries(existing)];
+    const existingSecrets = new Set(mergedKeys.map((k) => k.key!.trim()));
+    for (const candidate of extractRealKeyEntries(ep)) {
+      if (!existingSecrets.has(candidate.key!.trim())) {
+        existingSecrets.add(candidate.key!.trim());
+        mergedKeys.push({ ...candidate, isPrimary: false });
+      }
+    }
+    const preferredProviderLabel =
+      existing.providerLabel?.trim() ||
+      ep.providerLabel?.trim() ||
+      (existing.label.trim() && existing.label.trim() !== existing.model.trim()
+        ? existing.label.trim()
+        : ep.label.trim() && ep.label.trim() !== ep.model.trim()
+          ? ep.label.trim()
+          : undefined);
+    const merged = syncEndpointKeyFields(
+      {
+        ...existing,
+        ...(preferredProviderLabel ? { providerLabel: preferredProviderLabel } : {}),
+        ...(existing.contextWindow === undefined && ep.contextWindow !== undefined
+          ? { contextWindow: ep.contextWindow }
+          : {}),
+        ...(existing.maxOutputTokens === undefined && ep.maxOutputTokens !== undefined
+          ? { maxOutputTokens: ep.maxOutputTokens }
+          : {}),
+        enabled: existing.enabled || ep.enabled,
+      },
+      mergedKeys,
+    );
+    byModelKey.set(dedupKey, merged);
+    const idx = ordered.findIndex((item) => item.id === existing.id);
+    if (idx !== -1) ordered[idx] = merged;
+  }
+
+  // Ensure every endpoint sharing a provider keeps its custom providerLabel if one exists
+  const labelByProvider = new Map<string, string>();
+  for (const ep of ordered) {
+    const pKey = normalizeProviderGroupKey(ep.dialect, ep.baseUrl);
+    if (!labelByProvider.has(pKey) && ep.providerLabel?.trim()) {
+      labelByProvider.set(pKey, ep.providerLabel.trim());
+    }
+  }
+  const finalized = ordered.map((ep) => {
+    const pKey = normalizeProviderGroupKey(ep.dialect, ep.baseUrl);
+    const sharedLabel = labelByProvider.get(pKey);
+    if (sharedLabel && !ep.providerLabel?.trim()) {
+      changed = true;
+      return { ...ep, providerLabel: sharedLabel };
+    }
+    return ep;
+  });
+
+  if (!changed) {
+    return { routing, changed: false };
+  }
+
+  const remapId = (id: string): string => idRemap.get(id) ?? id;
+  const groups = routing.groups.map((g) => ({
+    ...g,
+    endpointIds: Array.from(new Set(g.endpointIds.map(remapId))),
+    ...(g.pinnedEndpointId ? { pinnedEndpointId: remapId(g.pinnedEndpointId) } : {}),
+    ...(g.orchestratorEndpointId
+      ? { orchestratorEndpointId: remapId(g.orchestratorEndpointId) }
+      : {}),
+    ...(g.executorEndpointId ? { executorEndpointId: remapId(g.executorEndpointId) } : {}),
+  }));
+  const activeGroupId = routing.activeGroupId.startsWith("model/")
+    ? `model/${remapId(routing.activeGroupId.slice("model/".length))}`
+    : routing.activeGroupId;
+
+  return {
+    routing: {
+      ...routing,
+      endpoints: finalized,
+      groups,
+      activeGroupId,
+    },
+    changed: true,
+  };
 }
 
 function createLocalAesVault(dataDir: string): SecretVaultAdapter {
@@ -1193,31 +1428,20 @@ export class WorkspaceService {
       routing: {
         ...source.routing,
         endpoints: source.routing.endpoints.map((ep) => {
-          const nextApiKey =
-            ep.apiKey && !ep.apiKey.includes("••••")
-              ? this.encryptStoredApiKey(ep.apiKey)
-              : ep.apiKey;
-          const nextApiKeys =
-            Array.isArray(ep.apiKeys) && ep.apiKeys.length > 0
-              ? ep.apiKeys
-                  .map((k) => k.trim())
-                  .filter(Boolean)
-                  .map((k) => (k.includes("••••") ? k : this.encryptStoredApiKey(k)))
-              : ep.apiKeys;
-          const hasSecret = Boolean(
-            (ep.apiKey && !ep.apiKey.includes("••••")) ||
-              (Array.isArray(ep.apiKeys) && ep.apiKeys.some((k) => k.trim().length > 0)) ||
-              ep.hasApiKey,
-          );
-          const masked =
-            ep.apiKeyMasked ||
-            (ep.apiKey && !ep.apiKey.includes("••••") ? maskApiKeyValue(ep.apiKey) : undefined);
+          const realEntries = extractRealKeyEntries(ep);
+          const synced = syncEndpointKeyFields(ep, realEntries);
+          const encEntries = synced.apiKeyEntries?.map((entry) => ({
+            ...entry,
+            ...(entry.key ? { key: this.encryptStoredApiKey(entry.key) } : {}),
+            ...(entry.keyMasked ? { keyMasked: entry.keyMasked } : {}),
+          }));
+          const encApiKey = synced.apiKey ? this.encryptStoredApiKey(synced.apiKey) : undefined;
+          const encApiKeys = synced.apiKeys?.map((k) => this.encryptStoredApiKey(k));
           return {
-            ...ep,
-            ...(nextApiKey !== undefined ? { apiKey: nextApiKey } : {}),
-            ...(nextApiKeys !== undefined ? { apiKeys: nextApiKeys } : {}),
-            ...(masked ? { apiKeyMasked: masked } : {}),
-            hasApiKey: hasSecret,
+            ...synced,
+            ...(encApiKey ? { apiKey: encApiKey } : {}),
+            ...(encApiKeys && encApiKeys.length > 0 ? { apiKeys: encApiKeys } : {}),
+            ...(encEntries && encEntries.length > 0 ? { apiKeyEntries: encEntries } : {}),
           };
         }),
       },
@@ -1253,27 +1477,26 @@ export class WorkspaceService {
       routing: {
         ...this.settings.routing,
         endpoints: this.settings.routing.endpoints.map((ep) => {
-          const rawPool = Array.isArray(ep.apiKeys)
-            ? ep.apiKeys.map((k) => k.trim()).filter(Boolean)
-            : [];
-          const hasSecret = Boolean(
-            (ep.apiKey && ep.apiKey.trim().length > 0) ||
-              rawPool.length > 0 ||
-              ep.hasApiKey,
-          );
-          const masked =
-            ep.apiKeyMasked ||
-            (ep.apiKey && ep.apiKey.trim() ? maskApiKeyValue(ep.apiKey) : undefined) ||
-            (rawPool[0] ? maskApiKeyValue(rawPool[0]) : undefined);
-          const maskedPool =
-            rawPool.length > 0
-              ? rawPool.map((k) => (k.includes("••••") ? k : maskApiKeyValue(k)))
-              : undefined;
+          const realEntries = extractRealKeyEntries(ep);
+          const synced = syncEndpointKeyFields(ep, realEntries);
+          const publicEntries = synced.apiKeyEntries?.map((entry) => ({
+            id: entry.id,
+            key: entry.keyMasked || maskApiKeyValue(entry.key ?? ""),
+            keyMasked: entry.keyMasked || maskApiKeyValue(entry.key ?? ""),
+            ...(entry.note ? { note: entry.note } : {}),
+            enabled: entry.enabled !== false,
+            isPrimary: Boolean(entry.isPrimary),
+          }));
+          const maskedPool = synced.apiKeys?.map((k) => maskApiKeyValue(k));
+          const { apiKey: _k, apiKeys: _ks, apiKeyEntries: _ke, ...base } = synced;
           return {
-            ...ep,
-            ...(masked ? { apiKey: masked, apiKeyMasked: masked } : { apiKey: "" }),
-            ...(maskedPool ? { apiKeys: maskedPool } : {}),
-            hasApiKey: hasSecret,
+            ...base,
+            ...(synced.apiKeyMasked
+              ? { apiKey: synced.apiKeyMasked, apiKeyMasked: synced.apiKeyMasked }
+              : { apiKey: "" }),
+            ...(maskedPool && maskedPool.length > 0 ? { apiKeys: maskedPool } : {}),
+            ...(publicEntries && publicEntries.length > 0 ? { apiKeyEntries: publicEntries } : {}),
+            hasApiKey: Boolean(synced.hasApiKey),
           };
         }),
       },
@@ -1291,16 +1514,45 @@ export class WorkspaceService {
         ? stripLegacyPlaceholderEndpoints(rawEndpoints)
         : defaults.routing.endpoints
     ).map((ep) => {
-      let plain: string | undefined;
+      const decryptedEntries: ProviderKeyEntry[] = [];
+      if (Array.isArray(ep.apiKeyEntries)) {
+        for (const entry of ep.apiKeyEntries) {
+          const rawKey = entry.key?.trim();
+          if (!rawKey) continue;
+          if (!rawKey.startsWith("enc:") && !rawKey.includes("••••")) {
+            migratedPlaintext = true;
+          }
+          const dec = this.decryptStoredApiKey(rawKey);
+          if (isRealSecretValue(dec)) {
+            decryptedEntries.push({
+              id: entry.id || makeStableKeyEntryId(dec),
+              key: dec,
+              keyMasked: maskApiKeyValue(dec),
+              ...(entry.note?.trim() ? { note: entry.note.trim() } : {}),
+              enabled: entry.enabled !== false,
+              ...(entry.isPrimary ? { isPrimary: true } : {}),
+            });
+          }
+        }
+      }
+
       if (ep.apiKey) {
         if (!ep.apiKey.startsWith("enc:") && !ep.apiKey.includes("••••")) {
           migratedPlaintext = true;
         }
-        plain = this.decryptStoredApiKey(ep.apiKey) ?? undefined;
+        const plain = this.decryptStoredApiKey(ep.apiKey);
+        if (isRealSecretValue(plain) && !decryptedEntries.some((e) => e.key === plain)) {
+          decryptedEntries.push({
+            id: makeStableKeyEntryId(plain),
+            key: plain,
+            keyMasked: maskApiKeyValue(plain),
+            enabled: true,
+            ...(decryptedEntries.every((e) => !e.isPrimary) ? { isPrimary: true } : {}),
+          });
+        }
       }
-      let decryptedPool: string[] | undefined;
+
       if (Array.isArray(ep.apiKeys) && ep.apiKeys.length > 0) {
-        decryptedPool = [];
         for (const rawKey of ep.apiKeys) {
           const trimmed = rawKey.trim();
           if (!trimmed) continue;
@@ -1308,22 +1560,32 @@ export class WorkspaceService {
             migratedPlaintext = true;
           }
           const dec = this.decryptStoredApiKey(trimmed);
-          if (dec && !dec.includes("••••")) {
-            decryptedPool.push(dec);
+          if (isRealSecretValue(dec) && !decryptedEntries.some((e) => e.key === dec)) {
+            decryptedEntries.push({
+              id: makeStableKeyEntryId(dec),
+              key: dec,
+              keyMasked: maskApiKeyValue(dec),
+              enabled: true,
+              ...(decryptedEntries.every((e) => !e.isPrimary) ? { isPrimary: true } : {}),
+            });
           }
         }
       }
-      const masked =
-        ep.apiKeyMasked ||
-        (plain ? maskApiKeyValue(plain) : undefined) ||
-        (decryptedPool?.[0] ? maskApiKeyValue(decryptedPool[0]) : undefined);
-      return {
-        ...ep,
-        ...(plain ? { apiKey: plain } : {}),
-        ...(decryptedPool !== undefined ? { apiKeys: decryptedPool } : {}),
-        ...(masked ? { apiKeyMasked: masked } : {}),
-        hasApiKey: Boolean(plain || (decryptedPool && decryptedPool.length > 0) || ep.hasApiKey),
-      };
+
+      const customLabel =
+        ep.providerLabel?.trim() ||
+        (ep.label.trim() && ep.label.trim() !== ep.model.trim() ? ep.label.trim() : undefined);
+      const synced = syncEndpointKeyFields(
+        {
+          ...ep,
+          ...(customLabel ? { providerLabel: customLabel } : {}),
+        },
+        decryptedEntries,
+      );
+      if (Boolean(ep.hasApiKey) !== Boolean(synced.hasApiKey)) {
+        migratedPlaintext = true;
+      }
+      return synced;
     });
     const cleanedIds = new Set(cleanedEndpoints.map((e) => e.id));
     const rawGroups = loaded.routing?.groups ?? defaults.routing.groups;
@@ -1331,6 +1593,15 @@ export class WorkspaceService {
       ...g,
       endpointIds: g.endpointIds.filter((id) => cleanedIds.has(id)),
     }));
+    const consolidated = consolidateRoutingDuplicates({
+      ...defaults.routing,
+      ...(loaded.routing ?? {}),
+      endpoints: cleanedEndpoints,
+      groups: cleanedGroups,
+    });
+    if (consolidated.changed) {
+      migratedPlaintext = true;
+    }
     const isLegacyBrokenTurboDefault =
       !loaded.execution?.presetMigratedV2 &&
       loaded.execution?.policy === "always-proceed" &&
@@ -1408,11 +1679,13 @@ export class WorkspaceService {
         ? rawIcon
         : "portrait-light";
 
-    const hasOrchestratorGroup = cleanedGroups.some(
+    const finalEndpoints = consolidated.routing.endpoints;
+    const finalGroups = consolidated.routing.groups;
+    const hasOrchestratorGroup = finalGroups.some(
       (g) => g.id === "group/orchestrator" || g.strategy === "orchestrator",
     );
     const hydratedGroups = hasOrchestratorGroup
-      ? cleanedGroups
+      ? finalGroups
       : [
           {
             id: "group/orchestrator",
@@ -1420,9 +1693,9 @@ export class WorkspaceService {
             description:
               "Pairs a flagship planner model with a fast executor model across planning and execution turns.",
             strategy: "orchestrator" as const,
-            endpointIds: cleanedEndpoints.filter((e) => e.enabled).map((e) => e.id),
+            endpointIds: finalEndpoints.filter((e) => e.enabled).map((e) => e.id),
           },
-          ...cleanedGroups,
+          ...finalGroups,
         ];
 
     const merged: DesktopSettings = {
@@ -1430,7 +1703,8 @@ export class WorkspaceService {
       routing: {
         ...defaults.routing,
         ...(loaded.routing ?? {}),
-        endpoints: cleanedEndpoints,
+        activeGroupId: consolidated.routing.activeGroupId,
+        endpoints: finalEndpoints,
         groups: hydratedGroups,
       },
       execution: migratedExecution,
@@ -1448,10 +1722,11 @@ export class WorkspaceService {
     };
     if (
       migratedPlaintext ||
+      consolidated.changed ||
       isLegacyBrokenTurboDefault ||
       !loaded.execution?.presetMigratedV2 ||
       rawIcon === "portrait-dark" ||
-      (rawEndpoints && cleanedEndpoints.length !== rawEndpoints.length)
+      (rawEndpoints && finalEndpoints.length !== rawEndpoints.length)
     ) {
       writeJsonAtomic(this.settingsFile, this.serializeSettingsForDisk(merged));
     }
@@ -1577,7 +1852,7 @@ export class WorkspaceService {
 
     this.settings = {
       schemaVersion: 1,
-      routing: patch.routing ? { ...this.settings.routing, ...patch.routing } : this.settings.routing,
+      routing: patch.routing ? this.mergeRoutingSecrets(patch.routing) : this.settings.routing,
       execution: patch.execution
         ? { ...this.settings.execution, ...patch.execution }
         : this.settings.execution,
@@ -1637,60 +1912,177 @@ export class WorkspaceService {
     return this.updateSettings({ projectOverrides: next });
   }
 
-  updateRoutingConfig(routing: RoutingPoolConfig): RoutingPoolConfig {
+  private mergeRoutingSecrets(routing: RoutingPoolConfig): RoutingPoolConfig {
     const existingById = new Map(this.settings.routing.endpoints.map((ep) => [ep.id, ep]));
+    const prevEntriesByProvider = new Map<string, ProviderKeyEntry[]>();
+    const prevLabelByProvider = new Map<string, string>();
+    for (const prevEp of this.settings.routing.endpoints) {
+      const pKey = normalizeProviderGroupKey(prevEp.dialect, prevEp.baseUrl);
+      const list = prevEntriesByProvider.get(pKey) ?? [];
+      const seen = new Set(list.map((e) => e.key!.trim()));
+      for (const entry of extractRealKeyEntries(prevEp)) {
+        if (!seen.has(entry.key!.trim())) {
+          seen.add(entry.key!.trim());
+          list.push(entry);
+        }
+      }
+      prevEntriesByProvider.set(pKey, list);
+      if (!prevLabelByProvider.has(pKey)) {
+        const lbl =
+          prevEp.providerLabel?.trim() ||
+          (prevEp.label.trim() && prevEp.label.trim() !== prevEp.model.trim()
+            ? prevEp.label.trim()
+            : undefined);
+        if (lbl) prevLabelByProvider.set(pKey, lbl);
+      }
+    }
+
+    const resolveMaskedSecret = (
+      rawOrMasked: string | undefined,
+      entryId: string | undefined,
+      idx: number,
+      candidates: readonly ProviderKeyEntry[],
+    ): ProviderKeyEntry | undefined => {
+      const rawStr = typeof rawOrMasked === "string" ? rawOrMasked.trim() : "";
+      if (rawStr.length > 0 && !rawStr.includes("••••") && !rawStr.startsWith("enc:")) {
+        const clean = rawStr;
+        const existingMatch = candidates.find((c) => c.key === clean);
+        return {
+          id: entryId || existingMatch?.id || makeStableKeyEntryId(clean),
+          key: clean,
+          keyMasked: maskApiKeyValue(clean),
+          ...(existingMatch?.note ? { note: existingMatch.note } : {}),
+          enabled: existingMatch?.enabled !== false,
+          ...(existingMatch?.isPrimary ? { isPrimary: true } : {}),
+        };
+      }
+      if (entryId) {
+        const byId = candidates.find((c) => c.id === entryId);
+        if (byId) return byId;
+      }
+      if (rawStr && rawStr.includes("••••")) {
+        const byMask = candidates.find((c) => maskApiKeyValue(c.key!) === rawStr);
+        if (byMask) return byMask;
+        if (candidates[idx]) return candidates[idx];
+      }
+      return undefined;
+    };
+
     const mergedEndpoints = routing.endpoints.map((ep) => {
       const prev = existingById.get(ep.id);
-      let nextApiKey = ep.apiKey;
-      let nextApiKeyMasked = ep.apiKeyMasked;
-      if (
-        (!ep.apiKey || ep.apiKey.includes("••••")) &&
-        prev?.apiKey &&
-        !prev.apiKey.includes("••••")
-      ) {
-        nextApiKey = prev.apiKey;
-        nextApiKeyMasked = prev.apiKeyMasked || maskApiKeyValue(prev.apiKey);
-      } else if (ep.apiKey && !ep.apiKey.includes("••••")) {
-        const cleanKey = ep.apiKey.trim();
-        nextApiKey = cleanKey;
-        nextApiKeyMasked = cleanKey ? maskApiKeyValue(cleanKey) : undefined;
+      const pKey = normalizeProviderGroupKey(ep.dialect, ep.baseUrl);
+      const prevEpEntries = prev ? extractRealKeyEntries(prev) : [];
+      const providerEntries = prevEntriesByProvider.get(pKey) ?? [];
+      const candidates = [...prevEpEntries];
+      const candSeen = new Set(candidates.map((c) => c.key!));
+      for (const pe of providerEntries) {
+        if (!candSeen.has(pe.key!)) {
+          candSeen.add(pe.key!);
+          candidates.push(pe);
+        }
       }
 
-      let nextApiKeys: string[] | undefined = ep.apiKeys ? [...ep.apiKeys] : undefined;
-      if (Array.isArray(ep.apiKeys)) {
-        const prevPool = Array.isArray(prev?.apiKeys)
-          ? prev.apiKeys.filter((k) => k.trim() && !k.includes("••••"))
-          : [];
-        const resolvedPool: string[] = [];
-        ep.apiKeys.forEach((entry, idx) => {
-          const trimmed = entry.trim();
-          if (!trimmed) return;
-          if (trimmed.includes("••••")) {
-            const matchedPrev =
-              prevPool.find((pk) => maskApiKeyValue(pk) === trimmed) ?? prevPool[idx];
-            if (matchedPrev) resolvedPool.push(matchedPrev);
-          } else {
-            resolvedPool.push(trimmed);
-          }
+      let resolvedEntries: ProviderKeyEntry[];
+      if (Array.isArray(ep.apiKeyEntries)) {
+        resolvedEntries = [];
+        ep.apiKeyEntries.forEach((incoming, idx) => {
+          const match = resolveMaskedSecret(incoming.key ?? incoming.keyMasked, incoming.id, idx, candidates);
+          if (!match || !isRealSecretValue(match.key)) return;
+          resolvedEntries.push({
+            id: incoming.id?.trim() || match.id,
+            key: match.key.trim(),
+            keyMasked: maskApiKeyValue(match.key.trim()),
+            ...(incoming.note !== undefined
+              ? incoming.note.trim()
+                ? { note: incoming.note.trim() }
+                : {}
+              : match.note
+                ? { note: match.note }
+                : {}),
+            enabled: incoming.enabled !== undefined ? incoming.enabled : match.enabled !== false,
+            ...(incoming.isPrimary ? { isPrimary: true } : {}),
+          });
         });
-        nextApiKeys = resolvedPool;
-      } else if (prev?.apiKeys && prev.apiKeys.length > 0 && ep.apiKeys === undefined) {
-        nextApiKeys = [...prev.apiKeys];
+      } else if (Array.isArray(ep.apiKeys)) {
+        resolvedEntries = [];
+        ep.apiKeys.forEach((rawKey, idx) => {
+          const match = resolveMaskedSecret(rawKey, undefined, idx, candidates);
+          if (!match || !isRealSecretValue(match.key)) return;
+          resolvedEntries.push({ ...match, isPrimary: idx === 0 });
+        });
+      } else if (isRealSecretValue(ep.apiKey)) {
+        const clean = ep.apiKey.trim();
+        const others = (prevEpEntries.length > 0 ? prevEpEntries : providerEntries).filter(
+          (e) => e.key !== clean,
+        );
+        const existingMatch = candidates.find((e) => e.key === clean);
+        resolvedEntries = [
+          {
+            id: existingMatch?.id || makeStableKeyEntryId(clean),
+            key: clean,
+            keyMasked: maskApiKeyValue(clean),
+            ...(existingMatch?.note ? { note: existingMatch.note } : {}),
+            enabled: true,
+            isPrimary: true,
+          },
+          ...others.map((o) => ({ ...o, isPrimary: false })),
+        ];
+      } else {
+        resolvedEntries = prevEpEntries.length > 0 ? prevEpEntries : providerEntries;
       }
 
-      const hasApiKey = Boolean(
-        (nextApiKey && !nextApiKey.includes("••••") && nextApiKey.trim().length > 0) ||
-          (nextApiKeys && nextApiKeys.length > 0),
+      const providerLabel =
+        ep.providerLabel?.trim() ||
+        prev?.providerLabel?.trim() ||
+        prevLabelByProvider.get(pKey);
+
+      return syncEndpointKeyFields(
+        {
+          ...ep,
+          ...(providerLabel ? { providerLabel } : {}),
+        },
+        resolvedEntries,
       );
-      return {
-        ...ep,
-        ...(nextApiKey !== undefined ? { apiKey: nextApiKey } : {}),
-        ...(nextApiKeys !== undefined ? { apiKeys: nextApiKeys } : {}),
-        ...(nextApiKeyMasked !== undefined ? { apiKeyMasked: nextApiKeyMasked } : {}),
-        hasApiKey,
-      };
     });
-    this.updateSettings({ routing: { ...routing, endpoints: mergedEndpoints } });
+
+    return consolidateRoutingDuplicates({ ...routing, endpoints: mergedEndpoints }).routing;
+  }
+
+  getEndpointKeysForCopy(params: {
+    readonly dialect: ProtocolDialect;
+    readonly baseUrl: string;
+    readonly keyId?: string;
+    readonly all?: boolean;
+  }): string[] {
+    const targetGroup = normalizeProviderGroupKey(params.dialect, params.baseUrl);
+    const seen = new Set<string>();
+    const entries: ProviderKeyEntry[] = [];
+    for (const ep of this.settings.routing.endpoints) {
+      if (normalizeProviderGroupKey(ep.dialect, ep.baseUrl) !== targetGroup) continue;
+      for (const entry of extractRealKeyEntries(ep)) {
+        if (!entry.key || seen.has(entry.key)) continue;
+        seen.add(entry.key);
+        entries.push(entry);
+      }
+    }
+    if (params.keyId) {
+      const matched = entries.find((e) => e.id === params.keyId);
+      return matched?.key ? [matched.key] : [];
+    }
+    if (params.all) {
+      return entries.map((e) => e.key!).filter(Boolean);
+    }
+    return entries[0]?.key ? [entries[0].key] : [];
+  }
+
+  updateRoutingConfig(routing: RoutingPoolConfig): RoutingPoolConfig {
+    const merged = this.mergeRoutingSecrets(routing);
+    this.settings = {
+      ...this.settings,
+      routing: merged,
+    };
+    writeJsonAtomic(this.settingsFile, this.serializeSettingsForDisk(this.settings));
+    this.emitEvent?.({ type: "settings:updated", payload: this.getPublicSettings() });
     return this.settings.routing;
   }
 
@@ -2027,14 +2419,18 @@ export class WorkspaceService {
     const storedMatch = this.settings.routing.endpoints.find(
       (ep) =>
         ep.dialect === params.dialect &&
-        ep.baseUrl.trim().replace(/\/+$/, "") === cleanBase &&
-        Boolean(ep.apiKey && !ep.apiKey.includes("••••")),
+        ep.baseUrl.trim().replace(/\/+$/, "").toLowerCase() === cleanBase.toLowerCase() &&
+        extractRealKeyEntries(ep).some((e) => e.enabled !== false && isRealSecretValue(e.key)),
     );
+    const storedKey = storedMatch
+      ? extractRealKeyEntries(storedMatch).find((e) => e.enabled !== false && isRealSecretValue(e.key))
+          ?.key
+      : undefined;
     const key =
       params.apiKey && params.apiKey.trim() && !params.apiKey.includes("••••")
         ? params.apiKey.trim()
-        : storedMatch?.apiKey?.trim()
-          ? storedMatch.apiKey.trim()
+        : storedKey?.trim()
+          ? storedKey.trim()
           : params.dialect === "anthropic-messages"
             ? process.env["ANTHROPIC_API_KEY"]
             : params.dialect === "gemini"

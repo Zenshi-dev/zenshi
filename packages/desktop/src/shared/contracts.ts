@@ -194,14 +194,25 @@ export interface DesktopTokenUsage {
   readonly estimatedCostUsd?: number;
 }
 
+export interface ProviderKeyEntry {
+  readonly id: string;
+  readonly key?: string;
+  readonly keyMasked?: string;
+  readonly note?: string;
+  readonly enabled?: boolean;
+  readonly isPrimary?: boolean;
+}
+
 export interface ModelEndpointConfig {
   readonly id: string;
   readonly label: string;
+  readonly providerLabel?: string;
   readonly dialect: ProtocolDialect;
   readonly baseUrl: string;
   readonly model: string;
   readonly apiKey?: string;
   readonly apiKeys?: readonly string[];
+  readonly apiKeyEntries?: readonly ProviderKeyEntry[];
   readonly apiKeyMasked?: string;
   readonly hasApiKey?: boolean;
   readonly wireModel?: string;
@@ -2298,6 +2309,15 @@ export interface DesktopRpcMap {
       readonly apiKey?: string;
     };
     readonly result: EndpointTestResult;
+  };
+  "router.copyKeys": {
+    readonly params: {
+      readonly dialect: ProtocolDialect;
+      readonly baseUrl: string;
+      readonly keyId?: string;
+      readonly all?: boolean;
+    };
+    readonly result: { readonly ok: boolean; readonly count: number };
   };
   "router.detectSubscriptions": {
     readonly params: Record<string, never>;

@@ -395,9 +395,16 @@ export function attachStartupLoadingOverlay(
     }, remaining);
   };
 
-  win.webContents.once("did-finish-load", beginSmoothDismiss);
+  const hostWebContents = win.webContents;
+  hostWebContents.once("did-finish-load", beginSmoothDismiss);
   win.once("closed", () => {
-    win.webContents.off("did-finish-load", beginSmoothDismiss);
+    try {
+      if (!hostWebContents.isDestroyed()) {
+        hostWebContents.off("did-finish-load", beginSmoothDismiss);
+      }
+    } catch {
+      // Host webContents already torn down during window close
+    }
     finalizeRemoval();
   });
 

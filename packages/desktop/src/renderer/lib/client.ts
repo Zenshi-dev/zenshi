@@ -1799,6 +1799,28 @@ function createBrowserPreviewBridge(): ZenshiDesktopBridge {
               discoveredModels: [p.model],
             };
           }
+          case "router.copyKeys": {
+            const p = params as DesktopRpcMap["router.copyKeys"]["params"];
+            const norm = (u: string) => u.trim().replace(/\/+$/, "").toLowerCase();
+            const keys = new Set<string>();
+            for (const ep of settings.routing.endpoints) {
+              if (ep.dialect !== p.dialect || norm(ep.baseUrl) !== norm(p.baseUrl)) continue;
+              if (Array.isArray(ep.apiKeyEntries)) {
+                for (const entry of ep.apiKeyEntries) {
+                  if (p.keyId && entry.id !== p.keyId) continue;
+                  const val = entry.keyMasked || entry.key;
+                  if (val) keys.add(val);
+                }
+              } else if (ep.apiKeyMasked || ep.apiKey) {
+                keys.add(ep.apiKeyMasked || ep.apiKey!);
+              }
+            }
+            const list = Array.from(keys);
+            if (list.length > 0 && typeof navigator !== "undefined" && navigator.clipboard) {
+              void navigator.clipboard.writeText(p.all ? list.join("\n") : list[0]!);
+            }
+            return { ok: list.length > 0, count: p.all ? list.length : Math.min(1, list.length) };
+          }
           case "router.detectSubscriptions": {
             return [
               {

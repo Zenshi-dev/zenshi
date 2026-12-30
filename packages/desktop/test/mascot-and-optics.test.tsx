@@ -371,12 +371,11 @@ describe("Zenshi Starflower Ink Spirit Mascot Rig & 30-Locale Optical Parity", (
       </I18nProvider>,
     );
     expect(modelsHtml).toContain('data-testid="provider-card"');
+    expect(modelsHtml).toContain('data-expanded="false"');
+    expect(modelsHtml).toContain("编辑");
     expect(modelsHtml).toContain("服务商");
     expect(modelsHtml).toContain("默认与辅助模型");
     expect(modelsHtml).toContain("智能路由");
-    expect(modelsHtml).toContain("保存并获取模型");
-    expect(modelsHtml).toContain("1M");
-    expect(modelsHtml).toContain("推理");
     expect(modelsHtml).toContain("快速接入官方与主流服务商");
     expect(modelsHtml).toContain("自定义兼容接口");
   });

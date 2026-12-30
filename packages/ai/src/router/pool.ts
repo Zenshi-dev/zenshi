@@ -500,9 +500,10 @@ export class AccountPool {
 
     const state = this.getOrCreateState(endpointId, now);
     const total = keys.length;
-    const startSlot = state.nextKeySlot % total;
+    const isStickyPrimary = ep.keySelectionMode === "sticky-primary";
+    const startSlot = isStickyPrimary ? 0 : state.nextKeySlot % total;
 
-    // 1. Scan in round-robin order for a healthy key not in excludedKeys.
+    // 1. Scan in sticky-primary (slot 0 first) or round-robin order for a healthy key not in excludedKeys.
     for (let offset = 0; offset < total; offset += 1) {
       const idx = (startSlot + offset) % total;
       const candidateKey = keys[idx]!;
@@ -511,7 +512,9 @@ export class AccountPool {
       }
       const keyState = state.keyStates.get(candidateKey);
       if (!keyState || now >= keyState.cooldownUntil) {
-        state.nextKeySlot = (idx + 1) % total;
+        if (!isStickyPrimary) {
+          state.nextKeySlot = (idx + 1) % total;
+        }
         return candidateKey;
       }
     }
@@ -546,7 +549,8 @@ export class AccountPool {
 
     const state = this.getOrCreateState(endpointId, now);
     const total = keys.length;
-    const startSlot = state.nextKeySlot % total;
+    const isStickyPrimary = ep.keySelectionMode === "sticky-primary";
+    const startSlot = isStickyPrimary ? 0 : state.nextKeySlot % total;
     for (let offset = 0; offset < total; offset += 1) {
       const idx = (startSlot + offset) % total;
       const candidateKey = keys[idx]!;

@@ -213,6 +213,7 @@ export interface ModelEndpointConfig {
   readonly apiKey?: string;
   readonly apiKeys?: readonly string[];
   readonly apiKeyEntries?: readonly ProviderKeyEntry[];
+  readonly keySelectionMode?: "round-robin" | "sticky-primary";
   readonly apiKeyMasked?: string;
   readonly hasApiKey?: boolean;
   readonly wireModel?: string;

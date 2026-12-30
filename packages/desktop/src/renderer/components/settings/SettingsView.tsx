@@ -293,6 +293,7 @@ interface ProviderGroupView {
   readonly baseUrl: string;
   readonly endpoints: readonly ModelEndpointConfig[];
   readonly keyEntries: readonly ProviderKeyEntry[];
+  readonly keySelectionMode: "round-robin" | "sticky-primary";
   readonly hasApiKey: boolean;
   readonly apiKeyMasked?: string;
   readonly allEnabled: boolean;
@@ -422,6 +423,11 @@ function buildProviderGroups(
       isLocal ||
       keyEntries.some((k) => k.enabled !== false) ||
       entry.list.some((e) => Boolean(e.hasApiKey));
+    const keySelectionMode: "round-robin" | "sticky-primary" = entry.list.some(
+      (e) => e.keySelectionMode === "sticky-primary",
+    )
+      ? "sticky-primary"
+      : "round-robin";
     groups.push({
       key,
       ...(matchedPreset ? { presetId: matchedPreset.id } : {}),
@@ -431,6 +437,7 @@ function buildProviderGroups(
       baseUrl: entry.baseUrl,
       endpoints: dedupedEndpoints,
       keyEntries,
+      keySelectionMode,
       hasApiKey,
       ...(masked ? { apiKeyMasked: masked } : {}),
       allEnabled: entry.list.every((e) => e.enabled),
@@ -824,18 +831,18 @@ export function SettingsView({
   );
 
   const [updaterState, setUpdaterState] = useState<AppUpdaterState>(() => ({
-    currentVersion: "0.1.0",
+    currentVersion: "0.1.2",
     channel: "stable",
-    feedUrl: "https://releases.zenshi.dev/desktop/stable",
+    feedUrl: "https://github.com/koko2376/zenshi/releases/latest/download/latest.yml",
     status: "idle",
     isPackaged: false,
     downloadProgressPct: 0,
     runtime: {
-      activeVersion: "0.1.0",
+      activeVersion: "0.1.2",
       activeEntryPath: null,
       lastKnownGoodVersion: null,
       lastKnownGoodEntryPath: null,
-      installedVersions: ["0.1.0"],
+      installedVersions: ["0.1.2"],
       updatedAt: Date.now(),
     },
   }));
@@ -4508,13 +4515,56 @@ export function SettingsView({
                                             data-testid="provider-key-pool"
                                             className="space-y-1.5 pt-1"
                                           >
-                                            <div className="flex items-center justify-between text-[11px] font-medium text-zenshi-muted">
+                                            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-medium text-zenshi-muted">
                                               <span>
                                                 {t("settings.models.keyPoolLabel")}
                                                 {grp.keyEntries.length > 0
                                                   ? ` (${activeKeyCount}/${grp.keyEntries.length})`
                                                   : ""}
                                               </span>
+                                              {grp.keyEntries.length > 1 ? (
+                                                <div
+                                                  data-testid="provider-key-mode-toggle"
+                                                  className="inline-flex items-center rounded-md border border-zenshi-border bg-zenshi-bg p-0.5 text-[11px]"
+                                                >
+                                                  {(["round-robin", "sticky-primary"] as const).map(
+                                                    (mode) => {
+                                                      const active = grp.keySelectionMode === mode;
+                                                      return (
+                                                        <button
+                                                          key={mode}
+                                                          type="button"
+                                                          aria-pressed={active}
+                                                          onClick={() => {
+                                                            const nextEndpoints =
+                                                              latestSettingsRef.current.routing.endpoints.map(
+                                                                (ep) => {
+                                                                  const k = `${ep.dialect}::${normalizeProviderUrl(ep.baseUrl)}`;
+                                                                  return k === grp.key
+                                                                    ? { ...ep, keySelectionMode: mode }
+                                                                    : ep;
+                                                                },
+                                                              );
+                                                            void commitRouting({
+                                                              ...latestSettingsRef.current.routing,
+                                                              endpoints: nextEndpoints,
+                                                            });
+                                                          }}
+                                                          className={`inline-flex h-5 items-center rounded px-2 font-normal transition-colors ${
+                                                            active
+                                                              ? "bg-[var(--zenshi-fill-muted)] font-medium text-zenshi-fg"
+                                                              : "text-zenshi-muted hover:text-zenshi-fg"
+                                                          }`}
+                                                        >
+                                                          {mode === "round-robin"
+                                                            ? t("settings.models.keyModeRoundRobin")
+                                                            : t("settings.models.keyModeStickyPrimary")}
+                                                        </button>
+                                                      );
+                                                    },
+                                                  )}
+                                                </div>
+                                              ) : null}
                                             </div>
 
                                             {grp.keyEntries.map((entry) => {

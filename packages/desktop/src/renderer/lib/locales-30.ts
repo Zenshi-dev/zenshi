@@ -955,7 +955,9 @@ export const EXTRA_LOCALE_MESSAGES: Readonly<
     "settings.models.contextWindowLabel": "上下文視窗",
     "settings.models.editContextWindow": "修改上下文視窗",
     "settings.models.applyContext": "套用",
-    "settings.models.autoContext": "自動"
+    "settings.models.autoContext": "自動",
+    "settings.models.keyModeRoundRobin": "輪詢均衡",
+    "settings.models.keyModeStickyPrimary": "首選優先"
   },
   "ja": {
     "section.chat": "会話",
@@ -1746,7 +1748,9 @@ export const EXTRA_LOCALE_MESSAGES: Readonly<
     "settings.models.contextWindowLabel": "Context window",
     "settings.models.editContextWindow": "Edit context window",
     "settings.models.applyContext": "Apply",
-    "settings.models.autoContext": "Auto"
+    "settings.models.autoContext": "Auto",
+    "settings.models.keyModeRoundRobin": "Round-robin",
+    "settings.models.keyModeStickyPrimary": "Primary first"
   },
   "ko": {
     "section.chat": "대화",
@@ -2537,7 +2541,9 @@ export const EXTRA_LOCALE_MESSAGES: Readonly<
     "settings.models.contextWindowLabel": "Context window",
     "settings.models.editContextWindow": "Edit context window",
     "settings.models.applyContext": "Apply",
-    "settings.models.autoContext": "Auto"
+    "settings.models.autoContext": "Auto",
+    "settings.models.keyModeRoundRobin": "Round-robin",
+    "settings.models.keyModeStickyPrimary": "Primary first"
   },
   "de": {
     "section.chat": "Unterhaltung",
@@ -3328,7 +3334,9 @@ export const EXTRA_LOCALE_MESSAGES: Readonly<
     "settings.models.contextWindowLabel": "Context window",
     "settings.models.editContextWindow": "Edit context window",
     "settings.models.applyContext": "Apply",
-    "settings.models.autoContext": "Auto"
+    "settings.models.autoContext": "Auto",
+    "settings.models.keyModeRoundRobin": "Round-robin",
+    "settings.models.keyModeStickyPrimary": "Primary first"
   },
   "fr": {
     "section.chat": "Conversation",
@@ -4119,7 +4127,9 @@ export const EXTRA_LOCALE_MESSAGES: Readonly<
     "settings.models.contextWindowLabel": "Context window",
     "settings.models.editContextWindow": "Edit context window",
     "settings.models.applyContext": "Apply",
-    "settings.models.autoContext": "Auto"
+    "settings.models.autoContext": "Auto",
+    "settings.models.keyModeRoundRobin": "Round-robin",
+    "settings.models.keyModeStickyPrimary": "Primary first"
   },
   "es": {
     "section.chat": "Conversación",
@@ -4910,7 +4920,9 @@ export const EXTRA_LOCALE_MESSAGES: Readonly<
     "settings.models.contextWindowLabel": "Context window",
     "settings.models.editContextWindow": "Edit context window",
     "settings.models.applyContext": "Apply",
-    "settings.models.autoContext": "Auto"
+    "settings.models.autoContext": "Auto",
+    "settings.models.keyModeRoundRobin": "Round-robin",
+    "settings.models.keyModeStickyPrimary": "Primary first"
   },
   "es-419": {
     "section.chat": "Conversación",
@@ -5701,7 +5713,9 @@ export const EXTRA_LOCALE_MESSAGES: Readonly<
     "settings.models.contextWindowLabel": "Context window",
     "settings.models.editContextWindow": "Edit context window",
     "settings.models.applyContext": "Apply",
-    "settings.models.autoContext": "Auto"
+    "settings.models.autoContext": "Auto",
+    "settings.models.keyModeRoundRobin": "Round-robin",
+    "settings.models.keyModeStickyPrimary": "Primary first"
   },
   "pt-BR": {
     "section.chat": "Conversa",
@@ -6492,7 +6506,9 @@ export const EXTRA_LOCALE_MESSAGES: Readonly<
     "settings.models.contextWindowLabel": "Context window",
     "settings.models.editContextWindow": "Edit context window",
     "settings.models.applyContext": "Apply",
-    "settings.models.autoContext": "Auto"
+    "settings.models.autoContext": "Auto",
+    "settings.models.keyModeRoundRobin": "Round-robin",
+    "settings.models.keyModeStickyPrimary": "Primary first"
   },
   "ru": {
     "section.chat": "Чат",
@@ -7283,7 +7299,9 @@ export const EXTRA_LOCALE_MESSAGES: Readonly<
     "settings.models.contextWindowLabel": "Context window",
     "settings.models.editContextWindow": "Edit context window",
     "settings.models.applyContext": "Apply",
-    "settings.models.autoContext": "Auto"
+    "settings.models.autoContext": "Auto",
+    "settings.models.keyModeRoundRobin": "Round-robin",
+    "settings.models.keyModeStickyPrimary": "Primary first"
   },
   "it": {
     "section.chat": "Conversazione",
@@ -8074,7 +8092,9 @@ export const EXTRA_LOCALE_MESSAGES: Readonly<
     "settings.models.contextWindowLabel": "Context window",
     "settings.models.editContextWindow": "Edit context window",
     "settings.models.applyContext": "Apply",
-    "settings.models.autoContext": "Auto"
+    "settings.models.autoContext": "Auto",
+    "settings.models.keyModeRoundRobin": "Round-robin",
+    "settings.models.keyModeStickyPrimary": "Primary first"
   },
   "nl": {
     "section.chat": "Gesprek",
@@ -8865,7 +8885,9 @@ export const EXTRA_LOCALE_MESSAGES: Readonly<
     "settings.models.contextWindowLabel": "Context window",
     "settings.models.editContextWindow": "Edit context window",
     "settings.models.applyContext": "Apply",
-    "settings.models.autoContext": "Auto"
+    "settings.models.autoContext": "Auto",
+    "settings.models.keyModeRoundRobin": "Round-robin",
+    "settings.models.keyModeStickyPrimary": "Primary first"
   },
   "pl": {
     "section.chat": "Rozmowa",
@@ -9656,7 +9678,9 @@ export const EXTRA_LOCALE_MESSAGES: Readonly<
     "settings.models.contextWindowLabel": "Context window",
     "settings.models.editContextWindow": "Edit context window",
     "settings.models.applyContext": "Apply",
-    "settings.models.autoContext": "Auto"
+    "settings.models.autoContext": "Auto",
+    "settings.models.keyModeRoundRobin": "Round-robin",
+    "settings.models.keyModeStickyPrimary": "Primary first"
   },
   "tr": {
     "section.chat": "Görüşme",
@@ -10447,7 +10471,9 @@ export const EXTRA_LOCALE_MESSAGES: Readonly<
     "settings.models.contextWindowLabel": "Context window",
     "settings.models.editContextWindow": "Edit context window",
     "settings.models.applyContext": "Apply",
-    "settings.models.autoContext": "Auto"
+    "settings.models.autoContext": "Auto",
+    "settings.models.keyModeRoundRobin": "Round-robin",
+    "settings.models.keyModeStickyPrimary": "Primary first"
   },
   "vi": {
     "section.chat": "Cuộc trò chuyện",
@@ -11238,7 +11264,9 @@ export const EXTRA_LOCALE_MESSAGES: Readonly<
     "settings.models.contextWindowLabel": "Context window",
     "settings.models.editContextWindow": "Edit context window",
     "settings.models.applyContext": "Apply",
-    "settings.models.autoContext": "Auto"
+    "settings.models.autoContext": "Auto",
+    "settings.models.keyModeRoundRobin": "Round-robin",
+    "settings.models.keyModeStickyPrimary": "Primary first"
   },
   "th": {
     "section.chat": "การสนทนา",
@@ -12029,7 +12057,9 @@ export const EXTRA_LOCALE_MESSAGES: Readonly<
     "settings.models.contextWindowLabel": "Context window",
     "settings.models.editContextWindow": "Edit context window",
     "settings.models.applyContext": "Apply",
-    "settings.models.autoContext": "Auto"
+    "settings.models.autoContext": "Auto",
+    "settings.models.keyModeRoundRobin": "Round-robin",
+    "settings.models.keyModeStickyPrimary": "Primary first"
   },
   "id": {
     "section.chat": "Percakapan",
@@ -12820,7 +12850,9 @@ export const EXTRA_LOCALE_MESSAGES: Readonly<
     "settings.models.contextWindowLabel": "Context window",
     "settings.models.editContextWindow": "Edit context window",
     "settings.models.applyContext": "Apply",
-    "settings.models.autoContext": "Auto"
+    "settings.models.autoContext": "Auto",
+    "settings.models.keyModeRoundRobin": "Round-robin",
+    "settings.models.keyModeStickyPrimary": "Primary first"
   },
   "ms": {
     "section.chat": "Perbualan",
@@ -13611,7 +13643,9 @@ export const EXTRA_LOCALE_MESSAGES: Readonly<
     "settings.models.contextWindowLabel": "Context window",
     "settings.models.editContextWindow": "Edit context window",
     "settings.models.applyContext": "Apply",
-    "settings.models.autoContext": "Auto"
+    "settings.models.autoContext": "Auto",
+    "settings.models.keyModeRoundRobin": "Round-robin",
+    "settings.models.keyModeStickyPrimary": "Primary first"
   },
   "fil": {
     "section.chat": "Pag-uusap",
@@ -14402,7 +14436,9 @@ export const EXTRA_LOCALE_MESSAGES: Readonly<
     "settings.models.contextWindowLabel": "Context window",
     "settings.models.editContextWindow": "Edit context window",
     "settings.models.applyContext": "Apply",
-    "settings.models.autoContext": "Auto"
+    "settings.models.autoContext": "Auto",
+    "settings.models.keyModeRoundRobin": "Round-robin",
+    "settings.models.keyModeStickyPrimary": "Primary first"
   },
   "hi": {
     "section.chat": "बातचीत",
@@ -15193,7 +15229,9 @@ export const EXTRA_LOCALE_MESSAGES: Readonly<
     "settings.models.contextWindowLabel": "Context window",
     "settings.models.editContextWindow": "Edit context window",
     "settings.models.applyContext": "Apply",
-    "settings.models.autoContext": "Auto"
+    "settings.models.autoContext": "Auto",
+    "settings.models.keyModeRoundRobin": "Round-robin",
+    "settings.models.keyModeStickyPrimary": "Primary first"
   },
   "bn": {
     "section.chat": "কথোপকথন",
@@ -15984,7 +16022,9 @@ export const EXTRA_LOCALE_MESSAGES: Readonly<
     "settings.models.contextWindowLabel": "Context window",
     "settings.models.editContextWindow": "Edit context window",
     "settings.models.applyContext": "Apply",
-    "settings.models.autoContext": "Auto"
+    "settings.models.autoContext": "Auto",
+    "settings.models.keyModeRoundRobin": "Round-robin",
+    "settings.models.keyModeStickyPrimary": "Primary first"
   },
   "cs": {
     "section.chat": "Konverzace",
@@ -16775,7 +16815,9 @@ export const EXTRA_LOCALE_MESSAGES: Readonly<
     "settings.models.contextWindowLabel": "Context window",
     "settings.models.editContextWindow": "Edit context window",
     "settings.models.applyContext": "Apply",
-    "settings.models.autoContext": "Auto"
+    "settings.models.autoContext": "Auto",
+    "settings.models.keyModeRoundRobin": "Round-robin",
+    "settings.models.keyModeStickyPrimary": "Primary first"
   },
   "fi": {
     "section.chat": "Keskustelu",
@@ -17566,7 +17608,9 @@ export const EXTRA_LOCALE_MESSAGES: Readonly<
     "settings.models.contextWindowLabel": "Context window",
     "settings.models.editContextWindow": "Edit context window",
     "settings.models.applyContext": "Apply",
-    "settings.models.autoContext": "Auto"
+    "settings.models.autoContext": "Auto",
+    "settings.models.keyModeRoundRobin": "Round-robin",
+    "settings.models.keyModeStickyPrimary": "Primary first"
   },
   "kk": {
     "section.chat": "Әңгіме",
@@ -18357,7 +18401,9 @@ export const EXTRA_LOCALE_MESSAGES: Readonly<
     "settings.models.contextWindowLabel": "Context window",
     "settings.models.editContextWindow": "Edit context window",
     "settings.models.applyContext": "Apply",
-    "settings.models.autoContext": "Auto"
+    "settings.models.autoContext": "Auto",
+    "settings.models.keyModeRoundRobin": "Round-robin",
+    "settings.models.keyModeStickyPrimary": "Primary first"
   },
   "ro": {
     "section.chat": "Conversație",
@@ -19148,7 +19194,9 @@ export const EXTRA_LOCALE_MESSAGES: Readonly<
     "settings.models.contextWindowLabel": "Context window",
     "settings.models.editContextWindow": "Edit context window",
     "settings.models.applyContext": "Apply",
-    "settings.models.autoContext": "Auto"
+    "settings.models.autoContext": "Auto",
+    "settings.models.keyModeRoundRobin": "Round-robin",
+    "settings.models.keyModeStickyPrimary": "Primary first"
   },
   "si": {
     "section.chat": "සංවාදය",
@@ -19939,7 +19987,9 @@ export const EXTRA_LOCALE_MESSAGES: Readonly<
     "settings.models.contextWindowLabel": "Context window",
     "settings.models.editContextWindow": "Edit context window",
     "settings.models.applyContext": "Apply",
-    "settings.models.autoContext": "Auto"
+    "settings.models.autoContext": "Auto",
+    "settings.models.keyModeRoundRobin": "Round-robin",
+    "settings.models.keyModeStickyPrimary": "Primary first"
   },
   "sv": {
     "section.chat": "Konversation",
@@ -20730,7 +20780,9 @@ export const EXTRA_LOCALE_MESSAGES: Readonly<
     "settings.models.contextWindowLabel": "Context window",
     "settings.models.editContextWindow": "Edit context window",
     "settings.models.applyContext": "Apply",
-    "settings.models.autoContext": "Auto"
+    "settings.models.autoContext": "Auto",
+    "settings.models.keyModeRoundRobin": "Round-robin",
+    "settings.models.keyModeStickyPrimary": "Primary first"
   },
   "uk": {
     "section.chat": "Розмова",
@@ -21521,7 +21573,9 @@ export const EXTRA_LOCALE_MESSAGES: Readonly<
     "settings.models.contextWindowLabel": "Context window",
     "settings.models.editContextWindow": "Edit context window",
     "settings.models.applyContext": "Apply",
-    "settings.models.autoContext": "Auto"
+    "settings.models.autoContext": "Auto",
+    "settings.models.keyModeRoundRobin": "Round-robin",
+    "settings.models.keyModeStickyPrimary": "Primary first"
   },
   "uz": {
     "section.chat": "Suhbat",
@@ -22312,6 +22366,8 @@ export const EXTRA_LOCALE_MESSAGES: Readonly<
     "settings.models.contextWindowLabel": "Context window",
     "settings.models.editContextWindow": "Edit context window",
     "settings.models.applyContext": "Apply",
-    "settings.models.autoContext": "Auto"
+    "settings.models.autoContext": "Auto",
+    "settings.models.keyModeRoundRobin": "Round-robin",
+    "settings.models.keyModeStickyPrimary": "Primary first"
   }
 });

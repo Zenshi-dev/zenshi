@@ -887,6 +887,7 @@ function loadSkillsPackageModule(): Promise<CachedSkillsPackageModule | null> {
         path.resolve(currentDir, "../skills/dist/index.js"),
         ...(resourcesPath
           ? [
+              path.resolve(resourcesPath, "sidecar/skills/dist/index.js"),
               path.resolve(resourcesPath, "packages/skills/dist/index.js"),
               path.resolve(resourcesPath, "app.asar.unpacked/packages/skills/dist/index.js"),
             ]

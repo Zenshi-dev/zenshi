@@ -19,30 +19,18 @@ files:
   - "!*.tsbuildinfo"
 
 extraResources:
-  - from: ../cli/dist
-    to: sidecar/cli/dist
+  - from: build/sidecar/cli
+    to: sidecar/cli
     filter:
       - "**/*"
-      - "!**/*.map"
-      - "!**/*.tsbuildinfo"
-  - from: ../ai/dist
-    to: sidecar/ai/dist
+  - from: build/sidecar/skills
+    to: sidecar/skills
     filter:
       - "**/*"
-      - "!**/*.map"
-      - "!**/*.tsbuildinfo"
-  - from: ../skills/dist
-    to: sidecar/skills/dist
+  - from: build/sidecar/plugin-host
+    to: sidecar/plugin-host
     filter:
       - "**/*"
-      - "!**/*.map"
-      - "!**/*.tsbuildinfo"
-  - from: ../plugin-host/dist
-    to: sidecar/plugin-host/dist
-    filter:
-      - "**/*"
-      - "!**/*.map"
-      - "!**/*.tsbuildinfo"
   - from: ../../bundles/swarm/dist
     to: bundles/swarm/dist
     filter:
@@ -86,8 +74,9 @@ extraResources:
       - "**/*"
 
 publish:
-  - provider: generic
-    url: https://releases.zenshi.dev/desktop
+  - provider: github
+    owner: koko2376
+    repo: zenshi
 
 win:
   icon: build/icon.ico
@@ -103,6 +92,7 @@ win:
         - x64
 
 nsis:
+  artifactName: Zenshi-Setup-${version}-${arch}.${ext}
   oneClick: false
   perMachine: false
   allowToChangeInstallationDirectory: true

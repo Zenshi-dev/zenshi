@@ -1709,14 +1709,42 @@ export const RouteGraphCanvas = React.memo(function RouteGraphCanvas({
                 />
 
                 <div className="min-w-0 space-y-0.5">
-                  <div className="flex min-w-0 items-center gap-1.5">
-                    <span
-                      className="h-2 w-2 shrink-0 rounded-full"
-                      style={{ backgroundColor: healthColor }}
-                    />
-                    <span className="truncate text-[12px] font-medium text-[var(--zenshi-fg)]">
-                      {maskEndpointLabel(ep.label, maskSecrets)}
-                    </span>
+                  <div className="flex min-w-0 items-center justify-between gap-1.5">
+                    <div className="flex min-w-0 items-center gap-1.5">
+                      <span
+                        className="h-2 w-2 shrink-0 rounded-full"
+                        style={{ backgroundColor: healthColor }}
+                      />
+                      <span className="truncate text-[12px] font-medium text-[var(--zenshi-fg)]">
+                        {maskEndpointLabel(ep.label, maskSecrets)}
+                      </span>
+                    </div>
+                    {(() => {
+                      const entryCount = Array.isArray(ep.apiKeyEntries)
+                        ? ep.apiKeyEntries.filter((e) => e.enabled !== false).length
+                        : Array.isArray(ep.apiKeys)
+                          ? ep.apiKeys.length
+                          : ep.hasApiKey
+                            ? 1
+                            : 0;
+                      if (entryCount <= 1) return null;
+                      const modeText =
+                        ep.keySelectionMode === "sticky-primary"
+                          ? isZh
+                            ? "首选优先"
+                            : "primary"
+                          : isZh
+                            ? "轮询"
+                            : "RR";
+                      return (
+                        <span
+                          data-testid="route-node-keypool-badge"
+                          className="shrink-0 rounded bg-[var(--zenshi-fill-subtle)] px-1.5 py-0.5 font-mono text-[11px] tabular-nums text-[var(--zenshi-fg-secondary)]"
+                        >
+                          {`${entryCount} Keys · ${modeText}`}
+                        </span>
+                      );
+                    })()}
                   </div>
                   <div className="truncate pl-3.5 font-mono text-[11px] text-[var(--zenshi-fg-secondary)]">
                     {ep.model}

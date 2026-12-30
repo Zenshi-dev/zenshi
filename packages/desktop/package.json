@@ -1,6 +1,6 @@
 {
   "name": "@zenshi/desktop",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "private": true,
   "description": "Zenshi clean-room Electron desktop workbench shell and renderer runtime",
   "author": "koko <kokozenshii0308@gmail.com>",
@@ -20,8 +20,9 @@
     "dev": "electron-vite dev",
     "build": "tsc -b tsconfig.json",
     "build:electron": "electron-vite build",
-    "pack:dir": "pnpm build:electron && electron-builder --dir",
-    "dist:win": "pnpm build:electron && electron-builder --win",
+    "bundle:sidecar": "node scripts/bundle-sidecar.mjs",
+    "pack:dir": "pnpm build:electron && pnpm bundle:sidecar && electron-builder --dir",
+    "dist:win": "pnpm build:electron && pnpm bundle:sidecar && electron-builder --win",
     "typecheck": "tsc -b tsconfig.json && tsc -p tsconfig.json --noEmit",
     "test": "vitest run --config ../../vitest.config.ts --root .",
     "start": "electron ./out/main/index.js"

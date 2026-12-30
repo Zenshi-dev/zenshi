@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -235,6 +235,7 @@ function buildEngineRouterPayload(routing: RoutingPoolConfig): {
       model: ep.model,
       ...(apiKey !== undefined ? { apiKey } : {}),
       ...(cleanPoolKeys.length > 0 ? { apiKeys: cleanPoolKeys } : {}),
+      ...(ep.keySelectionMode ? { keySelectionMode: ep.keySelectionMode } : {}),
       ...(ep.wireModel ? { wireModel: ep.wireModel } : {}),
       ...(ep.proxyUrl ? { proxyUrl: ep.proxyUrl } : {}),
       ...(ep.headers ? { headers: ep.headers } : {}),
@@ -545,6 +546,8 @@ class DesktopMainRuntime {
   private persistUsageTimer: ReturnType<typeof setTimeout> | null = null;
   private persistArtifactsTimer: ReturnType<typeof setTimeout> | null = null;
   private routerConfigured = false;
+  private lastEnsureSessionError: string | null = null;
+  private periodicUpdateTimer: ReturnType<typeof setInterval> | null = null;
   private powerSaveBlockerId: number | null = null;
 
   constructor() {
@@ -672,7 +675,25 @@ class DesktopMainRuntime {
       ...(customFeedUrl ? { feedBaseUrl: customFeedUrl } : {}),
       runtimeManager: this.runtimeManager,
       getSidecarStatus: () => this.sidecar.getStatus(),
-      onApplyInstall: () => {
+      onApplyInstall: (downloadedPath) => {
+        if (process.platform === "win32" && downloadedPath.toLowerCase().endsWith(".exe")) {
+          const child = spawn(downloadedPath, ["--updated"], {
+            detached: true,
+            stdio: "ignore",
+          });
+          child.unref();
+          app.exit(0);
+          return;
+        }
+        if (
+          downloadedPath.toLowerCase().endsWith(".dmg") ||
+          downloadedPath.toLowerCase().endsWith(".appimage") ||
+          downloadedPath.toLowerCase().endsWith(".deb")
+        ) {
+          void shell.openPath(downloadedPath);
+          app.exit(0);
+          return;
+        }
         app.relaunch();
         app.exit(0);
       },
@@ -781,6 +802,7 @@ class DesktopMainRuntime {
         },
       );
       rec.remoteSessionId = created.sessionId;
+      this.lastEnsureSessionError = null;
       const mcpErrors = created.mcpStatus?.errors ?? {};
       const mcpErrorKeys = Object.keys(mcpErrors);
       if (mcpErrorKeys.length > 0) {
@@ -798,7 +820,8 @@ class DesktopMainRuntime {
         });
       }
       return created.sessionId;
-    } catch {
+    } catch (err) {
+      this.lastEnsureSessionError = err instanceof Error ? err.message : String(err);
       return undefined;
     }
   }
@@ -3445,16 +3468,30 @@ class DesktopMainRuntime {
             return { ok: true, messageId: userMsg.id };
           }
 
-          // No upstream configured: answer honestly, without fabricated routing or token usage.
+          // Distinguish genuine missing API key vs sidecar engine failure honestly!
           const uiLocale = this.workspace.getSettings().appearance.locale;
           const preferZh =
             uiLocale === "zh-CN" ||
             uiLocale === "zh-TW" ||
             ((!uiLocale || uiLocale === "system") &&
               app.getLocale().toLowerCase().startsWith("zh"));
-          const reply = preferZh
-            ? "尚未配置可用的模型 API 密钥。请点击输入框左下角「配置模型」或前往「设置 -> 模型」添加您的供应商接口与密钥以开启真实流式对话。"
-            : "No active upstream API key configured yet. Click Configure Model in the composer or open Settings -> Models to connect an API key or local model server.";
+          const sidecarStatus = this.sidecar.getStatus();
+          let reply: string;
+          if (!routerState.hasLiveEndpoint) {
+            reply = preferZh
+              ? "尚未配置可用的模型 API 密钥。请点击输入框左下角「配置模型」或前往「设置 -> 模型」添加您的供应商接口与密钥以开启真实流式对话。"
+              : "No active upstream API key configured yet. Click Configure Model in the composer or open Settings -> Models to connect an API key or local model server.";
+          } else if (sidecarStatus.state !== "ready") {
+            const detail = sidecarStatus.lastError ? `（${sidecarStatus.lastError}）` : "";
+            reply = preferZh
+              ? `本地对话引擎未就绪 [${sidecarStatus.state}]${detail}。请前往「设置 -> 运行环境」点击重启引擎，或更新到最新版本。`
+              : `Local agent engine is not ready [${sidecarStatus.state}]${sidecarStatus.lastError ? `: ${sidecarStatus.lastError}` : ""}. Open Settings -> Runtime to restart the engine.`;
+          } else {
+            const errDetail = this.lastEnsureSessionError ? `：${this.lastEnsureSessionError}` : "";
+            reply = preferZh
+              ? `创建对话会话引擎失败${errDetail}。请检查「设置 -> 运行环境」状态并重试。`
+              : `Failed to initialize session engine${this.lastEnsureSessionError ? `: ${this.lastEnsureSessionError}` : ""}. Check Settings -> Runtime and retry.`;
+          }
           setTimeout(() => {
             delete rec.activeAssistantMsgId;
             const idx = rec.messages.findIndex((m) => m.id === assistantId);
@@ -5055,6 +5092,14 @@ class DesktopMainRuntime {
         void this.updater.checkForUpdates().catch(() => undefined);
       }, 3500);
       timer.unref();
+      if (!this.periodicUpdateTimer) {
+        this.periodicUpdateTimer = setInterval(() => {
+          if (this.workspace.getSettings().appearance.autoCheckUpdates !== false) {
+            void this.updater.checkForUpdates().catch(() => undefined);
+          }
+        }, 6 * 60 * 60 * 1000);
+        this.periodicUpdateTimer.unref();
+      }
     }
 
     nativeTheme.on("updated", () => {

@@ -851,6 +851,8 @@ export const EN_US_MESSAGES = Object.freeze({
   "settings.models.editContextWindow": "Edit context window",
   "settings.models.applyContext": "Apply",
   "settings.models.autoContext": "Auto",
+  "settings.models.keyModeRoundRobin": "Round-robin",
+  "settings.models.keyModeStickyPrimary": "Primary first",
 });
 
 export type TranslationKey = keyof typeof EN_US_MESSAGES;
@@ -1694,6 +1696,8 @@ export const ZH_CN_MESSAGES: Readonly<Record<TranslationKey, string>> = Object.f
   "settings.models.editContextWindow": "修改上下文窗口",
   "settings.models.applyContext": "应用",
   "settings.models.autoContext": "自动",
+  "settings.models.keyModeRoundRobin": "轮询均衡",
+  "settings.models.keyModeStickyPrimary": "首选优先",
 });
 
 const SUPPORTED_CODE_SET = new Set<string>(SUPPORTED_LOCALES.map((l) => l.code));

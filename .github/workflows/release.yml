@@ -106,8 +106,9 @@ jobs:
           RELEASE_CHANNEL: ${{ needs.channel-and-verify.outputs.channel }}
         run: |
           mkdir -p release-sidecar/stage/cli
-          cp -r packages/cli/dist release-sidecar/stage/cli/dist
-          cp packages/cli/package.json release-sidecar/stage/cli/package.json
+          pnpm --filter @zenshi/desktop bundle:sidecar
+          cp -r packages/desktop/build/sidecar/cli/dist release-sidecar/stage/cli/dist
+          cp packages/desktop/build/sidecar/cli/package.json release-sidecar/stage/cli/package.json
           TARBALL="release-sidecar/zenshi-sidecar-${RELEASE_VERSION}.tar.gz"
           tar -czf "${TARBALL}" -C release-sidecar/stage .
           SHA256="$(sha256sum "${TARBALL}" | awk '{print $1}')"
@@ -160,6 +161,7 @@ jobs:
           pnpm install --frozen-lockfile
           pnpm build
           pnpm --filter @zenshi/desktop build:electron
+          pnpm --filter @zenshi/desktop bundle:sidecar
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable

@@ -17,7 +17,9 @@ import type {
 } from "../shared/contracts.js";
 
 export const DEFAULT_UPDATE_FEED_BASE_URL =
-  "https://releases.zenshi.dev/desktop" as const;
+  "https://github.com/koko2376/zenshi/releases/latest/download" as const;
+
+const AUTO_UPDATE_LOG_MAX_BYTES = 2 * 1024 * 1024;
 
 function createProxySafeUpdaterFetch(): UpdaterFetchFn | undefined {
   const isLoopbackHost = (hostname: string): boolean => {
@@ -105,13 +107,18 @@ export class UpdaterSecurityError extends Error {
   }
 }
 
-export function channelManifestFilename(channel: UpdateChannel): string {
+export function channelManifestFilename(
+  channel: UpdateChannel,
+  platform: NodeJS.Platform = "win32",
+): string {
   switch (channel) {
     case "canary":
       return "canary.yml";
     case "beta":
       return "beta.yml";
     default:
+      if (platform === "darwin") return "latest-mac.yml";
+      if (platform === "linux") return "latest-linux.yml";
       return "latest.yml";
   }
 }
@@ -119,9 +126,10 @@ export function channelManifestFilename(channel: UpdateChannel): string {
 export function resolveChannelFeedUrl(
   baseUrl: string,
   channel: UpdateChannel,
+  platform: NodeJS.Platform = "win32",
 ): string {
   const trimmed = baseUrl.replace(/\/+$/, "");
-  return `${trimmed}/${channelManifestFilename(channel)}`;
+  return `${trimmed}/${channelManifestFilename(channel, platform)}`;
 }
 
 interface ParsedSemver {
@@ -845,13 +853,32 @@ export class AppUpdaterService {
   }
 
   recordError(source: string, message: string): void {
+    const clean = redactDiagnosticText(message);
     this.errorRing.push({
       timestamp: Date.now(),
       source,
-      message: redactDiagnosticText(message),
+      message: clean,
     });
     if (this.errorRing.length > 50) {
       this.errorRing.shift();
+    }
+    this.appendLog("E", `[${source}] ${clean}`);
+  }
+
+  private appendLog(level: "I" | "W" | "E", message: string): void {
+    try {
+      const logFile = path.join(this.userDataDir, "auto-update.log");
+      fs.mkdirSync(this.userDataDir, { recursive: true });
+      try {
+        if (fs.existsSync(logFile) && fs.statSync(logFile).size > AUTO_UPDATE_LOG_MAX_BYTES) {
+          fs.renameSync(logFile, `${logFile}.1`);
+        }
+      } catch {
+        // Ignore rotation race
+      }
+      fs.appendFileSync(logFile, `${new Date().toISOString()} ${level} ${redactDiagnosticText(message)}\n`, "utf8");
+    } catch {
+      // Unwritable userData: ignore cleanly
     }
   }
 
@@ -887,13 +914,26 @@ export class AppUpdaterService {
     }
 
     const channel = this.state.channel;
-    const feedUrl = resolveChannelFeedUrl(this.feedBaseUrl, channel);
+    const isCustomFeed = this.feedBaseUrl !== DEFAULT_UPDATE_FEED_BASE_URL;
+    const feedUrl = resolveChannelFeedUrl(
+      this.feedBaseUrl,
+      channel,
+      isCustomFeed ? "win32" : process.platform,
+    );
+    const prevDownloaded =
+      this.state.status === "downloaded" && this.state.downloadedPath && this.state.availableRelease
+        ? {
+            path: this.state.downloadedPath,
+            release: this.state.availableRelease,
+          }
+        : null;
     this.setState({
-      status: "checking",
+      status: prevDownloaded ? "downloaded" : "checking",
       feedUrl,
       lastError: undefined,
-      downloadProgressPct: 0,
+      ...(prevDownloaded ? {} : { downloadProgressPct: 0 }),
     });
+    this.appendLog("I", `Checking update feed: ${feedUrl} (current v${this.state.currentVersion})`);
 
     if (!this.fetchImpl) {
       return this.setState({
@@ -928,6 +968,7 @@ export class AppUpdaterService {
       const isNewer = compareSemver(release.version, this.state.currentVersion) > 0;
 
       if (!isNewer) {
+        this.appendLog("I", `Already up to date (current v${this.state.currentVersion}, latest v${release.version}).`);
         return this.setState({
           status: "up-to-date",
           availableRelease: undefined,
@@ -937,6 +978,22 @@ export class AppUpdaterService {
         });
       }
 
+      // Preserve already-downloaded state when periodic check sees the same version
+      if (
+        prevDownloaded &&
+        compareSemver(release.version, prevDownloaded.release.version) === 0
+      ) {
+        return this.setState({
+          status: "downloaded",
+          availableRelease: prevDownloaded.release,
+          downloadedPath: prevDownloaded.path,
+          downloadProgressPct: 100,
+          lastCheckedAt: Date.now(),
+          lastError: undefined,
+        });
+      }
+
+      this.appendLog("I", `Update available: v${release.version} (${release.path})`);
       return this.setState({
         status: "available",
         availableRelease: release,
@@ -1010,7 +1067,17 @@ export class AppUpdaterService {
       lastError: undefined,
     });
 
-    const response = await this.fetchImpl(artifactUrl);
+    this.appendLog("I", `Downloading update artifact: ${artifactUrl}`);
+    let response = await this.fetchImpl(artifactUrl);
+    if (!response.ok && response.status === 404 && artifactUrl.includes("%20")) {
+      const dottedUrl = artifactUrl.replace(/%20/g, ".");
+      this.appendLog("W", `Artifact returned 404, retrying dotted filename: ${dottedUrl}`);
+      response = await this.fetchImpl(dottedUrl);
+    } else if (!response.ok && response.status === 404 && /\s/.test(release.path)) {
+      const dottedUrl = `${this.feedBaseUrl.replace(/\/+$/, "")}/${release.path.replace(/^\/+/, "").replace(/\s+/g, ".")}`;
+      this.appendLog("W", `Artifact returned 404, retrying dotted filename: ${dottedUrl}`);
+      response = await this.fetchImpl(dottedUrl);
+    }
     if (!response.ok) {
       const msg = `Failed to download update artifact (HTTP ${response.status}).`;
       this.recordError("updater.download", msg);

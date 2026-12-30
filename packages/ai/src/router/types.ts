@@ -79,6 +79,8 @@ export interface ModelEndpoint {
   readonly apiKey?: string;
   /** Optional multi-key rotation pool with independent per-key cooldown tracking. */
   readonly apiKeys?: readonly string[];
+  /** Key selection policy when `apiKeys` contains multiple keys. Default: `"round-robin"`. */
+  readonly keySelectionMode?: "round-robin" | "sticky-primary";
   /** Optional per-endpoint HTTP/HTTPS proxy URL or `"direct"` to bypass environment proxies. */
   readonly proxyUrl?: string;
   readonly headers?: Readonly<Record<string, string>>;

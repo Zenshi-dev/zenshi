@@ -139,3 +139,6 @@ linux:
     - target: deb
       arch:
         - x64
+
+deb:
+  artifactName: zenshi_${version}_${arch}.${ext}

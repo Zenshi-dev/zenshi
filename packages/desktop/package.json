@@ -4,6 +4,7 @@
   "private": true,
   "description": "Zenshi clean-room Electron desktop workbench shell and renderer runtime",
   "author": "koko <kokozenshii0308@gmail.com>",
+  "homepage": "https://github.com/koko2376/zenshi",
   "license": "Apache-2.0",
   "type": "module",
   "main": "./dist/index.js",

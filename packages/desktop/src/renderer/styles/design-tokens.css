@@ -1288,15 +1288,11 @@ button:disabled,
 
 .zenshi-conv-aura-host {
   position: absolute;
-  inset-inline: 0;
-  bottom: 0;
-  height: 32%;
-  border-bottom-left-radius: inherit;
-  border-bottom-right-radius: inherit;
+  inset: 0;
+  border-radius: inherit;
   overflow: hidden;
   pointer-events: none;
   z-index: 0;
-  transform-origin: 50% 100%;
   opacity: 1;
   transition: opacity 360ms var(--zenshi-ease-expo-out);
 }
@@ -1310,34 +1306,34 @@ button:disabled,
 
 .zenshi-conv-aura-host[data-aura-phase="idle"] {
   background: radial-gradient(
-    80% 84% at 50% 108%,
+    80% 24% at 50% 102%,
     color-mix(in srgb, var(--zenshi-primary) 4.5%, transparent) 0%,
-    transparent 72%
+    transparent 74%
   );
 }
 
 .zenshi-conv-aura-host[data-aura-phase="running"],
 .zenshi-conv-aura-host[data-aura-phase="start"] {
   background: radial-gradient(
-    88% 95% at 50% 104%,
-    color-mix(in srgb, var(--zenshi-primary) 13%, transparent) 0%,
-    color-mix(in srgb, #0EA5E9 6%, transparent) 46%,
+    88% 30% at 50% 102%,
+    color-mix(in srgb, var(--zenshi-primary) 11%, transparent) 0%,
+    color-mix(in srgb, #0EA5E9 5%, transparent) 46%,
     transparent 82%
   );
 }
 
 .zenshi-conv-aura-host[data-aura-phase="awaiting-decision"] {
   background: radial-gradient(
-    88% 95% at 50% 104%,
-    color-mix(in srgb, #F59E0B 14%, transparent) 0%,
+    88% 28% at 50% 102%,
+    color-mix(in srgb, #F59E0B 12%, transparent) 0%,
     transparent 80%
   );
 }
 
 .zenshi-conv-aura-host[data-aura-phase="error-halted"] {
   background: radial-gradient(
-    86% 92% at 50% 104%,
-    color-mix(in srgb, var(--zenshi-danger) 14%, transparent) 0%,
+    86% 28% at 50% 102%,
+    color-mix(in srgb, var(--zenshi-danger) 13%, transparent) 0%,
     transparent 78%
   );
 }
@@ -1345,8 +1341,8 @@ button:disabled,
 .zenshi-conv-aura-host[data-aura-phase="complete"],
 .zenshi-conv-aura-host[data-aura-phase="long-task-complete"] {
   background: radial-gradient(
-    86% 90% at 50% 104%,
-    color-mix(in srgb, var(--zenshi-success) 12%, transparent) 0%,
+    86% 28% at 50% 102%,
+    color-mix(in srgb, var(--zenshi-success) 11%, transparent) 0%,
     transparent 78%
   );
 }

@@ -812,8 +812,11 @@ export function spawnLiquidWave(
       snap = document.createElement("canvas");
       snap.width = 1;
       snap.height = 1;
+    } else if (opts.snapshot) {
+      snap = opts.snapshot;
     } else {
-      snap = opts.snapshot ?? snapshotViewport(w, h, dpr);
+      // Lightweight 0.55x DPR snapshot keeps the full 38px gravity inhale lens distortion while staying buttery smooth
+      snap = snapshotViewport(w, h, Math.min(0.65, dpr * 0.55));
     }
     if (!snap) return;
 

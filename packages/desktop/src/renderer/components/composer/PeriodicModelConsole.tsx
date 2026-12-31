@@ -264,16 +264,15 @@ export function PeriodicModelConsole({
       spawnLiquidWave(ox, oy, variant === "dark", {
         mode: "center",
         peel: false,
-        overlayOnly: true,
         palette:
           variant === "sakura"
             ? SAKURA_WAVE_PALETTE
             : variant === "dark"
               ? NIGHT_WAVE_PALETTE
               : DAYLIGHT_WAVE_PALETTE,
-        anticDur: 0.28,
-        travelDur: 1.75,
-        totalDur: 2.65,
+        anticDur: 0.32,
+        travelDur: 1.8,
+        totalDur: 2.75,
       });
     }, 65);
   };

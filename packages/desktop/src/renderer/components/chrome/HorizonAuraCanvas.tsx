@@ -122,15 +122,13 @@ float halftoneDots(highp vec2 px, highp vec2 res, float ny, highp float t, float
 
 void main() {
   highp vec2 uv = gl_FragCoord.xy / max(uRes, vec2(1.0));
+  // Anchor ambient horizon inside the lower 32% band while keeping full-viewport canvas
+  // so expanding pointer-click ripples are NEVER clipped flat by a 32% ceiling!
+  float bandUvY = uv.y / 0.32;
   float reach = max(uReach, 0.08);
-  float y = uv.y / reach;
+  float y = bandUvY / reach;
   float surgeUp = max(uSurge, 0.0);
   float surgeOut = max(-uSurge, 0.0);
-
-  if (y > 1.75 + 0.28 * surgeUp) {
-    outColor = vec4(0.0);
-    return;
-  }
 
   highp float t = uTime;
   highp vec2 px = gl_FragCoord.xy / max(uDpr, 0.5);
@@ -145,34 +143,34 @@ void main() {
     fbm3(p * 2.1 + vec2(t * 0.14, 0.0)),
     fbm3(p * 2.1 + vec2(3.7, -t * 0.11))
   ) - 0.5;
-  highp float ridgeNoise = fbm3(vec2(px.x / 210.0 + t * 0.16, uv.y * 1.25 + t * 0.10) + warp * 0.38) - 0.5;
-  highp float fineNoise = fbm3(vec2(px.x / 88.0 - t * 0.19, uv.y * 1.8 - t * 0.13)) - 0.5;
+  highp float ridgeNoise = fbm3(vec2(px.x / 210.0 + t * 0.16, bandUvY * 1.25 + t * 0.10) + warp * 0.38) - 0.5;
+  highp float fineNoise = fbm3(vec2(px.x / 88.0 - t * 0.19, bandUvY * 1.8 - t * 0.13)) - 0.5;
 
   float edgeX = mix(0.42, 1.0, smoothstep(0.0, 0.22, uv.x) * (1.0 - smoothstep(0.78, 1.0, uv.x)));
   float shoulder = 1.0 + 0.14 * exp(-pow((abs(uv.x - 0.5) - 0.30) / 0.15, 2.0));
   float h = max(y + 0.26 * (ridgeNoise * 0.72 + (waveA * 0.6 + waveB * 0.4) * 0.22) + 0.08 * fineNoise, 0.0);
 
   float body = (0.74 * exp(-h * h * 2.85) + 0.26 * exp(-h * 2.15)) * (0.80 + 0.36 * crest) * edgeX * shoulder;
-  float topFeather = (1.0 - smoothstep(0.95 + 0.18 * surgeUp, 1.62 + 0.26 * surgeUp, y)) * (1.0 - smoothstep(0.66, 0.99, uv.y));
-  float density = (1.0 - exp(-1.75 * body * (0.78 + 0.42 * (fineNoise + 0.5)))) * topFeather;
+  float topFeather = (1.0 - smoothstep(0.88 + 0.18 * surgeUp, 1.56 + 0.26 * surgeUp, y)) * (1.0 - smoothstep(0.58, 0.99, bandUvY));
+  float density = bandUvY < 1.15 ? (1.0 - exp(-1.75 * body * (0.78 + 0.42 * (fineNoise + 0.5)))) * topFeather : 0.0;
 
   float arcBoost = 0.0;
   float dotBoost = 0.0;
-  if (surgeUp > 0.001) {
+  if (bandUvY < 1.25 && surgeUp > 0.001) {
     float xr = (uv.x - 0.5) * 2.0;
     float arcY = 0.98 * (1.0 - pow(1.0 - surgeUp, 1.55)) - 0.16 * xr * xr + 0.05 * ridgeNoise;
     float dy = y - arcY;
     float env = sin(surgeUp * 3.14159265) * smoothstep(0.0, 0.20, uv.x) * (1.0 - smoothstep(0.80, 1.0, uv.x));
-    arcBoost = (dy >= 0.0 ? exp(-dy * dy * 22.0) : exp(-dy * dy * 5.2)) * env;
+    arcBoost = (dy >= 0.0 ? exp(-dy * dy * 22.0) : exp(-dy * dy * 5.2)) * env * topFeather;
     density = clamp(density + arcBoost * 0.44, 0.0, 1.0);
     dotBoost = arcBoost * 0.55;
-  } else if (surgeOut > 0.001) {
+  } else if (bandUvY < 1.25 && surgeOut > 0.001) {
     float rx = abs(uv.x - 0.5);
     float ringPos = 0.04 + 0.48 * (1.0 - pow(1.0 - surgeOut, 1.4));
     float dr = (rx - ringPos) / 0.14;
     float ds = y - (0.62 * pow(1.0 - surgeOut, 1.3) + 0.06);
     float env = sin(surgeOut * 3.14159265);
-    float chime = exp(-dr * dr) * exp(-ds * ds * 11.5) * env;
+    float chime = exp(-dr * dr) * exp(-ds * ds * 11.5) * env * topFeather;
     density = clamp(density + chime * 0.38, 0.0, 1.0);
     dotBoost = chime * 0.46;
   }
@@ -195,7 +193,7 @@ void main() {
     col = mix(col, mix(uStopB, vec3(0.84, 0.94, 1.0), uDark * 0.5), clamp(arcBoost * 0.65, 0.0, 0.78));
   }
 
-  // Interactive pointer-click expanding optical wave ripples
+  // Interactive pointer-click expanding optical wave ripples across full canvas (zero top-edge clipping!)
   float rippleGlow = 0.0;
   float rippleDot = 0.0;
   for (int i = 0; i < 4; i++) {
@@ -205,20 +203,20 @@ void main() {
     float aspect = res.x / max(res.y, 1.0);
     vec2 diff = (uv - rp.xy) * vec2(aspect, 1.0);
     float dist = length(diff);
-    float rad = age * 0.92;
-    float band = (dist - rad) / 0.095;
-    float ring = exp(-band * band) * (1.0 - smoothstep(0.55, 1.35, age)) * rp.z;
+    float rad = age * 0.46;
+    float band = (dist - rad) / 0.036;
+    float ring = exp(-band * band) * (1.0 - smoothstep(0.35, 1.25, age)) * rp.z;
     rippleGlow += ring;
-    rippleDot += ring * 0.65;
+    rippleDot += ring * 0.7;
   }
 
   float sideFade = smoothstep(0.0, 0.14, uv.x) * (1.0 - smoothstep(0.86, 1.0, uv.x));
-  float dotMask = clamp((smoothstep(0.24, 0.52, density) * (1.0 - smoothstep(0.76, 0.99, density)) * 0.48 + dotBoost + rippleDot) * topFeather * sideFade, 0.0, 1.0);
-  float dots = dotMask > 0.003 ? halftoneDots(px, res, uv.y, t, 11.0, dotMask) : 0.0;
+  float dotMask = clamp(((smoothstep(0.22, 0.50, density) * (1.0 - smoothstep(0.76, 0.99, density)) * 0.46 + dotBoost) * topFeather + rippleDot) * sideFade, 0.0, 1.0);
+  float dots = dotMask > 0.003 ? halftoneDots(px, res, bandUvY, t, 11.0, dotMask) : 0.0;
 
-  float darkScale = mix(0.52, 0.68, uDark);
-  float alpha = clamp((density * uStrength * darkScale + rippleGlow * mix(0.22, 0.34, uDark)) * sideFade, 0.0, uDark > 0.5 ? 0.54 : 0.36);
-  float dotAlpha = clamp(dots * sqrt(max(alpha, 0.04)) * (uDark > 0.5 ? 0.52 : 0.34), 0.0, 0.44);
+  float darkScale = mix(0.54, 0.68, uDark);
+  float alpha = clamp((density * uStrength * darkScale + rippleGlow * mix(0.18, 0.28, uDark)) * sideFade, 0.0, uDark > 0.5 ? 0.56 : 0.36);
+  float dotAlpha = clamp(dots * sqrt(max(alpha, 0.03)) * (uDark > 0.5 ? 0.50 : 0.34), 0.0, 0.42);
   col = mix(col, mix(uStopA, uStopB, 0.65), clamp(rippleGlow * 0.85, 0.0, 0.85));
 
   vec3 rgb = uDark > 0.5 ? col * (1.05 + 0.18 * density) : mix(col, col * 0.88, 0.35);
@@ -426,7 +424,7 @@ function draw2DFallback(
 
   const sway = Math.sin(tSec * 0.7) * w * 0.06;
   const cx = w * 0.5 + sway;
-  const bandH = h * Math.min(1, Math.max(0.24, opt.reach * 1.05));
+  const bandH = h * 0.32 * Math.min(1, Math.max(0.24, opt.reach * 1.05));
   const c0 = opt.semantic === 1 ? ([0.96, 0.65, 0.14] as const) : opt.semantic > 1.5 && opt.semantic < 2.5 ? ([0.92, 0.34, 0.30] as const) : opt.semantic > 2.5 ? ([0.14, 0.76, 0.56] as const) : stops[0];
   const c1 = opt.semantic > 0.5 ? c0 : stops[1];
   const c2 = opt.semantic > 0.5 ? c0 : stops[2];
@@ -587,7 +585,7 @@ export const HorizonAuraCanvas = memo(function HorizonAuraCanvas({
         return;
       }
       const nx = Math.min(1, Math.max(0, (ev.clientX - rect.left) / rect.width));
-      const ny = Math.min(1, Math.max(-0.4, (rect.bottom - ev.clientY) / rect.height));
+      const ny = Math.min(1, Math.max(0, (rect.bottom - ev.clientY) / rect.height));
       ripples.unshift({ x: nx, y: ny, startedAt: performance.now() });
       if (ripples.length > 4) ripples.length = 4;
       lastDrawMs = 0;

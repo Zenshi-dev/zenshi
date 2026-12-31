@@ -382,10 +382,14 @@ export function App({ client: injectedClient }: AppProps = {}) {
   const activeSessionIdRef = useRef<string | null>(null);
   activeSessionIdRef.current = activeSessionId;
 
-  const activeProject = useMemo(
-    () => (activeProjectId ? (projects.find((p) => p.id === activeProjectId) ?? null) : null),
-    [projects, activeProjectId],
-  );
+  const activeProject = useMemo(() => {
+    const sessProjectId =
+      activeSession && activeSession.messages.length > 0 && activeSession.summary.projectId
+        ? activeSession.summary.projectId
+        : null;
+    const resolvedId = sessProjectId ?? activeProjectId;
+    return resolvedId ? (projects.find((p) => p.id === resolvedId) ?? null) : null;
+  }, [projects, activeProjectId, activeSession]);
 
   const pushNavEntry = useCallback((entry: NavHistoryEntry) => {
     setNavHistory((prev) => {
@@ -1471,27 +1475,43 @@ export function App({ client: injectedClient }: AppProps = {}) {
     (path: string) => {
       void client
         .invoke("projects.open", { path })
-        .then((ws) => {
+        .then(async (ws) => {
           setProjects((prev) => [ws, ...prev.filter((p) => p.id !== ws.id)]);
           setActiveProjectId(ws.id);
           const curSession = activeSessionRef.current;
           if (curSession && curSession.messages.length === 0) {
-            void client
-              .invoke("session.setWorkspace", {
-                sessionId: curSession.summary.id,
-                projectId: ws.id,
-                cwd: ws.path,
-              })
-              .then((updatedSummary) => {
-                setSessions((prev) => mergeSessionSummary(prev, updatedSummary));
-                setActiveSession((prev) =>
-                  prev && prev.summary.id === updatedSummary.id
-                    ? { ...prev, summary: updatedSummary }
-                    : prev,
-                );
-              })
-              .catch(() => {});
+            const updatedSummary = await client.invoke("session.setWorkspace", {
+              sessionId: curSession.summary.id,
+              projectId: ws.id,
+              cwd: ws.path,
+            });
+            setSessions((prev) => mergeSessionSummary(prev, updatedSummary));
+            setActiveSession((prev) =>
+              prev && prev.summary.id === updatedSummary.id
+                ? { ...prev, summary: updatedSummary }
+                : prev,
+            );
+            setActiveSection("chat");
+          } else {
+            // Immediately open a fresh conversation in the newly added workspace so
+            // the user gets instant visual confirmation and the bottom chin stays in sync.
+            const created = await client.invoke("session.create", {
+              projectId: ws.id,
+              cwd: ws.path,
+              ...(settings ? { groupId: settings.routing.activeGroupId } : {}),
+              reasoningEffort: idleReasoningEffort,
+              persistentReasoning: idlePersistentReasoning,
+            });
+            setActiveSession(created);
+            setSessions((prev) => mergeSessionSummary(prev, created.summary));
+            setActiveSection("chat");
+            pushNavEntry({ section: "chat", sessionId: created.summary.id });
           }
+          showNotice(
+            activeLocale.startsWith("zh")
+              ? `已打开工作区：${ws.name}`
+              : `Opened workspace: ${ws.name}`,
+          );
           return client.invoke("projects.gitStatus", { cwd: ws.path });
         })
         .then((status) => setGitStatus(status))
@@ -1499,7 +1519,16 @@ export function App({ client: injectedClient }: AppProps = {}) {
           showNotice(err instanceof Error ? err.message : tApp("notice.openWorkspaceFailed"));
         });
     },
-    [client, showNotice, tApp],
+    [
+      activeLocale,
+      client,
+      idlePersistentReasoning,
+      idleReasoningEffort,
+      pushNavEntry,
+      settings,
+      showNotice,
+      tApp,
+    ],
   );
 
   const handlePickProjectFolder = useCallback(async (): Promise<string | null> => {
@@ -1837,6 +1866,13 @@ export function App({ client: injectedClient }: AppProps = {}) {
         projectId !== undefined
           ? (projects.find((p) => p.id === projectId) ?? activeProject)
           : activeProject;
+      if (targetProject) {
+        setActiveProjectId(targetProject.id);
+        void client
+          .invoke("projects.gitStatus", { cwd: targetProject.path })
+          .then(setGitStatus)
+          .catch(() => undefined);
+      }
       void client
         .invoke("session.create", {
           ...(targetProject ? { projectId: targetProject.id, cwd: targetProject.path } : {}),
@@ -1854,7 +1890,17 @@ export function App({ client: injectedClient }: AppProps = {}) {
           showNotice(err instanceof Error ? err.message : tApp("notice.createSessionFailed"));
         });
     },
-    [client, projects, activeProject, settings, pushNavEntry, showNotice, tApp],
+    [
+      client,
+      projects,
+      activeProject,
+      settings,
+      idleReasoningEffort,
+      idlePersistentReasoning,
+      pushNavEntry,
+      showNotice,
+      tApp,
+    ],
   );
 
   useEffect(() => {

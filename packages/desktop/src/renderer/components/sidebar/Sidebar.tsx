@@ -11,6 +11,7 @@ import {
   Clock,
   Columns2,
   Copy,
+  Folder,
   FolderPlus,
   GitFork,
   MessageSquare,
@@ -393,10 +394,13 @@ export const Sidebar = memo(function Sidebar({
       const projectNameById = new Map<string, string>();
       for (const p of projects) {
         projectNameById.set(p.id, p.name);
+        if (viewPrefs.filterMode === "all" && !viewPrefs.archivedOnly) {
+          byProject.set(p.id, []);
+        }
       }
 
       for (const s of visibleSessions) {
-        const pKey = s.projectId ?? "__none__";
+        const pKey = s.projectId && s.projectId.trim().length > 0 ? s.projectId : "__none__";
         const bucket = byProject.get(pKey) ?? [];
         bucket.push(s);
         byProject.set(pKey, bucket);
@@ -1150,37 +1154,9 @@ export const Sidebar = memo(function Sidebar({
             )}
           </div>
         ) : viewPrefs.groupBy === "project" ? (
-          projectGroups.length > 0 ? (
-            projectGroups.map((grp, idx) => (
-              <div key={grp.id} className="space-y-0.5">
-                <div className="group/sec flex h-8 items-center justify-between px-2 text-xs font-normal text-zenshi-muted">
-                  <span className="truncate">{grp.label}</span>
-                  {idx === 0 ? (
-                    <div className="flex items-center gap-0.5">
-                      {onCreateProject ? (
-                        <button
-                          type="button"
-                          data-testid="sidebar-create-project-btn"
-                          aria-label={isZh ? "新建工作区" : "New workspace"}
-                          title={isZh ? "新建工作区" : "New workspace"}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            onCreateProject();
-                          }}
-                          className="inline-flex h-6 w-6 items-center justify-center rounded-full text-zenshi-muted transition-colors duration-150 hover:bg-[var(--zenshi-fill-subtle)] hover:text-zenshi-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zenshi-primary/40 motion-reduce:transition-none"
-                        >
-                          <FolderPlus className="h-3.5 w-3.5" aria-hidden="true" />
-                        </button>
-                      ) : null}
-                      {renderFilterToggle()}
-                    </div>
-                  ) : null}
-                </div>
-                {grp.items.filter((s) => !s.archived).map(renderSessionRow)}
-              </div>
-            ))
-          ) : (
-            <div className="flex h-8 items-center justify-between px-2 text-xs text-zenshi-muted">
+          <div className="space-y-2.5">
+            {/* Dedicated top-level Workspaces header so New Workspace & Filter stay unambiguous */}
+            <div className="group/sec flex h-8 items-center justify-between px-2 text-xs font-normal text-zenshi-muted">
               <span>{isZh ? "工作区" : "Workspaces"}</span>
               <div className="flex items-center gap-0.5">
                 {onCreateProject ? (
@@ -1201,7 +1177,67 @@ export const Sidebar = memo(function Sidebar({
                 {renderFilterToggle()}
               </div>
             </div>
-          )
+
+            {projectGroups.length > 0 ? (
+              projectGroups.map((grp) => {
+                const bucketKey = `proj:${grp.id}`;
+                const collapsed = Boolean(collapsedBuckets[bucketKey]);
+                const activeItems = grp.items.filter((s) => !s.archived);
+                return (
+                  <div key={grp.id} className="space-y-0.5">
+                    <div className="group/proj flex h-8 items-center justify-between gap-1 rounded-md px-2 text-xs font-normal text-zenshi-muted transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg motion-reduce:transition-none">
+                      <button
+                        type="button"
+                        aria-expanded={!collapsed}
+                        onClick={() =>
+                          setCollapsedBuckets((p) => ({ ...p, [bucketKey]: !p[bucketKey] }))
+                        }
+                        className="inline-flex min-w-0 flex-1 items-center gap-1.5 text-left"
+                      >
+                        <Folder className="h-3.5 w-3.5 shrink-0 opacity-70" aria-hidden="true" />
+                        <span className="truncate font-medium text-zenshi-fg-secondary">
+                          {grp.label}
+                        </span>
+                        {collapsed ? (
+                          <ChevronRight className="h-3 w-3 shrink-0 opacity-70" aria-hidden="true" />
+                        ) : (
+                          <ChevronDown className="h-3 w-3 shrink-0 opacity-0 transition-opacity duration-150 group-hover/proj:opacity-70 motion-reduce:transition-none" aria-hidden="true" />
+                        )}
+                      </button>
+                      {grp.id !== "__none__" ? (
+                        <button
+                          type="button"
+                          data-testid={`sidebar-project-new-chat-${grp.id}`}
+                          aria-label={
+                            isZh
+                              ? `在 ${grp.label} 新建对话`
+                              : `New conversation in ${grp.label}`
+                          }
+                          title={
+                            isZh
+                              ? `在 ${grp.label} 新建对话`
+                              : `New conversation in ${grp.label}`
+                          }
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onNewConversation(grp.id);
+                          }}
+                          className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-zenshi-muted opacity-0 transition-all duration-150 hover:bg-[var(--zenshi-fill-muted)] hover:text-zenshi-fg group-hover/proj:opacity-100 focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zenshi-primary/40 motion-reduce:transition-none"
+                        >
+                          <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                        </button>
+                      ) : null}
+                    </div>
+                    {!collapsed ? activeItems.map(renderSessionRow) : null}
+                  </div>
+                );
+              })
+            ) : (
+              <div className="px-2 py-3 text-xs text-zenshi-muted">
+                {isZh ? "点击右上角文件夹图标打开一个工作区" : "Click the folder icon above to open a workspace"}
+              </div>
+            )}
+          </div>
         ) : viewPrefs.groupBy === "none" ? (
           <div className="space-y-0.5">
             <div className="group/sec flex h-8 items-center justify-between px-2 text-xs font-normal text-zenshi-muted">

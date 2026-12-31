@@ -1461,7 +1461,11 @@ export interface BackgroundTaskItem {
   readonly scheduledTaskId?: string;
 }
 
-export type MemoryRuleTargetId = "user-memory" | "workspace-memory" | "workspace-agents";
+export type MemoryRuleTargetId =
+  | "user-memory"
+  | "global-agents"
+  | "workspace-memory"
+  | "workspace-agents";
 
 export interface MemoryRuleFileEntry {
   readonly id: MemoryRuleTargetId;
@@ -2818,6 +2822,10 @@ export interface DesktopRpcMap {
   };
   "shell.openExternal": {
     readonly params: { readonly url: string };
+    readonly result: { readonly ok: boolean };
+  };
+  "clipboard.writeText": {
+    readonly params: { readonly text: string };
     readonly result: { readonly ok: boolean };
   };
   "updater.getState": {

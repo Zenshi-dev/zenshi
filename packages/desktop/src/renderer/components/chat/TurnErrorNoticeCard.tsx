@@ -11,6 +11,7 @@ import {
   SlidersHorizontal,
 } from "lucide-react";
 import type { TurnErrorCategory, TurnErrorNotice } from "../../../shared/contracts.js";
+import { copyTextToClipboard } from "../../lib/clipboard.js";
 
 interface ResolvedTurnErrorCopy {
   readonly headline: string;
@@ -169,11 +170,11 @@ export const TurnErrorNoticeCard = memo(function TurnErrorNoticeCard({
       : notice.rawMessage;
 
   const handleCopyDetails = useCallback(() => {
-    if (typeof navigator !== "undefined" && navigator.clipboard) {
-      void navigator.clipboard.writeText(detailText);
-    }
-    setCopied(true);
-    window.setTimeout(() => setCopied(false), 1200);
+    void copyTextToClipboard(detailText).then((ok) => {
+      if (!ok) return;
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1200);
+    });
   }, [detailText]);
 
   // Historical / superseded error -> compact borderless notice row

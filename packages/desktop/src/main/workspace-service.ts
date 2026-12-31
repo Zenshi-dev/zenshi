@@ -1176,26 +1176,45 @@ export class WorkspaceService {
     readonly label: string;
     readonly path: string;
   }[] {
-    const activeRoot = path.resolve(
-      cwd && cwd !== "." ? cwd : (this.projects[0]?.path ?? process.cwd()),
-    );
-    return [
+    const zenshiHome = path.join(os.homedir(), ".zenshi");
+    const explicitRoot =
+      cwd && cwd.trim().length > 0 && cwd !== "."
+        ? path.resolve(cwd)
+        : null;
+
+    const targets: {
+      readonly id: MemoryRuleTargetId;
+      readonly label: string;
+      readonly path: string;
+    }[] = [
       {
         id: "user-memory",
         label: "USER.md",
-        path: path.join(os.homedir(), ".zenshi", "USER.md"),
+        path: path.join(zenshiHome, "USER.md"),
+      },
+      {
+        id: "global-agents",
+        label: "AGENTS.md (Global)",
+        path: path.join(zenshiHome, "AGENTS.md"),
       },
       {
         id: "workspace-memory",
-        label: ".zenshi/MEMORY.md",
-        path: path.join(activeRoot, ".zenshi", "MEMORY.md"),
-      },
-      {
-        id: "workspace-agents",
-        label: "AGENTS.md",
-        path: path.join(activeRoot, "AGENTS.md"),
+        label: explicitRoot ? ".zenshi/MEMORY.md" : "MEMORY.md",
+        path: explicitRoot
+          ? path.join(explicitRoot, ".zenshi", "MEMORY.md")
+          : path.join(zenshiHome, "MEMORY.md"),
       },
     ];
+
+    if (explicitRoot) {
+      targets.push({
+        id: "workspace-agents",
+        label: "AGENTS.md (Project)",
+        path: path.join(explicitRoot, "AGENTS.md"),
+      });
+    }
+
+    return targets;
   }
 
   getMemoryFiles(cwd?: string): readonly MemoryRuleFileEntry[] {
@@ -1785,10 +1804,41 @@ export class WorkspaceService {
     return cleaned;
   }
 
+  private isEphemeralAppRuntimeDir(dirPath: string): boolean {
+    const normalized = path.resolve(dirPath).replace(/\\/g, "/").toLowerCase();
+    const execDir = path.dirname(process.execPath).replace(/\\/g, "/").toLowerCase();
+    if (normalized === execDir && (normalized.includes("/temp/") || normalized.includes("/programs/zenshi"))) {
+      return true;
+    }
+    if (
+      normalized === "/" ||
+      /^[a-z]:\/windows(?:\/|$)/i.test(normalized) ||
+      /\/appdata\/local\/programs\/zenshi(?:\/|$)/i.test(normalized) ||
+      normalized.startsWith("/tmp/.mount_") ||
+      normalized.includes(".app/contents/")
+    ) {
+      return true;
+    }
+    // Stale NSIS portable extraction dir under %LOCALAPPDATA%/Temp/<random> that no longer exists
+    if (/\/appdata\/local\/temp\/[^/]+$/i.test(normalized) && !fs.existsSync(dirPath)) {
+      return true;
+    }
+    return false;
+  }
+
   private loadProjects(defaultPath?: string): ProjectWorkspace[] {
     const loaded = readJsonSafe<ProjectWorkspace[]>(this.projectsFile);
-    if (Array.isArray(loaded) && loaded.length > 0) return loaded;
-    const rootPath = path.resolve(defaultPath ?? process.cwd());
+    if (Array.isArray(loaded) && loaded.length > 0) {
+      const cleaned = loaded.filter((p) => p?.path && !this.isEphemeralAppRuntimeDir(p.path));
+      if (cleaned.length !== loaded.length) {
+        writeJsonAtomic(this.projectsFile, cleaned);
+      }
+      return cleaned;
+    }
+    if (!defaultPath || !defaultPath.trim() || this.isEphemeralAppRuntimeDir(defaultPath)) {
+      return [];
+    }
+    const rootPath = path.resolve(defaultPath);
     return [
       {
         id: `proj-${crypto.createHash("sha256").update(rootPath).digest("hex").slice(0, 8)}`,

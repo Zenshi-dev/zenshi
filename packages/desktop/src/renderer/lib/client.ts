@@ -320,6 +320,7 @@ function createBrowserPreviewBridge(): ZenshiDesktopBridge {
   let scheduledTasks: ScheduledTaskItem[] = [];
   let previewMemoryFiles: Record<MemoryRuleTargetId, string> = {
     "user-memory": "",
+    "global-agents": "",
     "workspace-memory": "",
     "workspace-agents": "",
   };
@@ -1097,9 +1098,8 @@ function createBrowserPreviewBridge(): ZenshiDesktopBridge {
           case "memory.getFiles": {
             const cwd =
               (params as DesktopRpcMap["memory.getFiles"]["params"]).cwd ??
-              projects[0]?.path ??
-              "/workspace/zenshi";
-            const items: readonly MemoryRuleFileEntry[] = [
+              projects[0]?.path;
+            const items: MemoryRuleFileEntry[] = [
               {
                 id: "user-memory",
                 label: "USER.md",
@@ -1110,34 +1110,52 @@ function createBrowserPreviewBridge(): ZenshiDesktopBridge {
                 updatedAt: Date.now(),
               },
               {
+                id: "global-agents",
+                label: "AGENTS.md (Global)",
+                path: "~/.zenshi/AGENTS.md",
+                exists: previewMemoryFiles["global-agents"].length > 0,
+                content: previewMemoryFiles["global-agents"],
+                sizeBytes: previewMemoryFiles["global-agents"].length,
+                updatedAt: Date.now(),
+              },
+              {
                 id: "workspace-memory",
-                label: ".zenshi/MEMORY.md",
-                path: `${cwd}/.zenshi/MEMORY.md`,
+                label: cwd ? ".zenshi/MEMORY.md" : "MEMORY.md",
+                path: cwd ? `${cwd}/.zenshi/MEMORY.md` : "~/.zenshi/MEMORY.md",
                 exists: previewMemoryFiles["workspace-memory"].length > 0,
                 content: previewMemoryFiles["workspace-memory"],
                 sizeBytes: previewMemoryFiles["workspace-memory"].length,
                 updatedAt: Date.now(),
               },
-              {
+            ];
+            if (cwd) {
+              items.push({
                 id: "workspace-agents",
-                label: "AGENTS.md",
+                label: "AGENTS.md (Project)",
                 path: `${cwd}/AGENTS.md`,
                 exists: previewMemoryFiles["workspace-agents"].length > 0,
                 content: previewMemoryFiles["workspace-agents"],
                 sizeBytes: previewMemoryFiles["workspace-agents"].length,
                 updatedAt: Date.now(),
-              },
-            ];
+              });
+            }
             return items;
           }
           case "memory.saveFile": {
             const p = params as DesktopRpcMap["memory.saveFile"]["params"];
             previewMemoryFiles = { ...previewMemoryFiles, [p.id]: p.content };
-            const cwd = p.cwd ?? projects[0]?.path ?? "/workspace/zenshi";
+            const cwd = p.cwd ?? projects[0]?.path;
             const labelMap: Record<MemoryRuleTargetId, { label: string; path: string }> = {
               "user-memory": { label: "USER.md", path: "~/.zenshi/USER.md" },
-              "workspace-memory": { label: ".zenshi/MEMORY.md", path: `${cwd}/.zenshi/MEMORY.md` },
-              "workspace-agents": { label: "AGENTS.md", path: `${cwd}/AGENTS.md` },
+              "global-agents": { label: "AGENTS.md (Global)", path: "~/.zenshi/AGENTS.md" },
+              "workspace-memory": {
+                label: cwd ? ".zenshi/MEMORY.md" : "MEMORY.md",
+                path: cwd ? `${cwd}/.zenshi/MEMORY.md` : "~/.zenshi/MEMORY.md",
+              },
+              "workspace-agents": {
+                label: "AGENTS.md (Project)",
+                path: `${cwd ?? "/workspace/zenshi"}/AGENTS.md`,
+              },
             };
             const meta = labelMap[p.id];
             return {
@@ -1149,6 +1167,13 @@ function createBrowserPreviewBridge(): ZenshiDesktopBridge {
               sizeBytes: p.content.length,
               updatedAt: Date.now(),
             };
+          }
+          case "clipboard.writeText": {
+            const p = params as DesktopRpcMap["clipboard.writeText"]["params"];
+            if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+              await navigator.clipboard.writeText(p.text).catch(() => undefined);
+            }
+            return { ok: true };
           }
           case "voice.transcribe": {
             const p = params as DesktopRpcMap["voice.transcribe"]["params"];

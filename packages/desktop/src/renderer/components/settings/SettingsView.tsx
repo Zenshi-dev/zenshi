@@ -7186,8 +7186,15 @@ export function SettingsView({
                   value={activeMemoryId}
                   options={[
                     { id: "user-memory", label: "USER.md" },
+                    {
+                      id: "global-agents",
+                      label: locale.startsWith("zh") ? "全局 AGENTS.md" : "Global AGENTS.md",
+                    },
                     { id: "workspace-memory", label: "MEMORY.md" },
-                    { id: "workspace-agents", label: "AGENTS.md" },
+                    {
+                      id: "workspace-agents",
+                      label: locale.startsWith("zh") ? "项目 AGENTS.md" : "Project AGENTS.md",
+                    },
                   ]}
                   onChange={setActiveMemoryId}
                 />
@@ -7363,11 +7370,13 @@ export function SettingsView({
 
               {(() => {
                 const activeFile = memoryFiles.find((f) => f.id === activeMemoryId);
+                const missingProjectScope =
+                  activeMemoryId === "workspace-agents" && !activeFile;
                 const draftVal = memoryDrafts[activeMemoryId] ?? activeFile?.content ?? "";
-                const isDirty = draftVal !== (activeFile?.content ?? "");
+                const isDirty = !missingProjectScope && draftVal !== (activeFile?.content ?? "");
                 const estTokens = Math.ceil(draftVal.length / 3.8);
                 const saveCurrentMemory = async () => {
-                  if (!client || memorySaving) return;
+                  if (!client || memorySaving || missingProjectScope) return;
                   setMemorySaving(true);
                   try {
                     const saved = await client.invoke("memory.saveFile", {
@@ -7391,7 +7400,11 @@ export function SettingsView({
                   <div className="space-y-3 rounded-xl border border-zenshi-border bg-zenshi-card px-4 py-3.5">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <span data-privacy="sensitive" className="truncate font-mono text-xs text-zenshi-muted">
-                        {activeFile?.path ?? activeMemoryId}
+                        {missingProjectScope
+                          ? locale.startsWith("zh")
+                            ? "未打开项目工作区 — 请先打开一个项目目录以编辑项目级 AGENTS.md，或切换到「全局 AGENTS.md」"
+                            : "No project workspace open — open a project folder to edit project AGENTS.md, or switch to Global AGENTS.md"
+                          : (activeFile?.path ?? activeMemoryId)}
                       </span>
                       <div className="flex items-center gap-2">
                         <span className="font-mono text-[11px] tabular-nums text-zenshi-muted">
@@ -7430,6 +7443,7 @@ export function SettingsView({
 
                     <textarea
                       rows={15}
+                      disabled={missingProjectScope}
                       data-testid="memory-editor-textarea"
                       aria-label={activeFile?.label ?? activeMemoryId}
                       value={draftVal}

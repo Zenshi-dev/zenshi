@@ -3,6 +3,15 @@
 All notable changes to Zenshi are documented in this file.
 Full release downloads and platform installers are published on [GitHub Releases](https://github.com/Zenshi-dev/zenshi/releases).
 
+## [0.1.20] - 2026-12-31
+
+### Fixed
+- **Global vs Project `AGENTS.md` Rules Editor (#11):** Separated `Global AGENTS.md` (`~/.zenshi/AGENTS.md`) from `Project AGENTS.md` (`<workspace>/AGENTS.md`) and stopped falling back to `process.cwd()` when no project is open (preventing portable builds from pointing into `%LOCALAPPDATA%\Temp\...`).
+- **Reliable Native Electron Clipboard Copy (#12):** Added native `clipboard.writeText` main-process IPC with Web Clipboard and textarea fallbacks so message, code block, diff, and error-detail copy buttons work reliably in sandboxed Electron builds.
+- **Instant New Conversation (#13):** Removed synchronous sidecar session blocking from `session.create` (warming up the remote sidecar session asynchronously with in-flight deduplication) so creating a new conversation switches instantaneously.
+- **Workspace Chin Sync & New Workspace Flow (#14, #15):** Opening a workspace now immediately creates/opens a fresh conversation in that workspace with toast confirmation, keeps the active session's workspace locked in the bottom chin, moves `New Workspace` to a dedicated top-level `Workspaces` header, and adds a per-project `+` button to start a new conversation directly inside any workspace.
+- **Complete Streaming Work-Step Collapse (#16):** Running tool cards no longer pop in and out below a collapsed `Worked for` group during streaming; collapsed runs display a calm single-line shimmer status until expanded.
+
 ## [0.1.19] - 2026-12-31
 
 ### Fixed

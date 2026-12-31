@@ -540,6 +540,7 @@ class DesktopMainRuntime {
   private readonly ipcBus: DesktopIpcBus;
 
   private readonly sessions = new Map<string, MainSessionRecord>();
+  private readonly pendingRemoteSessions = new Map<string, Promise<string | undefined>>();
   private activeSessionId: string | null = null;
   private readonly sessionBrowserTabs = new Map<string, string>();
   private readonly subagents: SubagentItem[] = [];
@@ -602,7 +603,7 @@ class DesktopMainRuntime {
 
     this.workspace = new WorkspaceService({
       dataDir,
-      defaultWorkspacePath: process.cwd(),
+      ...(app.isPackaged ? {} : { defaultWorkspacePath: process.cwd() }),
       emitEvent: (event) => this.emitEvent(event),
       secretVault: {
         encrypt: (plain) => {
@@ -784,6 +785,18 @@ class DesktopMainRuntime {
 
   private async ensureRemoteSession(rec: MainSessionRecord): Promise<string | undefined> {
     if (this.sidecar.getStatus().state !== "ready") return undefined;
+    if (rec.remoteSessionId) return rec.remoteSessionId;
+    const inflight = this.pendingRemoteSessions.get(rec.summary.id);
+    if (inflight) return inflight;
+
+    const promise = this.ensureRemoteSessionInternal(rec).finally(() => {
+      this.pendingRemoteSessions.delete(rec.summary.id);
+    });
+    this.pendingRemoteSessions.set(rec.summary.id, promise);
+    return promise;
+  }
+
+  private async ensureRemoteSessionInternal(rec: MainSessionRecord): Promise<string | undefined> {
     if (!this.routerConfigured) {
       await this.syncRouterToEngine();
     }
@@ -2916,17 +2929,25 @@ class DesktopMainRuntime {
         const activeRec = this.activeSessionId
           ? (this.sessions.get(this.activeSessionId) ?? null)
           : null;
-        const effectiveCwd =
-          cwd ?? activeRec?.summary.cwd ?? this.workspace.listProjects()[0]?.path ?? process.cwd();
+        const activeProjectPath = activeRec?.summary.projectId
+          ? this.workspace.listProjects().find((p) => p.id === activeRec.summary.projectId)?.path
+          : undefined;
+        const effectiveCwd = cwd ?? activeProjectPath;
         return this.workspace.getMemoryFiles(effectiveCwd);
       },
       "memory.saveFile": ({ id, content, cwd }) => {
         const activeRec = this.activeSessionId
           ? (this.sessions.get(this.activeSessionId) ?? null)
           : null;
-        const effectiveCwd =
-          cwd ?? activeRec?.summary.cwd ?? this.workspace.listProjects()[0]?.path ?? process.cwd();
-        const saved = this.workspace.saveMemoryFile({ id, content, cwd: effectiveCwd });
+        const activeProjectPath = activeRec?.summary.projectId
+          ? this.workspace.listProjects().find((p) => p.id === activeRec.summary.projectId)?.path
+          : undefined;
+        const effectiveCwd = cwd ?? activeProjectPath;
+        const saved = this.workspace.saveMemoryFile({
+          id,
+          content,
+          ...(effectiveCwd ? { cwd: effectiveCwd } : {}),
+        });
         // Reset idle remote sessions so newly edited USER.md / MEMORY.md / AGENTS.md is loaded on next turn
         for (const rec of this.sessions.values()) {
           if (rec.summary.status !== "working") {
@@ -3420,9 +3441,10 @@ class DesktopMainRuntime {
         };
         this.sessions.set(id, rec);
         this.activeSessionId = id;
-        await this.ensureRemoteSession(rec);
         this.schedulePersistSessions();
         this.emitEvent({ type: "session:updated", payload: { session: summary } });
+        // Warm up the remote sidecar session asynchronously so New Conversation switches instantaneously (< 5ms).
+        void this.ensureRemoteSession(rec).catch(() => undefined);
         return this.toSessionDetail(rec);
       },
 
@@ -5204,6 +5226,11 @@ class DesktopMainRuntime {
           throw new Error(`Blocked external URL protocol: ${parsed.protocol}`);
         }
         await shell.openExternal(parsed.toString());
+        return { ok: true };
+      },
+
+      "clipboard.writeText": ({ text }) => {
+        clipboard.writeText(String(text ?? ""));
         return { ok: true };
       },
 

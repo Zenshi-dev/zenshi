@@ -45,6 +45,7 @@ import type {
   ToolCallBlock,
 } from "../../../shared/contracts.js";
 import { TurnErrorNoticeCard } from "./TurnErrorNoticeCard.js";
+import { copyTextToClipboard } from "../../lib/clipboard.js";
 import { formatLocalizedRelativeTime, useI18n } from "../../lib/i18n.js";
 import { formatShortcut } from "../../lib/shortcuts.js";
 import {
@@ -242,15 +243,15 @@ const CodeBlockView = memo(function CodeBlockView({
   }, []);
 
   const handleCopy = () => {
-    if (typeof navigator !== "undefined" && navigator.clipboard) {
-      void navigator.clipboard.writeText(code);
-    }
-    if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
-    setCopied(true);
-    copyTimerRef.current = setTimeout(() => {
-      copyTimerRef.current = null;
-      setCopied(false);
-    }, 1400);
+    void copyTextToClipboard(code).then((ok) => {
+      if (!ok) return;
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+      setCopied(true);
+      copyTimerRef.current = setTimeout(() => {
+        copyTimerRef.current = null;
+        setCopied(false);
+      }, 1400);
+    });
   };
 
   return (
@@ -1776,15 +1777,16 @@ const StudioFileDiffCard = memo(function StudioFileDiffCard({
               title={t("chat.copy")}
               onClick={(e) => {
                 e.stopPropagation();
-                if (typeof navigator !== "undefined" && navigator.clipboard && toolCall.diff) {
-                  void navigator.clipboard.writeText(toolCall.diff);
-                }
-                if (copyPatchTimerRef.current) clearTimeout(copyPatchTimerRef.current);
-                setCopiedPatch(true);
-                copyPatchTimerRef.current = setTimeout(() => {
-                  copyPatchTimerRef.current = null;
-                  setCopiedPatch(false);
-                }, 1200);
+                if (!toolCall.diff) return;
+                void copyTextToClipboard(toolCall.diff).then((ok) => {
+                  if (!ok) return;
+                  if (copyPatchTimerRef.current) clearTimeout(copyPatchTimerRef.current);
+                  setCopiedPatch(true);
+                  copyPatchTimerRef.current = setTimeout(() => {
+                    copyPatchTimerRef.current = null;
+                    setCopiedPatch(false);
+                  }, 1200);
+                });
               }}
               className="inline-flex h-6 w-6 items-center justify-center rounded-md text-zenshi-muted transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg motion-reduce:transition-none"
             >
@@ -3910,8 +3912,10 @@ const ChatMessageRow = memo(function ChatMessageRow({
               ) : null;
             };
 
-            // Collapse intermediate multi-step work BOTH while streaming AND after completion
-            // (so completed thoughts/tool calls stay neatly folded under `已工作 Xs >` during runs).
+            // Collapse intermediate multi-step work BOTH while streaming AND after completion.
+            // Final streaming prose (`text`) and single-line collapsed live thinking (`正在思考…`)
+            // stay visible below `已工作 Xs >`, while running tool cards NEVER pop in and out
+            // below a collapsed work group — instead a calm single-line shimmer status displays the active tool.
             const tailIsStreamingText =
               resolvedSegments.length > 0 &&
               resolvedSegments[resolvedSegments.length - 1]?.kind === "text";
@@ -3919,12 +3923,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
               isActiveStreaming &&
               tailSeg?.kind === "thinking" &&
               tailSeg.durationMs === undefined;
-            const tailIsRunningTools =
-              isActiveStreaming &&
-              tailSeg?.kind === "tools" &&
-              tailSeg.toolCallIds.some((id) => toolById.get(id)?.status === "running");
-            const keepTailOutsideFold =
-              tailIsStreamingText || tailIsLiveThinking || tailIsRunningTools;
+            const keepTailOutsideFold = tailIsStreamingText || tailIsLiveThinking;
             const splitIdx = keepTailOutsideFold
               ? resolvedSegments.length - 1
               : resolvedSegments.length;
@@ -3933,6 +3932,16 @@ const ChatMessageRow = memo(function ChatMessageRow({
               ? resolvedSegments[resolvedSegments.length - 1]
               : null;
             const workToolCalls = (msg.toolCalls ?? []).filter((tc) => !isStepOrFocusToolName(tc.name));
+            const runningToolCall = isActiveStreaming
+              ? [...workToolCalls].reverse().find((tc) => tc.status === "running") ?? null
+              : null;
+            let runningToolStatusText: string | null = null;
+            if (runningToolCall) {
+              const { verb, target } = formatToolCallHeading(runningToolCall);
+              const humanVerb = formatHumanToolVerb(verb, true, isZh);
+              const cleanTarget = target ? redactForStreamerMode(target, streamerMode) : "";
+              runningToolStatusText = cleanTarget ? `${humanVerb} ${cleanTarget}` : `${humanVerb}…`;
+            }
             const workStepCount = workSegments.reduce((acc, s) => {
               if (s.kind === "tools") return acc + (Array.isArray(s.toolCallIds) ? s.toolCallIds.length : 0);
               if (s.kind === "thinking" || s.kind === "compaction") return acc + 1;
@@ -4040,7 +4049,20 @@ const ChatMessageRow = memo(function ChatMessageRow({
 
                 {trailingLiveSeg ? renderSegment(trailingLiveSeg, resolvedSegments.length - 1) : null}
 
-                {waitingPostToolThinking ? (
+                {shouldGroupWork && !workSummaryExpanded && isActiveStreaming && !tailIsStreamingText && runningToolStatusText ? (
+                  <div
+                    data-testid="collapsed-live-step-status"
+                    className="flex min-h-6 items-center gap-1.5 text-xs text-zenshi-muted"
+                  >
+                    <span className="zenshi-shimmer-text truncate">
+                      <span className="shimmer-text-mask">
+                        <span className="shimmer-text-track">{runningToolStatusText}</span>
+                      </span>
+                    </span>
+                  </div>
+                ) : null}
+
+                {waitingPostToolThinking && !runningToolStatusText ? (
                   <ThinkingDisclosure
                     thinking=""
                     isLive={true}
@@ -4382,15 +4404,19 @@ export const ChatCanvas = memo(function ChatCanvas({
 
   const handleCopyMessage = useMemo(
     () => (msg: ChatMessageItem) => {
-      if (typeof navigator !== "undefined" && navigator.clipboard) {
-        void navigator.clipboard.writeText(msg.content);
-      }
-      if (copiedMsgTimerRef.current) clearTimeout(copiedMsgTimerRef.current);
-      setCopiedMsgId(msg.id);
-      copiedMsgTimerRef.current = setTimeout(() => {
-        copiedMsgTimerRef.current = null;
-        setCopiedMsgId(null);
-      }, 1200);
+      const textToCopy = msg.content.trim().length > 0
+        ? msg.content
+        : (msg.turnError?.rawMessage ?? "");
+      if (!textToCopy) return;
+      void copyTextToClipboard(textToCopy).then((ok) => {
+        if (!ok) return;
+        if (copiedMsgTimerRef.current) clearTimeout(copiedMsgTimerRef.current);
+        setCopiedMsgId(msg.id);
+        copiedMsgTimerRef.current = setTimeout(() => {
+          copiedMsgTimerRef.current = null;
+          setCopiedMsgId(null);
+        }, 1200);
+      });
     },
     [],
   );
@@ -4523,16 +4549,16 @@ export const ChatCanvas = memo(function ChatCanvas({
           <button
             type="button"
             onClick={() => {
-              if (typeof navigator !== "undefined" && navigator.clipboard) {
-                void navigator.clipboard.writeText(selectionPill.text);
-              }
-              if (selectionCopyTimerRef.current) clearTimeout(selectionCopyTimerRef.current);
-              setSelectionCopied(true);
-              selectionCopyTimerRef.current = setTimeout(() => {
-                selectionCopyTimerRef.current = null;
-                setSelectionCopied(false);
-                setSelectionPill(null);
-              }, 700);
+              void copyTextToClipboard(selectionPill.text).then((ok) => {
+                if (!ok) return;
+                if (selectionCopyTimerRef.current) clearTimeout(selectionCopyTimerRef.current);
+                setSelectionCopied(true);
+                selectionCopyTimerRef.current = setTimeout(() => {
+                  selectionCopyTimerRef.current = null;
+                  setSelectionCopied(false);
+                  setSelectionPill(null);
+                }, 700);
+              });
             }}
             className="inline-flex h-7 items-center gap-1 rounded-md px-2 text-zenshi-fg-secondary transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg motion-reduce:transition-none"
           >

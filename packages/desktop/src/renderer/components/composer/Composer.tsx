@@ -606,7 +606,7 @@ export function Composer({
   activeProject = null,
   executionPolicy = "always-proceed",
   conversationWidth,
-  draftText,
+  draftText: propDraftText,
   attachments,
   slashCommands,
   contextCandidates,
@@ -672,7 +672,67 @@ export function Composer({
     rafId: number | null;
     timerId: ReturnType<typeof setInterval> | null;
   } | null>(null);
-  const [caretPos, setCaretPos] = useState(draftText.length);
+  const [draftText, setLocalDraftText] = useState(propDraftText);
+  const lastSyncedDraftRef = useRef(propDraftText);
+  const draftSyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const draftSessionIdRef = useRef<string | null>(session?.id ?? null);
+  const draftTextRef = useRef(draftText);
+  draftTextRef.current = draftText;
+
+  // Sync external draft updates (session switch, Undo-to-Here restore, quote/command insert, submit clear)
+  useEffect(() => {
+    const sid = session?.id ?? null;
+    const sessionChanged = sid !== draftSessionIdRef.current;
+    if (sessionChanged) {
+      if (draftSyncTimerRef.current) {
+        clearTimeout(draftSyncTimerRef.current);
+        draftSyncTimerRef.current = null;
+      }
+      draftSessionIdRef.current = sid;
+      lastSyncedDraftRef.current = propDraftText;
+      setLocalDraftText(propDraftText);
+      return;
+    }
+    if (propDraftText !== lastSyncedDraftRef.current) {
+      if (draftSyncTimerRef.current) {
+        clearTimeout(draftSyncTimerRef.current);
+        draftSyncTimerRef.current = null;
+      }
+      lastSyncedDraftRef.current = propDraftText;
+      setLocalDraftText(propDraftText);
+    }
+  }, [propDraftText, session?.id]);
+
+  useEffect(() => {
+    return () => {
+      if (draftSyncTimerRef.current) {
+        clearTimeout(draftSyncTimerRef.current);
+        draftSyncTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  const commitDraftImmediate = (next: string) => {
+    if (draftSyncTimerRef.current) {
+      clearTimeout(draftSyncTimerRef.current);
+      draftSyncTimerRef.current = null;
+    }
+    setLocalDraftText(next);
+    lastSyncedDraftRef.current = next;
+    onDraftChange(next);
+  };
+
+  const scheduleDraftSync = (next: string) => {
+    setLocalDraftText(next);
+    if (draftSyncTimerRef.current) clearTimeout(draftSyncTimerRef.current);
+    draftSyncTimerRef.current = setTimeout(() => {
+      draftSyncTimerRef.current = null;
+      lastSyncedDraftRef.current = next;
+      onDraftChange(next);
+    }, 180);
+  };
+
+  const [caretPos, setCaretPos] = useState(propDraftText.length);
   const [activeIndex, setActiveIndex] = useState(0);
   const [popoverDismissed, setPopoverDismissed] = useState(false);
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
@@ -719,7 +779,9 @@ export function Composer({
   const smoothCaretActive =
     smoothCaret && !reducedMotion && isInputFocused && selectionCollapsed;
 
-  // Read/write-separated rAF floating glide caret measurement
+  const mirrorFontCachedRef = useRef(false);
+
+  // Read/write-separated rAF floating glide caret measurement (cached font metrics to avoid per-keystroke reflow)
   useEffect(() => {
     if (!smoothCaretActive) {
       setFloatingCaret((prev) => (prev.active ? { ...prev, active: false } : prev));
@@ -730,25 +792,35 @@ export function Composer({
       const mirror = caretMirrorRef.current;
       const marker = caretMarkerRef.current;
       if (!ta || !mirror || !marker) return;
-      const cs = window.getComputedStyle(ta);
-      mirror.style.width = `${ta.clientWidth}px`;
-      mirror.style.font = cs.font;
-      mirror.style.letterSpacing = cs.letterSpacing;
-      mirror.style.lineHeight = cs.lineHeight;
-      mirror.style.padding = cs.padding;
+      if (!mirrorFontCachedRef.current) {
+        const cs = window.getComputedStyle(ta);
+        mirror.style.font = cs.font;
+        mirror.style.letterSpacing = cs.letterSpacing;
+        mirror.style.lineHeight = cs.lineHeight;
+        mirror.style.padding = cs.padding;
+        mirrorFontCachedRef.current = true;
+      }
+      const nextWidth = `${ta.clientWidth}px`;
+      if (mirror.style.width !== nextWidth) {
+        mirror.style.width = nextWidth;
+      }
       const dpr = window.devicePixelRatio || 1;
       const snap = (v: number) => Math.round(v * dpr) / dpr;
       const x = snap(marker.offsetLeft - ta.scrollLeft);
       const y = snap(marker.offsetTop - ta.scrollTop);
       const h = snap(Math.max(15, marker.offsetHeight || 18));
       const visible = y >= -4 && y <= ta.clientHeight - 4;
-      setFloatingCaret((prev) => ({
-        x,
-        y,
-        h,
-        active: visible,
-        typingHold: prev.typingHold,
-      }));
+      setFloatingCaret((prev) =>
+        prev.x === x && prev.y === y && prev.h === h && prev.active === visible
+          ? prev
+          : {
+              x,
+              y,
+              h,
+              active: visible,
+              typingHold: prev.typingHold,
+            },
+      );
     });
     return () => window.cancelAnimationFrame(raf);
   }, [smoothCaretActive, draftText, caretPos]);
@@ -936,7 +1008,7 @@ export function Composer({
   const applySlashSelection = (cmd: SlashCommandItem) => {
     if (!slashMatch) return;
     const next = applyTokenReplacement(draftText, slashMatch, cmd.name);
-    onDraftChange(next.text);
+    commitDraftImmediate(next.text);
     setCaretPos(next.caretPosition);
     setPopoverDismissed(false);
     requestAnimationFrame(() => {
@@ -951,7 +1023,7 @@ export function Composer({
   const applyMentionSelection = (candidate: ContextMentionCandidate) => {
     if (!mentionMatch) return;
     const next = applyTokenReplacement(draftText, mentionMatch, candidate.value);
-    onDraftChange(next.text);
+    commitDraftImmediate(next.text);
     setCaretPos(next.caretPosition);
     setPopoverDismissed(false);
     requestAnimationFrame(() => {
@@ -971,7 +1043,14 @@ export function Composer({
       attachmentsCount: attachments.length,
     });
     if (action === "noop") return;
-    onSubmit(draftText.trim(), attachments);
+    if (draftSyncTimerRef.current) {
+      clearTimeout(draftSyncTimerRef.current);
+      draftSyncTimerRef.current = null;
+    }
+    const payloadText = draftText.trim();
+    lastSyncedDraftRef.current = "";
+    setLocalDraftText("");
+    onSubmit(payloadText, attachments);
   };
 
   const handleKeyDown = (event: React.KeyboardEvent<HTMLTextAreaElement>) => {
@@ -1271,7 +1350,7 @@ export function Composer({
           if (shouldAutoSend && !isStreaming) {
             onSubmit(next, attachments);
           } else {
-            onDraftChange(next);
+            commitDraftImmediate(next);
             setCaretPos(next.length);
             requestAnimationFrame(() => textareaRef.current?.focus());
           }
@@ -1781,6 +1860,12 @@ export function Composer({
                 }}
                 onBlur={() => {
                   setIsInputFocused(false);
+                  if (draftSyncTimerRef.current) {
+                    clearTimeout(draftSyncTimerRef.current);
+                    draftSyncTimerRef.current = null;
+                    lastSyncedDraftRef.current = draftTextRef.current;
+                    onDraftChange(draftTextRef.current);
+                  }
                   if (composerCardRef.current) {
                     composerCardRef.current.style.setProperty("--zenshi-rim-alpha", "0");
                   }
@@ -1793,14 +1878,14 @@ export function Composer({
                 }}
                 onChange={(e) => {
                   setPopoverDismissed(false);
-                  onDraftChange(e.target.value);
+                  scheduleDraftSync(e.target.value);
                   const st = e.target.selectionStart ?? e.target.value.length;
                   setCaretPos(st);
                   setSelectionCollapsed(st === (e.target.selectionEnd ?? st));
-                  setFloatingCaret((prev) => ({ ...prev, typingHold: true }));
+                  setFloatingCaret((prev) => (prev.typingHold ? prev : { ...prev, typingHold: true }));
                   if (typingHoldTimerRef.current) clearTimeout(typingHoldTimerRef.current);
                   typingHoldTimerRef.current = setTimeout(() => {
-                    setFloatingCaret((prev) => ({ ...prev, typingHold: false }));
+                    setFloatingCaret((prev) => (prev.typingHold ? { ...prev, typingHold: false } : prev));
                   }, 360);
                 }}
                 onClick={(e) => {
@@ -1927,7 +2012,7 @@ export function Composer({
                           setOpenMenu(null);
                           const sep = draftText && !/\s$/.test(draftText) ? " " : "";
                           const next = `${draftText}${sep}@`;
-                          onDraftChange(next);
+                          commitDraftImmediate(next);
                           setCaretPos(next.length);
                           setPopoverDismissed(false);
                           onQueryMentions("");
@@ -1951,7 +2036,7 @@ export function Composer({
                         onClick={() => {
                           setOpenMenu(null);
                           const next = draftText.trim().length === 0 ? "/" : `${draftText} /`;
-                          onDraftChange(next);
+                          commitDraftImmediate(next);
                           setCaretPos(next.length);
                           setPopoverDismissed(false);
                           requestAnimationFrame(() => {

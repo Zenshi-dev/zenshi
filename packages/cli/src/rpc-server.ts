@@ -563,12 +563,38 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
         };
       }
 
+      case "session.revertPreview": {
+        const handle = resolveSession(params);
+        const preview = handle.previewRollback({
+          ...(typeof params["count"] === "number" ? { count: params["count"] } : {}),
+          ...(typeof params["checkpointId"] === "string"
+            ? { checkpointId: params["checkpointId"] }
+            : {}),
+          ...(typeof params["sinceTimestamp"] === "number"
+            ? { sinceTimestamp: params["sinceTimestamp"] }
+            : {}),
+          ...(params["leafIdBefore"] === null || typeof params["leafIdBefore"] === "string"
+            ? { leafIdBefore: params["leafIdBefore"] as string | null }
+            : {}),
+        });
+        return {
+          sessionId: handle.sessionId,
+          ...preview,
+        };
+      }
+
       case "session.rollback": {
         const handle = resolveSession(params);
         const res = handle.rollback({
           ...(typeof params["count"] === "number" ? { count: params["count"] } : {}),
           ...(typeof params["checkpointId"] === "string"
             ? { checkpointId: params["checkpointId"] }
+            : {}),
+          ...(typeof params["sinceTimestamp"] === "number"
+            ? { sinceTimestamp: params["sinceTimestamp"] }
+            : {}),
+          ...(params["leafIdBefore"] === null || typeof params["leafIdBefore"] === "string"
+            ? { leafIdBefore: params["leafIdBefore"] as string | null }
             : {}),
           ...(typeof params["forceAll"] === "boolean" ? { forceAll: params["forceAll"] } : {}),
         });

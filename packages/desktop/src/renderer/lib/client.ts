@@ -1531,6 +1531,45 @@ function createBrowserPreviewBridge(): ZenshiDesktopBridge {
               skippedHandEditedFiles: [],
               checkpoints: [],
             };
+          case "session.revertPreview":
+            return {
+              ok: true,
+              checkpointId: null,
+              files: [],
+              fileRevertBlockedByFork: false,
+            };
+          case "session.revert": {
+            const p = params as DesktopRpcMap["session.revert"]["params"];
+            const current = sessions.get(p.sessionId);
+            if (!current) throw new Error(`Unknown session "${p.sessionId}".`);
+            const idx = current.messages.findIndex((m) => m.id === p.messageId);
+            if (idx === -1) throw new Error(`Message "${p.messageId}" not found.`);
+            const target = current.messages[idx]!;
+            const sliced = current.messages.slice(0, idx);
+            const nextSummary: SessionSummary = {
+              ...current.summary,
+              ...(sliced.length === 0 ? { title: "New Conversation", contextUsedTokens: 0 } : {}),
+              leafId: sliced[sliced.length - 1]?.id ?? null,
+              messageCount: sliced.length,
+              updatedAt: Date.now(),
+            };
+            const nextDetail: SessionDetail = {
+              ...current,
+              summary: nextSummary,
+              messages: sliced,
+            };
+            sessions.set(p.sessionId, nextDetail);
+            emit({ type: "session:updated", payload: { session: nextSummary } });
+            return {
+              ok: true,
+              session: nextDetail,
+              restoredText: target.content,
+              restoredAttachments: target.attachments ?? [],
+              restoredFiles: [],
+              deletedNewFiles: [],
+              skippedHandEditedFiles: [],
+            };
+          }
           case "session.setGroup": {
             const p = params as DesktopRpcMap["session.setGroup"]["params"];
             const current = sessions.get(p.sessionId);

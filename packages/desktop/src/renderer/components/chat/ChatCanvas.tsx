@@ -24,6 +24,7 @@ import {
   RotateCcw,
   ShieldAlert,
   Terminal,
+  Undo2,
   Wrench,
   X,
 } from "lucide-react";
@@ -91,6 +92,7 @@ export interface ChatCanvasProps {
   readonly savedScrollTop: number;
   readonly onScrollPositionChange: (sessionId: string, scrollTop: number) => void;
   readonly onForkMessage: (messageId: string) => void;
+  readonly onRevertMessage?: (messageId: string) => void;
   readonly onRetryMessage?: (messageId: string) => void;
   readonly onEditMessage?: (messageId: string, newContent: string) => void;
   readonly onOpenArtifact: (artifact: ArtifactSummary) => void;
@@ -3345,6 +3347,8 @@ const ChatMessageRow = memo(function ChatMessageRow({
   resolvedTheme,
   onCopy,
   onFork,
+  onRevert,
+  canRevert = true,
   onRetry,
   onEdit,
   onOpenArtifact,
@@ -3367,6 +3371,8 @@ const ChatMessageRow = memo(function ChatMessageRow({
   readonly resolvedTheme: ResolvedTheme;
   readonly onCopy: (msg: ChatMessageItem) => void;
   readonly onFork: (messageId: string) => void;
+  readonly onRevert?: (messageId: string) => void;
+  readonly canRevert?: boolean;
   readonly onRetry?: (messageId: string) => void;
   readonly onEdit?: (messageId: string, newContent: string) => void;
   readonly onOpenArtifact: (artifact: ArtifactSummary) => void;
@@ -3641,8 +3647,8 @@ const ChatMessageRow = memo(function ChatMessageRow({
               <button
                 type="button"
                 onClick={() => onCopy(msg)}
-                aria-label={copied ? t("chat.copied") : t("chat.copy")}
-                title={copied ? t("chat.copied") : t("chat.copy")}
+                aria-label={copied ? t("chat.copied") : isZh ? "复制消息" : "Copy Message"}
+                title={copied ? t("chat.copied") : isZh ? "复制消息" : "Copy Message"}
                 className="inline-flex h-6 w-6 items-center justify-center rounded-md text-zenshi-muted transition-colors duration-150 ease-out hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg motion-reduce:transition-none"
               >
                 {copied ? (
@@ -3651,29 +3657,61 @@ const ChatMessageRow = memo(function ChatMessageRow({
                   <Copy className="h-3.5 w-3.5" aria-hidden="true" />
                 )}
               </button>
-              {onEdit ? (
+              {onRevert ? (
                 <button
                   type="button"
-                  onClick={() => {
-                    setEditDraft(msg.content);
-                    setEditing(true);
-                  }}
-                  aria-label={t("chat.edit")}
-                  title={t("chat.edit")}
-                  className="inline-flex h-6 w-6 items-center justify-center rounded-md text-zenshi-muted transition-colors duration-150 ease-out hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg motion-reduce:transition-none"
+                  data-testid="user-message-undo-btn"
+                  disabled={!canRevert}
+                  onClick={() => onRevert(msg.id)}
+                  aria-label={
+                    canRevert
+                      ? isZh
+                        ? "撤销到此处"
+                        : "Undo to this point"
+                      : isZh
+                        ? "正在生成回复时无法撤销"
+                        : "Cannot undo while streaming"
+                  }
+                  title={
+                    canRevert
+                      ? isZh
+                        ? "撤销到此处"
+                        : "Undo to this point"
+                      : isZh
+                        ? "正在生成回复时无法撤销"
+                        : "Cannot undo while streaming"
+                  }
+                  className="inline-flex h-6 w-6 items-center justify-center rounded-md text-zenshi-muted transition-colors duration-150 ease-out hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg disabled:cursor-not-allowed disabled:opacity-40 motion-reduce:transition-none"
                 >
-                  <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
+                  <Undo2 className="h-3.5 w-3.5" aria-hidden="true" />
                 </button>
-              ) : null}
-              <button
-                type="button"
-                onClick={() => onFork(msg.id)}
-                aria-label={t("chat.fork")}
-                title={t("chat.fork")}
-                className="inline-flex h-6 w-6 items-center justify-center rounded-md text-zenshi-muted transition-colors duration-150 ease-out hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg motion-reduce:transition-none"
-              >
-                <GitFork className="h-3.5 w-3.5" aria-hidden="true" />
-              </button>
+              ) : (
+                <>
+                  {onEdit ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEditDraft(msg.content);
+                        setEditing(true);
+                      }}
+                      aria-label={t("chat.edit")}
+                      title={t("chat.edit")}
+                      className="inline-flex h-6 w-6 items-center justify-center rounded-md text-zenshi-muted transition-colors duration-150 ease-out hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg motion-reduce:transition-none"
+                    >
+                      <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
+                    </button>
+                  ) : null}
+                  <button
+                    type="button"
+                    onClick={() => onFork(msg.id)}
+                    aria-label={t("chat.fork")}
+                    title={t("chat.fork")}
+                    className="inline-flex h-6 w-6 items-center justify-center rounded-md text-zenshi-muted transition-colors duration-150 ease-out hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg motion-reduce:transition-none"
+                  >
+                    <GitFork className="h-3.5 w-3.5" aria-hidden="true" />
+                  </button>
+                </>
+              )}
             </div>
           ) : null}
         </div>
@@ -4035,7 +4073,7 @@ const STARTER_PROMPTS: readonly string[] = [
   "/plan Design a minimal patch with unit test coverage.",
 ];
 
-export function ChatCanvas({
+export const ChatCanvas = memo(function ChatCanvas({
   session,
   userName,
   conversationWidth,
@@ -4050,6 +4088,7 @@ export function ChatCanvas({
   savedScrollTop,
   onScrollPositionChange,
   onForkMessage,
+  onRevertMessage,
   onRetryMessage,
   onEditMessage,
   onOpenArtifact,
@@ -4538,6 +4577,8 @@ export function ChatCanvas({
                 resolvedTheme={resolvedTheme}
                 onCopy={handleCopyMessage}
                 onFork={onForkMessage}
+                {...(onRevertMessage ? { onRevert: onRevertMessage } : {})}
+                canRevert={session?.summary.status !== "working"}
                 {...(onRetryMessage ? { onRetry: onRetryMessage } : {})}
                 {...(onEditMessage ? { onEdit: onEditMessage } : {})}
                 onOpenArtifact={onOpenArtifact}
@@ -4767,4 +4808,4 @@ export function ChatCanvas({
         : null}
     </div>
   );
-}
+});

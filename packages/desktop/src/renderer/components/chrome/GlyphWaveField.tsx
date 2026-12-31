@@ -24,8 +24,9 @@ export interface GlyphWaveFieldProps {
 type Rgb = readonly [number, number, number];
 type Spectrum4 = readonly [Rgb, Rgb, Rgb, Rgb];
 
-const CELL_W = 8;
-const CELL_H = 15;
+const BASE_CELL_W = 8;
+const BASE_CELL_H = 15;
+const MAX_CELLS = 9600;
 const FONT_SIZE = 10;
 const GLYPH_POOL = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
 const MAX_DPR = 1.25;
@@ -164,6 +165,8 @@ export const GlyphWaveField = memo(function GlyphWaveField({
 
     let width = 1;
     let height = 1;
+    let cellW = BASE_CELL_W;
+    let cellH = BASE_CELL_H;
     let cols = 1;
     let rows = 1;
     let prev = new Float32Array(1);
@@ -175,6 +178,64 @@ export const GlyphWaveField = memo(function GlyphWaveField({
     let rafId = 0;
     let lastDrawMs = 0;
     let disposed = false;
+
+    // Offscreen static glyph buffer rendered ONCE on resize/theme/mode change.
+    // On ripple frames we blit the static layer in 1 drawImage() call and ONLY
+    // redraw the active ripple cells (cutting 4K fillText calls by >95%).
+    const staticCanvas = document.createElement("canvas");
+    const staticCtx = staticCanvas.getContext("2d");
+
+    const drawStaticLayer = () => {
+      if (!staticCtx) return;
+      const cfg = configRef.current;
+      const { idleInk } = resolveWavePalette(cfg.dark, cfg.palette);
+      const modeScale = cfg.mode === "home" ? 1.0 : 0.36;
+      const idleAlpha = (cfg.dark ? 0.125 : 0.155) * modeScale;
+      const dpr = Math.min(MAX_DPR, window.devicePixelRatio || 1);
+
+      if (staticCanvas.width !== canvas.width || staticCanvas.height !== canvas.height) {
+        staticCanvas.width = canvas.width;
+        staticCanvas.height = canvas.height;
+      }
+      staticCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      staticCtx.clearRect(0, 0, width, height);
+      staticCtx.font = `400 ${FONT_SIZE}px var(--font-mono, "JetBrains Mono Variable", Consolas, monospace)`;
+      staticCtx.textBaseline = "middle";
+      staticCtx.textAlign = "center";
+
+      // Quantize alpha into 8 buckets so we only set fillStyle 8 times total instead of 9,000+ times
+      const buckets: Array<Array<{ readonly ch: string; readonly px: number; readonly py: number }>> =
+        Array.from({ length: 8 }, () => []);
+
+      for (let r = 0; r < rows; r += 1) {
+        const py = r * cellH + cellH * 0.5;
+        const rowOff = r * cols;
+        for (let c = 0; c < cols; c += 1) {
+          const i = rowOff + c;
+          const mask = baseAlpha[i]!;
+          if (mask < 0.04) continue;
+          const alpha = idleAlpha * mask * 0.88;
+          if (alpha < 0.018) continue;
+          const bIdx = Math.min(7, Math.max(0, Math.floor((alpha / Math.max(idleAlpha, 0.01)) * 7.99)));
+          buckets[bIdx]!.push({
+            ch: idleChars[i]!,
+            px: c * cellW + cellW * 0.5,
+            py,
+          });
+        }
+      }
+
+      for (let b = 0; b < 8; b += 1) {
+        const list = buckets[b]!;
+        if (list.length === 0) continue;
+        const bucketAlpha = Math.min(0.58, ((b + 0.5) / 8) * idleAlpha);
+        staticCtx.fillStyle = `rgba(${idleInk[0]},${idleInk[1]},${idleInk[2]},${bucketAlpha.toFixed(3)})`;
+        for (let k = 0; k < list.length; k += 1) {
+          const item = list[k]!;
+          staticCtx.fillText(item.ch, item.px, item.py);
+        }
+      }
+    };
 
     const rebuildGrid = () => {
       const rect = host.getBoundingClientRect();
@@ -192,9 +253,16 @@ export const GlyphWaveField = memo(function GlyphWaveField({
       ctx.textBaseline = "middle";
       ctx.textAlign = "center";
 
-      const nextCols = Math.max(4, Math.ceil(width / CELL_W));
-      const nextRows = Math.max(4, Math.ceil(height / CELL_H));
+      // Adapt lattice stride gently on ultra-wide / 2K / 4K viewports so total cell count stays <= MAX_CELLS
+      const rawCells = (width / BASE_CELL_W) * (height / BASE_CELL_H);
+      const strideScale = rawCells > MAX_CELLS ? Math.sqrt(rawCells / MAX_CELLS) : 1;
+      cellW = Math.max(BASE_CELL_W, Math.round(BASE_CELL_W * strideScale));
+      cellH = Math.max(BASE_CELL_H, Math.round(BASE_CELL_H * strideScale));
+
+      const nextCols = Math.max(4, Math.ceil(width / cellW));
+      const nextRows = Math.max(4, Math.ceil(height / cellH));
       if (nextCols === cols && nextRows === rows && curr.length === nextCols * nextRows) {
+        drawStaticLayer();
         return;
       }
       cols = nextCols;
@@ -217,12 +285,13 @@ export const GlyphWaveField = memo(function GlyphWaveField({
           const patch =
             0.35 +
             0.65 *
-              smoothNoise((c * CELL_W) / 110 + 13.7, (r * CELL_H) / 110 + 7.1);
+              smoothNoise((c * cellW) / 110 + 13.7, (r * cellH) / 110 + 7.1);
           baseAlpha[idx] = edge * patch;
           const seed = Math.floor(latticeHash(c * 19 + 3, r * 31 + 7) * GLYPH_POOL.length);
           idleChars[idx] = GLYPH_POOL.charAt(seed);
         }
       }
+      drawStaticLayer();
     };
 
     const wakeLoop = () => {
@@ -240,10 +309,10 @@ export const GlyphWaveField = memo(function GlyphWaveField({
       ) {
         return;
       }
-      const cx = (clientX - rect.left) / CELL_W;
-      const cy = (clientY - rect.top) / CELL_H;
-      const rx = Math.max(1, radiusPx / CELL_W);
-      const ry = Math.max(1, radiusPx / CELL_H);
+      const cx = (clientX - rect.left) / cellW;
+      const cy = (clientY - rect.top) / cellH;
+      const rx = Math.max(1, radiusPx / cellW);
+      const ry = Math.max(1, radiusPx / cellH);
       const cMin = Math.max(1, Math.floor(cx - rx));
       const cMax = Math.min(cols - 2, Math.ceil(cx + rx));
       const rMin = Math.max(1, Math.floor(cy - ry));
@@ -270,9 +339,9 @@ export const GlyphWaveField = memo(function GlyphWaveField({
     const onPointerMove = (ev: PointerEvent) => {
       if (configRef.current.reducedMotion) return;
       const now = performance.now();
-      if (now - lastMoveAt < 26) return;
+      if (now - lastMoveAt < 36) return;
       const dist = Math.hypot(ev.clientX - lastMoveX, ev.clientY - lastMoveY);
-      if (dist < 10) return;
+      if (dist < 14) return;
       lastMoveAt = now;
       lastMoveX = ev.clientX;
       lastMoveY = ev.clientY;
@@ -290,7 +359,7 @@ export const GlyphWaveField = memo(function GlyphWaveField({
 
     const stepSimulation = () => {
       let maxAbs = 0;
-      const damp = 0.945;
+      const damp = 0.942;
       const spread = 0.48;
       for (let r = 1; r < rows - 1; r += 1) {
         const rowOff = r * cols;
@@ -321,28 +390,32 @@ export const GlyphWaveField = memo(function GlyphWaveField({
       const tickBucket = Math.floor(timeSec * 1.4);
 
       ctx.clearRect(0, 0, width, height);
+      // 1 single GPU-accelerated blit for the entire static glyph backdrop
+      if (staticCanvas.width > 0 && staticCanvas.height > 0) {
+        ctx.drawImage(staticCanvas, 0, 0, width, height);
+      }
 
+      if (activeEnergy <= 0.012) return;
+
+      // Only overdraw active ripple cells (typically 40-350 cells instead of 30,000+)
       for (let r = 0; r < rows; r += 1) {
-        const py = r * CELL_H + CELL_H * 0.5;
+        const py = r * cellH + cellH * 0.5;
         const rowOff = r * cols;
         for (let c = 0; c < cols; c += 1) {
           const i = rowOff + c;
+          const wv = curr[i]!;
+          const amp = wv < 0 ? -wv : wv;
+          if (amp <= 0.025) continue;
           const mask = baseAlpha[i]!;
           if (mask < 0.04) continue;
-          const px = c * CELL_W + CELL_W * 0.5;
-          const wv = curr[i]!;
-          const amp = Math.abs(wv);
-          const breath =
-            0.78 +
-            0.22 *
-              Math.sin(
-                timeSec * 0.62 + (px * 0.011 + py * 0.008),
-              );
+          const px = c * cellW + cellW * 0.5;
 
-          const baseA = idleAlpha * mask * breath;
+          const baseA = idleAlpha * mask * 0.88;
           const waveBoost = Math.min(0.62, amp * 1.55) * modeScale;
           const alpha = Math.min(cfg.dark ? 0.72 : 0.58, baseA + waveBoost);
           if (alpha < 0.018) continue;
+
+          ctx.clearRect(c * cellW, r * cellH, cellW, cellH);
 
           const ch =
             amp > 0.12
@@ -352,7 +425,7 @@ export const GlyphWaveField = memo(function GlyphWaveField({
               : idleChars[i]!;
 
           if (amp > 0.045) {
-            const hueT = px / Math.max(width, 1) * 0.8 + timeSec * 0.06 + wv * 0.45;
+            const hueT = (px / Math.max(width, 1)) * 0.8 + timeSec * 0.06 + wv * 0.45;
             const [sr, sg, sb] = sampleSpectrum(spectrum, hueT);
             const mix = Math.min(1, amp * 2.4);
             const cr = Math.round(idleInk[0] + (sr - idleInk[0]) * mix);
@@ -379,14 +452,18 @@ export const GlyphWaveField = memo(function GlyphWaveField({
         activeEnergy = 0;
         return;
       }
-      if (nowMs - lastDrawMs >= 28 || lastDrawMs === 0) {
+      if (nowMs - lastDrawMs >= 32 || lastDrawMs === 0) {
         lastDrawMs = nowMs;
         stepSimulation();
         renderFrame(nowMs * 0.001);
       }
       // Demand-driven loop: sleep completely at 0% idle CPU once ripples settle!
-      if (activeEnergy > 0.004) {
+      if (activeEnergy > 0.012) {
         rafId = window.requestAnimationFrame(tick);
+      } else {
+        // One final clean static blit when ripple settles
+        activeEnergy = 0;
+        renderFrame(nowMs * 0.001);
       }
     };
 

@@ -29,6 +29,7 @@ import {
   ProjectWorkspace,
   ReasoningEffort,
   ResolvedTheme,
+  RevertFilePreviewItem,
   RouteTraceRecord,
   ScheduledTaskItem,
   SessionDetail,
@@ -62,6 +63,7 @@ import {
 import { playApprovalNeededCue, playCompletionCue } from "./lib/sound-cues.js";
 import { applyStudioThemeToRoot } from "../shared/theme-presets.js";
 import { ChatCanvas } from "./components/chat/ChatCanvas.js";
+import { RevertConfirmModal } from "./components/chat/RevertConfirmModal.js";
 import { SessionProgressBar } from "./components/chat/SessionProgressBar.js";
 import {
   GlyphWaveField,
@@ -314,6 +316,24 @@ export function App({ client: injectedClient }: AppProps = {}) {
   const [threadDrafts, setThreadDrafts] = useState<ThreadDraftMap>(() =>
     createThreadDraftMap(),
   );
+  const [revertConversationOnly, setRevertConversationOnly] = useState<boolean>(() => {
+    try {
+      return typeof localStorage !== "undefined" &&
+        localStorage.getItem("zenshi.revertModalConversationOnly") === "true";
+    } catch {
+      return false;
+    }
+  });
+  const [revertModal, setRevertModal] = useState<{
+    readonly sessionId: string;
+    readonly messageId: string;
+    readonly loading: boolean;
+    readonly submitting: boolean;
+    readonly checkpointId: string | null;
+    readonly files: readonly RevertFilePreviewItem[];
+    readonly fetchError: string | null;
+    readonly fileRevertBlockedByFork: boolean;
+  } | null>(null);
   const [idleReasoningEffort, setIdleReasoningEffort] = useState<ReasoningEffort>("medium");
   const [idlePersistentReasoning, setIdlePersistentReasoning] = useState<boolean>(false);
   const [midTurnMode, setMidTurnMode] = useState<MidTurnMode>("followUp");
@@ -2149,6 +2169,146 @@ export function App({ client: injectedClient }: AppProps = {}) {
     ],
   );
 
+  const handleConversationOnlyChange = useCallback((next: boolean) => {
+    setRevertConversationOnly(next);
+    try {
+      if (typeof localStorage !== "undefined") {
+        localStorage.setItem("zenshi.revertModalConversationOnly", String(next));
+      }
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, []);
+
+  const handleRequestRevertMessage = useCallback(
+    (messageId: string) => {
+      const cur = activeSessionRef.current;
+      if (!cur || !activeSessionId || cur.summary.status === "working") return;
+      const targetMsg = cur.messages.find((m) => m.id === messageId && m.role === "user");
+      if (!targetMsg) return;
+      setRevertModal({
+        sessionId: activeSessionId,
+        messageId,
+        loading: true,
+        submitting: false,
+        checkpointId: null,
+        files: [],
+        fetchError: null,
+        fileRevertBlockedByFork: false,
+      });
+      void client
+        .invoke("session.revertPreview", { sessionId: activeSessionId, messageId })
+        .then((preview) => {
+          setRevertModal((prev) =>
+            prev && prev.sessionId === activeSessionId && prev.messageId === messageId
+              ? {
+                  ...prev,
+                  loading: false,
+                  checkpointId: preview.checkpointId ?? null,
+                  files: preview.files ?? [],
+                  fetchError: preview.error ?? null,
+                  fileRevertBlockedByFork: Boolean(preview.fileRevertBlockedByFork),
+                }
+              : prev,
+          );
+        })
+        .catch((err: unknown) => {
+          setRevertModal((prev) =>
+            prev && prev.sessionId === activeSessionId && prev.messageId === messageId
+              ? {
+                  ...prev,
+                  loading: false,
+                  fetchError: err instanceof Error ? err.message : String(err),
+                }
+              : prev,
+          );
+        });
+    },
+    [activeSessionId, client],
+  );
+
+  const handleConfirmRevert = useCallback(() => {
+    if (!revertModal || revertModal.submitting) return;
+    const { sessionId, messageId, checkpointId, fileRevertBlockedByFork } = revertModal;
+    const cur = activeSessionRef.current;
+    const targetMsg = cur?.messages.find((m) => m.id === messageId);
+    const effectiveConversationOnly = fileRevertBlockedByFork || revertConversationOnly;
+
+    // Save prior composer state so we can restore it cleanly if revert fails
+    const priorDraft = getThreadDraft(threadDrafts, sessionId);
+    if (targetMsg) {
+      setThreadDrafts((prev) =>
+        updateThreadDraft(prev, sessionId, targetMsg.content, targetMsg.attachments ?? []),
+      );
+    }
+    setRevertModal((prev) => (prev ? { ...prev, submitting: true } : null));
+
+    void client
+      .invoke("session.revert", {
+        sessionId,
+        messageId,
+        conversationOnly: effectiveConversationOnly,
+        ...(checkpointId ? { checkpointId } : {}),
+      })
+      .then((res) => {
+        activeSessionRef.current = res.session;
+        setActiveSession(res.session);
+        setSessions((prev) => mergeSessionSummary(prev, res.session.summary));
+        setThreadDrafts((prev) =>
+          updateThreadDraft(prev, sessionId, res.restoredText, res.restoredAttachments),
+        );
+        setRevertModal(null);
+        const isZh = activeLocale.startsWith("zh");
+        const touchedCount = res.restoredFiles.length + res.deletedNewFiles.length;
+        if (!effectiveConversationOnly && touchedCount > 0) {
+          showNotice(
+            isZh
+              ? `已撤销至此处，还原 ${touchedCount} 个文件更改，消息已填回输入框`
+              : `Reverted to here, restored ${touchedCount} file(s), and placed prompt in composer`,
+          );
+        } else {
+          showNotice(
+            isZh
+              ? "已撤销至此处，消息已填回输入框"
+              : "Reverted to here and restored prompt to composer",
+          );
+        }
+        if (typeof document !== "undefined") {
+          requestAnimationFrame(() => {
+            const box = document.querySelector<HTMLTextAreaElement>(
+              '[data-testid="agent-input-box"]',
+            );
+            if (box) {
+              box.focus();
+              const end = box.value.length;
+              box.setSelectionRange(end, end);
+            }
+          });
+        }
+      })
+      .catch((err: unknown) => {
+        setThreadDrafts((prev) =>
+          updateThreadDraft(prev, sessionId, priorDraft.text, priorDraft.attachments),
+        );
+        setRevertModal(null);
+        const isZh = activeLocale.startsWith("zh");
+        showNotice(
+          err instanceof Error
+            ? `${isZh ? "未能还原对话：" : "Failed to revert conversation: "}${err.message}`
+            : isZh
+              ? "未能还原对话"
+              : "Failed to revert conversation",
+        );
+      });
+  }, [
+    revertModal,
+    revertConversationOnly,
+    threadDrafts,
+    client,
+    activeLocale,
+    showNotice,
+  ]);
+
   const handleForkMessage = useCallback(
     (messageId: string) => {
       if (!activeSessionId) return;
@@ -3083,6 +3243,7 @@ export function App({ client: injectedClient }: AppProps = {}) {
                 savedScrollTop={activeDraft.scrollTop}
                 onScrollPositionChange={handleScrollPositionChange}
                 onForkMessage={handleForkMessage}
+                onRevertMessage={handleRequestRevertMessage}
                 onRetryMessage={handleRetryMessage}
                 onEditMessage={handleEditMessage}
                 onOpenArtifact={handleOpenArtifact}
@@ -3903,6 +4064,21 @@ export function App({ client: injectedClient }: AppProps = {}) {
           {statusNotice}
         </div>
       ) : null}
+      <RevertConfirmModal
+        isOpen={Boolean(revertModal)}
+        locale={activeLocale}
+        loading={revertModal?.loading ?? false}
+        submitting={revertModal?.submitting ?? false}
+        files={revertModal?.files ?? []}
+        fetchError={revertModal?.fetchError ?? null}
+        fileRevertBlockedByFork={revertModal?.fileRevertBlockedByFork ?? false}
+        conversationOnly={
+          Boolean(revertModal?.fileRevertBlockedByFork) || revertConversationOnly
+        }
+        onConversationOnlyChange={handleConversationOnlyChange}
+        onClose={() => setRevertModal(null)}
+        onConfirm={handleConfirmRevert}
+      />
       <TooltipLayer />
       </div>
     </I18nProvider>

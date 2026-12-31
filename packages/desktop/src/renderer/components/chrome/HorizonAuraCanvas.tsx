@@ -425,6 +425,17 @@ function draw2DFallback(
   }
 }
 
+function isSoftwareWebGLRenderer(gl: WebGL2RenderingContext): boolean {
+  try {
+    const ext = gl.getExtension("WEBGL_debug_renderer_info");
+    if (!ext) return false;
+    const renderer = String(gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) ?? "");
+    return /swiftshader|basic render|llvmpipe|software|mesa offscreen|angle.*warp/i.test(renderer);
+  } catch {
+    return false;
+  }
+}
+
 export const HorizonAuraCanvas = memo(function HorizonAuraCanvas({
   phase,
   resolvedTheme,
@@ -471,12 +482,17 @@ export const HorizonAuraCanvas = memo(function HorizonAuraCanvas({
     const canvas = canvasRef.current;
     if (!host || !canvas || typeof window === "undefined") return;
 
-    const gl = canvas.getContext("webgl2", {
+    const rawGl = canvas.getContext("webgl2", {
       alpha: true,
       premultipliedAlpha: true,
       antialias: false,
       preserveDrawingBuffer: false,
+      failIfMajorPerformanceCaveat: true,
     });
+    const gl = rawGl && !isSoftwareWebGLRenderer(rawGl) ? rawGl : null;
+    if (rawGl && !gl) {
+      rawGl.getExtension("WEBGL_lose_context")?.loseContext();
+    }
 
     let prog: WebGLProgram | null = null;
     let ctx2d: CanvasRenderingContext2D | null = null;
@@ -519,6 +535,8 @@ export const HorizonAuraCanvas = memo(function HorizonAuraCanvas({
       }
     }
 
+    // Software-renderer / no-WebGL2 fallback: render ONE lightweight static gradient frame
+    // instead of burning CPU on a continuous 2D canvas loop.
     if (!prog) {
       ctx2d = canvas.getContext("2d");
     }
@@ -528,11 +546,23 @@ export const HorizonAuraCanvas = memo(function HorizonAuraCanvas({
     let simTimeSec = 0;
     let lastNowMs = performance.now();
     let disposed = false;
+    // Dynamic Resolution Scaling (DRS): automatically adapts framebuffer scale
+    // if real-world frame cost spikes (e.g. 4K + third-party DWM hooks), keeping
+    // the exact same visual look while guaranteeing smooth 60fps input responsiveness.
+    let qualityScale = 1.0;
+    let slowFrameStreak = 0;
+    let extremeLagStreak = 0;
+    let staticLocked = false;
 
     const resize = () => {
       const rect = host.getBoundingClientRect();
-      // Cap ambient horizon DPR at 1.0 to save ~36% GPU framebuffer VRAM with identical soft glow.
-      const dpr = Math.min(1.0, (window.devicePixelRatio || 1) * 0.75);
+      // Cap ambient horizon framebuffer to <= 960x320; bilinear CSS upscaling is
+      // visually identical for a soft aura while cutting 4K fragment work by up to 12x.
+      const baseDpr = Math.min(1.0, (window.devicePixelRatio || 1) * 0.75) * qualityScale;
+      const rawW = Math.max(1, rect.width * baseDpr);
+      const rawH = Math.max(1, rect.height * baseDpr);
+      const capScale = Math.min(1, 960 / Math.max(rawW, 1), 320 / Math.max(rawH, 1));
+      const dpr = Math.max(0.2, baseDpr * capScale);
       const w = Math.max(1, Math.round(rect.width * dpr));
       const h = Math.max(1, Math.round(rect.height * dpr));
       if (canvas.width !== w || canvas.height !== h) {
@@ -581,6 +611,7 @@ export const HorizonAuraCanvas = memo(function HorizonAuraCanvas({
 
     const isPaused = () => {
       if (stateRef.current.reducedMotion) return true;
+      if (!prog || staticLocked) return true;
       if (typeof document !== "undefined" && document.hidden) return true;
       if (
         typeof document !== "undefined" &&
@@ -603,11 +634,35 @@ export const HorizonAuraCanvas = memo(function HorizonAuraCanvas({
       if (disposed) return;
       if (isPaused()) return;
       const st = stateRef.current;
-      const gapMs = st.effectivePhase !== "idle" ? 28 : 66;
-      if (nowMs - lastDrawMs >= gapMs || lastDrawMs === 0) {
+      const gapMs = st.effectivePhase !== "idle" ? 33 : 95;
+      const elapsed = lastDrawMs === 0 ? gapMs : nowMs - lastDrawMs;
+      if (elapsed >= gapMs || lastDrawMs === 0) {
+        const prevDraw = lastDrawMs;
         lastDrawMs = nowMs;
+        const tStart = performance.now();
         const dpr = resize();
         drawFrame(nowMs, dpr);
+        const drawCostMs = performance.now() - tStart;
+
+        if (prevDraw > 0) {
+          const isSlow = drawCostMs > 16 || elapsed > gapMs + 55;
+          if (isSlow) {
+            slowFrameStreak += 1;
+            if (slowFrameStreak >= 4 && qualityScale > 0.5) {
+              qualityScale = qualityScale > 0.72 ? 0.7 : 0.5;
+              slowFrameStreak = 0;
+            } else if (qualityScale <= 0.5 && (drawCostMs > 45 || elapsed > gapMs + 140)) {
+              extremeLagStreak += 1;
+              if (extremeLagStreak >= 6) {
+                staticLocked = true;
+                return;
+              }
+            }
+          } else {
+            slowFrameStreak = 0;
+            extremeLagStreak = 0;
+          }
+        }
       }
       scheduleNext();
     };

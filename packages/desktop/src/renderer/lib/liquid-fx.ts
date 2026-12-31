@@ -195,7 +195,7 @@ export function snapshotViewport(w: number, h: number, dpr: number): HTMLCanvasE
   let count = 0;
 
   const walk = (node: Node | null, parentOp: number): void => {
-    if (count > 1800 || !node) return;
+    if (count > 650 || !node) return;
     if (node.nodeType === 1) {
       const el = node as HTMLElement;
       if (el.classList?.contains("zenshi-liquid-canvas")) return;
@@ -583,14 +583,14 @@ const WAVE_FS = [
   "}",
   "vec3 sampleBlur(vec2 p, float blurPx) {",
   "  if (blurPx < 0.6) return samplePage(p, 0.0);",
-  "  float lod = clamp(log2(blurPx * uDpr * 0.45), 0.0, 4.2);",
+  "  float lod = clamp(log2(blurPx * uDpr * 0.55), 0.0, 4.2);",
   "  vec3 acc = samplePage(p, lod);",
-  "  for (int i = 1; i <= 8; i++) {",
+  "  for (int i = 1; i <= 4; i++) {",
   "    float fi = float(i);",
   "    float a = fi * 2.39996;",
-  "    acc += samplePage(p + vec2(cos(a), sin(a)) * sqrt(fi / 8.0) * blurPx * 0.55, lod);",
+  "    acc += samplePage(p + vec2(cos(a), sin(a)) * sqrt(fi / 4.0) * blurPx * 0.55, lod);",
   "  }",
-  "  return acc / 9.0;",
+  "  return acc / 5.0;",
   "}",
   "vec3 lensedPage(vec2 s, vec2 split, float blurPx) {",
   "  if (dot(split, split) < 0.09) return sampleBlur(s, blurPx);",
@@ -782,6 +782,73 @@ function waveHash(a: number, b: number, c: number): number {
   return v - Math.floor(v);
 }
 
+let cachedHwWebGL2: boolean | null = null;
+let adaptiveWaveScale = 1.0;
+
+function isHardwareWebGL2Supported(): boolean {
+  if (cachedHwWebGL2 !== null) return cachedHwWebGL2;
+  if (typeof document === "undefined") {
+    cachedHwWebGL2 = false;
+    return false;
+  }
+  try {
+    const probe = document.createElement("canvas");
+    probe.width = 1;
+    probe.height = 1;
+    const gl = probe.getContext("webgl2", {
+      failIfMajorPerformanceCaveat: true,
+    });
+    if (!gl) {
+      cachedHwWebGL2 = false;
+      return false;
+    }
+    let software = false;
+    try {
+      const ext = gl.getExtension("WEBGL_debug_renderer_info");
+      if (ext) {
+        const renderer = String(gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) ?? "");
+        software = /swiftshader|basic render|llvmpipe|software|mesa offscreen|angle.*warp/i.test(
+          renderer,
+        );
+      }
+    } catch {
+      // Ignore restricted renderer info
+    }
+    gl.getExtension("WEBGL_lose_context")?.loseContext();
+    cachedHwWebGL2 = !software;
+    return cachedHwWebGL2;
+  } catch {
+    cachedHwWebGL2 = false;
+    return false;
+  }
+}
+
+function spawnLightweightCssPulse(
+  ox: number,
+  oy: number,
+  rgb: RgbTuple,
+): void {
+  if (typeof document === "undefined") return;
+  const el = document.createElement("div");
+  el.className = "zenshi-liquid-canvas";
+  el.style.position = "fixed";
+  el.style.inset = "0";
+  el.style.pointerEvents = "none";
+  el.style.zIndex = "9999";
+  el.style.background = `radial-gradient(circle 340px at ${Math.round(ox)}px ${Math.round(oy)}px, rgba(${rgb[0]}, ${rgb[1]}, ${rgb[2]}, 0.24), transparent 72%)`;
+  el.style.opacity = "0";
+  el.style.transition = "opacity 160ms ease-out";
+  document.body.appendChild(el);
+  requestAnimationFrame(() => {
+    el.style.opacity = "1";
+    setTimeout(() => {
+      el.style.transition = "opacity 220ms ease-out";
+      el.style.opacity = "0";
+      setTimeout(() => el.remove(), 240);
+    }, 150);
+  });
+}
+
 export function spawnLiquidWave(
   x: number | null,
   y: number | null,
@@ -799,10 +866,23 @@ export function spawnLiquidWave(
 
     const w = window.innerWidth;
     const h = window.innerHeight;
-    const dpr = Math.min(1.5, window.devicePixelRatio || 1);
     const mode = opts.mode ?? "bottom";
     const ox = x ?? w * 0.5;
     const oy = y ?? (mode === "bottom" ? h * 0.94 : h * 0.48);
+
+    // Avoid 3-5 FPS software-WebGL slideshows on SwiftShader / software-composited setups
+    if (!isHardwareWebGL2Supported()) {
+      const pal = opts.palette ?? (darkWave ? NIGHT_WAVE_PALETTE : DAYLIGHT_WAVE_PALETTE);
+      spawnLightweightCssPulse(ox, oy, pal[0] ?? [56, 189, 248]);
+      return;
+    }
+
+    // Cap backing framebuffer long edge at 1280px and apply live DRS factor so 2K/4K stays 60fps
+    const rawDpr = Math.min(1.5, window.devicePixelRatio || 1);
+    const maxEdge = Math.max(w * rawDpr, h * rawDpr, 1);
+    const baseDpr = maxEdge > 1280 ? Math.max(0.5, rawDpr * (1280 / maxEdge)) : rawDpr;
+    let activeScale = adaptiveWaveScale;
+    let dpr = Math.max(0.35, baseDpr * activeScale);
     const baseSpine = mode === "bottom" ? Math.min(w * 0.34, 420) : 0;
     const peel = opts.peel ? 1.0 : 0.0;
     const overlayOnly = opts.overlayOnly ? 1.0 : 0.0;
@@ -832,6 +912,7 @@ export function spawnLiquidWave(
       antialias: false,
       depth: false,
       stencil: false,
+      failIfMajorPerformanceCaveat: true,
     });
     if (!gl) {
       canvas.remove();
@@ -1006,6 +1087,9 @@ export function spawnLiquidWave(
 
     const clearDur = Math.max(0.6, totalDur - anticDur - 0.25);
     const hairClearDur = Math.max(0.55, totalDur - anticDur - 0.42);
+    let lastFrameNow = 0;
+    let slowFrames = 0;
+    let stallFrames = 0;
 
     const frame = (now: number): void => {
       if (stopped) return;
@@ -1015,6 +1099,10 @@ export function spawnLiquidWave(
         if (activeWaveStop === stop) activeWaveStop = null;
         return;
       }
+
+      const frameDeltaMs = lastFrameNow > 0 ? now - lastFrameNow : 16.7;
+      lastFrameNow = now;
+      const drawStart = performance.now();
 
       const l = t - anticDur;
       const inhale = smoothstep(0, anticDur, t);
@@ -1052,6 +1140,7 @@ export function spawnLiquidWave(
       gl.clear(gl.COLOR_BUFFER_BIT);
       gl.uniform2f(u.uSize, w, h);
       gl.uniform2f(u.uPx, canvas.width, canvas.height);
+      gl.uniform1f(u.uDpr, dpr);
       gl.uniform2f(u.uOrigin, ox, oy);
       gl.uniform1f(u.uSpine, spine);
       gl.uniform1f(u.uSquash, squash);
@@ -1102,6 +1191,31 @@ export function spawnLiquidWave(
         }
       }
 
+      const drawCostMs = performance.now() - drawStart;
+      if (frameDeltaMs > 50 || drawCostMs > 24) {
+        slowFrames += 1;
+        if (slowFrames >= 3 && activeScale > 0.48) {
+          activeScale = activeScale > 0.72 ? 0.65 : 0.45;
+          adaptiveWaveScale = Math.min(adaptiveWaveScale, activeScale);
+          dpr = Math.max(0.35, baseDpr * activeScale);
+          canvas.width = Math.max(1, Math.round(w * dpr));
+          canvas.height = Math.max(1, Math.round(h * dpr));
+          slowFrames = 0;
+        } else if (activeScale <= 0.48 && (frameDeltaMs > 110 || drawCostMs > 60)) {
+          stallFrames += 1;
+          if (stallFrames >= 4) {
+            cachedHwWebGL2 = false;
+            stop();
+            if (activeWaveStop === stop) activeWaveStop = null;
+            spawnLightweightCssPulse(ox, oy, palRaw[0] ?? [56, 189, 248]);
+            return;
+          }
+        }
+      } else {
+        slowFrames = 0;
+        stallFrames = 0;
+      }
+
       rafId = requestAnimationFrame(frame);
     };
     rafId = requestAnimationFrame(frame);
@@ -1150,10 +1264,12 @@ export function sweepThemeWithLiquid(
     origin && typeof origin.clientY === "number" && origin.clientY > 0
       ? origin.clientY
       : 28;
-  const dpr = Math.min(1.5, window.devicePixelRatio || 1);
+  const dpr = Math.min(1.0, window.devicePixelRatio || 1);
 
-  // 1. Capture pre-mutation old theme pixels FIRST
-  const oldSnap = snapshotViewport(window.innerWidth, window.innerHeight, dpr);
+  // 1. Capture pre-mutation old theme pixels FIRST (skip expensive DOM snapshot when WebGL2 is unavailable)
+  const oldSnap = isHardwareWebGL2Supported()
+    ? snapshotViewport(window.innerWidth, window.innerHeight, dpr)
+    : null;
 
   // 2. Synchronously commit the new theme to the live DOM underneath
   onApply();

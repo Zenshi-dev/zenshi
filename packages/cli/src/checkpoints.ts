@@ -33,6 +33,27 @@ export interface CheckpointSummary {
   }[];
 }
 
+export interface RevertFilePreview {
+  readonly filePath: string;
+  readonly actionType: "create" | "delete" | "modify";
+  readonly additions: number;
+  readonly deletions: number;
+  readonly diff: string;
+}
+
+export interface RollbackPreviewResult {
+  readonly checkpointId: string | null;
+  readonly files: readonly RevertFilePreview[];
+}
+
+export interface RollbackQueryOptions {
+  readonly count?: number;
+  readonly checkpointId?: string;
+  readonly sinceTimestamp?: number;
+  readonly leafIdBefore?: string | null;
+  readonly forceAll?: boolean;
+}
+
 export interface RollbackResult {
   readonly ok: boolean;
   readonly restoredFiles: readonly string[];
@@ -58,6 +79,75 @@ function readDiskHash(absPath: string): string | null {
   } catch {
     return null;
   }
+}
+
+function computeCompactUnifiedDiff(
+  filePath: string,
+  fromText: string,
+  toText: string,
+): { readonly additions: number; readonly deletions: number; readonly diff: string } {
+  const fromLines = fromText.length > 0 ? fromText.replace(/\r\n/g, "\n").split("\n") : [];
+  const toLines = toText.length > 0 ? toText.replace(/\r\n/g, "\n").split("\n") : [];
+  const maxLines = 800;
+
+  if (fromLines.length === 0) {
+    const shown = toLines.slice(0, maxLines);
+    const body = shown.map((l) => `+${l}`).join("\n");
+    return {
+      additions: toLines.length,
+      deletions: 0,
+      diff: `--- /dev/null\n+++ b/${filePath}\n@@ -0,0 +1,${toLines.length} @@\n${body}`,
+    };
+  }
+  if (toLines.length === 0) {
+    const shown = fromLines.slice(0, maxLines);
+    const body = shown.map((l) => `-${l}`).join("\n");
+    return {
+      additions: 0,
+      deletions: fromLines.length,
+      diff: `--- a/${filePath}\n+++ /dev/null\n@@ -1,${fromLines.length} +0,0 @@\n${body}`,
+    };
+  }
+
+  // Trim common prefix and suffix for fast O(N) diff on large files
+  let prefix = 0;
+  const minLen = Math.min(fromLines.length, toLines.length);
+  while (prefix < minLen && fromLines[prefix] === toLines[prefix]) {
+    prefix += 1;
+  }
+  let suffix = 0;
+  while (
+    suffix < minLen - prefix &&
+    fromLines[fromLines.length - 1 - suffix] === toLines[toLines.length - 1 - suffix]
+  ) {
+    suffix += 1;
+  }
+
+  const midFrom = fromLines.slice(prefix, fromLines.length - suffix);
+  const midTo = toLines.slice(prefix, toLines.length - suffix);
+  const deletions = midFrom.length;
+  const additions = midTo.length;
+
+  const ctxBefore = fromLines.slice(Math.max(0, prefix - 3), prefix).map((l) => ` ${l}`);
+  const ctxAfter = fromLines
+    .slice(fromLines.length - suffix, Math.min(fromLines.length, fromLines.length - suffix + 3))
+    .map((l) => ` ${l}`);
+  const hunkLines = [
+    ...ctxBefore,
+    ...midFrom.slice(0, maxLines / 2).map((l) => `-${l}`),
+    ...midTo.slice(0, maxLines / 2).map((l) => `+${l}`),
+    ...ctxAfter,
+  ];
+  const oldStart = Math.max(1, prefix - ctxBefore.length + 1);
+  const newStart = oldStart;
+  const oldCount = ctxBefore.length + deletions + ctxAfter.length;
+  const newCount = ctxBefore.length + additions + ctxAfter.length;
+
+  return {
+    additions,
+    deletions,
+    diff: `--- a/${filePath}\n+++ b/${filePath}\n@@ -${oldStart},${oldCount} +${newStart},${newCount} @@\n${hunkLines.join("\n")}`,
+  };
 }
 
 /**
@@ -208,17 +298,122 @@ export class FileCheckpointManager {
     };
   }
 
+  private resolveStartIndex(options: RollbackQueryOptions): number {
+    if (this.checkpoints.length === 0) return -1;
+    if (options.checkpointId) {
+      return this.checkpoints.findIndex(
+        (c) => c.id === options.checkpointId || String(c.index) === options.checkpointId,
+      );
+    }
+    if (options.leafIdBefore !== undefined && options.leafIdBefore !== null) {
+      const byLeaf = this.checkpoints.findIndex((c) => c.leafIdBefore === options.leafIdBefore);
+      if (byLeaf !== -1) return byLeaf;
+    }
+    if (typeof options.sinceTimestamp === "number" && Number.isFinite(options.sinceTimestamp)) {
+      const threshold = options.sinceTimestamp - 1500;
+      const byTime = this.checkpoints.findIndex((c) => c.createdAt >= threshold);
+      if (byTime !== -1) return byTime;
+      return -1;
+    }
+    const steps = Math.max(1, Math.floor(options.count ?? 1));
+    return Math.max(0, this.checkpoints.length - steps);
+  }
+
   /**
-   * Roll back the most recent `count` checkpoints (or back to a named `checkpointId`).
+   * Preview what workspace file changes will occur if we roll back to the given checkpoint/timestamp.
+   */
+  previewRollback(options: RollbackQueryOptions = {}): RollbackPreviewResult {
+    const startIdx = this.resolveStartIndex(options);
+    if (startIdx === -1) {
+      return { checkpointId: null, files: [] };
+    }
+
+    const slice = this.checkpoints.slice(startIdx);
+    const baselineByPath = new Map<string, FileSnapshotEntry>();
+    for (const cp of slice) {
+      for (const [absPath, snap] of cp.files.entries()) {
+        if (!baselineByPath.has(absPath)) {
+          baselineByPath.set(absPath, snap);
+        }
+      }
+    }
+
+    const files: RevertFilePreview[] = [];
+    for (const [absPath, baseline] of baselineByPath.entries()) {
+      const existsNow = fs.existsSync(absPath);
+      if (!baseline.existedBefore) {
+        if (!existsNow) continue;
+        let currentText = "";
+        try {
+          const buf = fs.readFileSync(absPath);
+          if (!buf.includes(0)) currentText = buf.toString("utf8");
+        } catch {
+          // Ignore binary/unreadable
+        }
+        const computed = computeCompactUnifiedDiff(baseline.relativePath, currentText, "");
+        files.push({
+          filePath: baseline.relativePath,
+          actionType: "delete",
+          additions: 0,
+          deletions: computed.deletions,
+          diff: computed.diff,
+        });
+        continue;
+      }
+
+      const beforeBuf = baseline.beforeContent ?? Buffer.alloc(0);
+      const beforeIsText = !beforeBuf.includes(0);
+      const beforeText = beforeIsText ? beforeBuf.toString("utf8") : "";
+
+      if (!existsNow) {
+        const computed = computeCompactUnifiedDiff(baseline.relativePath, "", beforeText);
+        files.push({
+          filePath: baseline.relativePath,
+          actionType: "create",
+          additions: computed.additions,
+          deletions: 0,
+          diff: computed.diff,
+        });
+        continue;
+      }
+
+      const diskHashNow = readDiskHash(absPath);
+      if (diskHashNow === baseline.beforeHash) continue;
+
+      let currentText = "";
+      try {
+        const buf = fs.readFileSync(absPath);
+        if (!buf.includes(0)) currentText = buf.toString("utf8");
+      } catch {
+        // Ignore unreadable
+      }
+      const computed =
+        beforeIsText && currentText !== beforeText
+          ? computeCompactUnifiedDiff(baseline.relativePath, currentText, beforeText)
+          : { additions: 0, deletions: 0, diff: "" };
+      files.push({
+        filePath: baseline.relativePath,
+        actionType: "modify",
+        additions: computed.additions,
+        deletions: computed.deletions,
+        diff: computed.diff,
+      });
+    }
+
+    return {
+      checkpointId: slice[0]?.id ?? null,
+      files,
+    };
+  }
+
+  /**
+   * Roll back the most recent `count` checkpoints (or back to a named `checkpointId` / timestamp).
    * By default (`preserveHandEdits: true`), files modified on disk after the agent's
    * last write are left untouched unless `forceAll: true` (`--all`) is passed.
    */
-  rollback(options: {
-    readonly count?: number;
-    readonly checkpointId?: string;
-    readonly forceAll?: boolean;
-  } = {}): RollbackResult {
-    if (this.checkpoints.length === 0) {
+  rollback(options: RollbackQueryOptions = {}): RollbackResult {
+    const startIdx = this.resolveStartIndex(options);
+    if (startIdx === -1) {
       return {
         ok: false,
         restoredFiles: [],
@@ -227,27 +422,6 @@ export class FileCheckpointManager {
         checkpointsRewound: 0,
         targetLeafId: null,
       };
-    }
-
-    let startIdx: number;
-    if (options.checkpointId) {
-      const foundIdx = this.checkpoints.findIndex(
-        (c) => c.id === options.checkpointId || String(c.index) === options.checkpointId,
-      );
-      if (foundIdx === -1) {
-        return {
-          ok: false,
-          restoredFiles: [],
-          deletedNewFiles: [],
-          skippedHandEditedFiles: [],
-          checkpointsRewound: 0,
-          targetLeafId: null,
-        };
-      }
-      startIdx = foundIdx;
-    } else {
-      const steps = Math.max(1, Math.floor(options.count ?? 1));
-      startIdx = Math.max(0, this.checkpoints.length - steps);
     }
 
     const slice = this.checkpoints.slice(startIdx);

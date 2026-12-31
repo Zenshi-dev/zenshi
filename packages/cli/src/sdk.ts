@@ -67,6 +67,9 @@ import {
 import {
   FileCheckpointManager,
   type CheckpointSummary,
+  type RevertFilePreview,
+  type RollbackPreviewResult,
+  type RollbackQueryOptions,
   type RollbackResult,
 } from "./checkpoints.js";
 import {
@@ -127,6 +130,9 @@ export {
   SessionTodoStore,
   USER_MEMORY_CHAR_LIMIT,
   type CheckpointSummary,
+  type RevertFilePreview,
+  type RollbackPreviewResult,
+  type RollbackQueryOptions,
   type CreateWebToolsOptions,
   type CronjobBridgeItem,
   type CronjobManagementBridge,
@@ -1151,11 +1157,8 @@ export interface AgentSessionHandle {
     readonly expandedPrompt: string;
   }>;
   listCheckpoints(): readonly CheckpointSummary[];
-  rollback(options?: {
-    readonly count?: number;
-    readonly checkpointId?: string;
-    readonly forceAll?: boolean;
-  }): RollbackResult;
+  previewRollback(options?: RollbackQueryOptions): RollbackPreviewResult;
+  rollback(options?: RollbackQueryOptions): RollbackResult;
   undo(turns?: number): RollbackResult & { readonly leafId: string | null };
   getGoalSnapshot(): StandingGoalSnapshot;
   getTodoSnapshot(): TodoSnapshot;
@@ -4416,6 +4419,7 @@ export async function createAgentSession(
     },
     expandSlashSkillPrompt,
     listCheckpoints: () => checkpoints.listCheckpoints(),
+    previewRollback: (rbOpts) => checkpoints.previewRollback(rbOpts),
     rollback: (rbOpts) => {
       const res = checkpoints.rollback(rbOpts);
       options.onCheckpointUpdate?.(checkpoints.listCheckpoints());

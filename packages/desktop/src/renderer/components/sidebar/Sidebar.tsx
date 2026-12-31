@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
   Archive,
@@ -179,7 +179,7 @@ interface ContextMenuState {
   readonly y: number;
 }
 
-export function Sidebar({
+export const Sidebar = memo(function Sidebar({
   open,
   widthPx,
   projects,
@@ -1886,4 +1886,4 @@ export function Sidebar({
       </div>
     </aside>
   );
-}
+});

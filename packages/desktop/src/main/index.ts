@@ -48,6 +48,7 @@ import {
   type ConversationAttachment,
   type DesktopBootstrapPayload,
   type DesktopCheckpointItem,
+  type RevertFilePreviewItem,
   type DesktopEvent,
   type DesktopGoalSnapshot,
   type DesktopTodoItem,
@@ -4217,6 +4218,199 @@ class DesktopMainRuntime {
         };
       },
 
+      "session.revertPreview": async ({ sessionId, messageId }) => {
+        const rec = this.getSessionOrThrow(sessionId);
+        const idx = rec.messages.findIndex((m) => m.id === messageId);
+        if (idx === -1) {
+          return {
+            ok: false,
+            checkpointId: null,
+            files: [],
+            fileRevertBlockedByFork: false,
+            error: `Message "${messageId}" not found.`,
+          };
+        }
+        const targetMsg = rec.messages[idx]!;
+        let leafIdBefore: string | null = null;
+        for (let k = idx - 1; k >= 0; k -= 1) {
+          const candidate = rec.remoteLeafByMsgId?.get(rec.messages[k]!.id);
+          if (candidate !== undefined) {
+            leafIdBefore = candidate;
+            break;
+          }
+        }
+
+        if (this.sidecar.getStatus().state === "ready" && rec.remoteSessionId) {
+          try {
+            const preview = await this.sidecar.request<{
+              readonly checkpointId: string | null;
+              readonly files: readonly RevertFilePreviewItem[];
+            }>("session.revertPreview", {
+              sessionId: rec.remoteSessionId,
+              leafIdBefore,
+              sinceTimestamp: targetMsg.createdAt,
+            });
+            return {
+              ok: true,
+              checkpointId: preview.checkpointId ?? null,
+              files: Array.isArray(preview.files) ? preview.files : [],
+              fileRevertBlockedByFork: false,
+            };
+          } catch (err) {
+            return {
+              ok: false,
+              checkpointId: null,
+              files: [],
+              fileRevertBlockedByFork: false,
+              error: err instanceof Error ? err.message : String(err),
+            };
+          }
+        }
+
+        return {
+          ok: true,
+          checkpointId: null,
+          files: [],
+          fileRevertBlockedByFork: false,
+        };
+      },
+
+      "session.revert": async ({ sessionId, messageId, conversationOnly, checkpointId }) => {
+        const rec = this.getSessionOrThrow(sessionId);
+        const idx = rec.messages.findIndex((m) => m.id === messageId);
+        if (idx === -1) {
+          throw new Error(`Cannot revert session "${sessionId}": message "${messageId}" not found.`);
+        }
+        const targetMsg = rec.messages[idx]!;
+        const restoredText = targetMsg.content;
+        const restoredAttachments = targetMsg.attachments ?? [];
+
+        // Rewind conversation strictly BEFORE the target user message so the prompt can be restored to composer
+        const projected = rec.messages.slice(0, idx);
+        let remoteLeafBefore: string | null = null;
+        for (let k = idx - 1; k >= 0; k -= 1) {
+          const candidate = rec.remoteLeafByMsgId?.get(rec.messages[k]!.id);
+          if (candidate !== undefined) {
+            remoteLeafBefore = candidate;
+            break;
+          }
+        }
+
+        let restoredFiles: readonly string[] = [];
+        let deletedNewFiles: readonly string[] = [];
+        let skippedHandEditedFiles: readonly string[] = [];
+
+        if (this.sidecar.getStatus().state === "ready" && rec.remoteSessionId) {
+          if (!conversationOnly) {
+            try {
+              const rb = await this.sidecar.request<{
+                readonly ok: boolean;
+                readonly restoredFiles: readonly string[];
+                readonly deletedNewFiles: readonly string[];
+                readonly skippedHandEditedFiles: readonly string[];
+                readonly checkpoints: readonly Record<string, unknown>[];
+              }>("session.rollback", {
+                sessionId: rec.remoteSessionId,
+                ...(checkpointId ? { checkpointId } : {}),
+                leafIdBefore: remoteLeafBefore,
+                sinceTimestamp: targetMsg.createdAt,
+                forceAll: true,
+              });
+              restoredFiles = rb.restoredFiles ?? [];
+              deletedNewFiles = rb.deletedNewFiles ?? [];
+              skippedHandEditedFiles = rb.skippedHandEditedFiles ?? [];
+              const mappedCps: DesktopCheckpointItem[] = (rb.checkpoints ?? []).map((c, ci) => ({
+                id: typeof c["id"] === "string" ? c["id"] : `cp-${ci + 1}`,
+                index: typeof c["index"] === "number" ? c["index"] : ci + 1,
+                label: typeof c["label"] === "string" ? c["label"] : "Edit",
+                createdAt: typeof c["createdAt"] === "number" ? c["createdAt"] : Date.now(),
+                files: Array.isArray(c["files"])
+                  ? c["files"]
+                      .map((f) =>
+                        typeof f === "string"
+                          ? f
+                          : typeof (f as { relativePath?: unknown })?.relativePath === "string"
+                            ? String((f as { relativePath: string }).relativePath)
+                            : "",
+                      )
+                      .filter(Boolean)
+                  : [],
+              }));
+              this.emitEvent({
+                type: "checkpoint:updated",
+                payload: { sessionId, checkpoints: mappedCps },
+              });
+              void this.workspace
+                .getGitStatus(rec.summary.cwd)
+                .then((nextGit) => {
+                  this.emitEvent({ type: "git:updated", payload: nextGit });
+                })
+                .catch(() => undefined);
+            } catch {
+              // No file checkpoints for this turn; still proceed with conversation revert cleanly
+            }
+          }
+
+          if (projected.length > 0 && remoteLeafBefore === null) {
+            const oldRemote = rec.remoteSessionId;
+            delete rec.remoteSessionId;
+            await this.sidecar
+              .request("session.dispose", { sessionId: oldRemote })
+              .catch(() => undefined);
+          } else {
+            try {
+              const forked = await this.sidecar.request<{
+                readonly leafId: string | null;
+                readonly branches: readonly {
+                  readonly leafId: string;
+                  readonly label: string | null;
+                  readonly depth: number;
+                  readonly lastTimestamp: number;
+                }[];
+              }>("session.fork", { sessionId: rec.remoteSessionId, entryId: remoteLeafBefore });
+              rec.branches = forked.branches.map((b, bi) => ({
+                branchId: `branch-${bi + 1}`,
+                leafId: b.leafId,
+                ...(b.label ? { label: b.label } : {}),
+                messageCount: b.depth,
+                updatedAt: b.lastTimestamp,
+              }));
+            } catch {
+              // Ignore sidecar fork failure on empty/disposed branch
+            }
+          }
+        } else if (projected.length === 0) {
+          const sessionFile = path.join(this.sessionsDir, `${rec.summary.id}.jsonl`);
+          try {
+            if (fs.existsSync(sessionFile)) fs.unlinkSync(sessionFile);
+          } catch {
+            // Ignore unlink error
+          }
+        }
+
+        const nextUiLeaf = projected[projected.length - 1]?.id ?? null;
+        rec.messages = projected;
+        rec.summary = {
+          ...rec.summary,
+          ...(projected.length === 0 ? { title: "New Conversation", contextUsedTokens: 0 } : {}),
+          leafId: nextUiLeaf,
+          messageCount: projected.length,
+          branchCount: Math.max(1, rec.branches.length),
+          updatedAt: Date.now(),
+        };
+        this.schedulePersistSessions();
+        this.emitEvent({ type: "session:updated", payload: { session: rec.summary } });
+        return {
+          ok: true,
+          session: this.toSessionDetail(rec),
+          restoredText,
+          restoredAttachments,
+          restoredFiles,
+          deletedNewFiles,
+          skippedHandEditedFiles,
+        };
+      },
+
       "session.setWorkspace": async ({ sessionId, projectId, cwd }) => {
         const rec = this.getSessionOrThrow(sessionId);
         const project = projectId
@@ -5533,11 +5727,72 @@ if (customUserDataDir) {
   app.setPath("userData", path.resolve(customUserDataDir));
 }
 
+// Windows GPU hardware pipeline tuning with automatic crash circuit-breaker.
+// Prevents Win11 25H2 / workstation drivers from being conservatively dropped
+// into SwiftShader CPU software WebGL2, while automatically falling back to
+// safe defaults if the GPU process ever crashes twice.
+const GPU_GUARD_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const gpuGuardPath = path.join(app.getPath("userData"), "gpu-guard.json");
+interface GpuGuardState {
+  crashes: number;
+  safeMode: boolean;
+  updatedAt: number;
+}
+const readGpuGuard = (): GpuGuardState => {
+  try {
+    if (!fs.existsSync(gpuGuardPath)) {
+      return { crashes: 0, safeMode: false, updatedAt: Date.now() };
+    }
+    const parsed = JSON.parse(fs.readFileSync(gpuGuardPath, "utf8")) as Partial<GpuGuardState>;
+    const updatedAt = typeof parsed.updatedAt === "number" ? parsed.updatedAt : Date.now();
+    if (Date.now() - updatedAt > GPU_GUARD_TTL_MS) {
+      return { crashes: 0, safeMode: false, updatedAt: Date.now() };
+    }
+    return {
+      crashes: typeof parsed.crashes === "number" ? parsed.crashes : 0,
+      safeMode: parsed.safeMode === true,
+      updatedAt,
+    };
+  } catch {
+    return { crashes: 0, safeMode: false, updatedAt: Date.now() };
+  }
+};
+const writeGpuGuard = (state: GpuGuardState): void => {
+  try {
+    fs.mkdirSync(path.dirname(gpuGuardPath), { recursive: true });
+    fs.writeFileSync(gpuGuardPath, JSON.stringify(state), "utf8");
+  } catch {
+    // Ignore non-fatal guard persistence failure
+  }
+};
+
+const initialGpuGuard = readGpuGuard();
+const gpuSafeMode =
+  process.env["ZENSHI_GPU_SAFE_MODE"] === "1" || initialGpuGuard.safeMode;
+if (process.platform === "win32" && !gpuSafeMode) {
+  app.commandLine.appendSwitch("ignore-gpu-blocklist");
+  app.commandLine.appendSwitch("use-angle", "d3d11");
+  app.commandLine.appendSwitch("enable-gpu-rasterization");
+  app.commandLine.appendSwitch("enable-zero-copy");
+}
+
 const gotSingleLock = app.requestSingleInstanceLock();
 if (!gotSingleLock) {
   app.quit();
 } else {
   let runtime: DesktopMainRuntime | null = null;
+  let gpuCrashCountThisRun = initialGpuGuard.crashes;
+
+  app.on("child-process-gone", (_event, details) => {
+    if (details.type !== "GPU") return;
+    if (details.reason === "clean-exit" || details.reason === "killed") return;
+    gpuCrashCountThisRun += 1;
+    writeGpuGuard({
+      crashes: gpuCrashCountThisRun,
+      safeMode: gpuCrashCountThisRun >= 2,
+      updatedAt: Date.now(),
+    });
+  });
 
   app.on("second-instance", () => {
     const win = BrowserWindow.getAllWindows()[0];
@@ -5553,6 +5808,15 @@ if (!gotSingleLock) {
   void app.whenReady().then(() => {
     runtime = new DesktopMainRuntime();
     runtime.start();
+
+    if (!gpuSafeMode && initialGpuGuard.crashes > 0) {
+      const healthyTimer = setTimeout(() => {
+        if (gpuCrashCountThisRun === initialGpuGuard.crashes) {
+          writeGpuGuard({ crashes: 0, safeMode: false, updatedAt: Date.now() });
+        }
+      }, 20_000);
+      healthyTimer.unref();
+    }
 
     app.on("activate", () => {
       const existing = BrowserWindow.getAllWindows()[0];

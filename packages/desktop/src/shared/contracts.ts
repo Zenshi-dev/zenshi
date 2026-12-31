@@ -1393,6 +1393,14 @@ export interface DesktopCheckpointItem {
   readonly files: readonly string[];
 }
 
+export interface RevertFilePreviewItem {
+  readonly filePath: string;
+  readonly actionType: "create" | "delete" | "modify";
+  readonly additions: number;
+  readonly deletions: number;
+  readonly diff: string;
+}
+
 export interface BackgroundTaskItem {
   readonly id: string;
   readonly title: string;
@@ -2183,6 +2191,36 @@ export interface DesktopRpcMap {
       readonly deletedNewFiles: readonly string[];
       readonly skippedHandEditedFiles: readonly string[];
       readonly checkpoints: readonly DesktopCheckpointItem[];
+    };
+  };
+  "session.revertPreview": {
+    readonly params: {
+      readonly sessionId: string;
+      readonly messageId: string;
+    };
+    readonly result: {
+      readonly ok: boolean;
+      readonly checkpointId: string | null;
+      readonly files: readonly RevertFilePreviewItem[];
+      readonly fileRevertBlockedByFork: boolean;
+      readonly error?: string;
+    };
+  };
+  "session.revert": {
+    readonly params: {
+      readonly sessionId: string;
+      readonly messageId: string;
+      readonly conversationOnly?: boolean;
+      readonly checkpointId?: string | null;
+    };
+    readonly result: {
+      readonly ok: boolean;
+      readonly session: SessionDetail;
+      readonly restoredText: string;
+      readonly restoredAttachments: readonly ConversationAttachment[];
+      readonly restoredFiles: readonly string[];
+      readonly deletedNewFiles: readonly string[];
+      readonly skippedHandEditedFiles: readonly string[];
     };
   };
   "session.setGroup": {

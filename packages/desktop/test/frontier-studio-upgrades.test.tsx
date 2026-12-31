@@ -1054,7 +1054,7 @@ describe("Frontier Studio UI & Zero-Lag Topology Upgrades", () => {
     expect(respBody.background).toBe(true);
     expect(respBody.reasoning).toEqual({
       experimental: { persistent: { deadline: "24h" } },
-      summary: "auto",
+      summary: "detailed",
     });
     expect((respBody.reasoning as Record<string, unknown>).effort).toBeUndefined();
     expect(respBody.tools).toEqual([{ type: "clock" }]);

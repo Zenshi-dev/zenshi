@@ -262,7 +262,7 @@ export const openaiResponsesTranslator: ProtocolTranslator = {
             deadline: req.persistentReasoningDeadline?.trim() || "24h",
           },
         },
-        summary: "auto",
+        summary: useCompatFallback ? "auto" : "detailed",
       };
       const existingTools = Array.isArray(body.tools)
         ? (body.tools as Record<string, unknown>[])
@@ -278,7 +278,7 @@ export const openaiResponsesTranslator: ProtocolTranslator = {
           : req.reasoningEffort;
       body.reasoning = {
         effort: wireEffort,
-        summary: "auto",
+        summary: useCompatFallback ? "auto" : "detailed",
       };
     }
     if (req.enablePromptCache !== false) {
@@ -306,6 +306,7 @@ export const openaiResponsesTranslator: ProtocolTranslator = {
     let sawToolCalls = false;
     let sawTextDelta = false;
     let sawThinkingDelta = false;
+    let sawCurrentReasoningPartDelta = false;
     let emittedDone = false;
 
     const isRetryableStreamError = (code: string | undefined, message: string): boolean => {
@@ -354,12 +355,34 @@ export const openaiResponsesTranslator: ProtocolTranslator = {
           break;
         }
 
+        case "response.reasoning_summary_part.added": {
+          if (sawThinkingDelta) {
+            yield { type: "thinking_delta", thinking: "\n\n" };
+          }
+          sawCurrentReasoningPartDelta = false;
+          break;
+        }
+
         case "response.reasoning_summary_text.delta":
         case "response.reasoning_text.delta": {
           const delta = asString(payload.delta);
           if (delta && delta.length > 0) {
             sawThinkingDelta = true;
+            sawCurrentReasoningPartDelta = true;
             yield { type: "thinking_delta", thinking: delta };
+          }
+          break;
+        }
+
+        case "response.reasoning_summary_text.done":
+        case "response.reasoning_text.done": {
+          if (!sawCurrentReasoningPartDelta) {
+            const doneText = asString(payload.text);
+            if (doneText && doneText.length > 0) {
+              sawThinkingDelta = true;
+              sawCurrentReasoningPartDelta = true;
+              yield { type: "thinking_delta", thinking: doneText };
+            }
           }
           break;
         }

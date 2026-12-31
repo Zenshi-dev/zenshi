@@ -1347,8 +1347,8 @@ function renderThoughtBodyWithInlineCode(
   streamerMode = false,
   streamerTerms?: readonly string[],
 ): React.ReactNode[] {
-  const parts = raw.split(/(`[^`\n]+`)/g);
-  return parts.map((part, idx) => {
+  const tokens = raw.split(/(`[^`\n]+`|\*\*[^*\n]+\*\*)/g);
+  return tokens.map((part, idx) => {
     if (part.startsWith("`") && part.endsWith("`") && part.length >= 3) {
       const inner = part.slice(1, -1);
       return (
@@ -1361,6 +1361,14 @@ function renderThoughtBodyWithInlineCode(
             renderStreamerBlurText(inner, streamerMode, streamerTerms)
           )}
         </code>
+      );
+    }
+    if (part.startsWith("**") && part.endsWith("**") && part.length >= 5) {
+      const inner = part.slice(2, -2);
+      return (
+        <strong key={idx} className="font-medium text-zenshi-fg-secondary">
+          {renderStreamerBlurText(inner, streamerMode, streamerTerms)}
+        </strong>
       );
     }
     return <Fragment key={idx}>{renderStreamerBlurText(part, streamerMode, streamerTerms)}</Fragment>;
@@ -1382,15 +1390,16 @@ function formatThinkingDurationSeconds(
   return fallbackSec;
 }
 
-function extractLatestThinkingHeadline(raw: string): string | null {
+export function extractLatestThinkingHeadline(raw: string): string | null {
   if (!raw.trim()) return null;
   const lines = raw
     .split(/\r?\n/)
     .map((l) =>
       l
-        .replace(/^[-*#>0-9.)\s]+/, "")
         .replace(/\*\*([^*]+)\*\*/g, "$1")
         .replace(/`([^`]+)`/g, "$1")
+        .replace(/^[-*#>0-9.)\s]+/, "")
+        .replace(/^\*+|\*+$/g, "")
         .trim(),
     )
     .filter((l) => l.length >= 4);
@@ -1481,7 +1490,7 @@ function ThinkingDisclosure({
         onClick={() => setUserExpanded((prev) => !(prev ?? expanded))}
         aria-expanded={hasThoughtBody ? expanded : undefined}
         data-testid="thinking-collapsible-trigger"
-        className="group/think -ml-1.5 inline-flex min-h-7 max-w-full items-center gap-1.5 rounded-md px-1.5 text-left text-xs text-zenshi-muted transition-colors duration-150 ease-out hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg disabled:hover:bg-transparent motion-reduce:transition-none"
+        className="group/think -ml-1.5 inline-flex min-h-7 max-w-full items-center gap-1.5 rounded-md px-1.5 text-left text-xs text-zenshi-muted outline-none transition-colors duration-150 ease-out hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-zenshi-primary/40 disabled:hover:bg-transparent motion-reduce:transition-none"
       >
         {isLive ? (
           <span className="zenshi-shimmer-text truncate">
@@ -1511,7 +1520,7 @@ function ThinkingDisclosure({
           <div className="min-h-0 overflow-hidden">
             <div
               data-testid="thinking-collapsible-content"
-              className="ml-1 border-l border-zenshi-border py-1 pl-3 whitespace-pre-wrap text-xs leading-relaxed text-zenshi-muted"
+              className="ml-1 max-h-64 overflow-y-auto border-l border-zenshi-border py-1 pl-3 whitespace-pre-wrap text-xs leading-relaxed text-zenshi-muted"
             >
               {renderThoughtBodyWithInlineCode(safeThinking, streamerMode, streamerTerms)}
             </div>

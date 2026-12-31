@@ -1006,7 +1006,18 @@ describe("Cross-dialect bidirectional SSE golden round-trip", () => {
       { ...SAMPLE_TOOL_REQUEST, reasoningEffort: "max" },
       { baseUrl: "https://api.openai.com/v1", apiKey: "oa", model: "gpt-6.3a" },
     );
-    expect(gpt6Resp.body.reasoning).toEqual({ effort: "xhigh", summary: "auto" });
+    expect(gpt6Resp.body.reasoning).toEqual({ effort: "xhigh", summary: "detailed" });
+
+    const gpt6RespCompat = openaiResponsesTranslator.encodeRequest(
+      { ...SAMPLE_TOOL_REQUEST, reasoningEffort: "max" },
+      {
+        baseUrl: "https://api.openai.com/v1",
+        apiKey: "oa",
+        model: "gpt-6.3a",
+        headers: { "x-zenshi-compat-fallback": "1" },
+      },
+    );
+    expect(gpt6RespCompat.body.reasoning).toEqual({ effort: "xhigh", summary: "auto" });
 
     // Inbound local gateway proxy maps wire "xhigh" -> Zenshi "max"
     const inboundXhigh = openaiResponsesTranslator.decodeRequest({

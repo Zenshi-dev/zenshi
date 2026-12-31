@@ -611,7 +611,7 @@ export async function* executeWithFailover(
   const isCompatPayloadReject = (err: StreamErrorInfo): boolean =>
     UPSTREAM_GRAMMAR_FAULT_RE.test(`${err.code} ${err.message}`) ||
     (err.statusCode === 400 &&
-      /(?:unsupported|unknown\s+param|unrecognized\s+request\s+argument|not\s+supported|extra\s+inputs?\s+are\s+not\s+permitted|anthropic-beta|output_config|adaptive|display|prompt_cache_key|stream_options|max_completion_tokens|reasoning_effort|thinking)/i.test(
+      /(?:unsupported|unknown\s+param|unrecognized\s+request\s+argument|not\s+supported|extra\s+inputs?\s+are\s+not\s+permitted|anthropic-beta|output_config|adaptive|display|prompt_cache_key|stream_options|max_completion_tokens|reasoning_effort|reasoning\.summary|summary|thinking)/i.test(
         err.message,
       ));
 

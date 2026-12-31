@@ -3,6 +3,12 @@
 All notable changes to Zenshi are documented in this file.
 Full release downloads and platform installers are published on [GitHub Releases](https://github.com/Zenshi-dev/zenshi/releases).
 
+## [0.1.22] - 2026-12-31
+
+### Fixed
+- **Detailed OpenAI Responses Reasoning Summaries & Thinking UI (#18):** Requested `reasoning.summary: "detailed"` on OpenAI Responses (with automatic `"auto"` compat fallback), handled multi-part `response.reasoning_summary_part.added` separators and `.done` fallback chunks, fixed trailing `**` leaking into live thinking headlines, rendered `**bold**` Markdown cleanly inside a bounded scrollable thinking body, and removed stuck mouse-click focus outlines on the thinking disclosure button.
+- **Editable Pasted Snippet Modal & Clean Send Teardown (#19, #20):** Upgraded pasted text/code attachment inspection into a centered editable modal (`Cancel` / `Save` / `Cmd+Enter` / clearing empties removes attachment, live line & byte count updates) derived directly from active attachments so sending, removing, or switching sessions never leaves a stale snippet panel stuck inside the composer.
+
 ## [0.1.21] - 2026-12-31
 
 ### Fixed

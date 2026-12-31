@@ -1476,6 +1476,54 @@ export type PluginMarketplaceShelf =
   | "productivity"
   | "community";
 
+export interface PluginProviderSummaryContract {
+  readonly id: string;
+  readonly name: string;
+  readonly model: string;
+  readonly protocol: string;
+  readonly baseUrl?: string;
+  readonly enabled: boolean;
+}
+
+export interface PluginSettingsSelectOptionContract {
+  readonly value: string;
+  readonly label: string;
+  readonly description?: string;
+}
+
+export interface PluginSettingsProviderColumnContract {
+  readonly key: string;
+  readonly label: string;
+  readonly type: "boolean" | "string" | "number" | "select";
+  readonly placeholder?: string;
+  readonly defaultValue?: unknown;
+  readonly options?: readonly PluginSettingsSelectOptionContract[];
+}
+
+export interface PluginSettingsFieldContract {
+  readonly key: string;
+  readonly label: string;
+  readonly description?: string;
+  readonly type: "boolean" | "string" | "number" | "select" | "multi-select" | "provider-table";
+  readonly section?: string;
+  readonly placeholder?: string;
+  readonly defaultValue?: unknown;
+  readonly min?: number;
+  readonly max?: number;
+  readonly step?: number;
+  readonly options?: readonly PluginSettingsSelectOptionContract[];
+  readonly columns?: readonly PluginSettingsProviderColumnContract[];
+}
+
+export interface PluginSettingsPageContract {
+  readonly pluginId: string;
+  readonly id?: string;
+  readonly title: string;
+  readonly description?: string;
+  readonly fields?: readonly PluginSettingsFieldContract[];
+  readonly html?: string;
+}
+
 export interface PluginCatalogItem {
   readonly id: string;
   readonly name: string;
@@ -2607,6 +2655,31 @@ export interface DesktopRpcMap {
   "plugins.pickPath": {
     readonly params: { readonly kind?: "plugin" | "skill" | "mcp" };
     readonly result: { readonly path: string | null };
+  };
+  "plugins.listSettingsPages": {
+    readonly params: { readonly cwd?: string };
+    readonly result: {
+      readonly pages: readonly PluginSettingsPageContract[];
+      readonly providers: readonly PluginProviderSummaryContract[];
+    };
+  };
+  "plugins.getConfig": {
+    readonly params: { readonly pluginId: string };
+    readonly result: {
+      readonly pluginId: string;
+      readonly config: Readonly<Record<string, unknown>>;
+    };
+  };
+  "plugins.setConfig": {
+    readonly params: {
+      readonly pluginId: string;
+      readonly patch: Readonly<Record<string, unknown>>;
+    };
+    readonly result: {
+      readonly ok: boolean;
+      readonly pluginId: string;
+      readonly config: Readonly<Record<string, unknown>>;
+    };
   };
   "plugins.readExtensionSource": {
     readonly params: { readonly id: string; readonly cwd?: string };

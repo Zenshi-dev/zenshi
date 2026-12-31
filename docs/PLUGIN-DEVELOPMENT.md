@@ -231,3 +231,89 @@ Zenshi is engineered so plugins keep working across host upgrades without surpri
 
 - `executeGuarded()` wraps plugin calls with per-plugin timeouts (`DEFAULT_PLUGIN_TIMEOUT_MS`), `PluginCircuitBreaker` state tracking, and `QuarantineManager` health records.
 - Repeated faults trip the breaker, quarantine the misbehaving plugin version, and roll back cleanly to the last verified `PluginVersionSnapshot` without crashing the host agent session.
+
+---
+
+## Part 4: Per-Provider Hooks, Persistent Storage, Live Config & Settings Pages
+
+Plugins targeting Zenshi `v0.1.9+` have first-class access to 5 host APIs on `PluginContext`:
+
+| API | Purpose |
+| --- | --- |
+| `ctx.providers` | Read all configured model providers with stable `id`, display `name`, `model`, `protocol`, `baseUrl`, `enabled`, and `groupIds` (never exposes API keys), plus live `ctx.providers.onChange(cb)`. |
+| `ctx.storage` | Disk-backed per-plugin KV storage (`~/.zenshi/plugin-storage/kv/<pluginId>.json`) surviving app restarts and `/reload`. |
+| `ctx.config` | Disk-backed live plugin configuration (`~/.zenshi/plugin-storage/config/<pluginId>.json`) with `get()`, `set()`, and real-time `ctx.config.onChange((next, prev) => ...)` notifications (plus `config:changed` hook). |
+| `ctx.registerSettingsPage(page)` | Register a standalone plugin settings page rendered inside **Plugins → [Plugin] → Settings**. Supports declarative fields (`boolean`, `string`, `number`, `select`, `multi-select`, and searchable per-provider `provider-table`) or a custom sandboxed `html` page with `window.zenshiPlugin`. |
+| `ctx.registerHook("request:beforeSend", fn)` | Inspect or rewrite final wire `body`, `headers`, or `url` (or return `{ cancel: true, reason }`) after provider selection and protocol encoding on every request attempt and failover hop. |
+
+### Complete Example: Per-Provider Request Customization
+
+```ts
+import { definePlugin } from "@zenshi/plugin-sdk";
+
+interface ProviderRule {
+  enabled?: boolean;
+  clientTag?: string;
+  version?: string;
+}
+
+export default definePlugin({
+  id: "per-provider-headers",
+  apiVersion: "1.0",
+  activate(ctx) {
+    let rules = ctx.config.get<Record<string, ProviderRule>>("providers") ?? {};
+
+    // 1. Live config updates take effect immediately without restarting Zenshi
+    ctx.config.onChange((next) => {
+      rules = (next["providers"] as Record<string, ProviderRule>) ?? {};
+    });
+
+    // 2. React when the user adds or edits providers in Settings -> Models
+    ctx.providers.onChange((providers) => {
+      ctx.logger.info(`Synced ${providers.length} configured provider(s)`);
+    });
+
+    // 3. Register a standalone per-provider settings table in Desktop Plugins UI
+    ctx.registerSettingsPage({
+      title: "Per-Provider Request Rules",
+      description: "Enable custom request headers only for the providers you select.",
+      fields: [
+        {
+          key: "providers",
+          label: "Configured Providers",
+          type: "provider-table",
+          columns: [
+            { key: "enabled", label: "Enabled", type: "boolean", defaultValue: false },
+            {
+              key: "clientTag",
+              label: "Profile",
+              type: "select",
+              defaultValue: "default",
+              options: [
+                { value: "default", label: "Default" },
+                { value: "custom", label: "Custom" },
+              ],
+            },
+            { key: "version", label: "Version", type: "string", placeholder: "1.0.0" },
+          ],
+        },
+      ],
+    });
+
+    // 4. Modify outgoing requests only for enabled providers
+    ctx.registerHook("request:beforeSend", async ({ data }) => {
+      const providerId = String(data["providerId"] ?? "");
+      const rule = rules[providerId];
+      if (!rule?.enabled) return;
+
+      await ctx.storage.set(`lastUsed:${providerId}`, Date.now());
+      return {
+        headers: {
+          "X-Client-Profile": rule.clientTag ?? "custom",
+          ...(rule.version ? { "X-Client-Version": rule.version } : {}),
+        },
+      };
+    });
+  },
+});
+```

@@ -4,6 +4,8 @@ import { SecretMasker, type ModelEndpoint, type ReasoningEffort, type RoutingGro
 import { buildSessionContext } from "@zenshi/session";
 import {
   createAgentSession,
+  readPersistedPluginConfig,
+  writePersistedPluginConfig,
   type AgentSessionHandle,
   type ApprovalDecision,
   type BrowserToolActionRequest,
@@ -1153,6 +1155,78 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
         } finally {
           await temp.close();
         }
+      }
+
+      case "plugins.listSettingsPages": {
+        if (activeSessionId && sessions.has(activeSessionId)) {
+          const pages = sessions.get(activeSessionId)!.handle.listPluginSettingsPages();
+          return { pages };
+        }
+        const temp = await createSession({
+          ...options.defaultSessionOptions,
+          enableLocalPlugins: true,
+          ...(typeof params["cwd"] === "string" ? { cwd: params["cwd"] } : {}),
+          ...(typeof params["extensionsDir"] === "string"
+            ? { extensionsDir: params["extensionsDir"] }
+            : {}),
+          ...(Array.isArray(params["localPluginDirs"])
+            ? {
+                localPluginDirs: (params["localPluginDirs"] as unknown[]).filter(
+                  (d): d is string => typeof d === "string" && d.trim().length > 0,
+                ),
+              }
+            : sharedLocalPluginDirs !== undefined
+              ? { localPluginDirs: sharedLocalPluginDirs }
+              : {}),
+          ...(sharedEndpoints !== undefined ? { endpoints: sharedEndpoints } : {}),
+          ...(sharedGroups !== undefined ? { groups: sharedGroups } : {}),
+        });
+        try {
+          return { pages: temp.listPluginSettingsPages() };
+        } finally {
+          await temp.close();
+        }
+      }
+
+      case "plugins.getConfig": {
+        const pluginId = typeof params["pluginId"] === "string" ? params["pluginId"].trim() : "";
+        if (!pluginId) {
+          throw Object.assign(new Error("plugins.getConfig requires 'pluginId'."), {
+            rpcCode: ERR_INVALID_PARAMS,
+          });
+        }
+        if (activeSessionId && sessions.has(activeSessionId)) {
+          return {
+            pluginId,
+            config: sessions.get(activeSessionId)!.handle.getPluginConfig(pluginId),
+          };
+        }
+        return {
+          pluginId,
+          config: readPersistedPluginConfig(pluginId, options.defaultSessionOptions?.homeDir),
+        };
+      }
+
+      case "plugins.setConfig": {
+        const pluginId = typeof params["pluginId"] === "string" ? params["pluginId"].trim() : "";
+        const patch =
+          params["patch"] && typeof params["patch"] === "object" && !Array.isArray(params["patch"])
+            ? (params["patch"] as Record<string, unknown>)
+            : null;
+        if (!pluginId || !patch) {
+          throw Object.assign(new Error("plugins.setConfig requires 'pluginId' and 'patch' object."), {
+            rpcCode: ERR_INVALID_PARAMS,
+          });
+        }
+        let nextConfig = writePersistedPluginConfig(
+          pluginId,
+          patch,
+          options.defaultSessionOptions?.homeDir,
+        );
+        for (const managed of sessions.values()) {
+          nextConfig = await managed.handle.setPluginConfig(pluginId, patch);
+        }
+        return { ok: true, pluginId, config: nextConfig };
       }
 
       case "tasks.list": {

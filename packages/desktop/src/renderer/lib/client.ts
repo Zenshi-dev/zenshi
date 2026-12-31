@@ -2220,6 +2220,25 @@ function createBrowserPreviewBridge(): ZenshiDesktopBridge {
             plugins = [item, ...plugins];
             return item;
           }
+          case "plugins.listSettingsPages": {
+            const providers = settings.routing.endpoints.map((ep) => ({
+              id: ep.id,
+              name: ep.label?.trim() || ep.id,
+              model: ep.model,
+              protocol: ep.dialect,
+              ...(ep.baseUrl ? { baseUrl: ep.baseUrl } : {}),
+              enabled: ep.enabled !== false,
+            }));
+            return { pages: [], providers };
+          }
+          case "plugins.getConfig": {
+            const p = params as DesktopRpcMap["plugins.getConfig"]["params"];
+            return { pluginId: p.pluginId, config: {} };
+          }
+          case "plugins.setConfig": {
+            const p = params as DesktopRpcMap["plugins.setConfig"]["params"];
+            return { ok: true, pluginId: p.pluginId, config: p.patch };
+          }
           case "plugins.installRemote": {
             const p = params as DesktopRpcMap["plugins.installRemote"]["params"];
             const cleanSpec = p.spec.trim();

@@ -80,8 +80,107 @@ export type PluginHookEvent =
   | "tool:after"
   | "context:transform"
   | "request:beforeSend"
+  | "config:changed"
+  | "providers:updated"
   | "plugin:reload"
   | (string & {});
+
+export interface PluginProviderInfo {
+  /** Stable provider/endpoint ID matching `providerId` / `endpointId` in `request:beforeSend`. */
+  readonly id: string;
+  /** Human-readable provider display name. */
+  readonly name: string;
+  /** Canonical model name configured for this provider/endpoint. */
+  readonly model: string;
+  /** Wire protocol dialect (`openai-chat`, `openai-responses`, `anthropic-messages`, `gemini`). */
+  readonly protocol: string;
+  /** Upstream base URL (safe metadata only; never exposes API keys or secrets). */
+  readonly baseUrl?: string;
+  /** Whether this provider is currently enabled in routing. */
+  readonly enabled: boolean;
+  readonly tier?: "fast" | "balanced" | "flagship";
+  readonly billing?: "local" | "free" | "subscription" | "included" | "payg";
+  /** Routing group IDs referencing this provider/endpoint. */
+  readonly groupIds?: readonly string[];
+}
+
+export interface PluginRoutingGroupInfo {
+  readonly id: string;
+  readonly strategy: string;
+  readonly endpointIds: readonly string[];
+  readonly description?: string;
+}
+
+export type PluginProvidersChangeListener = (
+  providers: readonly PluginProviderInfo[],
+  groups: readonly PluginRoutingGroupInfo[],
+) => void;
+
+export interface PluginProvidersFacade {
+  list(): readonly PluginProviderInfo[];
+  get(id: string): PluginProviderInfo | undefined;
+  listGroups(): readonly PluginRoutingGroupInfo[];
+  onChange(listener: PluginProvidersChangeListener): Disposable;
+}
+
+export type PluginConfigChangeListener<T = Record<string, unknown>> = (
+  next: Readonly<T>,
+  prev: Readonly<T>,
+) => void;
+
+export interface PluginConfigFacade {
+  get<T = Record<string, unknown>>(): Readonly<T>;
+  get<T = unknown>(key: string, defaultValue?: T): T;
+  set(patch: Readonly<Record<string, unknown>>): Promise<void>;
+  set(key: string, value: unknown): Promise<void>;
+  onChange<T = Record<string, unknown>>(
+    listener: PluginConfigChangeListener<T>,
+  ): Disposable;
+}
+
+export interface PluginSettingsSelectOption {
+  readonly value: string;
+  readonly label: string;
+  readonly description?: string;
+}
+
+export interface PluginSettingsProviderColumn {
+  readonly key: string;
+  readonly label: string;
+  readonly type: "boolean" | "string" | "number" | "select";
+  readonly placeholder?: string;
+  readonly defaultValue?: unknown;
+  readonly options?: readonly PluginSettingsSelectOption[];
+}
+
+export interface PluginSettingsField {
+  readonly key: string;
+  readonly label: string;
+  readonly description?: string;
+  readonly type: "boolean" | "string" | "number" | "select" | "multi-select" | "provider-table";
+  readonly section?: string;
+  readonly placeholder?: string;
+  readonly defaultValue?: unknown;
+  readonly min?: number;
+  readonly max?: number;
+  readonly step?: number;
+  readonly options?: readonly PluginSettingsSelectOption[];
+  /** Per-provider row columns when `type === "provider-table"`. Stored under `config[key][providerId][col.key]`. */
+  readonly columns?: readonly PluginSettingsProviderColumn[];
+}
+
+export interface PluginSettingsPageDefinition {
+  readonly id?: string;
+  readonly title: string;
+  readonly description?: string;
+  readonly fields?: readonly PluginSettingsField[];
+  /** Optional custom standalone HTML page rendered inside a sandboxed iframe with `window.zenshiPlugin` bridge. */
+  readonly html?: string;
+}
+
+export interface PluginSettingsPageSnapshot extends PluginSettingsPageDefinition {
+  readonly pluginId: string;
+}
 
 export interface RequestBeforeSendHookData {
   readonly providerId: string;
@@ -143,6 +242,8 @@ export interface PluginContext {
   readonly logger: PluginLogger;
   readonly capabilities: PluginCapabilitiesFacade;
   readonly storage: PluginStorage;
+  readonly providers: PluginProvidersFacade;
+  readonly config: PluginConfigFacade;
   readonly invalidated: boolean;
   onDispose(fn: DisposeFn): Disposable;
   provide<T>(seam: SeamToken<T>, impl: T): Disposable;
@@ -150,6 +251,7 @@ export interface PluginContext {
   registerTool(tool: PluginToolDefinition): Disposable;
   registerCommand(cmd: PluginCommandDefinition): Disposable;
   registerHook(event: PluginHookEvent, handler: PluginHookHandler): Disposable;
+  registerSettingsPage(page: PluginSettingsPageDefinition): Disposable;
 }
 
 export type PluginActivateReturn =

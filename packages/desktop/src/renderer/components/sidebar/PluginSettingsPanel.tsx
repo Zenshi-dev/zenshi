@@ -1,0 +1,624 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+import { Check, RefreshCw, Search } from "lucide-react";
+import type {
+  PluginProviderSummaryContract,
+  PluginSettingsFieldContract,
+  PluginSettingsPageContract,
+} from "../../../shared/contracts.js";
+import type { ZenshiDesktopClient } from "../../lib/client.js";
+import { StudioSelect } from "../common/StudioSelect.js";
+
+export interface PluginSettingsPanelProps {
+  readonly page: PluginSettingsPageContract;
+  readonly providers: readonly PluginProviderSummaryContract[];
+  readonly client: ZenshiDesktopClient;
+  readonly isZh: boolean;
+  readonly onRefreshProviders?: () => void;
+}
+
+function buildSandboxedSettingsHtml(
+  rawHtml: string,
+  initialConfig: Readonly<Record<string, unknown>>,
+  providers: readonly PluginProviderSummaryContract[],
+): string {
+  const safeInit = JSON.stringify({ config: initialConfig, providers }).replace(/</g, "\\u003c");
+  const bridgeScript = `<script>
+(function(){
+  var state = ${safeInit};
+  var listeners = [];
+  window.zenshiPlugin = {
+    getProviders: function(){ return Promise.resolve(state.providers.slice()); },
+    getConfig: function(){ return Promise.resolve(Object.assign({}, state.config)); },
+    setConfig: function(patch){
+      state.config = Object.assign({}, state.config, patch || {});
+      parent.postMessage({ type: "zenshi:plugin-settings:setConfig", patch: patch || {} }, "*");
+      return Promise.resolve(Object.assign({}, state.config));
+    },
+    onConfigChange: function(cb){
+      if (typeof cb === "function") listeners.push(cb);
+      return function(){
+        var idx = listeners.indexOf(cb);
+        if (idx >= 0) listeners.splice(idx, 1);
+      };
+    }
+  };
+  window.addEventListener("message", function(ev){
+    var msg = ev.data;
+    if (!msg || typeof msg !== "object") return;
+    if (msg.type === "zenshi:plugin-settings:configUpdated" && msg.config) {
+      state.config = Object.assign({}, msg.config);
+      for (var i = 0; i < listeners.length; i++) {
+        try { listeners[i](Object.assign({}, state.config)); } catch (e) {}
+      }
+    }
+    if (msg.type === "zenshi:plugin-settings:providersUpdated" && Array.isArray(msg.providers)) {
+      state.providers = msg.providers.slice();
+    }
+  });
+})();
+</script>`;
+  if (/<head[^>]*>/i.test(rawHtml)) {
+    return rawHtml.replace(/<head([^>]*)>/i, `<head$1>${bridgeScript}`);
+  }
+  return `<!doctype html><html><head><meta charset="utf-8" />${bridgeScript}</head><body>${rawHtml}</body></html>`;
+}
+
+export function PluginSettingsPanel({
+  page,
+  providers,
+  client,
+  isZh,
+  onRefreshProviders,
+}: PluginSettingsPanelProps) {
+  const [config, setConfig] = useState<Record<string, unknown>>({});
+  const [loading, setLoading] = useState(true);
+  const [saveState, setSaveState] = useState<"idle" | "saving" | "saved" | "error">("idle");
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const [providerSearch, setProviderSearch] = useState("");
+  const iframeRef = useRef<HTMLIFrameElement | null>(null);
+  const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const savedBadgeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    setLoading(true);
+    setSaveError(null);
+    void client
+      .invoke("plugins.getConfig", { pluginId: page.pluginId })
+      .then((res) => {
+        if (!cancelled) {
+          setConfig({ ...(res.config ?? {}) });
+          setLoading(false);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setConfig({});
+          setLoading(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [client, page.pluginId]);
+
+  useEffect(() => {
+    return () => {
+      if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
+      if (savedBadgeTimerRef.current) clearTimeout(savedBadgeTimerRef.current);
+    };
+  }, []);
+
+  const commitPatch = async (patch: Record<string, unknown>) => {
+    setSaveState("saving");
+    setSaveError(null);
+    try {
+      const res = await client.invoke("plugins.setConfig", {
+        pluginId: page.pluginId,
+        patch,
+      });
+      setConfig({ ...(res.config ?? {}) });
+      if (iframeRef.current?.contentWindow) {
+        iframeRef.current.contentWindow.postMessage(
+          { type: "zenshi:plugin-settings:configUpdated", config: res.config ?? {} },
+          "*",
+        );
+      }
+      setSaveState("saved");
+      if (savedBadgeTimerRef.current) clearTimeout(savedBadgeTimerRef.current);
+      savedBadgeTimerRef.current = setTimeout(() => setSaveState("idle"), 1800);
+    } catch (err) {
+      setSaveState("error");
+      setSaveError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const updateField = (key: string, value: unknown, debounceMs = 0) => {
+    setConfig((prev) => ({ ...prev, [key]: value }));
+    if (debounceMs > 0) {
+      if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = setTimeout(() => {
+        void commitPatch({ [key]: value });
+      }, debounceMs);
+    } else {
+      void commitPatch({ [key]: value });
+    }
+  };
+
+  useEffect(() => {
+    if (!page.html) return;
+    const onMessage = (ev: MessageEvent) => {
+      if (!iframeRef.current || ev.source !== iframeRef.current.contentWindow) return;
+      const msg = ev.data as { readonly type?: string; readonly patch?: Record<string, unknown> } | null;
+      if (msg?.type === "zenshi:plugin-settings:setConfig" && msg.patch && typeof msg.patch === "object") {
+        void commitPatch(msg.patch);
+      }
+    };
+    window.addEventListener("message", onMessage);
+    return () => window.removeEventListener("message", onMessage);
+  }, [page.html, page.pluginId]);
+
+  const filteredProviders = useMemo(() => {
+    const q = providerSearch.trim().toLowerCase();
+    if (!q) return providers;
+    return providers.filter(
+      (p) =>
+        p.name.toLowerCase().includes(q) ||
+        p.id.toLowerCase().includes(q) ||
+        p.model.toLowerCase().includes(q) ||
+        p.protocol.toLowerCase().includes(q),
+    );
+  }, [providerSearch, providers]);
+
+  const sections = useMemo(() => {
+    const fields = page.fields ?? [];
+    const grouped = new Map<string, PluginSettingsFieldContract[]>();
+    for (const f of fields) {
+      const sec = f.section?.trim() || "";
+      const list = grouped.get(sec) ?? [];
+      list.push(f);
+      grouped.set(sec, list);
+    }
+    return Array.from(grouped.entries());
+  }, [page.fields]);
+
+  const sandboxedHtml = useMemo(
+    () => (page.html ? buildSandboxedSettingsHtml(page.html, config, providers) : null),
+    [page.html, loading],
+  );
+
+  if (loading) {
+    return (
+      <div className="px-2 py-6 text-xs text-zenshi-muted">
+        {isZh ? "正在加载插件配置..." : "Loading plugin settings..."}
+      </div>
+    );
+  }
+
+  return (
+    <div className="space-y-4 px-2 pb-4" data-testid="plugin-settings-panel">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="min-w-0">
+          <h3 className="text-sm font-semibold text-zenshi-fg">{page.title}</h3>
+          {page.description ? (
+            <p className="mt-1 max-w-[65ch] text-xs leading-relaxed text-zenshi-muted">
+              {page.description}
+            </p>
+          ) : null}
+        </div>
+        <div className="flex items-center gap-2">
+          {saveState === "saving" ? (
+            <span className="text-xs text-zenshi-muted">
+              {isZh ? "保存中..." : "Saving..."}
+            </span>
+          ) : saveState === "saved" ? (
+            <span className="inline-flex items-center gap-1 text-xs font-medium text-zenshi-fg">
+              <Check className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>{isZh ? "已实时生效" : "Applied live"}</span>
+            </span>
+          ) : saveState === "error" && saveError ? (
+            <span className="text-xs text-zenshi-danger">{saveError}</span>
+          ) : null}
+          {onRefreshProviders ? (
+            <button
+              type="button"
+              onClick={onRefreshProviders}
+              className="inline-flex h-7 items-center gap-1.5 rounded-md border border-zenshi-border px-2.5 text-xs text-zenshi-fg-secondary transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg motion-reduce:transition-none"
+            >
+              <RefreshCw className="h-3 w-3" aria-hidden="true" />
+              <span>{isZh ? "刷新供应商" : "Refresh providers"}</span>
+            </button>
+          ) : null}
+        </div>
+      </div>
+
+      {sections.map(([sectionTitle, fields]) => (
+        <div key={sectionTitle || "_default"} className="space-y-2">
+          {sectionTitle ? (
+            <div className="text-xs font-medium text-zenshi-fg-secondary">{sectionTitle}</div>
+          ) : null}
+          <div className="divide-y divide-zenshi-border rounded-lg border border-zenshi-border bg-zenshi-card">
+            {fields.map((field) => {
+              const rawVal =
+                field.key in config ? config[field.key] : field.defaultValue;
+
+              if (field.type === "provider-table") {
+                const tableValue =
+                  rawVal && typeof rawVal === "object" && !Array.isArray(rawVal)
+                    ? (rawVal as Record<string, Record<string, unknown>>)
+                    : {};
+                const cols = field.columns ?? [
+                  {
+                    key: "enabled",
+                    label: isZh ? "启用" : "Enabled",
+                    type: "boolean" as const,
+                    defaultValue: false,
+                  },
+                ];
+
+                const updateProviderCell = (
+                  providerId: string,
+                  colKey: string,
+                  nextCellVal: unknown,
+                  debounceMs = 0,
+                ) => {
+                  const prevRow =
+                    tableValue[providerId] && typeof tableValue[providerId] === "object"
+                      ? tableValue[providerId]!
+                      : {};
+                  const nextTable = {
+                    ...tableValue,
+                    [providerId]: {
+                      ...prevRow,
+                      [colKey]: nextCellVal,
+                    },
+                  };
+                  updateField(field.key, nextTable, debounceMs);
+                };
+
+                return (
+                  <div key={field.key} className="space-y-3 p-4">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <div className="text-xs font-medium text-zenshi-fg">{field.label}</div>
+                        {field.description ? (
+                          <p className="mt-0.5 max-w-[65ch] text-xs text-zenshi-muted">
+                            {field.description}
+                          </p>
+                        ) : null}
+                      </div>
+                      {providers.length > 3 ? (
+                        <div className="relative w-52">
+                          <Search
+                            className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zenshi-muted"
+                            aria-hidden="true"
+                          />
+                          <input
+                            type="text"
+                            value={providerSearch}
+                            onChange={(e) => setProviderSearch(e.target.value)}
+                            placeholder={isZh ? "搜索供应商或模型..." : "Filter providers..."}
+                            className="h-7 w-full rounded-md border border-zenshi-border bg-zenshi-bg pl-8 pr-2.5 text-xs text-zenshi-fg placeholder:text-zenshi-muted focus:border-zenshi-fg focus:outline-none focus-visible:ring-2 focus-visible:ring-zenshi-primary/40"
+                          />
+                        </div>
+                      ) : null}
+                    </div>
+
+                    {filteredProviders.length === 0 ? (
+                      <div className="py-4 text-xs text-zenshi-muted">
+                        {providers.length === 0
+                          ? isZh
+                            ? "尚未配置任何模型供应商，请先在「设置 → 模型」中添加。"
+                            : "No model providers configured yet. Add providers in Settings → Models."
+                          : isZh
+                            ? "没有匹配的供应商。"
+                            : "No matching providers."}
+                      </div>
+                    ) : (
+                      <div className="divide-y divide-zenshi-border border-t border-zenshi-border">
+                        {filteredProviders.map((prov) => {
+                          const row = tableValue[prov.id] ?? {};
+                          return (
+                            <div
+                              key={prov.id}
+                              className="flex flex-wrap items-center justify-between gap-3 py-3"
+                            >
+                              <div className="min-w-0 flex-1">
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <span className="text-xs font-medium text-zenshi-fg">
+                                    {prov.name}
+                                  </span>
+                                  <span className="font-mono text-[11px] text-zenshi-muted">
+                                    {prov.id}
+                                  </span>
+                                </div>
+                                <div className="mt-0.5 flex flex-wrap items-center gap-2 font-mono text-[11px] text-zenshi-muted">
+                                  <span>{prov.model}</span>
+                                  <span>·</span>
+                                  <span>{prov.protocol}</span>
+                                </div>
+                              </div>
+
+                              <div className="flex flex-wrap items-center gap-3">
+                                {cols.map((col) => {
+                                  const cellVal =
+                                    col.key in row ? row[col.key] : col.defaultValue;
+                                  if (col.type === "boolean") {
+                                    const checked = Boolean(cellVal);
+                                    return (
+                                      <label
+                                        key={col.key}
+                                        className="inline-flex items-center gap-2 text-xs text-zenshi-fg-secondary"
+                                      >
+                                        <span>{col.label}</span>
+                                        <button
+                                          type="button"
+                                          role="switch"
+                                          aria-checked={checked}
+                                          aria-label={`${prov.name} ${col.label}`}
+                                          onClick={() =>
+                                            updateProviderCell(prov.id, col.key, !checked)
+                                          }
+                                          className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full px-0.5 transition-colors duration-150 motion-reduce:transition-none ${
+                                            checked
+                                              ? "bg-zenshi-fg"
+                                              : "bg-[var(--zenshi-switch-off-bg)]"
+                                          }`}
+                                        >
+                                          <span
+                                            className={`inline-block h-4 w-4 rounded-full bg-zenshi-bg transition-transform duration-150 motion-reduce:transition-none ${
+                                              checked ? "translate-x-4" : "translate-x-0"
+                                            }`}
+                                          />
+                                        </button>
+                                      </label>
+                                    );
+                                  }
+                                  if (col.type === "select" && col.options) {
+                                    return (
+                                      <div key={col.key} className="flex items-center gap-1.5">
+                                        <span className="text-[11px] text-zenshi-muted">
+                                          {col.label}
+                                        </span>
+                                        <StudioSelect<string>
+                                          ariaLabel={`${prov.name} ${col.label}`}
+                                          value={String(cellVal ?? col.options[0]?.value ?? "")}
+                                          options={col.options.map((o) => ({
+                                            value: o.value,
+                                            label: o.label,
+                                          }))}
+                                          onChange={(val) =>
+                                            updateProviderCell(prov.id, col.key, val)
+                                          }
+                                          className="w-36"
+                                        />
+                                      </div>
+                                    );
+                                  }
+                                  if (col.type === "number") {
+                                    return (
+                                      <div key={col.key} className="flex items-center gap-1.5">
+                                        <span className="text-[11px] text-zenshi-muted">
+                                          {col.label}
+                                        </span>
+                                        <input
+                                          type="number"
+                                          value={cellVal !== undefined ? String(cellVal) : ""}
+                                          placeholder={col.placeholder}
+                                          onChange={(e) => {
+                                            const n = Number(e.target.value);
+                                            updateProviderCell(
+                                              prov.id,
+                                              col.key,
+                                              Number.isFinite(n) ? n : undefined,
+                                              250,
+                                            );
+                                          }}
+                                          className="h-7 w-24 rounded-md border border-zenshi-border bg-zenshi-bg px-2 text-xs text-zenshi-fg focus:border-zenshi-fg focus:outline-none focus-visible:ring-2 focus-visible:ring-zenshi-primary/40"
+                                        />
+                                      </div>
+                                    );
+                                  }
+                                  return (
+                                    <div key={col.key} className="flex items-center gap-1.5">
+                                      <span className="text-[11px] text-zenshi-muted">
+                                        {col.label}
+                                      </span>
+                                      <input
+                                        type="text"
+                                        value={String(cellVal ?? "")}
+                                        placeholder={col.placeholder}
+                                        onChange={(e) =>
+                                          updateProviderCell(prov.id, col.key, e.target.value, 250)
+                                        }
+                                        className="h-7 w-32 rounded-md border border-zenshi-border bg-zenshi-bg px-2 text-xs text-zenshi-fg placeholder:text-zenshi-muted focus:border-zenshi-fg focus:outline-none focus-visible:ring-2 focus-visible:ring-zenshi-primary/40"
+                                      />
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                );
+              }
+
+              if (field.type === "boolean") {
+                const checked = Boolean(rawVal);
+                return (
+                  <div
+                    key={field.key}
+                    className="flex items-center justify-between gap-4 px-4 py-3.5"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="text-xs font-medium text-zenshi-fg">{field.label}</div>
+                      {field.description ? (
+                        <p className="mt-0.5 max-w-[65ch] text-xs text-zenshi-muted">
+                          {field.description}
+                        </p>
+                      ) : null}
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={checked}
+                      aria-label={field.label}
+                      onClick={() => updateField(field.key, !checked)}
+                      className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full px-0.5 transition-colors duration-150 motion-reduce:transition-none ${
+                        checked ? "bg-zenshi-fg" : "bg-[var(--zenshi-switch-off-bg)]"
+                      }`}
+                    >
+                      <span
+                        className={`inline-block h-4 w-4 rounded-full bg-zenshi-bg transition-transform duration-150 motion-reduce:transition-none ${
+                          checked ? "translate-x-4" : "translate-x-0"
+                        }`}
+                      />
+                    </button>
+                  </div>
+                );
+              }
+
+              if (field.type === "select" && field.options) {
+                return (
+                  <div
+                    key={field.key}
+                    className="flex flex-wrap items-center justify-between gap-4 px-4 py-3.5"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="text-xs font-medium text-zenshi-fg">{field.label}</div>
+                      {field.description ? (
+                        <p className="mt-0.5 max-w-[65ch] text-xs text-zenshi-muted">
+                          {field.description}
+                        </p>
+                      ) : null}
+                    </div>
+                    <StudioSelect<string>
+                      ariaLabel={field.label}
+                      value={String(rawVal ?? field.options[0]?.value ?? "")}
+                      options={field.options.map((o) => ({ value: o.value, label: o.label }))}
+                      onChange={(val) => updateField(field.key, val)}
+                      className="w-48"
+                    />
+                  </div>
+                );
+              }
+
+              if (field.type === "multi-select" && field.options) {
+                const selected = new Set(
+                  Array.isArray(rawVal) ? rawVal.map((v) => String(v)) : [],
+                );
+                return (
+                  <div key={field.key} className="space-y-2 px-4 py-3.5">
+                    <div>
+                      <div className="text-xs font-medium text-zenshi-fg">{field.label}</div>
+                      {field.description ? (
+                        <p className="mt-0.5 max-w-[65ch] text-xs text-zenshi-muted">
+                          {field.description}
+                        </p>
+                      ) : null}
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {field.options.map((opt) => {
+                        const active = selected.has(opt.value);
+                        return (
+                          <button
+                            key={opt.value}
+                            type="button"
+                            onClick={() => {
+                              const next = new Set(selected);
+                              if (active) next.delete(opt.value);
+                              else next.add(opt.value);
+                              updateField(field.key, Array.from(next));
+                            }}
+                            className={`rounded-md border px-2.5 py-1 text-xs transition-colors duration-150 motion-reduce:transition-none ${
+                              active
+                                ? "border-zenshi-fg bg-zenshi-fg text-zenshi-bg"
+                                : "border-zenshi-border bg-zenshi-bg text-zenshi-fg-secondary hover:bg-[var(--zenshi-hover)]"
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                );
+              }
+
+              if (field.type === "number") {
+                return (
+                  <div
+                    key={field.key}
+                    className="flex flex-wrap items-center justify-between gap-4 px-4 py-3.5"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="text-xs font-medium text-zenshi-fg">{field.label}</div>
+                      {field.description ? (
+                        <p className="mt-0.5 max-w-[65ch] text-xs text-zenshi-muted">
+                          {field.description}
+                        </p>
+                      ) : null}
+                    </div>
+                    <input
+                      type="number"
+                      min={field.min}
+                      max={field.max}
+                      step={field.step}
+                      value={rawVal !== undefined ? String(rawVal) : ""}
+                      placeholder={field.placeholder}
+                      onChange={(e) => {
+                        const num = Number(e.target.value);
+                        if (Number.isFinite(num)) {
+                          updateField(field.key, num, 250);
+                        }
+                      }}
+                      className="h-8 w-36 rounded-md border border-zenshi-border bg-zenshi-bg px-2.5 text-xs text-zenshi-fg focus:border-zenshi-fg focus:outline-none focus-visible:ring-2 focus-visible:ring-zenshi-primary/40"
+                    />
+                  </div>
+                );
+              }
+
+              return (
+                <div
+                  key={field.key}
+                  className="flex flex-wrap items-center justify-between gap-4 px-4 py-3.5"
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="text-xs font-medium text-zenshi-fg">{field.label}</div>
+                    {field.description ? (
+                      <p className="mt-0.5 max-w-[65ch] text-xs text-zenshi-muted">
+                        {field.description}
+                      </p>
+                    ) : null}
+                  </div>
+                  <input
+                    type="text"
+                    value={String(rawVal ?? "")}
+                    placeholder={field.placeholder}
+                    onChange={(e) => updateField(field.key, e.target.value, 250)}
+                    className="h-8 w-56 rounded-md border border-zenshi-border bg-zenshi-bg px-2.5 text-xs text-zenshi-fg placeholder:text-zenshi-muted focus:border-zenshi-fg focus:outline-none focus-visible:ring-2 focus-visible:ring-zenshi-primary/40"
+                  />
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      ))}
+
+      {sandboxedHtml ? (
+        <div className="overflow-hidden rounded-lg border border-zenshi-border bg-zenshi-card">
+          <iframe
+            ref={iframeRef}
+            title={page.title}
+            sandbox="allow-scripts"
+            srcDoc={sandboxedHtml}
+            className="h-[420px] w-full border-0 bg-transparent"
+          />
+        </div>
+      ) : null}
+    </div>
+  );
+}

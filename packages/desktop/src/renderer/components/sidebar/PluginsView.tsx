@@ -35,10 +35,13 @@ import type {
   PluginCatalogItem,
   PluginCategory,
   PluginMarketplaceShelf,
+  PluginProviderSummaryContract,
+  PluginSettingsPageContract,
 } from "../../../shared/contracts.js";
 import type { ZenshiDesktopClient } from "../../lib/client.js";
 import { useI18n } from "../../lib/i18n.js";
 import { StudioSelect } from "../common/StudioSelect.js";
+import { PluginSettingsPanel } from "./PluginSettingsPanel.js";
 
 export type PluginsTopTabId = "browse" | "installed" | "dev-links";
 
@@ -172,8 +175,15 @@ export function PluginsView({
   const [trustConfirmed, setTrustConfirmed] = useState(false);
   const [localPath, setLocalPath] = useState("");
   const [detailTab, setDetailTab] = useState<
-    "overview" | "capabilities" | "permissions" | "source"
+    "overview" | "settings" | "capabilities" | "permissions" | "source"
   >("overview");
+  const [pluginSettingsPages, setPluginSettingsPages] = useState<
+    readonly PluginSettingsPageContract[]
+  >([]);
+  const [pluginProviders, setPluginProviders] = useState<
+    readonly PluginProviderSummaryContract[]
+  >([]);
+  const [settingsRefreshSeq, setSettingsRefreshSeq] = useState(0);
 
   // Visual Skill Creator state
   const [skillName, setSkillName] = useState("");
@@ -372,6 +382,43 @@ export function PluginsView({
     () => (selectedPluginId ? (plugins.find((p) => p.id === selectedPluginId) ?? null) : null),
     [plugins, selectedPluginId],
   );
+
+  const matchedSettingsPage = useMemo(() => {
+    if (!selectedPlugin) return null;
+    const stripPrefix = (id: string) => id.replace(/^local\.(?:plugin|extension)\./, "");
+    const targetStripped = stripPrefix(selectedPlugin.id);
+    return (
+      pluginSettingsPages.find(
+        (p) => p.pluginId === selectedPlugin.id || stripPrefix(p.pluginId) === targetStripped,
+      ) ?? null
+    );
+  }, [pluginSettingsPages, selectedPlugin]);
+
+  useEffect(() => {
+    if (!client || !selectedPlugin) {
+      setPluginSettingsPages([]);
+      return;
+    }
+    let cancelled = false;
+    void client
+      .invoke("plugins.listSettingsPages", {
+        ...(activeCwd ? { cwd: activeCwd } : {}),
+      })
+      .then((res) => {
+        if (!cancelled) {
+          setPluginSettingsPages(res.pages ?? []);
+          setPluginProviders(res.providers ?? []);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setPluginSettingsPages([]);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeCwd, client, selectedPlugin, settingsRefreshSeq]);
 
   useEffect(() => {
     setDetailMcpResult(null);
@@ -644,11 +691,19 @@ export function PluginsView({
           >
             {(
               [
-                { id: "overview", label: t("plugins.detailOverview") },
-                { id: "capabilities", label: t("plugins.detailCapabilities") },
-                { id: "permissions", label: t("plugins.detailPermissions") },
-                { id: "source", label: t("plugins.sourceAndTest") },
-              ] as const
+                { id: "overview" as const, label: t("plugins.detailOverview") },
+                ...(matchedSettingsPage
+                  ? [
+                      {
+                        id: "settings" as const,
+                        label: isZh ? "插件设置" : "Settings",
+                      },
+                    ]
+                  : []),
+                { id: "capabilities" as const, label: t("plugins.detailCapabilities") },
+                { id: "permissions" as const, label: t("plugins.detailPermissions") },
+                { id: "source" as const, label: t("plugins.sourceAndTest") },
+              ]
             ).map((tab) => {
               const active = detailTab === tab.id;
               return (
@@ -671,7 +726,15 @@ export function PluginsView({
           </div>
 
           {/* Tab Body */}
-          {detailTab === "overview" ? (
+          {detailTab === "settings" && matchedSettingsPage && client ? (
+            <PluginSettingsPanel
+              page={matchedSettingsPage}
+              providers={pluginProviders}
+              client={client}
+              isZh={isZh}
+              onRefreshProviders={() => setSettingsRefreshSeq((n) => n + 1)}
+            />
+          ) : detailTab === "overview" ? (
             <div className="space-y-4 px-2">
               <p className="max-w-[68ch] text-[13px] leading-relaxed text-zenshi-fg">
                 {resolveDesc(selectedPlugin)}

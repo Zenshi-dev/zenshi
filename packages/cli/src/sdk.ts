@@ -377,8 +377,114 @@ interface LoadedPluginHostAdapter {
     readonly headers?: Readonly<Record<string, string>>;
     readonly url?: string;
   }>;
+  updateProviders(
+    endpoints: readonly ModelEndpoint[],
+    groups: readonly RoutingGroup[],
+  ): Promise<void>;
+  listSettingsPages(): readonly Record<string, unknown>[];
+  getPluginConfig(pluginId: string): Readonly<Record<string, unknown>>;
+  setPluginConfig(
+    pluginId: string,
+    patch: Readonly<Record<string, unknown>>,
+  ): Promise<Readonly<Record<string, unknown>>>;
   reload(): Promise<readonly CoreTool[]>;
   dispose(): Promise<void>;
+}
+
+function buildPluginProvidersSnapshot(
+  endpoints: readonly ModelEndpoint[] = [],
+  groups: readonly RoutingGroup[] = [],
+): {
+  readonly providers: readonly {
+    readonly id: string;
+    readonly name: string;
+    readonly model: string;
+    readonly protocol: string;
+    readonly baseUrl?: string;
+    readonly enabled: boolean;
+    readonly tier?: "fast" | "balanced" | "flagship";
+    readonly billing?: "local" | "free" | "subscription" | "included" | "payg";
+    readonly groupIds?: readonly string[];
+  }[];
+  readonly groups: readonly {
+    readonly id: string;
+    readonly strategy: string;
+    readonly endpointIds: readonly string[];
+    readonly description?: string;
+  }[];
+} {
+  const safeGroups = groups.map((g) => ({
+    id: g.id,
+    strategy: g.strategy,
+    endpointIds: [...g.endpointIds],
+    ...(g.description ? { description: g.description } : {}),
+  }));
+  const safeProviders = endpoints.map((ep) => {
+    const memberOf = groups
+      .filter((g) => g.endpointIds.includes(ep.id))
+      .map((g) => g.id);
+    return {
+      id: ep.id,
+      name: ep.label?.trim() || ep.id,
+      model: ep.model,
+      protocol: ep.dialect,
+      ...(ep.baseUrl ? { baseUrl: ep.baseUrl } : {}),
+      enabled: ep.enabled !== false,
+      ...(ep.tier ? { tier: ep.tier } : {}),
+      ...(ep.billing ? { billing: ep.billing } : {}),
+      ...(memberOf.length > 0 ? { groupIds: memberOf } : {}),
+    };
+  });
+  return { providers: safeProviders, groups: safeGroups };
+}
+
+function resolvePluginStorageDir(homeDir = os.homedir()): string {
+  return path.join(homeDir, ".zenshi", "plugin-storage");
+}
+
+function sanitizePluginStorageFileKey(pluginId: string): string {
+  const cleaned = pluginId.trim().replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 96);
+  return cleaned.length > 0 ? cleaned : "default";
+}
+
+export function readPersistedPluginConfig(
+  pluginId: string,
+  homeDir = os.homedir(),
+): Readonly<Record<string, unknown>> {
+  const filePath = path.join(
+    resolvePluginStorageDir(homeDir),
+    "config",
+    `${sanitizePluginStorageFileKey(pluginId)}.json`,
+  );
+  if (!fs.existsSync(filePath)) return {};
+  try {
+    const parsed = JSON.parse(fs.readFileSync(filePath, "utf8")) as unknown;
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+  } catch {
+    // Ignore malformed plugin config file
+  }
+  return {};
+}
+
+export function writePersistedPluginConfig(
+  pluginId: string,
+  patch: Readonly<Record<string, unknown>>,
+  homeDir = os.homedir(),
+): Readonly<Record<string, unknown>> {
+  const prev = readPersistedPluginConfig(pluginId, homeDir);
+  const next = { ...prev, ...patch };
+  const filePath = path.join(
+    resolvePluginStorageDir(homeDir),
+    "config",
+    `${sanitizePluginStorageFileKey(pluginId)}.json`,
+  );
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  fs.writeFileSync(tmpPath, `${JSON.stringify(next, null, 2)}\n`, "utf8");
+  fs.renameSync(tmpPath, filePath);
+  return next;
 }
 
 const currentDir = path.dirname(fileURLToPath(import.meta.url));
@@ -711,6 +817,8 @@ async function loadOptionalLocalPlugins(
   extensionsDir?: string,
   localPluginDirs?: readonly string[],
   disabledSet?: ReadonlySet<string>,
+  initialEndpoints?: readonly ModelEndpoint[],
+  initialGroups?: readonly RoutingGroup[],
 ): Promise<LoadedPluginHostAdapter | null> {
   const extraDirs = (localPluginDirs ?? [])
     .map((d) => d.trim())
@@ -744,6 +852,9 @@ async function loadOptionalLocalPlugins(
       try {
         const mod = (await import(pathToFileURL(candidate).href)) as {
           ZenshiPluginHost?: new (opts: {
+            storageDir?: string;
+            initialProviders?: readonly Record<string, unknown>[];
+            initialGroups?: readonly Record<string, unknown>[];
             discovery: {
               workspaceDir: string;
               homeDir: string;
@@ -800,6 +911,16 @@ async function loadOptionalLocalPlugins(
                   url?: string;
                 }[];
               }>;
+              updateProviders?(
+                providers: readonly Record<string, unknown>[],
+                groups?: readonly Record<string, unknown>[],
+              ): Promise<void>;
+              listSettingsPages?(): readonly Record<string, unknown>[];
+              getPluginConfig?(pluginId: string): Readonly<Record<string, unknown>>;
+              setPluginConfig?(
+                pluginId: string,
+                patch: Readonly<Record<string, unknown>>,
+              ): Promise<Readonly<Record<string, unknown>>>;
             };
             loadLocalPlugins(): Promise<unknown>;
             reloadAll(): Promise<unknown>;
@@ -824,7 +945,11 @@ async function loadOptionalLocalPlugins(
               };
             }
           }
+          const initialSnap = buildPluginProvidersSnapshot(initialEndpoints, initialGroups);
           const host = new mod.ZenshiPluginHost({
+            storageDir: resolvePluginStorageDir(homeDir),
+            initialProviders: initialSnap.providers,
+            initialGroups: initialSnap.groups,
             discovery: {
               workspaceDir: cwd,
               homeDir,
@@ -943,6 +1068,19 @@ async function loadOptionalLocalPlugins(
                   ? { additionalContext: contextSnippets.join("\n") }
                   : {}),
               };
+            },
+            updateProviders: async (endpoints, groups) => {
+              const snap = buildPluginProvidersSnapshot(endpoints, groups);
+              await host.kernel.updateProviders?.(snap.providers, snap.groups);
+            },
+            listSettingsPages: () => host.kernel.listSettingsPages?.() ?? [],
+            getPluginConfig: (pluginId) =>
+              host.kernel.getPluginConfig?.(pluginId) ?? readPersistedPluginConfig(pluginId, homeDir),
+            setPluginConfig: async (pluginId, patch) => {
+              if (host.kernel.setPluginConfig) {
+                return await host.kernel.setPluginConfig(pluginId, patch);
+              }
+              return writePersistedPluginConfig(pluginId, patch, homeDir);
             },
             reload: async () => {
               await host.reloadAll();
@@ -1216,6 +1354,12 @@ export interface AgentSessionHandle {
   clearEndpointCooldown(endpointId: string): void;
   listSkills(): Promise<readonly SkillSummaryInfo[]>;
   reloadSkills(): Promise<readonly SkillSummaryInfo[]>;
+  listPluginSettingsPages(): readonly Record<string, unknown>[];
+  getPluginConfig(pluginId: string): Readonly<Record<string, unknown>>;
+  setPluginConfig(
+    pluginId: string,
+    patch: Readonly<Record<string, unknown>>,
+  ): Promise<Readonly<Record<string, unknown>>>;
   expandSlashSkillPrompt(rawPrompt: string): Promise<{
     readonly matchedSkill?: string;
     readonly expandedPrompt: string;
@@ -2783,6 +2927,8 @@ export async function createAgentSession(
       options.extensionsDir,
       options.localPluginDirs,
       disabledSet,
+      activeRouter?.listEndpoints(),
+      activeRouter?.listGroups(),
     );
     if (pluginHostHandle) {
       for (const pt of pluginHostHandle.tools) {
@@ -4618,10 +4764,22 @@ export async function createAgentSession(
         });
       }
       agent.setContextWindow(resolveActiveContextWindow(currentModelLabel));
+      if (pluginHostHandle) {
+        await pluginHostHandle.updateProviders(endpoints, groups).catch(() => undefined);
+      }
     },
     getRouterHealth: () => (activeRouter ? activeRouter.pool.getAllHealth() : []),
     clearEndpointCooldown: (endpointId: string) => {
       activeRouter?.pool.clearCooldown(endpointId);
+    },
+    listPluginSettingsPages: () => pluginHostHandle?.listSettingsPages() ?? [],
+    getPluginConfig: (pluginId: string) =>
+      pluginHostHandle?.getPluginConfig(pluginId) ?? readPersistedPluginConfig(pluginId, homeDir),
+    setPluginConfig: async (pluginId: string, patch: Readonly<Record<string, unknown>>) => {
+      if (pluginHostHandle) {
+        return await pluginHostHandle.setPluginConfig(pluginId, patch);
+      }
+      return writePersistedPluginConfig(pluginId, patch, homeDir);
     },
     listSkills: async () => {
       const loader = await getSkillLoader();

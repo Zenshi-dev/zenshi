@@ -6,6 +6,8 @@
  * zero-leak plugin runtime container.
  */
 
+import fs from "node:fs";
+import path from "node:path";
 import {
   PLUGIN_SDK_API_VERSION,
   STANDARD_CAPABILITIES,
@@ -22,12 +24,20 @@ import {
   type PluginCommandContext,
   type PluginCommandDefinition,
   type PluginCommandResult,
+  type PluginConfigChangeListener,
+  type PluginConfigFacade,
   type PluginContext,
   type PluginHookEvent,
   type PluginHookHandler,
   type PluginHookResult,
   type PluginLogger,
   type PluginModuleExport,
+  type PluginProviderInfo,
+  type PluginProvidersChangeListener,
+  type PluginProvidersFacade,
+  type PluginRoutingGroupInfo,
+  type PluginSettingsPageDefinition,
+  type PluginSettingsPageSnapshot,
   type PluginStorage,
   type PluginToolDefinition,
   type PluginToolExecutionContext,
@@ -83,6 +93,12 @@ export interface MicroSeamKernelOptions {
   readonly defaultTimeoutMs?: number;
   readonly maxConsecutiveFailures?: number;
   readonly versionExemptions?: Readonly<Record<string, VersionExemptionRecord>>;
+  /** Optional directory for disk-backed plugin KV storage (`kv/`) and live plugin configs (`config/`). */
+  readonly storageDir?: string;
+  /** Optional initial configured model providers exposed safely via `ctx.providers`. */
+  readonly initialProviders?: readonly PluginProviderInfo[];
+  /** Optional initial routing groups exposed via `ctx.providers.listGroups()`. */
+  readonly initialGroups?: readonly PluginRoutingGroupInfo[];
   readonly onDeprecation?: (notice: DeprecationNotice) => void;
   readonly onLog?: (entry: KernelLogEntry) => void;
 }
@@ -148,22 +164,63 @@ interface MountedPluginRecord {
   readonly compatibility?: PluginCompatibilityReport;
 }
 
-function createInMemoryStorage(bucket: Map<string, unknown>): PluginStorage {
+function sanitizePluginStorageKey(pluginId: string): string {
+  const cleaned = pluginId.trim().replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 96);
+  return cleaned.length > 0 ? cleaned : "default";
+}
+
+function readJsonRecordSafe(filePath: string): Record<string, unknown> {
+  if (!fs.existsSync(filePath)) return {};
+  try {
+    const raw = fs.readFileSync(filePath, "utf8");
+    const parsed = JSON.parse(raw) as unknown;
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+  } catch {
+    // Corrupted JSON file falls back cleanly to empty object
+  }
+  return {};
+}
+
+function writeJsonRecordAtomic(filePath: string, data: Readonly<Record<string, unknown>>): void {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  fs.writeFileSync(tmpPath, `${JSON.stringify(data, null, 2)}\n`, "utf8");
+  fs.renameSync(tmpPath, filePath);
+}
+
+function createScopedPluginStorage(
+  bucket: Map<string, unknown>,
+  persistPath?: string,
+): PluginStorage {
+  const flush = (): void => {
+    if (!persistPath) return;
+    try {
+      writeJsonRecordAtomic(persistPath, Object.fromEntries(bucket.entries()));
+    } catch {
+      // Non-fatal: keep in-memory state consistent if filesystem is read-only
+    }
+  };
   return {
     async get<T = unknown>(key: string): Promise<T | undefined> {
       return bucket.get(key) as T | undefined;
     },
     async set<T = unknown>(key: string, value: T): Promise<void> {
       bucket.set(key, value);
+      flush();
     },
     async delete(key: string): Promise<boolean> {
-      return bucket.delete(key);
+      const removed = bucket.delete(key);
+      if (removed) flush();
+      return removed;
     },
     async keys(): Promise<readonly string[]> {
       return Array.from(bucket.keys());
     },
     async clear(): Promise<void> {
       bucket.clear();
+      flush();
     },
   };
 }
@@ -194,6 +251,16 @@ export class MicroSeamKernel {
   >();
   private readonly hooks = new Map<string, HookRegistration[]>();
   private readonly storages = new Map<string, Map<string, unknown>>();
+  private readonly configs = new Map<string, Record<string, unknown>>();
+  private readonly configListeners = new Map<
+    string,
+    Set<PluginConfigChangeListener<Record<string, unknown>>>
+  >();
+  private readonly settingsPages = new Map<string, PluginSettingsPageSnapshot>();
+  private readonly providerListeners = new Set<PluginProvidersChangeListener>();
+  private providers: readonly PluginProviderInfo[] = [];
+  private routingGroups: readonly PluginRoutingGroupInfo[] = [];
+  private readonly storageDir?: string;
   private readonly deprecations: DeprecationNotice[] = [];
   private readonly logs: KernelLogEntry[] = [];
   private readonly onDeprecation?: (notice: DeprecationNotice) => void;
@@ -207,6 +274,15 @@ export class MicroSeamKernel {
     this.defaultTimeoutMs = options.defaultTimeoutMs ?? DEFAULT_PLUGIN_TIMEOUT_MS;
     this.capabilities = new Set<string>(options.capabilities ?? STANDARD_CAPABILITIES);
     this.versionExemptions = options.versionExemptions ?? {};
+    if (options.storageDir) {
+      this.storageDir = path.resolve(options.storageDir);
+    }
+    if (options.initialProviders) {
+      this.providers = [...options.initialProviders];
+    }
+    if (options.initialGroups) {
+      this.routingGroups = [...options.initialGroups];
+    }
     if (options.onDeprecation) {
       this.onDeprecation = options.onDeprecation;
     }
@@ -342,12 +418,102 @@ export class MicroSeamKernel {
   }
 
   private getOrCreateStorage(pluginId: string): PluginStorage {
+    const safeName = sanitizePluginStorageKey(pluginId);
+    const persistPath = this.storageDir
+      ? path.join(this.storageDir, "kv", `${safeName}.json`)
+      : undefined;
     let bucket = this.storages.get(pluginId);
     if (!bucket) {
-      bucket = new Map<string, unknown>();
+      const initial = persistPath ? readJsonRecordSafe(persistPath) : {};
+      bucket = new Map<string, unknown>(Object.entries(initial));
       this.storages.set(pluginId, bucket);
     }
-    return createInMemoryStorage(bucket);
+    return createScopedPluginStorage(bucket, persistPath);
+  }
+
+  private getConfigFilePath(pluginId: string): string | undefined {
+    if (!this.storageDir) return undefined;
+    return path.join(this.storageDir, "config", `${sanitizePluginStorageKey(pluginId)}.json`);
+  }
+
+  getPluginConfig(pluginId: string): Readonly<Record<string, unknown>> {
+    let existing = this.configs.get(pluginId);
+    if (!existing) {
+      const filePath = this.getConfigFilePath(pluginId);
+      existing = filePath ? readJsonRecordSafe(filePath) : {};
+      this.configs.set(pluginId, existing);
+    }
+    return Object.freeze({ ...existing });
+  }
+
+  async setPluginConfig(
+    pluginId: string,
+    patch: Readonly<Record<string, unknown>>,
+  ): Promise<Readonly<Record<string, unknown>>> {
+    const prev = { ...this.getPluginConfig(pluginId) };
+    const next: Record<string, unknown> = { ...prev, ...patch };
+    this.configs.set(pluginId, next);
+    const filePath = this.getConfigFilePath(pluginId);
+    if (filePath) {
+      try {
+        writeJsonRecordAtomic(filePath, next);
+      } catch {
+        // Non-fatal if storage directory is read-only
+      }
+    }
+    const frozenNext = Object.freeze({ ...next });
+    const frozenPrev = Object.freeze({ ...prev });
+    const listeners = this.configListeners.get(pluginId);
+    if (listeners) {
+      for (const listener of Array.from(listeners)) {
+        try {
+          listener(frozenNext, frozenPrev);
+        } catch (err) {
+          void this.quarantine.recordFailure(pluginId, "config.onChange", err, false);
+        }
+      }
+    }
+    await this.emitHook("config:changed", {
+      pluginId,
+      next: frozenNext,
+      prev: frozenPrev,
+    });
+    return frozenNext;
+  }
+
+  listProviders(): readonly PluginProviderInfo[] {
+    return [...this.providers];
+  }
+
+  listRoutingGroups(): readonly PluginRoutingGroupInfo[] {
+    return [...this.routingGroups];
+  }
+
+  async updateProviders(
+    providers: readonly PluginProviderInfo[],
+    groups: readonly PluginRoutingGroupInfo[] = [],
+  ): Promise<void> {
+    this.providers = [...providers];
+    this.routingGroups = [...groups];
+    for (const listener of Array.from(this.providerListeners)) {
+      try {
+        listener([...this.providers], [...this.routingGroups]);
+      } catch {
+        // Isolate subscriber faults
+      }
+    }
+    await this.emitHook("providers:updated", {
+      providers: this.providers,
+      groups: this.routingGroups,
+    });
+  }
+
+  listSettingsPages(): readonly PluginSettingsPageSnapshot[] {
+    return Array.from(this.settingsPages.values());
+  }
+
+  getSettingsPage(pluginId: string): PluginSettingsPageSnapshot | undefined {
+    return this.settingsPages.get(pluginId);
   }
 
   private recordDeprecation(notice: DeprecationNotice): void {
@@ -455,6 +621,55 @@ export class MicroSeamKernel {
         list: (): readonly string[] => Array.from(this.capabilities),
       }),
       storage: this.getOrCreateStorage(pluginId),
+      providers: Object.freeze<PluginProvidersFacade>({
+        list: (): readonly PluginProviderInfo[] => [...this.providers],
+        get: (id: string): PluginProviderInfo | undefined =>
+          this.providers.find((p) => p.id === id),
+        listGroups: (): readonly PluginRoutingGroupInfo[] => [...this.routingGroups],
+        onChange: (listener: PluginProvidersChangeListener): Disposable => {
+          assertActive();
+          this.providerListeners.add(listener);
+          return pluginScope.onDispose(() => {
+            this.providerListeners.delete(listener);
+          });
+        },
+      }),
+      config: Object.freeze<PluginConfigFacade>({
+        get: <T = Record<string, unknown>>(key?: string, defaultValue?: T): T => {
+          const cfg = this.getPluginConfig(pluginId);
+          if (key === undefined) {
+            return cfg as unknown as T;
+          }
+          return (key in cfg ? cfg[key] : defaultValue) as T;
+        },
+        set: async (
+          keyOrPatch: string | Readonly<Record<string, unknown>>,
+          value?: unknown,
+        ): Promise<void> => {
+          assertActive();
+          const patch =
+            typeof keyOrPatch === "string" ? { [keyOrPatch]: value } : keyOrPatch;
+          await this.setPluginConfig(pluginId, patch);
+        },
+        onChange: <T = Record<string, unknown>>(
+          listener: PluginConfigChangeListener<T>,
+        ): Disposable => {
+          assertActive();
+          let bucket = this.configListeners.get(pluginId);
+          if (!bucket) {
+            bucket = new Set();
+            this.configListeners.set(pluginId, bucket);
+          }
+          const wrapped = listener as PluginConfigChangeListener<Record<string, unknown>>;
+          bucket.add(wrapped);
+          return pluginScope.onDispose(() => {
+            bucket?.delete(wrapped);
+            if (bucket && bucket.size === 0) {
+              this.configListeners.delete(pluginId);
+            }
+          });
+        },
+      }),
       get invalidated(): boolean {
         return pluginScope.invalidated;
       },
@@ -522,6 +737,20 @@ export class MicroSeamKernel {
           }
           if (current.length === 0) {
             this.hooks.delete(event);
+          }
+        });
+      },
+
+      registerSettingsPage: (page: PluginSettingsPageDefinition): Disposable => {
+        assertActive();
+        const snapshot: PluginSettingsPageSnapshot = Object.freeze({
+          ...page,
+          pluginId,
+        });
+        this.settingsPages.set(pluginId, snapshot);
+        return pluginScope.onDispose(() => {
+          if (this.settingsPages.get(pluginId) === snapshot) {
+            this.settingsPages.delete(pluginId);
           }
         });
       },

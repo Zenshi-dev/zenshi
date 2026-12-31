@@ -501,6 +501,8 @@ export function createV1CompatAdapter(
       },
     }),
     storage: inner.storage,
+    providers: inner.providers,
+    config: inner.config,
     get invalidated(): boolean {
       return inner.invalidated;
     },
@@ -521,6 +523,7 @@ export function createV1CompatAdapter(
       }
       return inner.registerHook(event, handler);
     },
+    registerSettingsPage: (page) => inner.registerSettingsPage(page),
   };
 
   return Object.freeze(adapted);

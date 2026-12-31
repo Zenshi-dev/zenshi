@@ -5018,6 +5018,60 @@ class DesktopMainRuntime {
         }
         return { path: res.filePaths[0] ?? null };
       },
+      "plugins.listSettingsPages": async ({ cwd }) => {
+        const fullSettings = this.workspace.getSettings();
+        const providers = fullSettings.routing.endpoints.map((ep) => ({
+          id: ep.id,
+          name: ep.label?.trim() || ep.id,
+          model: ep.model,
+          protocol: ep.dialect,
+          ...(ep.baseUrl ? { baseUrl: ep.baseUrl } : {}),
+          enabled: ep.enabled !== false,
+        }));
+        const activeRec = this.activeSessionId
+          ? (this.sessions.get(this.activeSessionId) ?? null)
+          : null;
+        const effectiveCwd =
+          cwd ?? activeRec?.summary.cwd ?? this.workspace.listProjects()[0]?.path ?? process.cwd();
+        if (this.sidecar.getStatus().state !== "ready") {
+          return { pages: [], providers };
+        }
+        try {
+          const res = await this.sidecar.request<{
+            readonly pages?: readonly import("../shared/contracts.js").PluginSettingsPageContract[];
+          }>("plugins.listSettingsPages", {
+            cwd: effectiveCwd,
+            extensionsDir: this.workspace.getExtensionsDir(),
+            localPluginDirs: fullSettings.pluginsRegistry.localPluginDirs,
+          });
+          return { pages: res.pages ?? [], providers };
+        } catch {
+          return { pages: [], providers };
+        }
+      },
+      "plugins.getConfig": async ({ pluginId }) => {
+        if (this.sidecar.getStatus().state === "ready") {
+          try {
+            return await this.sidecar.request<{
+              readonly pluginId: string;
+              readonly config: Readonly<Record<string, unknown>>;
+            }>("plugins.getConfig", { pluginId });
+          } catch {
+            // Fall through to local file read
+          }
+        }
+        return { pluginId, config: {} };
+      },
+      "plugins.setConfig": async ({ pluginId, patch }) => {
+        if (this.sidecar.getStatus().state === "ready") {
+          return await this.sidecar.request<{
+            readonly ok: boolean;
+            readonly pluginId: string;
+            readonly config: Readonly<Record<string, unknown>>;
+          }>("plugins.setConfig", { pluginId, patch });
+        }
+        return { ok: false, pluginId, config: patch };
+      },
       "plugins.readExtensionSource": ({ id, cwd }) => {
         const activeRec = this.activeSessionId
           ? (this.sessions.get(this.activeSessionId) ?? null)

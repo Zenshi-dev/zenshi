@@ -8,12 +8,20 @@ import type {
   PluginCommandContext,
   PluginCommandDefinition,
   PluginCommandResult,
+  PluginConfigChangeListener,
+  PluginConfigFacade,
   PluginContext,
   PluginHookEvent,
   PluginHookHandler,
   PluginHookResult,
   PluginLogger,
   PluginModuleExport,
+  PluginProviderInfo,
+  PluginProvidersChangeListener,
+  PluginProvidersFacade,
+  PluginRoutingGroupInfo,
+  PluginSettingsPageDefinition,
+  PluginSettingsPageSnapshot,
   PluginStorage,
   PluginToolDefinition,
   PluginToolExecutionContext,
@@ -43,6 +51,9 @@ export interface MockPluginHostOptions {
   readonly hostVersion?: string;
   readonly capabilities?: readonly CapabilityId[];
   readonly initialStorage?: Readonly<Record<string, Readonly<Record<string, unknown>>>>;
+  readonly initialConfig?: Readonly<Record<string, Readonly<Record<string, unknown>>>>;
+  readonly initialProviders?: readonly PluginProviderInfo[];
+  readonly initialGroups?: readonly PluginRoutingGroupInfo[];
 }
 
 export interface MountMockPluginOptions {
@@ -96,6 +107,13 @@ export interface MockPluginHost {
   ): Promise<readonly PluginHookResult[]>;
   getLogs(pluginId?: string): readonly MockLogEntry[];
   getStorageSnapshot(pluginId: string): Readonly<Record<string, unknown>>;
+  setProviders(
+    providers: readonly PluginProviderInfo[],
+    groups?: readonly PluginRoutingGroupInfo[],
+  ): void;
+  getPluginConfig(pluginId: string): Readonly<Record<string, unknown>>;
+  setPluginConfig(pluginId: string, patch: Readonly<Record<string, unknown>>): Promise<void>;
+  listSettingsPages(): readonly PluginSettingsPageSnapshot[];
   getActiveCounts(): MockHostActiveCounts;
 }
 
@@ -148,6 +166,12 @@ export function createMockPluginHost(options: MockPluginHostOptions = {}): MockP
   const seams = new Map<string, unknown>();
   const seamConsumers = new Map<string, Set<MockSeamSubscription>>();
   const storages = new Map<string, Map<string, unknown>>();
+  const configs = new Map<string, Record<string, unknown>>();
+  const configListeners = new Map<string, Set<PluginConfigChangeListener<Record<string, unknown>>>>();
+  let currentProviders: readonly PluginProviderInfo[] = [...(options.initialProviders ?? [])];
+  let currentGroups: readonly PluginRoutingGroupInfo[] = [...(options.initialGroups ?? [])];
+  const providerListeners = new Set<PluginProvidersChangeListener>();
+  const settingsPages = new Map<string, PluginSettingsPageSnapshot>();
   const logs: MockLogEntry[] = [];
   let pluginCounter = 0;
 
@@ -155,6 +179,36 @@ export function createMockPluginHost(options: MockPluginHostOptions = {}): MockP
     for (const [pluginId, entries] of Object.entries(options.initialStorage)) {
       storages.set(pluginId, new Map(Object.entries(entries)));
     }
+  }
+  if (options.initialConfig) {
+    for (const [pluginId, entries] of Object.entries(options.initialConfig)) {
+      configs.set(pluginId, { ...entries });
+    }
+  }
+
+  function getPluginConfigObj(pluginId: string): Record<string, unknown> {
+    let cfg = configs.get(pluginId);
+    if (!cfg) {
+      cfg = {};
+      configs.set(pluginId, cfg);
+    }
+    return cfg;
+  }
+
+  async function applyPluginConfigPatch(
+    pluginId: string,
+    patch: Readonly<Record<string, unknown>>,
+  ): Promise<void> {
+    const prev = { ...getPluginConfigObj(pluginId) };
+    const next = { ...prev, ...patch };
+    configs.set(pluginId, next);
+    const listeners = configListeners.get(pluginId);
+    if (listeners) {
+      for (const fn of Array.from(listeners)) {
+        fn(Object.freeze({ ...next }), Object.freeze({ ...prev }));
+      }
+    }
+    await host.emitHook("config:changed", { pluginId, next, prev });
   }
 
   function getOrCreateStorage(pluginId: string): Map<string, unknown> {
@@ -274,6 +328,51 @@ export function createMockPluginHost(options: MockPluginHostOptions = {}): MockP
           },
         }),
         storage: createScopedStorage(getOrCreateStorage(pluginId)),
+        providers: Object.freeze<PluginProvidersFacade>({
+          list: () => [...currentProviders],
+          get: (id: string) => currentProviders.find((p) => p.id === id),
+          listGroups: () => [...currentGroups],
+          onChange(listener: PluginProvidersChangeListener): Disposable {
+            assertValid();
+            providerListeners.add(listener);
+            return scope.onDispose(() => {
+              providerListeners.delete(listener);
+            });
+          },
+        }),
+        config: Object.freeze<PluginConfigFacade>({
+          get<T = Record<string, unknown>>(key?: string, defaultValue?: T): T {
+            const cfg = getPluginConfigObj(pluginId);
+            if (key === undefined) {
+              return Object.freeze({ ...cfg }) as unknown as T;
+            }
+            return (key in cfg ? cfg[key] : defaultValue) as T;
+          },
+          async set(
+            keyOrPatch: string | Readonly<Record<string, unknown>>,
+            value?: unknown,
+          ): Promise<void> {
+            assertValid();
+            const patch =
+              typeof keyOrPatch === "string" ? { [keyOrPatch]: value } : keyOrPatch;
+            await applyPluginConfigPatch(pluginId, patch);
+          },
+          onChange<T = Record<string, unknown>>(
+            listener: PluginConfigChangeListener<T>,
+          ): Disposable {
+            assertValid();
+            let set = configListeners.get(pluginId);
+            if (!set) {
+              set = new Set();
+              configListeners.set(pluginId, set);
+            }
+            const wrapped = listener as PluginConfigChangeListener<Record<string, unknown>>;
+            set.add(wrapped);
+            return scope.onDispose(() => {
+              set?.delete(wrapped);
+            });
+          },
+        }),
         get invalidated(): boolean {
           return invalidated || scope.disposed;
         },
@@ -360,6 +459,20 @@ export function createMockPluginHost(options: MockPluginHostOptions = {}): MockP
               if (current.size === 0) {
                 hooks.delete(event);
               }
+            }
+          });
+        },
+
+        registerSettingsPage(page: PluginSettingsPageDefinition): Disposable {
+          assertValid();
+          const snap: PluginSettingsPageSnapshot = Object.freeze({
+            ...page,
+            pluginId,
+          });
+          settingsPages.set(pluginId, snap);
+          return scope.onDispose(() => {
+            if (settingsPages.get(pluginId) === snap) {
+              settingsPages.delete(pluginId);
             }
           });
         },
@@ -519,6 +632,36 @@ export function createMockPluginHost(options: MockPluginHostOptions = {}): MockP
         return {};
       }
       return Object.fromEntries(bucket.entries());
+    },
+
+    setProviders(
+      providers: readonly PluginProviderInfo[],
+      groups: readonly PluginRoutingGroupInfo[] = [],
+    ): void {
+      currentProviders = [...providers];
+      currentGroups = [...groups];
+      for (const listener of Array.from(providerListeners)) {
+        listener([...currentProviders], [...currentGroups]);
+      }
+      void host.emitHook("providers:updated", {
+        providers: currentProviders,
+        groups: currentGroups,
+      });
+    },
+
+    getPluginConfig(pluginId: string): Readonly<Record<string, unknown>> {
+      return Object.freeze({ ...getPluginConfigObj(pluginId) });
+    },
+
+    async setPluginConfig(
+      pluginId: string,
+      patch: Readonly<Record<string, unknown>>,
+    ): Promise<void> {
+      await applyPluginConfigPatch(pluginId, patch);
+    },
+
+    listSettingsPages(): readonly PluginSettingsPageSnapshot[] {
+      return Array.from(settingsPages.values());
     },
 
     getActiveCounts(): MockHostActiveCounts {

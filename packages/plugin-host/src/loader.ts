@@ -8,7 +8,13 @@
  * - Backend Registry verified downloads & lockfile persistence
  */
 
-import type { ZenshiPluginManifest, PluginModuleExport } from "@zenshi/plugin-sdk";
+import type {
+  PluginProviderInfo,
+  PluginRoutingGroupInfo,
+  PluginSettingsPageSnapshot,
+  ZenshiPluginManifest,
+  PluginModuleExport,
+} from "@zenshi/plugin-sdk";
 import {
   MicroSeamKernel,
   type MicroSeamKernelOptions,
@@ -80,6 +86,28 @@ export class ZenshiPluginHost {
 
   getDeclarativeManifests(): readonly ZenshiPluginManifest[] {
     return Array.from(this.declarativeManifests.values());
+  }
+
+  async updateProviders(
+    providers: readonly PluginProviderInfo[],
+    groups: readonly PluginRoutingGroupInfo[] = [],
+  ): Promise<void> {
+    await this.kernel.updateProviders(providers, groups);
+  }
+
+  listSettingsPages(): readonly PluginSettingsPageSnapshot[] {
+    return this.kernel.listSettingsPages();
+  }
+
+  getPluginConfig(pluginId: string): Readonly<Record<string, unknown>> {
+    return this.kernel.getPluginConfig(pluginId);
+  }
+
+  async setPluginConfig(
+    pluginId: string,
+    patch: Readonly<Record<string, unknown>>,
+  ): Promise<Readonly<Record<string, unknown>>> {
+    return await this.kernel.setPluginConfig(pluginId, patch);
   }
 
   private isDisabledByPatch(pluginId: string): boolean {

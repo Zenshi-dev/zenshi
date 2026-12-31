@@ -2240,6 +2240,12 @@ export class WorkspaceService {
     return project;
   }
 
+  removeProject(projectId: string): readonly ProjectWorkspace[] {
+    this.projects = this.projects.filter((p) => p.id !== projectId);
+    writeJsonAtomic(this.projectsFile, this.projects);
+    return [...this.projects];
+  }
+
   async getGitStatus(cwd: string): Promise<WorkspaceGitStatus> {
     const resolved = path.resolve(cwd);
     const fallback: WorkspaceGitStatus = {
@@ -3028,37 +3034,96 @@ export class WorkspaceService {
     return entries.slice(0, 400);
   }
 
-  async readWorkspaceFile(cwd: string, filePath: string): Promise<WorkspaceFileDocument> {
-    const { abs, rel } = this.resolveInsideWorkspace(cwd, filePath);
+  async readWorkspaceFile(
+    cwd: string,
+    filePath: string,
+    options?: { readonly allowExternal?: boolean },
+  ): Promise<WorkspaceFileDocument> {
+    let abs: string;
+    let rel: string;
+    if (options?.allowExternal && path.isAbsolute(filePath)) {
+      abs = path.resolve(filePath);
+      const safeRoot = path.resolve(cwd);
+      const computedRel = path.relative(safeRoot, abs).replace(/\\/g, "/");
+      rel = computedRel && !computedRel.startsWith("..") && !path.isAbsolute(computedRel)
+        ? computedRel
+        : abs.replace(/\\/g, "/");
+    } else {
+      const resolved = this.resolveInsideWorkspace(cwd, filePath);
+      abs = resolved.abs;
+      rel = resolved.rel;
+    }
     const st = await fs.promises.stat(abs);
     if (!st.isFile()) {
       throw new Error(`Not a file: ${rel || filePath}`);
     }
 
-    const maxBytes = 1536 * 1024; // 1.5 MiB viewer cap
+    const maxBytes = 1536 * 1024; // 1.5 MiB text viewer cap
     const ext = path.extname(abs).toLowerCase();
     const imageMimeMap: Readonly<Record<string, string>> = {
       ".png": "image/png",
+      ".apng": "image/apng",
       ".jpg": "image/jpeg",
       ".jpeg": "image/jpeg",
       ".gif": "image/gif",
       ".webp": "image/webp",
       ".svg": "image/svg+xml",
       ".ico": "image/x-icon",
+      ".avif": "image/avif",
+      ".bmp": "image/bmp",
+    };
+    const videoMimeMap: Readonly<Record<string, string>> = {
+      ".mp4": "video/mp4",
+      ".webm": "video/webm",
+      ".mov": "video/quicktime",
+      ".m4v": "video/mp4",
     };
     const imageMime = imageMimeMap[ext];
-    if (imageMime && st.size <= 4 * 1024 * 1024) {
-      const imgBuf = await fs.promises.readFile(abs);
+    if (imageMime) {
       const isSvg = ext === ".svg";
+      if (st.size <= 4 * 1024 * 1024) {
+        const imgBuf = await fs.promises.readFile(abs);
+        return {
+          relPath: rel || path.basename(abs),
+          absPath: abs,
+          content: isSvg ? imgBuf.toString("utf8") : "",
+          isBinary: !isSvg,
+          truncated: false,
+          sizeBytes: st.size,
+          mtimeMs: st.mtimeMs,
+          imageDataUrl: `data:${imageMime};base64,${imgBuf.toString("base64")}`,
+          mediaKind: "image",
+          mimeType: imageMime,
+        };
+      }
+      // Large images / animated APNGs (>4 MiB): stream via native `zenshi-media://` protocol with 0 base64 bloat
       return {
         relPath: rel || path.basename(abs),
         absPath: abs,
-        content: isSvg ? imgBuf.toString("utf8") : "",
-        isBinary: !isSvg,
+        content: "",
+        isBinary: true,
         truncated: false,
         sizeBytes: st.size,
         mtimeMs: st.mtimeMs,
-        imageDataUrl: `data:${imageMime};base64,${imgBuf.toString("base64")}`,
+        mediaUrl: `zenshi-media://local/file?path=${encodeURIComponent(abs)}`,
+        mediaKind: "image",
+        mimeType: imageMime,
+      };
+    }
+
+    const videoMime = videoMimeMap[ext];
+    if (videoMime) {
+      return {
+        relPath: rel || path.basename(abs),
+        absPath: abs,
+        content: "",
+        isBinary: true,
+        truncated: false,
+        sizeBytes: st.size,
+        mtimeMs: st.mtimeMs,
+        mediaUrl: `zenshi-media://local/file?path=${encodeURIComponent(abs)}`,
+        mediaKind: "video",
+        mimeType: videoMime,
       };
     }
 

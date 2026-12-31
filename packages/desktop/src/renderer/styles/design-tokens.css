@@ -1100,8 +1100,9 @@ textarea:focus-visible:not(.zenshi-bare-input) {
   border-color: var(--zenshi-border-strong);
 }
 
+.zenshi-bare-input:focus,
 .zenshi-bare-input:focus-visible {
-  outline: 2px solid transparent;
+  outline: none;
   box-shadow: none;
 }
 

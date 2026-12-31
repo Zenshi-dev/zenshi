@@ -2335,6 +2335,17 @@ const ConsolidatedStepsHeaderAndCard = memo(function ConsolidatedStepsHeaderAndC
   const { locale } = useI18n();
   const isZh = locale.startsWith("zh");
   const [planOpen, setPlanOpen] = useState(false);
+  const planCardRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!planOpen) return;
+    const timer = setTimeout(() => {
+      const card = planCardRef.current;
+      if (!card || typeof card.scrollIntoView !== "function") return;
+      card.scrollIntoView({ block: "nearest", behavior: "smooth" });
+    }, 220);
+    return () => clearTimeout(timer);
+  }, [planOpen]);
 
   const skippedCount = plan.steps.filter((s) => s.status === "skipped").length;
   const failedCount = plan.steps.filter((s) => s.status === "failed").length;
@@ -2413,6 +2424,7 @@ const ConsolidatedStepsHeaderAndCard = memo(function ConsolidatedStepsHeaderAndC
         >
           <div className="min-h-0 overflow-hidden">
             <div
+              ref={planCardRef}
               data-testid="step-plan"
               className="rounded-xl border border-zenshi-border bg-zenshi-card px-3 py-2"
             >
@@ -4408,13 +4420,20 @@ export const ChatCanvas = memo(function ChatCanvas({
     setShowScrollBottomBtn(!nearBottom && (session.messages.length ?? 0) > 0);
   }, [session]);
 
-  // Recompute scroll-to-bottom visibility whenever inner transcript height changes
-  // (e.g. collapsing work steps or tool cards shrinks scrollHeight without firing onScroll).
+  // Recompute scroll-to-bottom visibility whenever inner transcript height changes.
+  // When already pinned near the bottom (e.g. expanding a Steps card or tool block),
+  // keep following the bottom edge so the newly revealed items stay visible instead
+  // of prematurely detaching and popping up the scroll-down button.
   useEffect(() => {
     const scroller = scrollRef.current;
     const inner = contentRef.current;
     if (!scroller || typeof ResizeObserver === "undefined") return;
     const ro = new ResizeObserver(() => {
+      if (stickToBottomRef.current) {
+        scroller.scrollTop = scroller.scrollHeight;
+        setShowScrollBottomBtn(false);
+        return;
+      }
       syncScrollBottomIndicator();
     });
     ro.observe(scroller);

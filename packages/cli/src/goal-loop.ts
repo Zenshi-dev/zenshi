@@ -384,12 +384,65 @@ export class SessionGoalManager {
           snapshot: this.getSnapshot(),
         };
       }
+      // If the goal auto-paused upon reaching maxIterations, extend the cap automatically on resume
+      if (this.maxIterations > 0 && this.iterationsUsed >= this.maxIterations) {
+        this.maxIterations = this.iterationsUsed + this.maxIterationsDefault;
+      }
       this.status = "active";
       this.consecutiveJudgeFailures = 0;
       this.commitUpdate();
       return {
         kind: "prompt",
         expandedPrompt: this.buildContinuationPrompt(),
+        snapshot: this.getSnapshot(),
+      };
+    }
+
+    if (rest.startsWith("edit ")) {
+      const nextText = rest.slice(5).trim();
+      if (!nextText) {
+        return {
+          kind: "local",
+          output: "Usage: /goal edit <updated objective>",
+          snapshot: this.getSnapshot(),
+        };
+      }
+      this.goalText = nextText;
+      if (this.status === "idle") {
+        this.status = "active";
+      }
+      this.commitUpdate();
+      return {
+        kind: "local",
+        output: `Updated standing goal objective: "${this.goalText}".`,
+        snapshot: this.getSnapshot(),
+      };
+    }
+
+    if (rest.startsWith("max ")) {
+      const rawVal = rest.slice(4).trim().toLowerCase();
+      if (rawVal === "unlimited" || rawVal === "inf" || rawVal === "infinite" || rawVal === "0" || rawVal === "∞") {
+        this.maxIterations = 0;
+        this.commitUpdate();
+        return {
+          kind: "local",
+          output: "Updated standing goal max iterations: unlimited.",
+          snapshot: this.getSnapshot(),
+        };
+      }
+      const parsed = Number.parseInt(rawVal, 10);
+      if (!Number.isFinite(parsed) || parsed < 1) {
+        return {
+          kind: "local",
+          output: "Usage: /goal max <number | unlimited>",
+          snapshot: this.getSnapshot(),
+        };
+      }
+      this.maxIterations = Math.min(999, Math.max(1, parsed));
+      this.commitUpdate();
+      return {
+        kind: "local",
+        output: `Updated standing goal max iterations: ${this.maxIterations}.`,
         snapshot: this.getSnapshot(),
       };
     }
@@ -556,7 +609,7 @@ export class SessionGoalManager {
   async evaluateStopGate(ctx: StopGateContext): Promise<StopGateDecision> {
     // 1. Standing /goal active loop
     if (this.status === "active" && this.goalText.length > 0) {
-      if (this.iterationsUsed >= this.maxIterations) {
+      if (this.maxIterations > 0 && this.iterationsUsed >= this.maxIterations) {
         this.status = "paused";
         this.lastVerdict = {
           verdict: "continue",
@@ -792,7 +845,10 @@ export class SessionGoalManager {
   }
 
   private buildContinuationPrompt(): string {
-    const stepLabel = `${this.iterationsUsed}/${this.maxIterations}`;
+    const stepLabel =
+      this.maxIterations > 0
+        ? `${this.iterationsUsed}/${this.maxIterations}`
+        : `${this.iterationsUsed}/∞`;
     const lines = [
       `[Continuing toward your standing goal (continuation ${stepLabel})]`,
       `Goal: ${this.goalText}`,

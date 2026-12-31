@@ -3,7 +3,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   app,
   BrowserWindow,
@@ -128,6 +128,24 @@ import {
 
 const currentDir = path.dirname(fileURLToPath(import.meta.url));
 
+const MEDIA_VIEW_PROTOCOL = "zenshi-media";
+const ALLOWED_MEDIA_EXTS = new Set([
+  ".png",
+  ".apng",
+  ".jpg",
+  ".jpeg",
+  ".gif",
+  ".webp",
+  ".svg",
+  ".ico",
+  ".avif",
+  ".bmp",
+  ".mp4",
+  ".webm",
+  ".mov",
+  ".m4v",
+]);
+
 protocol.registerSchemesAsPrivileged([
   {
     scheme: PLUGIN_VIEW_PROTOCOL,
@@ -136,6 +154,16 @@ protocol.registerSchemesAsPrivileged([
       secure: true,
       supportFetchAPI: true,
       corsEnabled: false,
+    },
+  },
+  {
+    scheme: MEDIA_VIEW_PROTOCOL,
+    privileges: {
+      standard: true,
+      secure: true,
+      supportFetchAPI: true,
+      stream: true,
+      corsEnabled: true,
     },
   },
 ]);
@@ -2488,7 +2516,11 @@ class DesktopMainRuntime {
   }
 
   private resolveScratchDir(): string {
-    let scratchDir = path.join(app.getPath("documents"), "Zenshi", "Scratch");
+    const customDir = this.workspace.getSettings().appearance.defaultScratchDir?.trim();
+    let scratchDir =
+      customDir && path.isAbsolute(customDir)
+        ? path.resolve(customDir)
+        : path.join(app.getPath("documents"), "Zenshi", "Scratch");
     try {
       fs.mkdirSync(scratchDir, { recursive: true });
     } catch {
@@ -2968,6 +3000,24 @@ class DesktopMainRuntime {
 
       "projects.list": () => this.workspace.listProjects(),
       "projects.open": ({ path: targetPath }) => this.workspace.openProject(targetPath),
+      "projects.remove": ({ projectId }) => ({
+        projects: this.workspace.removeProject(projectId),
+      }),
+      "projects.archiveAllSessions": ({ projectId }) => {
+        let archivedCount = 0;
+        const now = Date.now();
+        for (const rec of this.sessions.values()) {
+          if (rec.summary.projectId === projectId && !rec.summary.archived) {
+            rec.summary = { ...rec.summary, archived: true, updatedAt: now };
+            archivedCount += 1;
+            this.emitEvent({ type: "session:updated", payload: { session: rec.summary } });
+          }
+        }
+        if (archivedCount > 0) {
+          this.schedulePersistSessions();
+        }
+        return { archivedCount };
+      },
       "projects.createWorktree": async ({ cwd, branchName }) => {
         const safeCwd = path.resolve(cwd);
         const stamp = Date.now().toString(36).slice(-5);
@@ -3042,14 +3092,29 @@ class DesktopMainRuntime {
           },
         });
       },
+      "shell.revealPath": async ({ path: rawPath, openDir }) => {
+        const resolved = path.resolve(rawPath);
+        if (!fs.existsSync(resolved)) {
+          return { ok: false };
+        }
+        const st = fs.statSync(resolved);
+        if (openDir || st.isDirectory()) {
+          const errMsg = await shell.openPath(st.isDirectory() ? resolved : path.dirname(resolved));
+          return { ok: !errMsg };
+        }
+        shell.showItemInFolder(resolved);
+        return { ok: true };
+      },
       "editors.detect": () => this.workspace.detectExternalEditors(),
       "workspace.listTree": ({ cwd, relDir }) => {
         const safeCwd = cwd && cwd !== "." ? cwd : this.resolveScratchDir();
         return this.workspace.listWorkspaceTree(safeCwd, relDir);
       },
-      "workspace.readFile": ({ cwd, filePath }) => {
+      "workspace.readFile": ({ cwd, filePath, allowExternal }) => {
         const safeCwd = cwd && cwd !== "." ? cwd : this.resolveScratchDir();
-        return this.workspace.readWorkspaceFile(safeCwd, filePath);
+        return this.workspace.readWorkspaceFile(safeCwd, filePath, {
+          ...(allowExternal ? { allowExternal: true } : {}),
+        });
       },
       "workspace.writeFile": ({ cwd, filePath, content }) => {
         const safeCwd = cwd && cwd !== "." ? cwd : this.resolveScratchDir();
@@ -6197,6 +6262,30 @@ if (!gotSingleLock) {
   });
 
   void app.whenReady().then(() => {
+    try {
+      electronSession.defaultSession.protocol.handle(MEDIA_VIEW_PROTOCOL, (request) => {
+        try {
+          const u = new URL(request.url);
+          const rawTarget = u.searchParams.get("path");
+          if (!rawTarget || !path.isAbsolute(rawTarget)) {
+            return new Response("Forbidden", { status: 403 });
+          }
+          const resolved = path.resolve(rawTarget);
+          const ext = path.extname(resolved).toLowerCase();
+          if (!ALLOWED_MEDIA_EXTS.has(ext) || !fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) {
+            return new Response("Not Found", { status: 404 });
+          }
+          const rangeHeader = request.headers.get("range");
+          return net.fetch(pathToFileURL(resolved).href, {
+            ...(rangeHeader ? { headers: { range: rangeHeader } } : {}),
+          });
+        } catch {
+          return new Response("Bad Request", { status: 400 });
+        }
+      });
+    } catch {
+      // Ignore if already registered
+    }
     runtime = new DesktopMainRuntime();
     runtime.start();
 

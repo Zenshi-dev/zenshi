@@ -84,6 +84,7 @@ export {
   type PluginSessionCompactOptions,
   type PluginSessionCompactResult,
   type PluginSessionFacade,
+  type PluginSessionSendMessageResult,
   type PluginStorage,
   type PluginToolDefinition,
   type PluginToolExecutionContext,

@@ -230,11 +230,41 @@ export function PeriodicModelConsole({
     () =>
       q
         ? enabledEndpoints.filter((ep) =>
-            `${ep.label} ${ep.model} ${ep.baseUrl}`.toLowerCase().includes(q),
+            `${ep.label} ${ep.model} ${ep.providerLabel ?? ""} ${ep.baseUrl}`
+              .toLowerCase()
+              .includes(q),
           )
         : enabledEndpoints,
     [enabledEndpoints, q],
   );
+
+  // Detect duplicate model labels across providers so users can always distinguish providers (#27)
+  const duplicateModelLabels = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const ep of enabledEndpoints) {
+      const key = (ep.label?.trim() || ep.model).toLowerCase();
+      counts.set(key, (counts.get(key) ?? 0) + 1);
+    }
+    const dupes = new Set<string>();
+    for (const [k, c] of counts) {
+      if (c > 1) dupes.add(k);
+    }
+    return dupes;
+  }, [enabledEndpoints]);
+
+  const resolveProviderBadge = (ep: ModelEndpointConfig): string | null => {
+    const explicit = ep.providerLabel?.trim();
+    if (explicit) return explicit;
+    const key = (ep.label?.trim() || ep.model).toLowerCase();
+    if (duplicateModelLabels.has(key) && ep.baseUrl) {
+      try {
+        return new URL(ep.baseUrl).hostname.replace(/^www\./, "");
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  };
 
   const visibleGroups = useMemo(
     () =>
@@ -518,6 +548,7 @@ export function PeriodicModelConsole({
                     ? Math.max(0, 100 - ep.quotaUsedPct)
                     : null;
                 const displayTitle = ep.label?.trim() || ep.model;
+                const providerBadge = resolveProviderBadge(ep);
                 const showModelSub =
                   Boolean(ep.label?.trim()) &&
                   ep.label.trim().toLowerCase() !== ep.model.trim().toLowerCase();
@@ -534,7 +565,9 @@ export function PeriodicModelConsole({
                       onSelectGroup(pinId);
                       onClose();
                     }}
-                    title={showModelSub ? `${displayTitle} · ${ep.model}` : displayTitle}
+                    title={[displayTitle, providerBadge, showModelSub ? ep.model : null]
+                      .filter(Boolean)
+                      .join(" · ")}
                     className={`flex h-7 w-full items-center justify-between gap-1.5 rounded-md pl-1.5 pr-2 text-left transition-colors duration-150 motion-reduce:transition-none ${
                       selected
                         ? "bg-[var(--zenshi-fill-muted)] font-medium text-zenshi-fg"
@@ -549,7 +582,15 @@ export function PeriodicModelConsole({
                         className="h-3.5 w-3.5 shrink-0"
                       />
                       <span className="shrink-0 max-w-[54%] truncate">{displayTitle}</span>
-                      {showModelSub ? (
+                      {providerBadge ? (
+                        <span
+                          data-testid="model-selector-provider-badge"
+                          className="shrink-0 max-w-[30%] truncate rounded bg-[var(--zenshi-fill-subtle)] px-1 py-px text-[11px] font-normal text-zenshi-muted"
+                        >
+                          {providerBadge}
+                        </span>
+                      ) : null}
+                      {showModelSub && !providerBadge ? (
                         <span className="min-w-0 truncate font-mono text-[11px] font-normal text-zenshi-muted">
                           {ep.model}
                         </span>

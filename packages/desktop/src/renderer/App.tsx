@@ -99,6 +99,15 @@ import {
   type SplitDirection,
 } from "./components/sidebar/Sidebar.js";
 
+const EMPTY_GIT_STATUS: WorkspaceGitStatus = Object.freeze({
+  cwd: "",
+  branch: "",
+  ahead: 0,
+  behind: 0,
+  files: [],
+  updatedAt: 0,
+});
+
 const LazyAuxPane = lazy(async () => {
   const m = await import("./components/aux-pane/AuxPane.js");
   return { default: m.AuxPane };
@@ -2809,7 +2818,7 @@ export function App({ client: injectedClient }: AppProps = {}) {
     );
   }
 
-  if (!bootLoaded || !settings || !swarm || !gitStatus) {
+  if (!bootLoaded || !settings || !swarm) {
     return (
       <main className="flex h-full w-full items-center justify-center bg-zenshi-bg text-zenshi-fg">
         <ZenshiInkMark
@@ -3173,6 +3182,48 @@ export function App({ client: injectedClient }: AppProps = {}) {
             onStopSession={handleStopSession}
             onExportSession={handleExportSession}
             onDeleteSession={handleDeleteSession}
+            onRevealPath={(targetPath) => {
+              void client.invoke("shell.revealPath", { path: targetPath }).catch(() => {});
+            }}
+            onArchiveProjectSessions={(projectId) => {
+              void client
+                .invoke("projects.archiveAllSessions", { projectId })
+                .then(() => {
+                  setSessions((prev) =>
+                    prev.map((s) =>
+                      s.projectId === projectId ? { ...s, archived: true } : s,
+                    ),
+                  );
+                  if (activeSession?.summary.projectId === projectId) {
+                    const nextActive = sessions.find(
+                      (s) => s.projectId !== projectId && !s.archived,
+                    );
+                    if (nextActive) {
+                      handleSelectSession(nextActive.id);
+                    } else {
+                      setActiveSession(null);
+                    }
+                  }
+                })
+                .catch(() => {});
+            }}
+            onRemoveProject={(projectId) => {
+              void client
+                .invoke("projects.remove", { projectId })
+                .then((res) => {
+                  setProjects(res.projects);
+                  if (activeProjectId === projectId) {
+                    setActiveProjectId(res.projects[0]?.id ?? null);
+                  }
+                })
+                .catch(() => {});
+            }}
+            appVersion={updaterState?.currentVersion ?? "0.1.23"}
+            hasPendingUpdate={
+              updaterState?.status === "available" ||
+              updaterState?.status === "downloading" ||
+              updaterState?.status === "downloaded"
+            }
             onSearchSessions={handleSearchSessions}
             onSelectSection={(sec) => {
               handleSelectSection(sec);
@@ -3943,6 +3994,10 @@ export function App({ client: injectedClient }: AppProps = {}) {
             onTabChange={setAuxPaneTab}
             onClose={() => setAuxPaneOpen(false)}
             widthPx={auxPaneWidth}
+            maxWidthPx={Math.max(
+              760,
+              viewportWidth - (sidebarOpen && !isCompactSidebar ? sidebarWidth : 0) - 24,
+            )}
             onWidthChange={setAuxPaneWidth}
             resolvedTheme={windowInfo.resolvedTheme}
             activeSessionId={activeSessionId}
@@ -4031,7 +4086,7 @@ export function App({ client: injectedClient }: AppProps = {}) {
               }
               showNotice(tApp("notice.attachedWireframe"));
             }}
-            gitStatus={gitStatus}
+            gitStatus={gitStatus ?? EMPTY_GIT_STATUS}
             terminals={terminals}
             client={client}
             {...(activeProject?.path ? { activeCwd: activeProject.path } : {})}
@@ -4077,6 +4132,8 @@ export function App({ client: injectedClient }: AppProps = {}) {
           }
         }}
         floatingRouteHudOpen={floatingRouteHudOpen}
+        updaterState={updaterState}
+        onUpdaterStateChange={setUpdaterState}
         onToggleFloatingRouteHud={() => {
           setFloatingRouteHudOpen((was) => {
             const next = !was;

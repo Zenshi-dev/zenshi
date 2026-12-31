@@ -1263,6 +1263,9 @@ export interface WorkspaceFileDocument {
   readonly sizeBytes: number;
   readonly mtimeMs: number;
   readonly imageDataUrl?: string;
+  readonly mediaUrl?: string;
+  readonly mediaKind?: "image" | "video";
+  readonly mimeType?: string;
 }
 
 export interface ContextMentionCandidate {
@@ -1805,6 +1808,8 @@ export interface AppearanceSettings {
   readonly sendKey?: "enter" | "ctrl-enter";
   readonly midTurnDefault?: "followUp" | "steer";
   readonly autoCheckUpdates?: boolean;
+  /** Optional user-configured default directory for conversations started outside any project workspace. */
+  readonly defaultScratchDir?: string;
   readonly voiceEngine?: "auto" | "local";
   readonly preferredExternalEditor?: ExternalEditorId;
   readonly browserDefaultWireframes?: boolean;
@@ -2093,6 +2098,14 @@ export interface DesktopRpcMap {
     readonly params: { readonly path: string };
     readonly result: ProjectWorkspace;
   };
+  "projects.remove": {
+    readonly params: { readonly projectId: string };
+    readonly result: { readonly projects: readonly ProjectWorkspace[] };
+  };
+  "projects.archiveAllSessions": {
+    readonly params: { readonly projectId: string };
+    readonly result: { readonly archivedCount: number };
+  };
   "projects.pickDirectory": {
     readonly params: Record<string, never>;
     readonly result: { readonly path: string | null };
@@ -2139,6 +2152,13 @@ export interface DesktopRpcMap {
     };
     readonly result: { readonly ok: boolean; readonly openedWith?: ExternalEditorId };
   };
+  "shell.revealPath": {
+    readonly params: {
+      readonly path: string;
+      readonly openDir?: boolean;
+    };
+    readonly result: { readonly ok: boolean };
+  };
   "editors.detect": {
     readonly params: Record<string, never>;
     readonly result: {
@@ -2151,7 +2171,11 @@ export interface DesktopRpcMap {
     readonly result: readonly WorkspaceTreeEntry[];
   };
   "workspace.readFile": {
-    readonly params: { readonly cwd: string; readonly filePath: string };
+    readonly params: {
+      readonly cwd: string;
+      readonly filePath: string;
+      readonly allowExternal?: boolean;
+    };
     readonly result: WorkspaceFileDocument;
   };
   "workspace.writeFile": {

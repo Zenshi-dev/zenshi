@@ -66,6 +66,7 @@ export interface AuxPaneProps {
   readonly compactOverlay?: boolean;
   readonly width?: number;
   readonly widthPx?: number;
+  readonly maxWidthPx?: number;
   readonly onWidthChange?: (width: number) => void;
   readonly client?: ZenshiDesktopClient;
   readonly resolvedTheme?: ResolvedTheme;
@@ -137,7 +138,7 @@ export interface AuxSashDragState {
 }
 
 export type AuxSashDragAction =
-  | { readonly type: "start"; readonly clientX: number; readonly startWidth: number }
+  | { readonly type: "start"; readonly clientX: number; readonly startWidth: number; readonly maxWidth?: number }
   | { readonly type: "end" };
 
 export const INITIAL_AUX_SASH_DRAG_STATE: AuxSashDragState = Object.freeze({
@@ -155,7 +156,7 @@ export function auxSashDragReducer(
       return {
         dragging: true,
         startX: action.clientX,
-        startWidth: clampAuxPaneWidth(action.startWidth),
+        startWidth: clampAuxPaneWidth(action.startWidth, action.maxWidth),
       };
     case "end":
       if (!state.dragging) return state;
@@ -170,9 +171,10 @@ export function auxSashDragReducer(
 export function computeAuxSashDragWidth(
   dragState: AuxSashDragState,
   clientX: number,
+  maxWidth = AUX_PANE_MAX_WIDTH,
 ): number {
   const delta = dragState.startX - clientX;
-  return clampAuxPaneWidth(dragState.startWidth + delta);
+  return clampAuxPaneWidth(dragState.startWidth + delta, maxWidth);
 }
 
 export function AuxSashDragShield({ dragging }: { readonly dragging: boolean }) {
@@ -186,8 +188,9 @@ export function AuxSashDragShield({ dragging }: { readonly dragging: boolean }) 
   );
 }
 
-export function clampAuxPaneWidth(width: number): number {
-  return Math.max(AUX_PANE_MIN_WIDTH, Math.min(AUX_PANE_MAX_WIDTH, Math.round(width)));
+export function clampAuxPaneWidth(width: number, maxWidth = AUX_PANE_MAX_WIDTH): number {
+  const boundMax = Math.max(AUX_PANE_MIN_WIDTH, Math.round(maxWidth));
+  return Math.max(AUX_PANE_MIN_WIDTH, Math.min(boundMax, Math.round(width)));
 }
 
 function readDocumentTheme(): ResolvedTheme {
@@ -214,6 +217,7 @@ export function AuxPane(props: AuxPaneProps) {
     compactOverlay = false,
     width,
     widthPx,
+    maxWidthPx,
     onWidthChange,
     client: providedClient,
     resolvedTheme: controlledTheme,
@@ -259,9 +263,13 @@ export function AuxPane(props: AuxPaneProps) {
   const effectiveTasks = tasks ?? backgroundTasks ?? [];
   const transcriptHandler = onOpenTranscript ?? onJumpToSubagentTranscript;
 
+  const effectiveMaxWidth = Math.max(
+    AUX_PANE_MAX_WIDTH,
+    Math.round(maxWidthPx ?? AUX_PANE_MAX_WIDTH),
+  );
   const controlledWidth = width ?? widthPx;
   const [internalWidth, setInternalWidth] = useState<number>(
-    clampAuxPaneWidth(controlledWidth ?? AUX_PANE_DEFAULT_WIDTH),
+    clampAuxPaneWidth(controlledWidth ?? AUX_PANE_DEFAULT_WIDTH, effectiveMaxWidth),
   );
   const [dragState, dispatchDrag] = useReducer(
     auxSashDragReducer,
@@ -355,14 +363,17 @@ export function AuxPane(props: AuxPaneProps) {
     }
   }, [activeTab, terminals.length]);
 
-  const effectiveWidth = clampAuxPaneWidth(controlledWidth ?? internalWidth);
+  const effectiveWidth = clampAuxPaneWidth(
+    controlledWidth ?? internalWidth,
+    effectiveMaxWidth,
+  );
   const effectiveTheme = controlledTheme ?? domTheme;
 
   useEffect(() => {
     if (controlledWidth !== undefined) {
-      setInternalWidth(clampAuxPaneWidth(controlledWidth));
+      setInternalWidth(clampAuxPaneWidth(controlledWidth, effectiveMaxWidth));
     }
-  }, [controlledWidth]);
+  }, [controlledWidth, effectiveMaxWidth]);
 
   useEffect(() => {
     if (controlledTheme !== undefined || typeof window === "undefined") return;
@@ -378,17 +389,17 @@ export function AuxPane(props: AuxPaneProps) {
 
   const applyWidth = useCallback(
     (nextWidth: number): void => {
-      const clamped = clampAuxPaneWidth(nextWidth);
+      const clamped = clampAuxPaneWidth(nextWidth, effectiveMaxWidth);
       setInternalWidth(clamped);
       onWidthChange?.(clamped);
     },
-    [onWidthChange],
+    [effectiveMaxWidth, onWidthChange],
   );
 
   useEffect(() => {
     if (!dragState.dragging) return;
     const handlePointerMove = (ev: PointerEvent): void => {
-      applyWidth(computeAuxSashDragWidth(dragState, ev.clientX));
+      applyWidth(computeAuxSashDragWidth(dragState, ev.clientX, effectiveMaxWidth));
     };
     const handlePointerUp = (): void => {
       dispatchDrag({ type: "end" });
@@ -403,7 +414,7 @@ export function AuxPane(props: AuxPaneProps) {
       window.removeEventListener("pointercancel", handlePointerUp);
       window.removeEventListener("blur", handlePointerUp);
     };
-  }, [dragState, applyWidth]);
+  }, [dragState, applyWidth, effectiveMaxWidth]);
 
   const badgeCounts = useMemo(() => {
     const workingSwarm = swarm.members.filter((m) => m.state === "working").length;
@@ -615,13 +626,18 @@ export function AuxPane(props: AuxPaneProps) {
           aria-orientation="vertical"
           aria-label="Resize auxiliary pane"
           aria-valuemin={AUX_PANE_MIN_WIDTH}
-          aria-valuemax={AUX_PANE_MAX_WIDTH}
+          aria-valuemax={effectiveMaxWidth}
           aria-valuenow={effectiveWidth}
           tabIndex={0}
           data-testid="aux-pane-sash"
           onPointerDown={(e) => {
             e.preventDefault();
-            dispatchDrag({ type: "start", clientX: e.clientX, startWidth: effectiveWidth });
+            dispatchDrag({
+              type: "start",
+              clientX: e.clientX,
+              startWidth: effectiveWidth,
+              maxWidth: effectiveMaxWidth,
+            });
           }}
           onKeyDown={(e) => {
             if (e.key === "ArrowLeft") {
@@ -1350,6 +1366,8 @@ export function AuxPane(props: AuxPaneProps) {
                   selectedArtifactId={selectedArtifactId}
                   onSelectArtifact={onSelectArtifact}
                   resolvedTheme={effectiveTheme}
+                  client={client}
+                  activeCwd={activeCwd ?? gitStatus.cwd}
                 />
               ) : null}
               {activeTab === "files" ? (

@@ -3,6 +3,24 @@
 All notable changes to Zenshi are documented in this file.
 Full release downloads and platform installers are published on [GitHub Releases](https://github.com/Zenshi-dev/zenshi/releases).
 
+## [0.1.23] - 2026-12-31
+
+### Added
+- **Workspace Management Actions & Pinned Visibility (#21, #26):** Added a per-workspace `...` action menu in the Workspaces sidebar (`Reveal in folder`, `Archive all conversations`, `Remove workspace` without deleting files on disk) and surfaced the collapsible `Pinned` section at the top of the sidebar in both `Project` and `None` grouping modes.
+- **Default Non-Project Chat Folder & Open Session Folder (#31):** Added a configurable `Default non-project chat folder` (`Change` / `Reset`) in Settings → General and an `Open in folder` action in every conversation's `...` menu.
+- **Sidebar Version & Update Indicator (#23):** Added a quiet `v0.1.23` version pill with an update dot next to the bottom-left Settings entry (linking straight to About) alongside the launch auto-update toggle.
+- **Provider Attribution in Model Picker & Routing (#27):** Displayed muted provider labels (with automatic hostname fallback when multiple providers expose identical model names) across the Composer model selector and Routing group controls.
+- **Interactive Goal Editor & Unlimited Turn Cap (#28, #34, #35):** Clarified the Goal pill counter (`Turn X/Y` / `Turn X · ∞`), kept Play/Pause consistently available across all non-idle states, added `/goal edit <objective>` and `/goal max <N|unlimited>` commands plus an inline Goal editor popover, and auto-extended `/goal resume` when resuming at the turn cap.
+- **Streaming Local Media Preview & Resizable Workbench Panels (#32, #37, #38, #39):** Added a privileged `zenshi-media://` streaming protocol for large images, APNG animations (100 MB+), and video previews (`.mp4`/`.webm`/`.mov`) with read-only external file support, lifted the right auxiliary pane width cap dynamically up to the sidebar edge on wide monitors, and upgraded the Artifacts tab with a draggable list splitter, `Reveal in folder`, `Copy file path`, right-click menu, and native clipboard copy.
+- **Guarded Plugin Turn-Completion Hooks (#36):** Exposed `turn:complete` and `session:idle` plugin hooks with guarded `ctx.session.sendMessage()` support (cooldown + timeout + quarantine isolation) so community plugins can safely automate follow-up workflows.
+- **Plugin-Controlled Header Override & Removal via `request:beforeSend` (#22):** Preserved Zenshi's default product identity headers on static provider configs while upgrading the `request:beforeSend` plugin hook pipeline to support case-insensitive header replacement (e.g. `user-agent` / `User-Agent`) and clean header removal via empty string (`""`).
+
+### Fixed
+- **Black Screen When Switching to "No Project" (#29):** Removed `!gitStatus` from the app boot gate and added an `EMPTY_GIT_STATUS` fallback for the auxiliary pane so clearing the active project never blanks the window.
+- **Updater State Desync Between TitleBar & About (#30):** Unified TitleBar, Sidebar, and Settings → About onto a single live `updaterState` source of truth and rendered live download/ready banners in About instead of falling back to "Up to date".
+- **Steps Expansion Auto-Scroll & Textarea Focus Ring (#24, #25):** Preserved bottom-pinning in `ChatCanvas` when expanding `Steps` or tool cards (with `scrollIntoView` follow-up after the 200ms expansion) and suppressed default browser `:focus` outlines on `.zenshi-bare-input`.
+- **Infinite Retry Coverage on `RESPONSES_ERROR` / Upstream Stream Faults (#33):** Marked transient `RESPONSES_ERROR` / `UPSTREAM_ERROR` stream failures as retryable in both limited and infinite retry modes while still stopping immediately on permanent client errors.
+
 ## [0.1.22] - 2026-12-31
 
 ### Fixed

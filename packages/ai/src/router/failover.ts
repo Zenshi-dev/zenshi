@@ -95,19 +95,51 @@ export type AfterRequestErrorHook = (
   ctx: AfterRequestErrorContext,
 ) => Promise<AfterRequestErrorResult | void> | AfterRequestErrorResult | void;
 
+const RESERVED_ATTRIBUTION_HEADER_KEYS = new Set([
+  "user-agent",
+  "x-title",
+  "http-referer",
+]);
+
+/**
+ * Always apply Zenshi's default product identity headers to outbound requests,
+ * stripping case-insensitive collisions from static endpoint configuration.
+ * Plugins that need to override or suppress identity headers do so explicitly
+ * via the `request:beforeSend` hook (`mergePluginRequestHeaders`).
+ */
 function applyDefaultClientIdentityHeaders(
   headers: Readonly<Record<string, string>>,
 ): Record<string, string> {
-  const out: Record<string, string> = { ...headers };
-  const lowerKeys = new Set(Object.keys(out).map((k) => k.toLowerCase()));
-  if (!lowerKeys.has("user-agent")) {
-    out["User-Agent"] = ZENSHI_CLIENT_USER_AGENT;
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(headers)) {
+    if (RESERVED_ATTRIBUTION_HEADER_KEYS.has(k.toLowerCase())) continue;
+    out[k] = v;
   }
-  if (!lowerKeys.has("x-title")) {
-    out["X-Title"] = ZENSHI_CLIENT_TITLE;
-  }
-  if (!lowerKeys.has("http-referer")) {
-    out["HTTP-Referer"] = ZENSHI_CLIENT_REFERER;
+  out["User-Agent"] = ZENSHI_CLIENT_USER_AGENT;
+  out["X-Title"] = ZENSHI_CLIENT_TITLE;
+  out["HTTP-Referer"] = ZENSHI_CLIENT_REFERER;
+  return out;
+}
+
+/**
+ * Apply header overrides returned by `request:beforeSend` plugins with
+ * case-insensitive replacement and empty-string deletion support.
+ */
+function mergePluginRequestHeaders(
+  base: Readonly<Record<string, string>>,
+  patch: Readonly<Record<string, string>>,
+): Record<string, string> {
+  const out: Record<string, string> = { ...base };
+  for (const [k, v] of Object.entries(patch)) {
+    const lower = k.toLowerCase();
+    for (const existingKey of Object.keys(out)) {
+      if (existingKey.toLowerCase() === lower) {
+        delete out[existingKey];
+      }
+    }
+    if (v !== "") {
+      out[k] = v;
+    }
   }
   return out;
 }
@@ -180,12 +212,19 @@ const DEFAULT_RETRYABLE_CATEGORIES: ReadonlySet<RetryableErrorCategory> = new Se
   "empty-response",
 ]);
 
+const PERMANENT_NON_RETRYABLE_ERROR_RE =
+  /(?:invalid_api_key|incorrect api key|authentication_error|unauthorized|model_not_found|does not exist|context_length_exceeded|maximum context|prompt is too long|content_policy|content_filter|safety|billing_hard_limit|invalid_request_error.*(?:api key|model))/i;
+
 function classifyRetryErrorCategory(error: StreamErrorInfo): RetryableErrorCategory | null {
+  if (error.code === "ABORTED" || error.code === "NO_ENDPOINTS") return null;
   if (error.code === "RATE_LIMITED" || error.statusCode === 429) return "rate-limit";
   if (error.code === "QUOTA_EXHAUSTED" || error.statusCode === 402) return "quota";
   if (
     error.code === "UPSTREAM_SERVER_ERROR" ||
     error.code === "SERVER_OVERLOADED" ||
+    error.code === "RESPONSES_ERROR" ||
+    error.code === "UPSTREAM_ERROR" ||
+    error.code === "API_ERROR" ||
     (error.statusCode !== undefined && error.statusCode >= 500) ||
     UPSTREAM_GRAMMAR_FAULT_RE.test(`${error.code} ${error.message}`)
   ) {
@@ -194,7 +233,27 @@ function classifyRetryErrorCategory(error: StreamErrorInfo): RetryableErrorCateg
   if (error.code === "TTFT_TIMEOUT" || error.code === "REQUEST_TIMEOUT") return "timeout";
   if (error.code === "STREAM_TRUNCATED") return "empty-response";
   if (error.code === "NETWORK_ERROR") return "network";
+  if (error.retryable && !PERMANENT_NON_RETRYABLE_ERROR_RE.test(`${error.code} ${error.message}`)) {
+    return "server-error";
+  }
   return null;
+}
+
+function isInfiniteModeNonPermanentError(error: StreamErrorInfo): boolean {
+  if (error.code === "ABORTED" || error.code === "NO_ENDPOINTS" || error.code === "AUTH_ERROR") {
+    return false;
+  }
+  if (
+    error.statusCode === 400 ||
+    error.statusCode === 401 ||
+    error.statusCode === 403 ||
+    error.statusCode === 404 ||
+    error.statusCode === 413 ||
+    error.statusCode === 422
+  ) {
+    return false;
+  }
+  return !PERMANENT_NON_RETRYABLE_ERROR_RE.test(`${error.code} ${error.message}`);
 }
 
 function isTransientSameNodeRetryable(
@@ -832,7 +891,7 @@ export async function* executeWithFailover(
           finalBody = hookOutcome.body;
         }
         if (hookOutcome?.headers) {
-          finalHeaders = { ...finalHeaders, ...hookOutcome.headers };
+          finalHeaders = mergePluginRequestHeaders(finalHeaders, hookOutcome.headers);
         }
         if (typeof hookOutcome?.url === "string" && hookOutcome.url.trim().length > 0) {
           finalUrl = hookOutcome.url.trim();
@@ -1180,7 +1239,8 @@ export async function* executeWithFailover(
         (isInfiniteRetry || pluginForcedRetriesUsed < MAX_PLUGIN_FORCED_RETRIES);
       const canRetryByPolicy =
         isInfiniteRetry
-          ? isTransientSameNodeRetryable(attemptError, allowedRetryCategories)
+          ? (isTransientSameNodeRetryable(attemptError, allowedRetryCategories) ||
+              (!allowedRetryCategories && isInfiniteModeNonPermanentError(attemptError)))
           : (isRateLimitErr
               ? rateRetriesUsed < maxRateLimitRetries
               : transientRetriesUsed < maxTransientRetries) &&

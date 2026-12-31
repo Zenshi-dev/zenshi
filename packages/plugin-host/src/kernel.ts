@@ -39,6 +39,7 @@ import {
   type PluginSessionCompactOptions,
   type PluginSessionCompactResult,
   type PluginSessionFacade,
+  type PluginSessionSendMessageResult,
   type PluginSettingsPageDefinition,
   type PluginSettingsPageSnapshot,
   type PluginStorage,
@@ -270,8 +271,12 @@ export class MicroSeamKernel {
   private sessionCompactor?: (
     options?: PluginSessionCompactOptions,
   ) => Promise<PluginSessionCompactResult>;
+  private sessionMessageSender?: (
+    text: string,
+  ) => Promise<PluginSessionSendMessageResult>;
   private compactionInFlight = false;
   private lastPluginCompactionAt = 0;
+  private lastPluginSendAt = 0;
   private readonly storageDir?: string;
   private readonly deprecations: DeprecationNotice[] = [];
   private readonly logs: KernelLogEntry[] = [];
@@ -539,6 +544,46 @@ export class MicroSeamKernel {
     this.sessionCompactor = compactor;
   }
 
+  setSessionMessageSender(
+    sender: (text: string) => Promise<PluginSessionSendMessageResult>,
+  ): void {
+    this.sessionMessageSender = sender;
+  }
+
+  private async runGuardedSessionSendMessage(
+    pluginId: string,
+    text: string,
+  ): Promise<PluginSessionSendMessageResult> {
+    if (!this.sessionMessageSender) {
+      return { queued: false, reason: "Session message sending is unavailable in this host." };
+    }
+    const trimmed = text.trim();
+    if (!trimmed) {
+      return { queued: false, reason: "Empty message text." };
+    }
+    const now = Date.now();
+    if (now - this.lastPluginSendAt < 1_000) {
+      return { queued: false, reason: "Message send rate-limited (1s cooldown)." };
+    }
+    const guarded = await executeGuarded(
+      pluginId,
+      "session.sendMessage",
+      async () => await this.sessionMessageSender!(trimmed),
+      {
+        timeoutMs: 10_000,
+        failurePolicy: "fail-open",
+        quarantine: this.quarantine,
+      },
+    );
+    if (!guarded.ok) {
+      return { queued: false, reason: guarded.error.message };
+    }
+    if (guarded.value.queued) {
+      this.lastPluginSendAt = Date.now();
+    }
+    return guarded.value;
+  }
+
   private async runGuardedSessionCompaction(
     pluginId: string,
     compactOpts?: PluginSessionCompactOptions,
@@ -738,6 +783,10 @@ export class MicroSeamKernel {
         compact: async (compactOpts?: PluginSessionCompactOptions): Promise<PluginSessionCompactResult> => {
           assertActive();
           return await this.runGuardedSessionCompaction(pluginId, compactOpts);
+        },
+        sendMessage: async (text: string): Promise<PluginSessionSendMessageResult> => {
+          assertActive();
+          return await this.runGuardedSessionSendMessage(pluginId, text);
         },
       }),
       get invalidated(): boolean {
@@ -1137,9 +1186,20 @@ export class MicroSeamKernel {
         if (nextHeaders !== undefined) {
           const prevHeaders =
             currentData["headers"] && typeof currentData["headers"] === "object"
-              ? (currentData["headers"] as Record<string, string>)
+              ? { ...(currentData["headers"] as Record<string, string>) }
               : {};
-          currentData = { ...currentData, headers: { ...prevHeaders, ...nextHeaders } };
+          for (const [hk, hv] of Object.entries(nextHeaders)) {
+            const lower = hk.toLowerCase();
+            for (const existingKey of Object.keys(prevHeaders)) {
+              if (existingKey.toLowerCase() === lower) {
+                delete prevHeaders[existingKey];
+              }
+            }
+            if (hv !== "") {
+              prevHeaders[hk] = hv;
+            }
+          }
+          currentData = { ...currentData, headers: prevHeaders };
         }
         const nextUrl =
           typeof guarded.value.url === "string"

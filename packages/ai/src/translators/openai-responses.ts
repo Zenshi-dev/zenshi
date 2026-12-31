@@ -311,8 +311,15 @@ export const openaiResponsesTranslator: ProtocolTranslator = {
 
     const isRetryableStreamError = (code: string | undefined, message: string): boolean => {
       const combined = `${code ?? ""} ${message}`;
+      if (
+        /(?:invalid_api_key|authentication_error|model_not_found|context_length_exceeded|prompt is too long|content_policy|content_filter|insufficient_quota)/i.test(
+          combined,
+        )
+      ) {
+        return false;
+      }
       return (
-        /(?:overloaded|server_error|rate_limit|too_many_requests|service_unavailable|temporarily|timeout|502|503|504|529)/i.test(
+        /(?:overloaded|server_error|rate_limit|too_many_requests|service_unavailable|temporarily|timeout|502|503|504|529|responses_error|upstream responses stream failed|stream.*fail|internal.*error|bad_gateway|connection.*reset|eof)/i.test(
           combined,
         ) || UPSTREAM_GRAMMAR_FAULT_RE.test(combined)
       );

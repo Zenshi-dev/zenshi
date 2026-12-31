@@ -74,8 +74,10 @@ export interface PluginCommandDefinition {
 export type PluginHookEvent =
   | "session:start"
   | "session:end"
+  | "session:idle"
   | "turn:before"
   | "turn:after"
+  | "turn:complete"
   | "tool:before"
   | "tool:after"
   | "context:transform"
@@ -224,9 +226,16 @@ export interface PluginSessionCompactResult {
   readonly reason?: string;
 }
 
+export interface PluginSessionSendMessageResult {
+  readonly queued: boolean;
+  readonly reason?: string;
+}
+
 export interface PluginSessionFacade {
   /** Trigger host-guarded session compaction with re-entrancy protection and timeout isolation. */
   compact(options?: PluginSessionCompactOptions): Promise<PluginSessionCompactResult>;
+  /** Queue a guarded follow-up user message into the active session (e.g. for custom auto-continue plugins). */
+  sendMessage?(text: string): Promise<PluginSessionSendMessageResult>;
 }
 
 export interface PluginHookPayload {
@@ -245,8 +254,10 @@ export interface PluginHookResult {
   readonly headers?: Readonly<Record<string, string>>;
   /** Optional target URL override returned directly by `request:beforeSend` hooks. */
   readonly url?: string;
-  /** Optional retry control decision returned by `request:afterError` hooks. */
-  readonly action?: "retry" | "abort" | "default";
+  /** Optional control decision returned by `request:afterError` or `turn:complete` / `session:idle` hooks. */
+  readonly action?: "retry" | "abort" | "continue" | "default";
+  /** Optional follow-up prompt returned by `turn:complete` / `session:idle` hooks when `action === "continue"`. */
+  readonly continuePrompt?: string;
   /** Optional backoff delay override in ms returned by `request:afterError` hooks (clamped to 0..60000). */
   readonly delayMs?: number;
   /** Optional request to run guarded session compaction before retrying from `request:afterError`. */

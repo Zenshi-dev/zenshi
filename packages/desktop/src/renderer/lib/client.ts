@@ -1204,6 +1204,26 @@ function createBrowserPreviewBridge(): ZenshiDesktopBridge {
             projects.unshift(ws);
             return ws;
           }
+          case "projects.remove": {
+            const p = params as DesktopRpcMap["projects.remove"]["params"];
+            const idx = projects.findIndex((x) => x.id === p.projectId);
+            if (idx >= 0) projects.splice(idx, 1);
+            return { projects: [...projects] };
+          }
+          case "projects.archiveAllSessions": {
+            const p = params as DesktopRpcMap["projects.archiveAllSessions"]["params"];
+            let archivedCount = 0;
+            for (const [sid, sess] of sessions.entries()) {
+              if (sess.summary.projectId === p.projectId && !sess.summary.archived) {
+                sessions.set(sid, {
+                  ...sess,
+                  summary: { ...sess.summary, archived: true },
+                });
+                archivedCount += 1;
+              }
+            }
+            return { archivedCount };
+          }
           case "projects.gitStatus":
             return gitStatus;
           case "git.stage": {
@@ -1245,6 +1265,8 @@ function createBrowserPreviewBridge(): ZenshiDesktopBridge {
           }
           case "shell.openPath":
             return { ok: true, openedWith: "system" };
+          case "shell.revealPath":
+            return { ok: true };
           case "editors.detect":
             return {
               editors: [

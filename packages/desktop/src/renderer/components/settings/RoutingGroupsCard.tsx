@@ -262,7 +262,9 @@ export function RoutingGroupsCard({
                           </option>
                           {endpoints.map((ep) => (
                             <option key={ep.id} value={ep.id}>
-                              {ep.label || ep.model}
+                              {ep.providerLabel
+                                ? `${ep.label || ep.model} · ${ep.providerLabel}`
+                                : ep.label || ep.model}
                             </option>
                           ))}
                         </select>
@@ -290,7 +292,9 @@ export function RoutingGroupsCard({
                           </option>
                           {endpoints.map((ep) => (
                             <option key={ep.id} value={ep.id}>
-                              {ep.label || ep.model}
+                              {ep.providerLabel
+                                ? `${ep.label || ep.model} · ${ep.providerLabel}`
+                                : ep.label || ep.model}
                             </option>
                           ))}
                         </select>
@@ -318,6 +322,14 @@ export function RoutingGroupsCard({
                           >
                             {included ? <Check className="h-3 w-3 text-zenshi-success" aria-hidden="true" /> : null}
                             <span className="truncate max-w-36">{ep.label || ep.model}</span>
+                            {ep.providerLabel ? (
+                              <span
+                                data-testid="routing-member-provider-badge"
+                                className="truncate max-w-20 text-[11px] text-zenshi-muted"
+                              >
+                                {ep.providerLabel}
+                              </span>
+                            ) : null}
                           </button>
                           {included ? (
                             <button

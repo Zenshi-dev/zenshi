@@ -610,10 +610,16 @@ export const openaiChatTranslator: ProtocolTranslator = {
           asString(parsed.error.code) ?? asString(parsed.error.type) ?? "UPSTREAM_ERROR";
         const message = asString(parsed.error.message) ?? "Upstream stream error";
         const combined = `${code} ${message}`;
-        const retryable =
-          /(?:overloaded|server_error|rate_limit|too_many_requests|service_unavailable|temporarily|timeout|502|503|504|529)/i.test(
+        const isPermanentClientError =
+          /(?:invalid_api_key|authentication_error|model_not_found|context_length_exceeded|prompt is too long|content_policy|content_filter|insufficient_quota)/i.test(
             combined,
-          ) || UPSTREAM_GRAMMAR_FAULT_RE.test(combined);
+          );
+        const retryable =
+          !isPermanentClientError &&
+          (/(?:overloaded|server_error|rate_limit|too_many_requests|service_unavailable|temporarily|timeout|502|503|504|529|upstream_error|upstream stream error|internal.*error|stream.*fail|bad_gateway|connection.*reset|eof)/i.test(
+            combined,
+          ) ||
+            UPSTREAM_GRAMMAR_FAULT_RE.test(combined));
         yield {
           type: "error",
           error: {

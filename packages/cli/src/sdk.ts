@@ -363,6 +363,8 @@ interface LoadedPluginHostAdapter {
       | "afterToolCall"
       | "turn:before"
       | "turn:after"
+      | "turn:complete"
+      | "session:idle"
       | "context:transform"
       | "request:beforeSend"
       | "request:afterError",
@@ -379,7 +381,8 @@ interface LoadedPluginHostAdapter {
     readonly body?: unknown;
     readonly headers?: Readonly<Record<string, string>>;
     readonly url?: string;
-    readonly action?: "retry" | "abort" | "default";
+    readonly action?: "retry" | "abort" | "continue" | "default";
+    readonly continuePrompt?: string;
     readonly delayMs?: number;
     readonly compactFirst?: boolean;
     readonly reason?: string;
@@ -395,6 +398,9 @@ interface LoadedPluginHostAdapter {
       readonly tokensAfter?: number;
       readonly reason?: string;
     }>,
+  ): void;
+  setSessionMessageSender(
+    sender: (text: string) => Promise<{ readonly queued: boolean; readonly reason?: string }>,
   ): void;
   updateProviders(
     endpoints: readonly ModelEndpoint[],
@@ -913,6 +919,8 @@ async function loadOptionalLocalPlugins(
                   | "afterToolCall"
                   | "turn:before"
                   | "turn:after"
+                  | "turn:complete"
+                  | "session:idle"
                   | "context:transform"
                   | "request:beforeSend"
                   | "request:afterError",
@@ -929,7 +937,8 @@ async function loadOptionalLocalPlugins(
                   body?: unknown;
                   headers?: Readonly<Record<string, string>>;
                   url?: string;
-                  action?: "retry" | "abort" | "default";
+                  action?: "retry" | "abort" | "continue" | "default";
+                  continuePrompt?: string;
                   delayMs?: number;
                   compactFirst?: boolean;
                 }[];
@@ -953,6 +962,12 @@ async function loadOptionalLocalPlugins(
                   readonly summary?: string;
                   readonly tokensBefore?: number;
                   readonly tokensAfter?: number;
+                  readonly reason?: string;
+                }>,
+              ): void;
+              setSessionMessageSender?(
+                sender: (text: string) => Promise<{
+                  readonly queued: boolean;
                   readonly reason?: string;
                 }>,
               ): void;
@@ -1048,7 +1063,8 @@ async function loadOptionalLocalPlugins(
               let body: unknown = undefined;
               let mergedHeaders: Record<string, string> | undefined;
               let url: string | undefined;
-              let action: "retry" | "abort" | "default" | undefined;
+              let action: "retry" | "abort" | "continue" | "default" | undefined;
+              let continuePrompt: string | undefined;
               let delayMs: number | undefined;
               let compactFirst: boolean | undefined;
               let reason: string | undefined;
@@ -1081,7 +1097,17 @@ async function loadOptionalLocalPlugins(
                       ? (payloadObj["headers"] as Readonly<Record<string, string>>)
                       : undefined;
                 if (nextHeaders) {
-                  mergedHeaders = { ...(mergedHeaders ?? {}), ...nextHeaders };
+                  const acc: Record<string, string> = { ...(mergedHeaders ?? {}) };
+                  for (const [hk, hv] of Object.entries(nextHeaders)) {
+                    const lower = hk.toLowerCase();
+                    for (const existingKey of Object.keys(acc)) {
+                      if (existingKey.toLowerCase() === lower) {
+                        delete acc[existingKey];
+                      }
+                    }
+                    acc[hk] = hv;
+                  }
+                  mergedHeaders = acc;
                 }
                 const nextUrl =
                   typeof item.url === "string"
@@ -1096,11 +1122,22 @@ async function loadOptionalLocalPlugins(
                   item.action ??
                   (payloadObj?.["action"] === "retry" ||
                   payloadObj?.["action"] === "abort" ||
+                  payloadObj?.["action"] === "continue" ||
                   payloadObj?.["action"] === "default"
-                    ? (payloadObj["action"] as "retry" | "abort" | "default")
+                    ? (payloadObj["action"] as "retry" | "abort" | "continue" | "default")
                     : undefined);
                 if (nextAction !== undefined) {
                   action = nextAction;
+                }
+                const nextContinuePrompt =
+                  typeof item.continuePrompt === "string" && item.continuePrompt.trim().length > 0
+                    ? item.continuePrompt.trim()
+                    : typeof payloadObj?.["continuePrompt"] === "string" &&
+                        (payloadObj["continuePrompt"] as string).trim().length > 0
+                      ? (payloadObj["continuePrompt"] as string).trim()
+                      : undefined;
+                if (nextContinuePrompt !== undefined) {
+                  continuePrompt = nextContinuePrompt;
                 }
                 const nextDelay =
                   typeof item.delayMs === "number"
@@ -1129,6 +1166,7 @@ async function loadOptionalLocalPlugins(
                 ...(mergedHeaders ? { headers: mergedHeaders } : {}),
                 ...(url !== undefined ? { url } : {}),
                 ...(action !== undefined ? { action } : {}),
+                ...(continuePrompt !== undefined ? { continuePrompt } : {}),
                 ...(delayMs !== undefined ? { delayMs } : {}),
                 ...(compactFirst !== undefined ? { compactFirst } : {}),
                 ...(reason !== undefined ? { reason } : {}),
@@ -1139,6 +1177,9 @@ async function loadOptionalLocalPlugins(
             },
             setSessionCompactor: (compactor) => {
               host.kernel.setSessionCompactor?.(compactor);
+            },
+            setSessionMessageSender: (sender) => {
+              host.kernel.setSessionMessageSender?.(sender);
             },
             updateProviders: async (endpoints, groups) => {
               const snap = buildPluginProvidersSnapshot(endpoints, groups);
@@ -2323,8 +2364,12 @@ export async function createAgentSession(
       )
       .catch(() => undefined);
     if (!res) return undefined;
+    const errorAction =
+      res.action === "retry" || res.action === "abort" || res.action === "default"
+        ? res.action
+        : undefined;
     return {
-      ...(res.action !== undefined ? { action: res.action } : {}),
+      ...(errorAction !== undefined ? { action: errorAction } : {}),
       ...(res.delayMs !== undefined ? { delayMs: res.delayMs } : {}),
       ...(res.compactFirst !== undefined ? { compactFirst: res.compactFirst } : {}),
       ...(res.reason !== undefined ? { reason: res.reason } : {}),
@@ -3645,7 +3690,44 @@ export async function createAgentSession(
         };
       }
     }
-    return await goalManager.evaluateStopGate(ctx);
+    const goalDecision = await goalManager.evaluateStopGate(ctx);
+    if (goalDecision?.continueTurn) {
+      return goalDecision;
+    }
+    if (pluginHostHandle) {
+      const pluginTurn = await pluginHostHandle
+        .emitPluginHook("turn:complete", {
+          sessionId,
+          cwd,
+          turnIndex: ctx.turnIndex,
+          assistantText: ctx.assistantText,
+          ...(ctx.unverifiedMutatedPaths ? { unverifiedMutatedPaths: ctx.unverifiedMutatedPaths } : {}),
+        })
+        .catch(() => null);
+      if (pluginTurn?.action === "continue") {
+        return {
+          continueTurn: true,
+          continuePrompt: pluginTurn.continuePrompt || "Continue.",
+          ...(pluginTurn.reason ? { reason: pluginTurn.reason } : {}),
+        };
+      }
+      const pluginIdle = await pluginHostHandle
+        .emitPluginHook("session:idle", {
+          sessionId,
+          cwd,
+          turnIndex: ctx.turnIndex,
+          assistantText: ctx.assistantText,
+        })
+        .catch(() => null);
+      if (pluginIdle?.action === "continue") {
+        return {
+          continueTurn: true,
+          continuePrompt: pluginIdle.continuePrompt || "Continue.",
+          ...(pluginIdle.reason ? { reason: pluginIdle.reason } : {}),
+        };
+      }
+    }
+    return goalDecision;
   };
 
   // Merge workspace/global rules (`AGENTS.md`, `ZENSHI.md`, `CLAUDE.md`, `.zenshi/rules/*.md`),
@@ -3941,6 +4023,10 @@ export async function createAgentSession(
         tokensBefore: entry.tokensBefore,
         ...(entry.tokensAfter !== undefined ? { tokensAfter: entry.tokensAfter } : {}),
       };
+    });
+    pluginHostHandle.setSessionMessageSender(async (text) => {
+      agent.followUp(text);
+      return { queued: true };
     });
   }
 

@@ -139,6 +139,8 @@ export interface SettingsViewProps {
   readonly onTrySkillInChat?: (slashPrompt: string) => void;
   readonly floatingRouteHudOpen?: boolean;
   readonly onToggleFloatingRouteHud?: () => void;
+  readonly updaterState?: AppUpdaterState | null;
+  readonly onUpdaterStateChange?: (next: AppUpdaterState) => void;
   readonly onClose?: () => void;
 }
 
@@ -642,6 +644,8 @@ export function SettingsView({
   onTrySkillInChat,
   floatingRouteHudOpen = false,
   onToggleFloatingRouteHud,
+  updaterState: externalUpdaterState,
+  onUpdaterStateChange,
   onClose,
 }: SettingsViewProps): React.ReactElement | null {
   const { t, locale } = useI18n();
@@ -875,22 +879,40 @@ export function SettingsView({
     settings.webSearch?.searxngUrl ?? "",
   );
 
-  const [updaterState, setUpdaterState] = useState<AppUpdaterState>(() => ({
-    currentVersion: "0.1.4",
+  const [localUpdaterState, setLocalUpdaterState] = useState<AppUpdaterState>(() => ({
+    currentVersion: "0.1.23",
     channel: "stable",
     feedUrl: "https://github.com/Zenshi-dev/zenshi/releases/latest/download/latest.yml",
     status: "idle",
     isPackaged: false,
     downloadProgressPct: 0,
     runtime: {
-      activeVersion: "0.1.4",
+      activeVersion: "0.1.23",
       activeEntryPath: null,
       lastKnownGoodVersion: null,
       lastKnownGoodEntryPath: null,
-      installedVersions: ["0.1.4"],
+      installedVersions: ["0.1.23"],
       updatedAt: Date.now(),
     },
   }));
+  const updaterState = externalUpdaterState ?? localUpdaterState;
+  const setUpdaterState = useCallback(
+    (
+      nextOrUpdater:
+        | AppUpdaterState
+        | ((prev: AppUpdaterState) => AppUpdaterState),
+    ) => {
+      if (typeof nextOrUpdater === "function") {
+        const computed = nextOrUpdater(externalUpdaterState ?? localUpdaterState);
+        setLocalUpdaterState(computed);
+        onUpdaterStateChange?.(computed);
+      } else {
+        setLocalUpdaterState(nextOrUpdater);
+        onUpdaterStateChange?.(nextOrUpdater);
+      }
+    },
+    [externalUpdaterState, localUpdaterState, onUpdaterStateChange],
+  );
   const [updaterBusy, setUpdaterBusy] = useState(false);
   const [updaterNotice, setUpdaterNotice] = useState<string | null>(null);
   const [diagnosticsResult, setDiagnosticsResult] = useState<DiagnosticsExportResult | null>(null);
@@ -2753,6 +2775,62 @@ export function SettingsView({
                       void updateAppearance({ autoCheckUpdates: next });
                     }}
                   />
+                  {/* Non-project default chat directory (#31) */}
+                  <div
+                    data-testid="settings-default-scratch-dir-row"
+                    className="flex flex-wrap items-center justify-between gap-3 px-4 py-3.5"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="text-[13px] font-medium text-zenshi-fg">
+                        {locale.startsWith("zh")
+                          ? "非项目聊天默认文件夹"
+                          : "Default non-project chat folder"}
+                      </div>
+                      <div
+                        data-testid="settings-default-scratch-dir-value"
+                        className="mt-0.5 truncate font-mono text-[11px] text-zenshi-muted"
+                        title={
+                          settings.appearance.defaultScratchDir?.trim() ||
+                          "~/.zenshi/scratch"
+                        }
+                      >
+                        {settings.appearance.defaultScratchDir?.trim() ||
+                          "~/.zenshi/scratch"}
+                      </div>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      {settings.appearance.defaultScratchDir?.trim() ? (
+                        <button
+                          type="button"
+                          data-testid="settings-reset-scratch-dir-btn"
+                          onClick={() => {
+                            void updateAppearance({ defaultScratchDir: "" });
+                          }}
+                          className="inline-flex h-8 items-center rounded-md border border-zenshi-border bg-zenshi-bg px-2.5 text-xs text-zenshi-muted transition-colors hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg"
+                        >
+                          {locale.startsWith("zh") ? "重置" : "Reset"}
+                        </button>
+                      ) : null}
+                      <button
+                        type="button"
+                        data-testid="settings-change-scratch-dir-btn"
+                        onClick={() => {
+                          if (!client) return;
+                          void client
+                            .invoke("projects.pickDirectory", {})
+                            .then((res) => {
+                              if (res.path) {
+                                void updateAppearance({ defaultScratchDir: res.path });
+                              }
+                            })
+                            .catch(() => {});
+                        }}
+                        className="inline-flex h-8 items-center rounded-md border border-zenshi-border-strong bg-zenshi-bg px-3 text-xs font-medium text-zenshi-fg transition-colors hover:bg-[var(--zenshi-hover)]"
+                      >
+                        {locale.startsWith("zh") ? "更改" : "Change"}
+                      </button>
+                    </div>
+                  </div>
                 </div>
               </div>
 
@@ -9038,6 +9116,9 @@ export function SettingsView({
               onSetUpdaterState={setUpdaterState}
               onSetUpdaterBusy={setUpdaterBusy}
               onSetUpdaterNotice={setUpdaterNotice}
+              onToggleAutoCheckUpdates={(next) => {
+                void updateAppearance({ autoCheckUpdates: next });
+              }}
             />
           ) : null}
         </div>

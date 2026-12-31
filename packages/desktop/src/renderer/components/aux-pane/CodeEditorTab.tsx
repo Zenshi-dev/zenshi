@@ -49,6 +49,9 @@ interface OpenEditorBuffer {
   readonly truncated: boolean;
   readonly sizeBytes: number;
   readonly imageDataUrl?: string;
+  readonly mediaUrl?: string;
+  readonly mediaKind?: "image" | "video";
+  readonly mimeType?: string;
   readonly selectedLine: number;
 }
 
@@ -61,7 +64,8 @@ interface TreeContextMenuState {
 
 export function CodeEditorTab(props: CodeEditorTabProps) {
   const { cwd = ".", client: providedClient, requestedFile } = props;
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
+  const isZh = locale.startsWith("zh");
   const client = useMemo(() => providedClient ?? getDesktopClient(), [providedClient]);
 
   const [treeOpen, setTreeOpen] = useState(true);
@@ -218,6 +222,7 @@ export function CodeEditorTab(props: CodeEditorTabProps) {
         const doc = await client.invoke("workspace.readFile", {
           cwd,
           filePath: cleanPath,
+          allowExternal: true,
         });
         if (doc.truncated) {
           setEditMode(false);
@@ -233,6 +238,9 @@ export function CodeEditorTab(props: CodeEditorTabProps) {
                     sizeBytes: doc.sizeBytes,
                     truncated: doc.truncated,
                     ...(doc.imageDataUrl ? { imageDataUrl: doc.imageDataUrl } : {}),
+                    ...(doc.mediaUrl ? { mediaUrl: doc.mediaUrl } : {}),
+                    ...(doc.mediaKind ? { mediaKind: doc.mediaKind } : {}),
+                    ...(doc.mimeType ? { mimeType: doc.mimeType } : {}),
                     ...(b.draftContent === b.savedContent
                       ? { savedContent: doc.content, draftContent: doc.content }
                       : {}),
@@ -251,6 +259,9 @@ export function CodeEditorTab(props: CodeEditorTabProps) {
               truncated: doc.truncated,
               sizeBytes: doc.sizeBytes,
               ...(doc.imageDataUrl ? { imageDataUrl: doc.imageDataUrl } : {}),
+              ...(doc.mediaUrl ? { mediaUrl: doc.mediaUrl } : {}),
+              ...(doc.mediaKind ? { mediaKind: doc.mediaKind } : {}),
+              ...(doc.mimeType ? { mimeType: doc.mimeType } : {}),
               selectedLine: Math.max(1, targetLine),
             },
           ];
@@ -1119,20 +1130,45 @@ export function CodeEditorTab(props: CodeEditorTabProps) {
               <FileText className="h-5 w-5 text-zenshi-muted" aria-hidden="true" />
               <p className="text-xs text-zenshi-muted">{adaptShortcutCopy(t("editor.empty"))}</p>
             </div>
-          ) : activeBuffer.imageDataUrl && activeBuffer.isBinary ? (
+          ) : (activeBuffer.imageDataUrl || activeBuffer.mediaUrl) && activeBuffer.isBinary ? (
             <div className="flex min-h-0 flex-1 flex-col">
               <div className="flex h-7 shrink-0 items-center justify-between gap-2 border-b border-zenshi-border px-3 font-mono text-[11px] text-zenshi-muted">
-                <span className="truncate">{activeBuffer.relPath}</span>
-                <span className="shrink-0 tabular-nums">
-                  {Math.max(1, Math.round(activeBuffer.sizeBytes / 1024))} KB
-                </span>
+                <span className="truncate" title={activeBuffer.absPath}>{activeBuffer.relPath}</span>
+                <div className="flex shrink-0 items-center gap-2">
+                  <span className="tabular-nums">
+                    {activeBuffer.sizeBytes >= 1024 * 1024
+                      ? `${(activeBuffer.sizeBytes / (1024 * 1024)).toFixed(1)} MB`
+                      : `${Math.max(1, Math.round(activeBuffer.sizeBytes / 1024))} KB`}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void client.invoke("shell.revealPath", { path: activeBuffer.absPath });
+                    }}
+                    className="rounded px-1.5 py-0.5 text-[11px] text-zenshi-muted transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg motion-reduce:transition-none"
+                  >
+                    {isZh ? "在文件夹中显示" : "Reveal"}
+                  </button>
+                </div>
               </div>
               <div className="flex flex-1 items-center justify-center overflow-auto bg-[var(--zenshi-viewport)] p-4">
-                <img
-                  src={activeBuffer.imageDataUrl}
-                  alt={activeBuffer.relPath}
-                  className="max-h-full max-w-full object-contain"
-                />
+                {activeBuffer.mediaKind === "video" && activeBuffer.mediaUrl ? (
+                  <video
+                    src={activeBuffer.mediaUrl}
+                    controls
+                    autoPlay
+                    loop
+                    muted
+                    playsInline
+                    className="max-h-full max-w-full rounded-md object-contain"
+                  />
+                ) : (
+                  <img
+                    src={activeBuffer.imageDataUrl ?? activeBuffer.mediaUrl}
+                    alt={activeBuffer.relPath}
+                    className="max-h-full max-w-full object-contain"
+                  />
+                )}
               </div>
             </div>
           ) : activeBuffer.isBinary ? (

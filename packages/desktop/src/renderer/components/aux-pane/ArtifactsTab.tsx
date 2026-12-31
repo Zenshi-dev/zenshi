@@ -7,6 +7,7 @@ import {
   FileCode2,
   FileDiff,
   FileText,
+  FolderOpen,
   GitFork,
   Layers,
   LayoutTemplate,
@@ -16,6 +17,8 @@ import type {
   ArtifactSummary,
   ResolvedTheme,
 } from "../../../shared/contracts.js";
+import { getDesktopClient, type ZenshiDesktopClient } from "../../lib/client.js";
+import { copyTextToClipboard } from "../../lib/clipboard.js";
 import { useI18n } from "../../lib/i18n.js";
 
 export interface ArtifactsTabProps {
@@ -23,6 +26,8 @@ export interface ArtifactsTabProps {
   readonly selectedArtifactId?: string | null;
   readonly onSelectArtifact?: (artifactId: string) => void;
   readonly resolvedTheme: ResolvedTheme;
+  readonly client?: ZenshiDesktopClient;
+  readonly activeCwd?: string;
 }
 
 /**
@@ -877,13 +882,24 @@ export function ArtifactsTab({
   selectedArtifactId,
   onSelectArtifact,
   resolvedTheme,
+  client,
+  activeCwd,
 }: ArtifactsTabProps) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
+  const isZh = locale.startsWith("zh");
+  const desktopClient = useMemo(() => client ?? getDesktopClient(), [client]);
   const [internalSelectedId, setInternalSelectedId] = useState<string | null>(
     selectedArtifactId ?? artifacts[0]?.id ?? null,
   );
   const [viewMode, setViewMode] = useState<"preview" | "source">("preview");
   const [copied, setCopied] = useState(false);
+  const [copiedPath, setCopiedPath] = useState(false);
+  const [listHeightPx, setListHeightPx] = useState(144);
+  const [contextMenu, setContextMenu] = useState<{
+    readonly artifact: ArtifactSummary;
+    readonly x: number;
+    readonly y: number;
+  } | null>(null);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
 
   const activeId = selectedArtifactId ?? internalSelectedId;
@@ -932,13 +948,36 @@ export function ArtifactsTab({
 
   const handleCopy = async (): Promise<void> => {
     if (!activeArtifact) return;
-    try {
-      await navigator.clipboard.writeText(activeArtifact.content);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1500);
-    } catch {
-      // Clipboard unavailable.
+    const ok = await copyTextToClipboard(activeArtifact.content);
+    if (!ok) return;
+    setCopied(true);
+    setTimeout(() => setCopied(false), 1500);
+  };
+
+  const resolveArtifactTargetPath = (art: ArtifactSummary): string | null => {
+    const raw = art.path?.trim();
+    if (!raw) return null;
+    if (/^(?:[a-zA-Z]:[\\/]|\/)/.test(raw)) return raw;
+    if (activeCwd && activeCwd !== ".") {
+      const sep = activeCwd.includes("\\") ? "\\" : "/";
+      return `${activeCwd.replace(/[\\/]+$/, "")}${sep}${raw.replace(/^[\\/]+/, "")}`;
     }
+    return raw;
+  };
+
+  const handleRevealArtifact = (art: ArtifactSummary): void => {
+    const target = resolveArtifactTargetPath(art);
+    if (!target) return;
+    void desktopClient.invoke("shell.revealPath", { path: target }).catch(() => {});
+  };
+
+  const handleCopyArtifactPath = async (art: ArtifactSummary): Promise<void> => {
+    const target = resolveArtifactTargetPath(art);
+    if (!target) return;
+    const ok = await copyTextToClipboard(target);
+    if (!ok) return;
+    setCopiedPath(true);
+    setTimeout(() => setCopiedPath(false), 1500);
   };
 
   if (artifacts.length === 0) {
@@ -954,34 +993,96 @@ export function ArtifactsTab({
   }
 
   return (
-    <div className="flex h-full flex-col overflow-hidden text-zenshi-fg" data-testid="aux-artifacts-tab">
-      {/* Artifact Selector List */}
-      <div className="max-h-36 shrink-0 overflow-y-auto border-b border-zenshi-border">
+    <div
+      className="relative flex h-full flex-col overflow-hidden text-zenshi-fg"
+      data-testid="aux-artifacts-tab"
+      onClick={() => {
+        if (contextMenu) setContextMenu(null);
+      }}
+    >
+      {/* Resizable Artifact Selector List */}
+      <div
+        className="shrink-0 overflow-y-auto border-b border-zenshi-border"
+        style={{ height: `${listHeightPx}px` }}
+        data-testid="artifacts-list-scroll"
+      >
         <div className="divide-y divide-zenshi-border">
           {artifacts.map((art) => {
             const Icon = getKindIcon(art.kind);
             const selected = activeArtifact?.id === art.id;
+            const targetPath = resolveArtifactTargetPath(art);
             return (
-              <button
+              <div
                 key={art.id}
-                type="button"
-                onClick={() => handleSelect(art.id)}
-                className={`flex w-full items-center justify-between gap-2 px-4 py-2 text-left transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none ${
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  handleSelect(art.id);
+                  setContextMenu({
+                    artifact: art,
+                    x: Math.min(e.clientX, window.innerWidth - 190),
+                    y: Math.min(e.clientY, window.innerHeight - 130),
+                  });
+                }}
+                className={`group flex w-full items-center justify-between gap-2 px-3 py-1.5 transition-colors duration-150 motion-reduce:transition-none ${
                   selected ? "bg-[var(--zenshi-fill-muted)]" : "hover:bg-[var(--zenshi-hover)]"
                 }`}
               >
-                <span className="flex min-w-0 items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => handleSelect(art.id)}
+                  className="flex min-w-0 flex-1 items-center gap-2 text-left outline-none focus-visible:ring-1 focus-visible:ring-[var(--zenshi-focus-ring)]"
+                >
                   <Icon className="h-3.5 w-3.5 shrink-0 text-zenshi-muted" />
                   <span className="truncate text-xs font-medium text-zenshi-fg">{art.title}</span>
-                </span>
-                <span className="shrink-0 rounded border border-zenshi-border px-1.5 py-0.5 font-mono text-[11px] uppercase text-zenshi-muted">
-                  {art.kind}
-                </span>
-              </button>
+                </button>
+                <div className="flex shrink-0 items-center gap-1">
+                  {targetPath ? (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handleRevealArtifact(art);
+                      }}
+                      title={isZh ? "在文件夹中显示" : "Reveal in folder"}
+                      aria-label={isZh ? "在文件夹中显示" : "Reveal in folder"}
+                      className="inline-flex h-6 w-6 items-center justify-center rounded text-zenshi-muted opacity-0 transition-opacity duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg group-hover:opacity-100 focus-visible:opacity-100 motion-reduce:transition-none"
+                    >
+                      <FolderOpen className="h-3.5 w-3.5" aria-hidden="true" />
+                    </button>
+                  ) : null}
+                  <span className="shrink-0 rounded border border-zenshi-border px-1.5 py-0.5 font-mono text-[11px] uppercase text-zenshi-muted">
+                    {art.kind}
+                  </span>
+                </div>
+              </div>
             );
           })}
         </div>
       </div>
+
+      {/* Bottom Drag Handle to Resize Artifact List Height */}
+      <div
+        role="separator"
+        aria-orientation="horizontal"
+        aria-label={isZh ? "调整产物列表高度" : "Resize artifacts list"}
+        data-testid="artifacts-list-resizer"
+        onPointerDown={(e) => {
+          e.preventDefault();
+          const startY = e.clientY;
+          const startH = listHeightPx;
+          const onMove = (ev: PointerEvent) => {
+            const nextH = Math.max(72, Math.min(480, Math.round(startH + (ev.clientY - startY))));
+            setListHeightPx(nextH);
+          };
+          const onUp = () => {
+            window.removeEventListener("pointermove", onMove);
+            window.removeEventListener("pointerup", onUp);
+          };
+          window.addEventListener("pointermove", onMove);
+          window.addEventListener("pointerup", onUp);
+        }}
+        className="h-1.5 shrink-0 cursor-row-resize bg-transparent transition-colors duration-150 hover:bg-zenshi-primary/30"
+      />
 
       {/* Viewer Toolbar */}
       {activeArtifact && (
@@ -1023,6 +1124,31 @@ export function ArtifactsTab({
                 </div>
               )}
 
+              {resolveArtifactTargetPath(activeArtifact) ? (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => handleRevealArtifact(activeArtifact)}
+                    title={isZh ? "在文件夹中显示" : "Reveal in folder"}
+                    className="inline-flex h-7 items-center gap-1 rounded border border-zenshi-border px-2 text-[11px] text-zenshi-muted transition-colors duration-150 motion-reduce:transition-none hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg focus-visible:ring-2 focus-visible:ring-[var(--zenshi-focus-ring)]"
+                  >
+                    <FolderOpen className="h-3 w-3" />
+                    <span>{isZh ? "目录" : "Folder"}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void handleCopyArtifactPath(activeArtifact);
+                    }}
+                    title={isZh ? "复制文件路径" : "Copy file path"}
+                    className="inline-flex h-7 items-center gap-1 rounded border border-zenshi-border px-2 text-[11px] text-zenshi-muted transition-colors duration-150 motion-reduce:transition-none hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg focus-visible:ring-2 focus-visible:ring-[var(--zenshi-focus-ring)]"
+                  >
+                    {copiedPath ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
+                    <span>{copiedPath ? (isZh ? "已复制" : "Copied") : (isZh ? "路径" : "Path")}</span>
+                  </button>
+                </>
+              ) : null}
+
               <button
                 type="button"
                 onClick={() => {
@@ -1031,10 +1157,60 @@ export function ArtifactsTab({
                 className="inline-flex h-7 items-center gap-1 rounded border border-zenshi-border px-2 text-[11px] text-zenshi-muted transition-colors duration-150 motion-reduce:transition-none hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg focus-visible:ring-2 focus-visible:ring-[var(--zenshi-focus-ring)]"
               >
                 {copied ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
-                <span>{copied ? "Copied" : "Copy"}</span>
+                <span>{copied ? (isZh ? "已复制" : "Copied") : (isZh ? "复制" : "Copy")}</span>
               </button>
             </div>
           </div>
+
+          {contextMenu ? (
+            <div
+              role="menu"
+              style={{ left: `${contextMenu.x}px`, top: `${contextMenu.y}px`, boxShadow: "var(--zenshi-shadow-md)" }}
+              onClick={(e) => e.stopPropagation()}
+              className="fixed z-50 w-44 rounded-lg border border-zenshi-border-strong bg-zenshi-card p-1 text-xs"
+            >
+              {resolveArtifactTargetPath(contextMenu.artifact) ? (
+                <>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      handleRevealArtifact(contextMenu.artifact);
+                      setContextMenu(null);
+                    }}
+                    className="flex h-8 w-full items-center gap-2 rounded-md px-2.5 text-left text-zenshi-fg-secondary hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg"
+                  >
+                    <FolderOpen className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>{isZh ? "在文件夹中显示" : "Reveal in folder"}</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      void handleCopyArtifactPath(contextMenu.artifact);
+                      setContextMenu(null);
+                    }}
+                    className="flex h-8 w-full items-center gap-2 rounded-md px-2.5 text-left text-zenshi-fg-secondary hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg"
+                  >
+                    <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>{isZh ? "复制文件路径" : "Copy file path"}</span>
+                  </button>
+                </>
+              ) : null}
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  void copyTextToClipboard(contextMenu.artifact.content);
+                  setContextMenu(null);
+                }}
+                className="flex h-8 w-full items-center gap-2 rounded-md px-2.5 text-left text-zenshi-fg-secondary hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg"
+              >
+                <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>{isZh ? "复制内容" : "Copy content"}</span>
+              </button>
+            </div>
+          ) : null}
 
           {/* Live Artifact Body */}
           <div className="min-h-0 flex-1 overflow-auto">

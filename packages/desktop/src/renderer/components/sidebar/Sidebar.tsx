@@ -12,6 +12,7 @@ import {
   Columns2,
   Copy,
   Folder,
+  FolderOpen,
   FolderPlus,
   GitFork,
   MessageSquare,
@@ -93,6 +94,11 @@ export interface SidebarProps {
   readonly onStopSession?: (sessionId: string) => void;
   readonly onExportSession?: (sessionId: string) => void;
   readonly onDeleteSession?: (sessionId: string) => void;
+  readonly onRevealPath?: (targetPath: string) => void;
+  readonly onArchiveProjectSessions?: (projectId: string) => void;
+  readonly onRemoveProject?: (projectId: string) => void;
+  readonly appVersion?: string;
+  readonly hasPendingUpdate?: boolean;
   readonly onSearchSessions?: (query: string) => Promise<readonly SessionSearchHit[]>;
   readonly onSelectSection: (section: SidebarSectionId) => void;
   readonly onOpenSettingsTab: (tab: SettingsTabId) => void;
@@ -206,7 +212,13 @@ export const Sidebar = memo(function Sidebar({
   onStopSession,
   onExportSession,
   onDeleteSession,
+  onRevealPath,
+  onArchiveProjectSessions,
+  onRemoveProject,
+  appVersion,
+  hasPendingUpdate = false,
   onSelectSection,
+  onOpenSettingsTab,
 }: SidebarProps) {
   const { t, locale } = useI18n();
   const isZh = locale.startsWith("zh");
@@ -247,6 +259,11 @@ export const Sidebar = memo(function Sidebar({
   const [editingSessionId, setEditingSessionId] = useState<string | null>(null);
   const [editingTitle, setEditingTitle] = useState<string>("");
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
+  const [projectMenu, setProjectMenu] = useState<{
+    readonly project: ProjectWorkspace;
+    readonly x: number;
+    readonly y: number;
+  } | null>(null);
   const [openSubmenu, setOpenSubmenu] = useState<"copy" | "fork" | "split" | null>(null);
   const [hoverApprovalCard, setHoverApprovalCard] = useState<{
     readonly sessionId: string;
@@ -254,6 +271,7 @@ export const Sidebar = memo(function Sidebar({
   } | null>(null);
   const hoverCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const contextMenuRef = useRef<HTMLDivElement | null>(null);
+  const projectMenuRef = useRef<HTMLDivElement | null>(null);
 
   const pendingApprovalBySession = useMemo(() => {
     const map = new Map<string, PendingToolApprovalItem>();
@@ -289,6 +307,26 @@ export const Sidebar = memo(function Sidebar({
       window.removeEventListener("keydown", handleKeyDown);
     };
   }, [contextMenu]);
+
+  useEffect(() => {
+    if (!projectMenu) return;
+    const handlePointerDown = (ev: PointerEvent) => {
+      if (projectMenuRef.current && !projectMenuRef.current.contains(ev.target as Node)) {
+        setProjectMenu(null);
+      }
+    };
+    const handleKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") {
+        setProjectMenu(null);
+      }
+    };
+    window.addEventListener("pointerdown", handlePointerDown);
+    window.addEventListener("keydown", handleKeyDown);
+    return () => {
+      window.removeEventListener("pointerdown", handlePointerDown);
+      window.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [projectMenu]);
 
   useEffect(() => {
     if (!pinnedMenuOpen && !filterMenuOpen) return;
@@ -1155,6 +1193,31 @@ export const Sidebar = memo(function Sidebar({
           </div>
         ) : viewPrefs.groupBy === "project" ? (
           <div className="space-y-2.5">
+            {/* Pinned section stays accessible at the top even in Project grouping (#26) */}
+            {pinnedList.length > 0 ? (
+              <div className="space-y-0.5" data-testid="sidebar-pinned-section">
+                <div className="group/sec flex h-8 items-center justify-between px-2 text-xs font-normal text-zenshi-muted">
+                  <button
+                    type="button"
+                    aria-expanded={!collapsedBuckets["pinned"]}
+                    onClick={() =>
+                      setCollapsedBuckets((p) => ({ ...p, pinned: !p["pinned"] }))
+                    }
+                    className="inline-flex items-center gap-1 text-left hover:text-zenshi-fg"
+                  >
+                    <span>{t("sidebar.pinned")}</span>
+                    {collapsedBuckets["pinned"] ? (
+                      <ChevronRight className="h-3.5 w-3.5 shrink-0 opacity-75" aria-hidden="true" />
+                    ) : (
+                      <ChevronDown className="h-3.5 w-3.5 shrink-0 opacity-0 transition-opacity duration-150 group-hover/sec:opacity-75 motion-reduce:transition-none" aria-hidden="true" />
+                    )}
+                  </button>
+                  {renderPinnedSortMenu()}
+                </div>
+                {!collapsedBuckets["pinned"] ? pinnedList.map(renderSessionRow) : null}
+              </div>
+            ) : null}
+
             {/* Dedicated top-level Workspaces header so New Workspace & Filter stay unambiguous */}
             <div className="group/sec flex h-8 items-center justify-between px-2 text-xs font-normal text-zenshi-muted">
               <span>{isZh ? "工作区" : "Workspaces"}</span>
@@ -1182,7 +1245,11 @@ export const Sidebar = memo(function Sidebar({
               projectGroups.map((grp) => {
                 const bucketKey = `proj:${grp.id}`;
                 const collapsed = Boolean(collapsedBuckets[bucketKey]);
-                const activeItems = grp.items.filter((s) => !s.archived);
+                const activeItems = grp.items.filter((s) => !s.archived && !s.pinned);
+                const matchedProject =
+                  grp.id !== "__none__"
+                    ? projects.find((p) => p.id === grp.id) ?? null
+                    : null;
                 return (
                   <div key={grp.id} className="space-y-0.5">
                     <div className="group/proj flex h-8 items-center justify-between gap-1 rounded-md px-2 text-xs font-normal text-zenshi-muted transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg motion-reduce:transition-none">
@@ -1204,28 +1271,52 @@ export const Sidebar = memo(function Sidebar({
                           <ChevronDown className="h-3 w-3 shrink-0 opacity-0 transition-opacity duration-150 group-hover/proj:opacity-70 motion-reduce:transition-none" aria-hidden="true" />
                         )}
                       </button>
-                      {grp.id !== "__none__" ? (
-                        <button
-                          type="button"
-                          data-testid={`sidebar-project-new-chat-${grp.id}`}
-                          aria-label={
-                            isZh
-                              ? `在 ${grp.label} 新建对话`
-                              : `New conversation in ${grp.label}`
-                          }
-                          title={
-                            isZh
-                              ? `在 ${grp.label} 新建对话`
-                              : `New conversation in ${grp.label}`
-                          }
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            onNewConversation(grp.id);
-                          }}
-                          className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-zenshi-muted opacity-0 transition-all duration-150 hover:bg-[var(--zenshi-fill-muted)] hover:text-zenshi-fg group-hover/proj:opacity-100 focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zenshi-primary/40 motion-reduce:transition-none"
-                        >
-                          <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-                        </button>
+                      {matchedProject ? (
+                        <div className="flex shrink-0 items-center gap-0.5">
+                          <button
+                            type="button"
+                            data-testid={`sidebar-project-menu-${grp.id}`}
+                            aria-label={isZh ? `管理工作区 ${grp.label}` : `Workspace actions for ${grp.label}`}
+                            title={isZh ? "工作区操作" : "Workspace actions"}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              const rect = e.currentTarget.getBoundingClientRect();
+                              setProjectMenu((cur) =>
+                                cur?.project.id === matchedProject.id
+                                  ? null
+                                  : {
+                                      project: matchedProject,
+                                      x: Math.min(rect.left, Math.max(12, window.innerWidth - 210)),
+                                      y: Math.min(rect.bottom + 4, Math.max(16, window.innerHeight - 150)),
+                                    },
+                              );
+                            }}
+                            className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-zenshi-muted opacity-0 transition-all duration-150 hover:bg-[var(--zenshi-fill-muted)] hover:text-zenshi-fg group-hover/proj:opacity-100 focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zenshi-primary/40 motion-reduce:transition-none"
+                          >
+                            <MoreVertical className="h-3.5 w-3.5" aria-hidden="true" />
+                          </button>
+                          <button
+                            type="button"
+                            data-testid={`sidebar-project-new-chat-${grp.id}`}
+                            aria-label={
+                              isZh
+                                ? `在 ${grp.label} 新建对话`
+                                : `New conversation in ${grp.label}`
+                            }
+                            title={
+                              isZh
+                                ? `在 ${grp.label} 新建对话`
+                                : `New conversation in ${grp.label}`
+                            }
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onNewConversation(grp.id);
+                            }}
+                            className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-zenshi-muted opacity-0 transition-all duration-150 hover:bg-[var(--zenshi-fill-muted)] hover:text-zenshi-fg group-hover/proj:opacity-100 focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zenshi-primary/40 motion-reduce:transition-none"
+                          >
+                            <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                          </button>
+                        </div>
                       ) : null}
                     </div>
                     {!collapsed ? activeItems.map(renderSessionRow) : null}
@@ -1244,12 +1335,37 @@ export const Sidebar = memo(function Sidebar({
             ) : null}
           </div>
         ) : viewPrefs.groupBy === "none" ? (
-          <div className="space-y-0.5">
-            <div className="group/sec flex h-8 items-center justify-between px-2 text-xs font-normal text-zenshi-muted">
-              <span>{isZh ? "全部会话" : "All conversations"}</span>
-              {renderFilterToggle()}
+          <div className="space-y-2">
+            {pinnedList.length > 0 ? (
+              <div className="space-y-0.5" data-testid="sidebar-pinned-section">
+                <div className="group/sec flex h-8 items-center justify-between px-2 text-xs font-normal text-zenshi-muted">
+                  <button
+                    type="button"
+                    aria-expanded={!collapsedBuckets["pinned"]}
+                    onClick={() =>
+                      setCollapsedBuckets((p) => ({ ...p, pinned: !p["pinned"] }))
+                    }
+                    className="inline-flex items-center gap-1 text-left hover:text-zenshi-fg"
+                  >
+                    <span>{t("sidebar.pinned")}</span>
+                    {collapsedBuckets["pinned"] ? (
+                      <ChevronRight className="h-3.5 w-3.5 shrink-0 opacity-75" aria-hidden="true" />
+                    ) : (
+                      <ChevronDown className="h-3.5 w-3.5 shrink-0 opacity-0 transition-opacity duration-150 group-hover/sec:opacity-75 motion-reduce:transition-none" aria-hidden="true" />
+                    )}
+                  </button>
+                  {renderPinnedSortMenu()}
+                </div>
+                {!collapsedBuckets["pinned"] ? pinnedList.map(renderSessionRow) : null}
+              </div>
+            ) : null}
+            <div className="space-y-0.5">
+              <div className="group/sec flex h-8 items-center justify-between px-2 text-xs font-normal text-zenshi-muted">
+                <span>{isZh ? "全部会话" : "All conversations"}</span>
+                {renderFilterToggle()}
+              </div>
+              {visibleSessions.filter((s) => !s.archived && !s.pinned).map(renderSessionRow)}
             </div>
-            {visibleSessions.filter((s) => !s.archived).map(renderSessionRow)}
           </div>
         ) : (
           <>
@@ -1541,8 +1657,26 @@ export const Sidebar = memo(function Sidebar({
                 </button>
               ) : null}
 
-              {/* Group 2: Copy > · Fork > · Split > */}
+              {/* Group 2: Open in Folder · Copy > · Fork > · Split > */}
               <div className="my-1 border-t border-zenshi-border" role="separator" />
+
+              {onRevealPath && contextTarget.cwd ? (
+                <button
+                  type="button"
+                  role="menuitem"
+                  data-testid="conversation-reveal-cwd-menu-item"
+                  title={contextTarget.cwd}
+                  onMouseEnter={() => setOpenSubmenu(null)}
+                  onClick={() => {
+                    onRevealPath(contextTarget.cwd);
+                    setContextMenu(null);
+                  }}
+                  className="flex h-8 w-full items-center gap-2.5 rounded-md px-2.5 text-left text-zenshi-fg-secondary transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg motion-reduce:transition-none"
+                >
+                  <FolderOpen className="h-4 w-4 shrink-0 text-zenshi-muted" aria-hidden="true" />
+                  <span>{isZh ? "在资源管理器中打开" : "Open in folder"}</span>
+                </button>
+              ) : null}
 
               {/* Submenu: Copy > */}
               <div
@@ -1922,14 +2056,79 @@ export const Sidebar = memo(function Sidebar({
         );
       })() : null}
 
-      {/* Bottom Footer: Clean Single Settings Anchor */}
-      <div className="px-2.5 py-2">
+      {/* Floating Workspace Context Menu (#21: Reveal / Archive All / Remove) */}
+      {projectMenu ? (
+        <div
+          ref={projectMenuRef}
+          role="menu"
+          data-testid="workspace-context-menu"
+          aria-label={projectMenu.project.name}
+          className="fixed z-50 min-w-[188px] rounded-lg border border-zenshi-border-strong bg-zenshi-card p-0.5 text-[13px]"
+          style={{
+            left: `${projectMenu.x}px`,
+            top: `${projectMenu.y}px`,
+            boxShadow: "var(--zenshi-shadow-md)",
+          }}
+        >
+          {onRevealPath ? (
+            <button
+              type="button"
+              role="menuitem"
+              data-testid="workspace-menu-reveal"
+              onClick={() => {
+                onRevealPath(projectMenu.project.path);
+                setProjectMenu(null);
+              }}
+              className="flex h-8 w-full items-center gap-2.5 rounded-md px-2.5 text-left text-zenshi-fg-secondary transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg motion-reduce:transition-none"
+            >
+              <FolderOpen className="h-4 w-4 shrink-0 text-zenshi-muted" aria-hidden="true" />
+              <span>{isZh ? "在文件夹中显示" : "Reveal in folder"}</span>
+            </button>
+          ) : null}
+          {onArchiveProjectSessions ? (
+            <button
+              type="button"
+              role="menuitem"
+              data-testid="workspace-menu-archive-all"
+              onClick={() => {
+                onArchiveProjectSessions(projectMenu.project.id);
+                setProjectMenu(null);
+              }}
+              className="flex h-8 w-full items-center gap-2.5 rounded-md px-2.5 text-left text-zenshi-fg-secondary transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg motion-reduce:transition-none"
+            >
+              <Archive className="h-4 w-4 shrink-0 text-zenshi-muted" aria-hidden="true" />
+              <span>{isZh ? "归档所有会话" : "Archive all conversations"}</span>
+            </button>
+          ) : null}
+          {onRemoveProject ? (
+            <>
+              <div className="my-1 border-t border-zenshi-border" role="separator" />
+              <button
+                type="button"
+                role="menuitem"
+                data-testid="workspace-menu-remove"
+                onClick={() => {
+                  onRemoveProject(projectMenu.project.id);
+                  setProjectMenu(null);
+                }}
+                className="flex h-8 w-full items-center gap-2.5 rounded-md px-2.5 text-left text-zenshi-danger transition-colors duration-150 hover:bg-[var(--zenshi-danger-soft)] motion-reduce:transition-none"
+              >
+                <Trash2 className="h-4 w-4 shrink-0" aria-hidden="true" />
+                <span>{isZh ? "删除工作区" : "Remove workspace"}</span>
+              </button>
+            </>
+          ) : null}
+        </div>
+      ) : null}
+
+      {/* Bottom Footer: Settings Anchor + Subtle Version / Update Indicator (#23) */}
+      <div className="flex items-center gap-1 px-2.5 py-2">
         <button
           type="button"
           onClick={() => onSelectSection("settings")}
           aria-current={activeSection === "settings" ? "page" : undefined}
           title={`${t("sidebar.settings")} (${formatShortcut("Mod+,")})`}
-          className={`group/nav flex min-h-9 w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-sm font-normal transition-colors duration-150 ease-out motion-reduce:transition-none ${
+          className={`group/nav flex min-h-9 min-w-0 flex-1 items-center justify-between rounded-lg px-2.5 py-1.5 text-sm font-normal transition-colors duration-150 ease-out motion-reduce:transition-none ${
             activeSection === "settings"
               ? "bg-[var(--zenshi-fill-muted)] font-medium text-zenshi-fg"
               : "text-zenshi-fg hover:bg-[var(--zenshi-hover)]"
@@ -1946,6 +2145,31 @@ export const Sidebar = memo(function Sidebar({
             {formatShortcut("Mod+,")}
           </kbd>
         </button>
+
+        {appVersion ? (
+          <button
+            type="button"
+            data-testid="sidebar-version-btn"
+            onClick={() => onOpenSettingsTab("about-app")}
+            title={
+              hasPendingUpdate
+                ? isZh
+                  ? "发现新版本，点击查看更新"
+                  : "Update available — click to view"
+                : `Zenshi v${appVersion}`
+            }
+            className="relative inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg px-2 font-mono text-[11px] tabular-nums text-zenshi-muted transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg motion-reduce:transition-none"
+          >
+            <span>v{appVersion}</span>
+            {hasPendingUpdate ? (
+              <span
+                data-testid="sidebar-update-dot"
+                className="h-1.5 w-1.5 rounded-full bg-zenshi-primary"
+                aria-label={isZh ? "有可用更新" : "Update available"}
+              />
+            ) : null}
+          </button>
+        ) : null}
       </div>
     </aside>
   );

@@ -1,5 +1,5 @@
 import React from "react";
-import { ExternalLink, Globe, RefreshCw, Star } from "lucide-react";
+import { Download, ExternalLink, Globe, RefreshCw, RotateCcw, Star } from "lucide-react";
 import type { AppUpdaterState, DesktopSettings } from "../../../shared/contracts.js";
 import { APP_ICON_CATALOG } from "../../lib/app-icons.js";
 import type { ZenshiDesktopClient } from "../../lib/client.js";
@@ -14,6 +14,7 @@ export interface AboutAppTabProps {
   readonly onSetUpdaterState: (next: AppUpdaterState) => void;
   readonly onSetUpdaterBusy: (busy: boolean) => void;
   readonly onSetUpdaterNotice: (notice: string | null) => void;
+  readonly onToggleAutoCheckUpdates?: (next: boolean) => void;
 }
 
 export function AboutAppTab({
@@ -25,6 +26,7 @@ export function AboutAppTab({
   onSetUpdaterState,
   onSetUpdaterBusy,
   onSetUpdaterNotice,
+  onToggleAutoCheckUpdates,
 }: AboutAppTabProps): React.ReactElement {
   const { t, locale } = useI18n();
   const isZh = locale.startsWith("zh");
@@ -40,6 +42,12 @@ export function AboutAppTab({
     }
   };
 
+  const hasAvailableUpdate =
+    updaterState.status === "available" ||
+    updaterState.status === "downloading" ||
+    updaterState.status === "downloaded";
+  const pendingVersion = updaterState.availableRelease?.version;
+
   return (
     <div className="space-y-6" data-testid="settings-about-app-view">
       <div>
@@ -54,72 +62,211 @@ export function AboutAppTab({
       </div>
 
       {/* Brand & Version Card */}
-      <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-zenshi-border bg-zenshi-card px-5 py-4">
-        <div className="flex items-center gap-3.5">
-          <img
-            src={activeIcon.dataUrl}
-            alt=""
-            aria-hidden="true"
-            className="h-12 w-12 rounded-xl border border-zenshi-border object-contain p-1"
-          />
-          <div>
-            <div className="flex items-center gap-2">
-              <span className="font-display text-base font-semibold text-zenshi-fg">
-                Zenshi Desktop
-              </span>
-              <span className="rounded-md bg-[var(--zenshi-fill-subtle)] px-1.5 py-0.5 font-mono text-[11px] tabular-nums text-zenshi-fg-secondary">
-                v{updaterState.currentVersion}
-              </span>
-              <span className="rounded-md bg-[var(--zenshi-accent-soft)] px-1.5 py-0.5 font-mono text-[11px] text-zenshi-primary">
-                Apache-2.0
-              </span>
-            </div>
-            <div className="mt-0.5 text-xs text-zenshi-muted">
-              {isZh
-                ? "Electron + React 19 + TypeScript + Rust 2024 原生核心"
-                : "Electron + React 19 + TypeScript + Rust 2024 native core"}
+      <div className="space-y-3 rounded-xl border border-zenshi-border bg-zenshi-card px-5 py-4">
+        <div className="flex flex-wrap items-center justify-between gap-4">
+          <div className="flex items-center gap-3.5">
+            <img
+              src={activeIcon.dataUrl}
+              alt=""
+              aria-hidden="true"
+              className="h-12 w-12 rounded-xl border border-zenshi-border object-contain p-1"
+            />
+            <div>
+              <div className="flex items-center gap-2">
+                <span className="font-display text-base font-semibold text-zenshi-fg">
+                  Zenshi Desktop
+                </span>
+                <span
+                  data-testid="about-current-version"
+                  className="rounded-md bg-[var(--zenshi-fill-subtle)] px-1.5 py-0.5 font-mono text-[11px] tabular-nums text-zenshi-fg-secondary"
+                >
+                  v{updaterState.currentVersion}
+                </span>
+                <span className="rounded-md bg-[var(--zenshi-accent-soft)] px-1.5 py-0.5 font-mono text-[11px] text-zenshi-primary">
+                  Apache-2.0
+                </span>
+              </div>
+              <div className="mt-0.5 text-xs text-zenshi-muted">
+                {isZh
+                  ? "Electron + React 19 + TypeScript + Rust 2024 原生核心"
+                  : "Electron + React 19 + TypeScript + Rust 2024 native core"}
+              </div>
             </div>
           </div>
+          <div className="flex flex-wrap items-center gap-2">
+            {updaterState.status === "available" && pendingVersion ? (
+              <button
+                type="button"
+                data-testid="about-download-update-btn"
+                disabled={updaterBusy}
+                onClick={() => {
+                  if (!client) return;
+                  onSetUpdaterBusy(true);
+                  void client
+                    .invoke("updater.download", {})
+                    .then((next) => {
+                      onSetUpdaterState(next);
+                      onSetUpdaterNotice(
+                        next.status === "downloaded"
+                          ? isZh
+                            ? `v${next.availableRelease?.version ?? pendingVersion} 已下载完成，可立即重启安装`
+                            : `v${next.availableRelease?.version ?? pendingVersion} ready to install`
+                          : null,
+                      );
+                    })
+                    .catch((err: unknown) =>
+                      onSetUpdaterNotice(
+                        err instanceof Error ? err.message : "Download failed.",
+                      ),
+                    )
+                    .finally(() => onSetUpdaterBusy(false));
+                }}
+                className="inline-flex h-8 items-center gap-1.5 rounded-md bg-zenshi-primary px-3 text-xs font-medium text-zenshi-primary-fg transition-opacity hover:opacity-90 disabled:opacity-50"
+              >
+                <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>{isZh ? `下载 v${pendingVersion}` : `Download v${pendingVersion}`}</span>
+              </button>
+            ) : null}
+
+            {updaterState.status === "downloaded" ? (
+              <button
+                type="button"
+                data-testid="about-install-update-btn"
+                onClick={() => {
+                  if (!client) return;
+                  void client.invoke("updater.install", {}).catch(() => {});
+                }}
+                className="inline-flex h-8 items-center gap-1.5 rounded-md bg-zenshi-primary px-3 text-xs font-medium text-zenshi-primary-fg transition-opacity hover:opacity-90"
+              >
+                <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>
+                  {isZh
+                    ? `重启安装${pendingVersion ? ` v${pendingVersion}` : ""}`
+                    : `Restart to install${pendingVersion ? ` v${pendingVersion}` : ""}`}
+                </span>
+              </button>
+            ) : null}
+
+            <button
+              type="button"
+              data-testid="about-check-updates-btn"
+              disabled={updaterBusy || updaterState.status === "downloading"}
+              onClick={() => {
+                if (!client) return;
+                onSetUpdaterBusy(true);
+                void client
+                  .invoke("updater.check", { channel: updaterState.channel })
+                  .then((next) => {
+                    onSetUpdaterState(next);
+                    if (
+                      (next.status === "available" ||
+                        next.status === "downloading" ||
+                        next.status === "downloaded") &&
+                      next.availableRelease
+                    ) {
+                      onSetUpdaterNotice(
+                        next.status === "downloaded"
+                          ? isZh
+                            ? `v${next.availableRelease.version} 已下载完成，可立即重启安装`
+                            : `v${next.availableRelease.version} downloaded and ready to install`
+                          : isZh
+                            ? `发现新版本 v${next.availableRelease.version}`
+                            : `v${next.availableRelease.version} available`,
+                      );
+                    } else if (next.status === "error") {
+                      onSetUpdaterNotice(
+                        next.lastError ??
+                          (isZh ? "检查更新失败，请稍后重试" : "Update check failed."),
+                      );
+                    } else {
+                      onSetUpdaterNotice(
+                        isZh
+                          ? `当前已是最新版本 v${next.currentVersion}`
+                          : `Up to date (v${next.currentVersion})`,
+                      );
+                    }
+                  })
+                  .catch((err: unknown) =>
+                    onSetUpdaterNotice(
+                      err instanceof Error ? err.message : "Unable to reach update feed.",
+                    ),
+                  )
+                  .finally(() => onSetUpdaterBusy(false));
+              }}
+              className="inline-flex h-8 items-center gap-1.5 rounded-md border border-zenshi-border-strong bg-zenshi-bg px-3 text-xs font-medium text-zenshi-fg transition-colors hover:bg-[var(--zenshi-hover)] disabled:opacity-50"
+            >
+              <RefreshCw
+                className={`h-3.5 w-3.5 ${updaterBusy ? "animate-spin" : ""}`}
+                aria-hidden="true"
+              />
+              <span>{t("settings.checkUpdates")}</span>
+            </button>
+          </div>
         </div>
-        <button
-          type="button"
-          disabled={updaterBusy}
-          onClick={() => {
-            if (!client) return;
-            onSetUpdaterBusy(true);
-            void client
-              .invoke("updater.check", { channel: updaterState.channel })
-              .then((next) => {
-                onSetUpdaterState(next);
-                onSetUpdaterNotice(
-                  next.status === "available" && next.availableRelease
-                    ? isZh
-                      ? `发现新版本 v${next.availableRelease.version}`
-                      : `v${next.availableRelease.version} available`
-                    : isZh
-                      ? `当前已是最新版本 v${next.currentVersion}`
-                      : `Up to date (v${next.currentVersion})`,
-                );
-              })
-              .catch((err: unknown) =>
-                onSetUpdaterNotice(
-                  err instanceof Error ? err.message : "Unable to reach update feed.",
-                ),
-              )
-              .finally(() => onSetUpdaterBusy(false));
-          }}
-          className="inline-flex h-8 items-center gap-1.5 rounded-md border border-zenshi-border-strong bg-zenshi-bg px-3 text-xs font-medium text-zenshi-fg transition-colors hover:bg-[var(--zenshi-hover)]"
-        >
-          <RefreshCw
-            className={`h-3.5 w-3.5 ${updaterBusy ? "animate-spin" : ""}`}
-            aria-hidden="true"
-          />
-          <span>{t("settings.checkUpdates")}</span>
-        </button>
+
+        {/* Live Synchronized Update Banner (shares single source of truth with TitleBar & Sidebar) */}
+        {hasAvailableUpdate && pendingVersion ? (
+          <div
+            data-testid="about-update-status-banner"
+            className="flex flex-wrap items-center justify-between gap-2 border-t border-zenshi-border pt-3 text-xs"
+          >
+            <span className="font-medium text-zenshi-fg">
+              {updaterState.status === "downloading"
+                ? isZh
+                  ? `正在下载 v${pendingVersion} (${Math.round(updaterState.downloadProgressPct)}%)`
+                  : `Downloading v${pendingVersion} (${Math.round(updaterState.downloadProgressPct)}%)`
+                : updaterState.status === "downloaded"
+                  ? isZh
+                    ? `新版本 v${pendingVersion} 已就绪`
+                    : `Update v${pendingVersion} ready to install`
+                  : isZh
+                    ? `发现新版本 v${pendingVersion}`
+                    : `New version v${pendingVersion} available`}
+            </span>
+            {updaterState.status === "downloading" ? (
+              <span className="font-mono text-[11px] tabular-nums text-zenshi-primary">
+                {Math.round(updaterState.downloadProgressPct)}%
+              </span>
+            ) : null}
+          </div>
+        ) : null}
+
+        {onToggleAutoCheckUpdates ? (
+          <div className="flex items-center justify-between border-t border-zenshi-border pt-3 text-xs">
+            <span className="text-zenshi-fg-secondary">
+              {t("settings.general.autoUpdate")}
+            </span>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={settings.appearance.autoCheckUpdates ?? true}
+              data-testid="about-auto-check-updates-switch"
+              onClick={() =>
+                onToggleAutoCheckUpdates(!(settings.appearance.autoCheckUpdates ?? true))
+              }
+              className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors duration-150 ${
+                (settings.appearance.autoCheckUpdates ?? true)
+                  ? "bg-zenshi-primary"
+                  : "bg-zenshi-border-strong"
+              }`}
+            >
+              <span
+                className={`inline-block h-3.5 w-3.5 rounded-full bg-white transition-transform duration-150 ${
+                  (settings.appearance.autoCheckUpdates ?? true)
+                    ? "translate-x-4.5"
+                    : "translate-x-0.5"
+                }`}
+              />
+            </button>
+          </div>
+        ) : null}
       </div>
 
-      {updaterNotice ? (
-        <div className="rounded-md border border-zenshi-border bg-zenshi-bg px-3 py-2 font-mono text-xs text-zenshi-muted">
+      {updaterNotice && !hasAvailableUpdate ? (
+        <div
+          data-testid="about-updater-notice"
+          className="rounded-md border border-zenshi-border bg-zenshi-bg px-3 py-2 font-mono text-xs text-zenshi-muted"
+        >
           {updaterNotice}
         </div>
       ) : null}

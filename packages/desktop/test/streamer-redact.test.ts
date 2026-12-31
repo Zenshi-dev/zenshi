@@ -28,8 +28,9 @@ describe("streamer-redact privacy masking", () => {
     expect(masked).not.toContain("eyJzdWIiOiIxMjM0NTY3ODkwIn0");
   });
 
-  it("leaves text untouched when disabled", () => {
+  it("leaves text untouched when disabled and does not mask version numbers as IPv4", () => {
     const input = "C:\\Users\\demoUser\\file.txt alice@example.com";
     expect(redactForStreamerMode(input, false)).toBe(input);
+    expect(redactForStreamerMode("nsis-3.0.4.1.7z v1.2.3.4", true)).toBe("nsis-3.0.4.1.7z v1.2.3.4");
   });
 });

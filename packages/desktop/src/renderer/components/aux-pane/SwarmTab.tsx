@@ -530,112 +530,191 @@ function SwarmMultiSegmentRing({
 }
 
 /**
- * Dedicated geometric Swarm unit crest: a crisp hexagonal hive core surrounded
- * by three coordinated satellite nodes. Uses semantic theme tokens exclusively
- * so it integrates naturally with light, sakura, and dark surfaces.
+ * Clean-room Swarm pixel-bee sprite rendered inside a soft tinted tile:
+ * - Coordinator: golden queen bee with a tiny 3-point crown on a charcoal tile
+ * - Member: warm shaded worker bee with fluttering translucent wings
+ * Uses smooth discrete 2-frame wing animation on `working` / `waiting`,
+ * landed folded wings + closed eye + quiet `z` on `stopped`, and dimmed on `killed`.
  */
 export function ZenshiSwarmUnitSprite({
   state,
   isCoordinator = false,
+  name,
 }: {
   readonly state: SwarmMemberState;
   readonly isCoordinator?: boolean;
+  readonly name?: string;
 }) {
   const isWorking = state === "working";
   const isWaiting = state === "waiting";
   const isSleeping = state === "stopped";
   const isOffline = state === "killed";
 
-  const accent = isOffline
-    ? "var(--zenshi-muted)"
-    : isWorking
-      ? "var(--zenshi-success)"
-      : isWaiting
-        ? "var(--zenshi-warning)"
-        : isCoordinator
-          ? "var(--zenshi-primary)"
-          : "var(--zenshi-fg-secondary)";
-  const hexStroke = isOffline ? "var(--zenshi-border-strong)" : accent;
-  const coreFill = isSleeping || isOffline ? "transparent" : accent;
-  const outerOpacity = isOffline ? 0.35 : isSleeping ? 0.58 : 1;
+  // Deterministic pleasant hue shift for worker members (golden queen for coordinator).
+  const hueIndex = useMemo(() => {
+    const src = name || (isCoordinator ? "coordinator" : "worker");
+    let h = 7;
+    for (let i = 0; i < src.length; i += 1) {
+      h = (h * 31 + src.charCodeAt(i)) >>> 0;
+    }
+    return h % 6;
+  }, [name, isCoordinator]);
+
+  const palette = isCoordinator
+    ? {
+        hi: "var(--zenshi-warning-soft)",
+        mid: "var(--zenshi-warning)",
+        sh: "var(--zenshi-mascot-shade)",
+        stripe: "var(--zenshi-fg)",
+        tileBg: "var(--zenshi-fg)",
+      }
+    : {
+        hi: `var(--zenshi-bee-${hueIndex}-hi)`,
+        mid: `var(--zenshi-bee-${hueIndex}-mid)`,
+        sh: `var(--zenshi-bee-${hueIndex}-sh)`,
+        stripe: "var(--zenshi-fg)",
+        tileBg: `color-mix(in srgb, var(--zenshi-bee-${hueIndex}-mid) 16%, var(--zenshi-card))`,
+      };
+
+  const bodyMid = isOffline ? "var(--zenshi-muted)" : palette.mid;
+  const bodyHi = isOffline ? "var(--zenshi-border-strong)" : palette.hi;
+  const bodySh = isOffline ? "var(--zenshi-border)" : palette.sh;
+  const stripeFill = isOffline ? "var(--zenshi-border-strong)" : palette.stripe;
+  const outline = isOffline ? "var(--zenshi-muted)" : "var(--zenshi-bee-outline)";
 
   return (
-    <svg
-      viewBox="0 0 36 36"
-      width="32"
-      height="32"
+    <span
       aria-hidden="true"
-      className="shrink-0"
-      style={{ opacity: outerOpacity }}
+      className="relative inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-lg border border-zenshi-border"
+      style={{
+        backgroundColor: isOffline ? "var(--zenshi-bg)" : palette.tileBg,
+        opacity: isOffline ? 0.5 : 1,
+      }}
     >
-      {/* Subtle connecting spokes linking the triad to the central cell */}
-      <g stroke={hexStroke} strokeWidth="1" strokeOpacity={isSleeping ? 0.35 : 0.45}>
-        <line x1="18" y1="6.5" x2="18" y2="11.5" />
-        <line x1="8.2" y1="23.5" x2="12.5" y2="21" />
-        <line x1="27.8" y1="23.5" x2="23.5" y2="21" />
-      </g>
-
-      {/* Outer hexagonal hive cell */}
-      <polygon
-        points="18,10.5 24.5,14.2 24.5,21.8 18,25.5 11.5,21.8 11.5,14.2"
-        fill={isCoordinator && !isOffline && !isSleeping ? accent : "var(--zenshi-bg)"}
-        fillOpacity={isCoordinator && !isOffline && !isSleeping ? 0.14 : 1}
-        stroke={hexStroke}
-        strokeWidth={isCoordinator ? "1.6" : "1.3"}
-        strokeLinejoin="round"
-      />
-
-      {/* Inner core node (solid diamond for coordinator, circle for worker) */}
-      {isCoordinator ? (
-        <polygon
-          points="18,14.3 21.7,18 18,21.7 14.3,18"
-          fill={coreFill}
-          fillOpacity={isSleeping ? 0 : 0.92}
-          stroke={hexStroke}
-          strokeWidth="1.2"
-          strokeLinejoin="round"
-        />
-      ) : (
-        <circle
-          cx="18"
-          cy="18"
-          r="3"
-          fill={coreFill}
-          fillOpacity={isSleeping ? 0 : 0.9}
-          stroke={hexStroke}
-          strokeWidth="1.2"
-        />
-      )}
-
-      {/* Three satellite swarm nodes */}
-      <g>
-        <circle cx="18" cy="5.5" r={isCoordinator ? "2.3" : "1.8"} fill={coreFill} stroke={hexStroke} strokeWidth="1.15" />
-        <circle cx="7.2" cy="24.2" r="1.8" fill={isWorking ? accent : "var(--zenshi-card)"} stroke={hexStroke} strokeWidth="1.15" />
-        <circle cx="28.8" cy="24.2" r="1.8" fill={isWaiting ? accent : "var(--zenshi-card)"} stroke={hexStroke} strokeWidth="1.15" />
-        {isWorking || isWaiting ? (
-          <animateTransform
-            attributeName="transform"
-            type="rotate"
-            from="0 18 18"
-            to="360 18 18"
-            dur={isWorking ? "9s" : "16s"}
-            repeatCount="indefinite"
+      <svg
+        viewBox="0 0 22 18"
+        width="32"
+        height="26"
+        shapeRendering="crispEdges"
+        aria-hidden="true"
+      >
+        {/* Ground shadow */}
+        {!isOffline ? (
+          <rect
+            x="6"
+            y="16"
+            width="10"
+            height="1"
+            fill="var(--zenshi-fg)"
+            opacity={isSleeping ? "0.18" : "0.10"}
           />
         ) : null}
-      </g>
 
-      {/* Quiet pulsing live ring when actively running */}
-      {isWorking ? (
-        <circle cx="18" cy="18" r="11.5" fill="none" stroke={accent} strokeWidth="1" opacity="0.5">
-          <animate
-            attributeName="opacity"
-            values="0.55;0.1;0.55"
-            dur="1.8s"
-            repeatCount="indefinite"
-          />
-        </circle>
+        {/* Translucent wings: folded on rest, crisp 2-frame flutter when active */}
+        {isSleeping || isOffline ? (
+          <g>
+            <rect x="13" y="5" width="5" height="2" fill="var(--zenshi-card)" opacity="0.88" />
+            <rect x="14" y="4" width="3" height="1" fill="var(--zenshi-border-strong)" opacity="0.7" />
+          </g>
+        ) : (
+          <>
+            <g>
+              <rect x="11" y="1" width="4" height="5" fill="var(--zenshi-card)" opacity="0.82" />
+              <rect x="12" y="2" width="2" height="3" fill="var(--zenshi-bg)" opacity="0.9" />
+              <rect x="15" y="2" width="3" height="4" fill="var(--zenshi-card)" opacity="0.7" />
+              <animate
+                attributeName="opacity"
+                values="1;0;1"
+                dur={isWorking ? "0.2s" : "0.9s"}
+                calcMode="discrete"
+                repeatCount="indefinite"
+              />
+            </g>
+            <g opacity="0">
+              <rect x="12" y="3" width="5" height="3" fill="var(--zenshi-card)" opacity="0.86" />
+              <rect x="15" y="4" width="4" height="2" fill="var(--zenshi-card)" opacity="0.72" />
+              <animate
+                attributeName="opacity"
+                values="0;1;0"
+                dur={isWorking ? "0.2s" : "0.9s"}
+                calcMode="discrete"
+                repeatCount="indefinite"
+              />
+            </g>
+          </>
+        )}
+
+        {/* Coordinator crown or member antennae */}
+        {isCoordinator ? (
+          <g>
+            <rect x="5" y="4" width="1" height="2" fill={bodyHi} />
+            <rect x="7" y="3" width="1" height="3" fill={bodyHi} />
+            <rect x="9" y="4" width="1" height="2" fill={bodyHi} />
+            <rect x="5" y="5" width="5" height="1" fill={bodyMid} />
+            <rect x="7" y="5" width="1" height="1" fill="var(--zenshi-danger)" />
+          </g>
+        ) : (
+          <g>
+            <rect x="5" y="4" width="1" height="1" fill={outline} />
+            <rect x="6" y="5" width="1" height="1" fill={outline} />
+            <rect x="8" y="3" width="1" height="1" fill={outline} />
+            <rect x="8" y="4" width="1" height="2" fill={outline} />
+          </g>
+        )}
+
+        {/* Shaded bee body silhouette */}
+        <rect x="6" y="6" width="10" height="1" fill={outline} />
+        <rect x="5" y="7" width="12" height="1" fill={bodyHi} />
+        <rect x="4" y="8" width="14" height="4" fill={bodyMid} />
+        <rect x="5" y="12" width="12" height="2" fill={bodySh} />
+        <rect x="6" y="14" width="10" height="1" fill={outline} />
+        {/* Crisp left & right body caps */}
+        <rect x="3" y="9" width="1" height="3" fill={outline} />
+        <rect x="18" y="9" width="1" height="3" fill={outline} />
+        {/* Soft specular glint */}
+        <rect x="6" y="7" width="4" height="1" fill="var(--zenshi-card)" opacity="0.65" />
+
+        {/* Stripes */}
+        <rect x="10" y="7" width="2" height="7" fill={stripeFill} />
+        <rect x="14" y="7" width="2" height="7" fill={stripeFill} />
+
+        {/* Tiny stinger */}
+        <rect x="19" y="10" width="2" height="1" fill={outline} />
+
+        {/* Expressive eye & rosy cheek */}
+        {isSleeping || isOffline ? (
+          <rect x="6" y="10" width="2" height="1" fill={outline} />
+        ) : (
+          <>
+            <rect x="6" y="9" width="1" height="1" fill="var(--zenshi-card)" />
+            <rect x="7" y="9" width="1" height="2" fill={outline} />
+            <rect x="6" y="10" width="1" height="1" fill={outline} />
+          </>
+        )}
+        {!isOffline ? (
+          <rect x="4" y="11" width="2" height="1" fill="var(--zenshi-danger)" opacity="0.45" />
+        ) : null}
+
+        {/* Quiet sleeping z */}
+        {isSleeping ? (
+          <g fill="var(--zenshi-muted)">
+            <rect x="1" y="1" width="3" height="1" />
+            <rect x="2" y="2" width="1" height="1" />
+            <rect x="1" y="3" width="3" height="1" />
+          </g>
+        ) : null}
+      </svg>
+
+      {/* Corner status dot on live states */}
+      {isWorking || isWaiting ? (
+        <span
+          className="absolute -top-0.5 -right-0.5 h-2.5 w-2.5 rounded-full border-2 border-zenshi-card"
+          style={{
+            backgroundColor: isWorking ? "var(--zenshi-success)" : "var(--zenshi-warning)",
+          }}
+        />
       ) : null}
-    </svg>
+    </span>
   );
 }
 
@@ -973,7 +1052,11 @@ export function SwarmTab({
                         >
                           <div className="flex min-w-0 flex-1 items-center gap-2">
                             <div className="shrink-0">
-                              <ZenshiSwarmUnitSprite state={member.state} isCoordinator={isCoord} />
+                              <ZenshiSwarmUnitSprite
+                                state={member.state}
+                                isCoordinator={isCoord}
+                                name={member.name}
+                              />
                             </div>
                             <div className="min-w-0 flex-1">
                               <div className="flex flex-wrap items-center gap-1.5">

@@ -7221,7 +7221,7 @@ export function SettingsView({
                         ref={heatmapGridWrapRef}
                         data-testid="usage-heatmap-yearly-grid"
                         onMouseLeave={() => setHoveredHeatmapTip(null)}
-                        className="relative w-full pt-1"
+                        className="relative w-full max-w-[520px] pt-1"
                       >
                         {hoveredHeatmapTip ? (
                           <div

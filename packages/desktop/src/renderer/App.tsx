@@ -64,6 +64,9 @@ import { applyStudioThemeToRoot } from "../shared/theme-presets.js";
 import { ChatCanvas } from "./components/chat/ChatCanvas.js";
 import { SessionProgressBar } from "./components/chat/SessionProgressBar.js";
 import {
+  GlyphWaveField,
+} from "./components/chrome/GlyphWaveField.js";
+import {
   HorizonAuraCanvas,
   type HorizonAuraPhase,
 } from "./components/chrome/HorizonAuraCanvas.js";
@@ -2867,17 +2870,26 @@ export function App({ client: injectedClient }: AppProps = {}) {
                 const activeWp = isHomeEmpty
                   ? settings.appearance.homeWallpaper
                   : (settings.appearance.chatWallpaper ?? settings.appearance.homeWallpaper);
-                if (!activeWp) return null;
+                if (activeWp) {
+                  return (
+                    <img
+                      src={activeWp}
+                      alt=""
+                      aria-hidden="true"
+                      data-testid="ambient-theme-wallpaper"
+                      className={`pointer-events-none absolute inset-0 z-0 h-full w-full object-cover select-none ${
+                        isHomeEmpty ? "zenshi-wallpaper-home" : "zenshi-wallpaper-chat"
+                      }`}
+                      style={{ opacity: settings.appearance.wallpaperOpacity ?? 0.28 }}
+                    />
+                  );
+                }
                 return (
-                  <img
-                    src={activeWp}
-                    alt=""
-                    aria-hidden="true"
-                    data-testid="ambient-theme-wallpaper"
-                    className={`pointer-events-none absolute inset-0 z-0 h-full w-full object-cover select-none ${
-                      isHomeEmpty ? "zenshi-wallpaper-home" : "zenshi-wallpaper-chat"
-                    }`}
-                    style={{ opacity: settings.appearance.wallpaperOpacity ?? 0.28 }}
+                  <GlyphWaveField
+                    mode={isHomeEmpty ? "home" : "chat"}
+                    resolvedTheme={windowInfo.resolvedTheme}
+                    surfacePalette={settings.appearance.surfacePalette ?? "default"}
+                    reducedMotion={settings.appearance.reducedMotion}
                   />
                 );
               })()}

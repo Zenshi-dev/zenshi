@@ -1660,14 +1660,14 @@ body.zenshi-liquid-emerging main {
 }
 .zenshi-heatmap-cell {
   border-radius: 2px;
-  border: 1px solid color-mix(in srgb, var(--zenshi-fg) 4.5%, transparent);
+  border: 0;
   background-color: var(--zenshi-heatmap-empty);
-  transition: transform 120ms ease, border-color 120ms ease, background-color 200ms ease;
+  transition: transform 120ms ease, background-color 200ms ease, box-shadow 120ms ease;
 }
 .zenshi-heatmap-cell:hover,
 .zenshi-heatmap-cell:focus-visible {
-  transform: scale(1.18);
-  border-color: var(--zenshi-fg-secondary);
+  transform: scale(1.14);
+  outline: 1px solid color-mix(in srgb, var(--zenshi-fg) 42%, transparent);
   z-index: 2;
 }
 .zenshi-heatmap-cell[data-level="0"] {

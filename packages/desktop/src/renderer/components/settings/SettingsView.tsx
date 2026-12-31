@@ -4053,6 +4053,7 @@ export function SettingsView({
                                   </span>
                                   <input
                                     type="password"
+                                    data-privacy="sensitive"
                                     value={draftEndpoint.apiKey}
                                     onChange={(e) =>
                                       setDraftEndpoint((p) => ({
@@ -6832,7 +6833,7 @@ export function SettingsView({
                 return (
                   <div className="space-y-3 rounded-xl border border-zenshi-border bg-zenshi-card px-4 py-3.5">
                     <div className="flex flex-wrap items-center justify-between gap-2">
-                      <span className="truncate font-mono text-xs text-zenshi-muted">
+                      <span data-privacy="sensitive" className="truncate font-mono text-xs text-zenshi-muted">
                         {activeFile?.path ?? activeMemoryId}
                       </span>
                       <div className="flex items-center gap-2">

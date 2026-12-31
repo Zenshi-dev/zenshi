@@ -306,17 +306,17 @@ function computeOptics(
 ): OpticsFrame {
   const tSec = nowMs * 0.001;
   const idleWave = 0.65 * Math.sin(tSec * 0.84) + 0.35 * Math.sin(tSec * 0.51 + 1.3);
-  const idleStr = dark ? 0.28 : 0.24;
-  const idleReach = dark ? 0.48 : 0.38;
-  const idleChroma = dark ? 0.56 : 0.22;
+  const idleStr = dark ? 0.36 : 0.34;
+  const idleReach = dark ? 0.64 : 0.52;
+  const idleChroma = dark ? 0.58 : 0.26;
 
   if (phase === "start") {
     const p = Math.min(1, Math.max(0, phaseAgeMs / START_MS));
     const s = Math.sin(p * Math.PI);
     return {
-      strength: idleStr + (dark ? 0.46 : 0.34) * s,
+      strength: idleStr + (dark ? 0.42 : 0.36) * s,
       reach: idleReach + 0.26 * s,
-      chroma: idleChroma + 0.48 * s,
+      chroma: idleChroma + 0.45 * s,
       surge: p,
       semantic: 0,
       speed: 1.8 - 0.35 * p,
@@ -324,9 +324,9 @@ function computeOptics(
   }
   if (phase === "running") {
     return {
-      strength: (dark ? 0.68 : 0.64) + 0.05 * Math.sin(tSec * 2.1),
-      reach: (dark ? 0.72 : 0.66) + 0.04 * Math.sin(tSec * 1.6),
-      chroma: dark ? 0.88 : 0.68,
+      strength: (dark ? 0.68 : 0.62) + 0.05 * Math.sin(tSec * 2.1),
+      reach: (dark ? 0.84 : 0.72) + 0.04 * Math.sin(tSec * 1.6),
+      chroma: dark ? 0.86 : 0.64,
       surge: 0.03 * (1 + Math.sin(tSec * 1.6)),
       semantic: 0,
       speed: 1.45,

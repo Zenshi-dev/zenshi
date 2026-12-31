@@ -1290,7 +1290,7 @@ button:disabled,
   position: absolute;
   inset-inline: 0;
   bottom: 0;
-  height: 28%;
+  height: 32%;
   border-bottom-left-radius: inherit;
   border-bottom-right-radius: inherit;
   overflow: hidden;
@@ -1299,8 +1299,6 @@ button:disabled,
   transform-origin: 50% 100%;
   opacity: 1;
   transition: opacity 360ms var(--zenshi-ease-expo-out);
-  -webkit-mask-image: linear-gradient(to top, rgb(0 0 0 / 0.9) 0%, rgb(0 0 0 / 0.44) 46%, transparent 100%);
-  mask-image: linear-gradient(to top, rgb(0 0 0 / 0.9) 0%, rgb(0 0 0 / 0.44) 46%, transparent 100%);
 }
 
 .zenshi-conv-aura-canvas {
@@ -1395,10 +1393,10 @@ body.zenshi-liquid-emerging main {
 
 @keyframes zenshi-bed-breathe {
   0%, 100% {
-    transform: translateX(42px) rotate(90deg) scale(1);
+    transform: translateX(34px) rotate(90deg) scale(1);
   }
   50% {
-    transform: translateX(42px) rotate(90deg) scale(1.03);
+    transform: translateX(34px) rotate(90deg) scale(1.03);
   }
 }
 
@@ -1419,9 +1417,9 @@ body.zenshi-liquid-emerging main {
 .zenshi-celestial-switch {
   position: relative;
   display: inline-block;
-  width: 72px;
-  height: 32px;
-  min-width: 72px;
+  width: 64px;
+  height: 30px;
+  min-width: 64px;
   padding: 0;
   border: 0;
   border-radius: var(--zenshi-radius-full);
@@ -1463,20 +1461,20 @@ body.zenshi-liquid-emerging main {
   box-shadow: inset 0 1px 3px rgb(0 0 0 / 0.42);
 }
 
-/* Two-tone quilted blanket fully hidden off-screen in light mode (zero sliver leak) */
+/* Two-tone blanket with curved leading collar wrapping snugly around the circular mascot head */
 .zenshi-celestial-switch .z-bed-blanket {
   position: absolute;
   top: 0;
   bottom: 0;
-  left: -60px;
-  width: 56px;
-  border-radius: 0 var(--zenshi-radius-full) var(--zenshi-radius-full) 0;
-  background: #2563C9;
-  box-shadow: inset -7px 0 0 0 #58B9FF, 2px 0 8px rgb(0 0 0 / 0.18);
+  left: -50px;
+  width: 46px;
+  border-radius: var(--zenshi-radius-full) 18px 18px var(--zenshi-radius-full);
+  background: #2B68F5;
+  box-shadow: inset -6px 0 0 0 #58B9FF, 2px 0 6px rgb(0 0 0 / 0.18);
   transform: translateX(0);
   opacity: 0;
   transition: transform 380ms cubic-bezier(0.22, 1, 0.36, 1),
-    opacity 180ms ease,
+    opacity 160ms ease,
     background-color 320ms ease,
     box-shadow 320ms ease;
   z-index: 3;
@@ -1485,25 +1483,25 @@ body.zenshi-liquid-emerging main {
 
 .zenshi-celestial-switch.is-pink .z-bed-blanket {
   background: #EC629E;
-  box-shadow: inset -7px 0 0 0 #FBCFE8, 2px 0 6px rgb(190 24 93 / 0.18);
-  transform: translateX(34px);
+  box-shadow: inset -6px 0 0 0 #FBCFE8, 2px 0 6px rgb(190 24 93 / 0.18);
+  transform: translateX(28px);
   opacity: 1;
 }
 
 .zenshi-celestial-switch.is-night .z-bed-blanket {
-  background: #2563C9;
-  box-shadow: inset -8px 0 0 0 #58B9FF, 2px 0 8px rgb(0 0 0 / 0.28);
-  transform: translateX(52px);
+  background: #2B68F5;
+  box-shadow: inset -6px 0 0 0 #58B9FF, 2px 0 8px rgb(0 0 0 / 0.28);
+  transform: translateX(46px);
   opacity: 1;
 }
 
-/* Borderless pixel mascot thumb (Zen / Shi) resting directly on the track — no white sticker backing */
+/* Full-height snug rounded-circle mascot head filling the pill walls cleanly */
 .zenshi-celestial-switch .z-bed-knob {
   position: absolute;
-  top: 3px;
-  left: 4px;
-  width: 24px;
-  height: 24px;
+  top: 1px;
+  left: 1px;
+  width: 26px;
+  height: 26px;
   border-radius: var(--zenshi-radius-full);
   background: transparent;
   box-shadow: none;
@@ -1518,19 +1516,18 @@ body.zenshi-liquid-emerging main {
 
 .zenshi-celestial-switch.is-pink .z-bed-knob {
   background: transparent;
-  transform: translateX(20px) rotate(10deg);
+  transform: translateX(17px) rotate(14deg);
 }
 
 .zenshi-celestial-switch.is-night .z-bed-knob {
   background: transparent;
-  transform: translateX(42px) rotate(90deg);
+  transform: translateX(34px) rotate(90deg);
   animation: zenshi-bed-breathe 3.6s ease-in-out 500ms infinite;
 }
 
 .zenshi-celestial-switch .z-bed-mascot {
-  width: 24px;
-  height: 24px;
-  image-rendering: pixelated;
+  width: 26px;
+  height: 26px;
   display: block;
 }
 

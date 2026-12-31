@@ -406,9 +406,14 @@ export function TitleBar({
   }, [brandMenuOpen, moreMenuOpen]);
 
   const isMac = platform === "darwin";
-  const installedPlugins = plugins.filter((p) => p.installed);
-  void streamerMode;
-  void onToggleStreamerMode;
+  // Match desktop quick-menu restraint: surface only user-facing workspace plugins (defaulting to Swarm)
+  const featuredMenuPlugins = plugins.filter(
+    (p) => p.installed && p.enabled && (p.category === "plugin" || /swarm/i.test(`${p.id} ${p.name}`)),
+  );
+  const visibleMenuPlugins =
+    featuredMenuPlugins.length > 0
+      ? featuredMenuPlugins.slice(0, 6)
+      : [{ id: "swarm", name: "Swarm", enabled: true }];
   void onSelectSurfacePalette;
   void onTriggerLiquidWave;
 
@@ -734,6 +739,19 @@ export function TitleBar({
           );
         })() : null}
 
+        {streamerMode ? (
+          <button
+            type="button"
+            data-testid="streamer-mode-active-badge"
+            onClick={() => onToggleStreamerMode?.()}
+            title={platform === "darwin" ? "⌘⇧H" : "Ctrl+Shift+H"}
+            className="inline-flex h-6 items-center gap-1.5 rounded-full border border-zenshi-primary/50 bg-[var(--zenshi-accent-soft)] px-2 text-[11px] font-medium text-zenshi-primary transition-colors duration-150 hover:opacity-85 motion-reduce:transition-none"
+          >
+            <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-zenshi-primary" />
+            <span>{isZh ? "主播打码中" : "Masked"}</span>
+          </button>
+        ) : null}
+
         {activeAgentCount > 0 ? (
           <button
             type="button"
@@ -766,7 +784,7 @@ export function TitleBar({
               role="menu"
               aria-label={t("titlebar.moreControls")}
               data-testid="titlebar-quick-studio-menu"
-              className="absolute top-full right-0 z-50 mt-1.5 w-64 rounded-xl border border-zenshi-border-strong bg-zenshi-card p-2 text-xs"
+              className="absolute top-full right-0 z-50 mt-1.5 w-64 rounded-xl border border-zenshi-border-strong bg-zenshi-card p-1 text-xs"
               style={{ boxShadow: "var(--zenshi-shadow-md)" }}
             >
               {/* TOP: Sleeping-Mascot Theme Switch (Light / Sakura / Dark) + System */}
@@ -828,24 +846,31 @@ export function TitleBar({
                           className="z-bed-mascot"
                           aria-hidden="true"
                         >
-                          <rect x="3" y="2" width="10" height="1.5" fill={mascotHighlightColor} />
-                          <rect x="2" y="3.5" width="12" height="9" rx="1" fill={mascotBodyColor} />
-                          <rect x="3" y="12" width="10" height="1.5" fill={mascotBodyColor} />
+                          {/* Full-height circular head filling capsule walls cleanly (Zen dark slate / Shi cobalt) */}
+                          <circle cx="8" cy="8" r="7.4" fill={mascotBodyColor} />
+                          <path
+                            d="M2.6 4.4A7.4 7.4 0 0 1 13.4 4.4"
+                            fill="none"
+                            stroke={mascotHighlightColor}
+                            strokeWidth="1.2"
+                            strokeOpacity="0.6"
+                            strokeLinecap="round"
+                          />
                           <g className="z-bed-eyes-awake">
-                            <rect x="4.2" y="5.8" width="2.2" height="4.2" rx="1" fill={mascotEyeColor} />
-                            <rect x="9.6" y="5.8" width="2.2" height="4.2" rx="1" fill={mascotEyeColor} />
+                            <rect x="4.5" y="5.7" width="2.1" height="4.4" rx="1.05" fill={mascotEyeColor} />
+                            <rect x="9.4" y="5.7" width="2.1" height="4.4" rx="1.05" fill={mascotEyeColor} />
                           </g>
                           <g className="z-bed-eyes-nap" fill="none" stroke={mascotEyeColor} strokeWidth="1.35" strokeLinecap="round">
-                            <path d="M4.2 8.4Q5.3 6.5 6.4 8.4" />
-                            <path d="M9.6 8.4Q10.7 6.5 11.8 8.4" />
+                            <path d="M4.2 8.5Q5.4 6.5 6.6 8.5" />
+                            <path d="M9.4 8.5Q10.6 6.5 11.8 8.5" />
                           </g>
                           <g className="z-bed-eyes-sleep" fill="none" stroke={mascotEyeColor} strokeWidth="1.35" strokeLinecap="round">
-                            <path d="M4.2 7.2Q5.3 9.4 6.4 7.2" />
-                            <path d="M9.6 7.2Q10.7 9.4 11.8 7.2" />
+                            <path d="M4.2 7.2Q5.4 9.5 6.6 7.2" />
+                            <path d="M9.4 7.2Q10.6 9.5 11.8 7.2" />
                           </g>
                           <g className="z-bed-eyes-peek">
-                            <rect x="4.2" y="6.8" width="2.2" height="2.6" rx="0.8" fill={mascotEyeColor} />
-                            <path d="M9.6 8Q10.7 9.5 11.8 8" fill="none" stroke={mascotEyeColor} strokeWidth="1.35" strokeLinecap="round" />
+                            <rect x="4.5" y="6.8" width="2.1" height="2.7" rx="0.9" fill={mascotEyeColor} />
+                            <path d="M9.4 8Q10.6 9.6 11.8 8" fill="none" stroke={mascotEyeColor} strokeWidth="1.35" strokeLinecap="round" />
                           </g>
                         </svg>
                       </span>
@@ -958,6 +983,7 @@ export function TitleBar({
                     <div className="my-1 border-t border-zenshi-border pt-1 space-y-0.5">
                       {onSplitSession ? (
                         <div
+                          className="relative"
                           onMouseEnter={() => setActiveSubmenu("split")}
                           onMouseLeave={() => setActiveSubmenu((v) => (v === "split" ? null : v))}
                         >
@@ -972,20 +998,21 @@ export function TitleBar({
                               <Columns2 className="h-3.5 w-3.5 text-zenshi-muted" aria-hidden="true" />
                               <span>{isZh ? "分屏" : "Split"}</span>
                             </span>
-                            <ChevronRight
-                              className={`h-3.5 w-3.5 text-zenshi-muted transition-transform duration-150 ${activeSubmenu === "split" ? "rotate-90" : ""}`}
-                              aria-hidden="true"
-                            />
+                            <ChevronRight className="h-3.5 w-3.5 text-zenshi-muted" aria-hidden="true" />
                           </button>
                           {activeSubmenu === "split" ? (
-                            <div className="ml-5 mt-0.5 space-y-0.5 border-l border-zenshi-border pl-2">
+                            <div
+                              role="menu"
+                              className="absolute top-0 right-full z-50 mr-1.5 w-40 rounded-lg border border-zenshi-border-strong bg-zenshi-card p-1 text-xs"
+                              style={{ boxShadow: "var(--zenshi-shadow-md)" }}
+                            >
                               <button
                                 type="button"
                                 onClick={() => {
                                   onSplitSession(activeSessionId, "right");
                                   setMoreMenuOpen(false);
                                 }}
-                                className="flex w-full items-center rounded-md px-2 py-1 text-left text-[11px] text-zenshi-fg-secondary hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg"
+                                className="flex w-full items-center rounded-md px-2 py-1.5 text-left text-zenshi-fg-secondary hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg"
                               >
                                 {isZh ? "向右分屏" : "Split right"}
                               </button>
@@ -995,7 +1022,7 @@ export function TitleBar({
                                   onSplitSession(activeSessionId, "down");
                                   setMoreMenuOpen(false);
                                 }}
-                                className="flex w-full items-center rounded-md px-2 py-1 text-left text-[11px] text-zenshi-fg-secondary hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg"
+                                className="flex w-full items-center rounded-md px-2 py-1.5 text-left text-zenshi-fg-secondary hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg"
                               >
                                 {isZh ? "向下分屏" : "Split down"}
                               </button>
@@ -1005,7 +1032,7 @@ export function TitleBar({
                                   onSplitSession(activeSessionId, "replace-new");
                                   setMoreMenuOpen(false);
                                 }}
-                                className="flex w-full items-center rounded-md px-2 py-1 text-left text-[11px] text-zenshi-fg-secondary hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg"
+                                className="flex w-full items-center rounded-md px-2 py-1.5 text-left text-zenshi-fg-secondary hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg"
                               >
                                 {isZh ? "新对话分屏" : "New split session"}
                               </button>
@@ -1016,7 +1043,7 @@ export function TitleBar({
                                     onSplitSession(activeSessionId, "remove");
                                     setMoreMenuOpen(false);
                                   }}
-                                  className="flex w-full items-center rounded-md px-2 py-1 text-left text-[11px] text-zenshi-danger hover:bg-[var(--zenshi-hover)]"
+                                  className="flex w-full items-center rounded-md px-2 py-1.5 text-left text-zenshi-danger hover:bg-[var(--zenshi-hover)]"
                                 >
                                   {isZh ? "关闭分屏" : "Close split"}
                                 </button>
@@ -1028,6 +1055,7 @@ export function TitleBar({
 
                       {onCopySessionMeta ? (
                         <div
+                          className="relative"
                           onMouseEnter={() => setActiveSubmenu("copy")}
                           onMouseLeave={() => setActiveSubmenu((v) => (v === "copy" ? null : v))}
                         >
@@ -1042,20 +1070,21 @@ export function TitleBar({
                               <Copy className="h-3.5 w-3.5 text-zenshi-muted" aria-hidden="true" />
                               <span>{isZh ? "复制" : "Copy"}</span>
                             </span>
-                            <ChevronRight
-                              className={`h-3.5 w-3.5 text-zenshi-muted transition-transform duration-150 ${activeSubmenu === "copy" ? "rotate-90" : ""}`}
-                              aria-hidden="true"
-                            />
+                            <ChevronRight className="h-3.5 w-3.5 text-zenshi-muted" aria-hidden="true" />
                           </button>
                           {activeSubmenu === "copy" ? (
-                            <div className="ml-5 mt-0.5 space-y-0.5 border-l border-zenshi-border pl-2">
+                            <div
+                              role="menu"
+                              className="absolute top-0 right-full z-50 mr-1.5 w-40 rounded-lg border border-zenshi-border-strong bg-zenshi-card p-1 text-xs"
+                              style={{ boxShadow: "var(--zenshi-shadow-md)" }}
+                            >
                               <button
                                 type="button"
                                 onClick={() => {
                                   onCopySessionMeta(isZh ? "已复制标题" : "Copied title", activeThreadTitle ?? "");
                                   setMoreMenuOpen(false);
                                 }}
-                                className="flex w-full items-center rounded-md px-2 py-1 text-left text-[11px] text-zenshi-fg-secondary hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg"
+                                className="flex w-full items-center rounded-md px-2 py-1.5 text-left text-zenshi-fg-secondary hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg"
                               >
                                 {isZh ? "复制标题" : "Copy title"}
                               </button>
@@ -1065,7 +1094,7 @@ export function TitleBar({
                                   onCopySessionMeta(isZh ? "已复制会话 ID" : "Copied session ID", activeSessionId);
                                   setMoreMenuOpen(false);
                                 }}
-                                className="flex w-full items-center rounded-md px-2 py-1 text-left text-[11px] text-zenshi-fg-secondary hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg"
+                                className="flex w-full items-center rounded-md px-2 py-1.5 text-left text-zenshi-fg-secondary hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg"
                               >
                                 {isZh ? "复制会话 ID" : "Copy session ID"}
                               </button>
@@ -1076,6 +1105,7 @@ export function TitleBar({
 
                       {onDuplicateSession ? (
                         <div
+                          className="relative"
                           onMouseEnter={() => setActiveSubmenu("fork")}
                           onMouseLeave={() => setActiveSubmenu((v) => (v === "fork" ? null : v))}
                         >
@@ -1090,20 +1120,21 @@ export function TitleBar({
                               <GitFork className="h-3.5 w-3.5 text-zenshi-muted" aria-hidden="true" />
                               <span>Fork</span>
                             </span>
-                            <ChevronRight
-                              className={`h-3.5 w-3.5 text-zenshi-muted transition-transform duration-150 ${activeSubmenu === "fork" ? "rotate-90" : ""}`}
-                              aria-hidden="true"
-                            />
+                            <ChevronRight className="h-3.5 w-3.5 text-zenshi-muted" aria-hidden="true" />
                           </button>
                           {activeSubmenu === "fork" ? (
-                            <div className="ml-5 mt-0.5 space-y-0.5 border-l border-zenshi-border pl-2">
+                            <div
+                              role="menu"
+                              className="absolute top-0 right-full z-50 mr-1.5 w-44 rounded-lg border border-zenshi-border-strong bg-zenshi-card p-1 text-xs"
+                              style={{ boxShadow: "var(--zenshi-shadow-md)" }}
+                            >
                               <button
                                 type="button"
                                 onClick={() => {
                                   onDuplicateSession(activeSessionId);
                                   setMoreMenuOpen(false);
                                 }}
-                                className="flex w-full items-center rounded-md px-2 py-1 text-left text-[11px] text-zenshi-fg-secondary hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg"
+                                className="flex w-full items-center rounded-md px-2 py-1.5 text-left text-zenshi-fg-secondary hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg"
                               >
                                 {isZh ? "Fork 为新对话" : "Fork conversation"}
                               </button>
@@ -1113,7 +1144,7 @@ export function TitleBar({
                                   onDuplicateSession(activeSessionId, "horizontal");
                                   setMoreMenuOpen(false);
                                 }}
-                                className="flex w-full items-center rounded-md px-2 py-1 text-left text-[11px] text-zenshi-fg-secondary hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg"
+                                className="flex w-full items-center rounded-md px-2 py-1.5 text-left text-zenshi-fg-secondary hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg"
                               >
                                 {isZh ? "在右侧分屏 Fork" : "Fork in right split"}
                               </button>
@@ -1124,6 +1155,7 @@ export function TitleBar({
 
                       {onOpenPlugins ? (
                         <div
+                          className="relative"
                           onMouseEnter={() => setActiveSubmenu("plugins")}
                           onMouseLeave={() => setActiveSubmenu((v) => (v === "plugins" ? null : v))}
                         >
@@ -1138,49 +1170,43 @@ export function TitleBar({
                               <Plug className="h-3.5 w-3.5 text-zenshi-muted" aria-hidden="true" />
                               <span>{isZh ? "插件" : "Plugins"}</span>
                             </span>
-                            <ChevronRight
-                              className={`h-3.5 w-3.5 text-zenshi-muted transition-transform duration-150 ${activeSubmenu === "plugins" ? "rotate-90" : ""}`}
-                              aria-hidden="true"
-                            />
+                            <ChevronRight className="h-3.5 w-3.5 text-zenshi-muted" aria-hidden="true" />
                           </button>
                           {activeSubmenu === "plugins" ? (
                             <div
+                              role="menu"
                               data-testid="titlebar-plugins-submenu"
-                              className="ml-5 mt-0.5 space-y-0.5 border-l border-zenshi-border pl-2"
+                              className="absolute top-0 right-full z-50 mr-1.5 w-44 rounded-lg border border-zenshi-border-strong bg-zenshi-card p-1 text-xs"
+                              style={{ boxShadow: "var(--zenshi-shadow-md)" }}
                             >
-                              {installedPlugins.length > 0 ? (
-                                installedPlugins.slice(0, 8).map((pl) => (
-                                  <button
-                                    key={pl.id}
-                                    type="button"
-                                    onClick={() => {
-                                      if (onSelectPlugin) onSelectPlugin(pl.id);
-                                      else onOpenPlugins();
-                                      setMoreMenuOpen(false);
-                                    }}
-                                    className="flex w-full items-center justify-between gap-2 rounded-md px-2 py-1 text-left text-[11px] text-zenshi-fg-secondary hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg"
-                                  >
-                                    <span className="truncate">{pl.name}</span>
-                                    <span
-                                      aria-hidden="true"
-                                      className={`h-1.5 w-1.5 shrink-0 rounded-full ${
-                                        pl.enabled ? "bg-zenshi-success" : "bg-zenshi-muted/40"
-                                      }`}
-                                    />
-                                  </button>
-                                ))
-                              ) : (
-                                <div className="px-2 py-1 text-[11px] text-zenshi-muted">
-                                  {isZh ? "暂未安装插件" : "No plugins installed"}
-                                </div>
-                              )}
+                              {visibleMenuPlugins.map((pl) => (
+                                <button
+                                  key={pl.id}
+                                  type="button"
+                                  onClick={() => {
+                                    if (onSelectPlugin) onSelectPlugin(pl.id);
+                                    else onOpenPlugins();
+                                    setMoreMenuOpen(false);
+                                  }}
+                                  className="flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-zenshi-fg-secondary hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg"
+                                >
+                                  <span className="truncate">{pl.name}</span>
+                                  <span
+                                    aria-hidden="true"
+                                    className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                                      pl.enabled ? "bg-zenshi-success" : "bg-zenshi-muted/40"
+                                    }`}
+                                  />
+                                </button>
+                              ))}
+                              <div className="my-1 border-t border-zenshi-border" />
                               <button
                                 type="button"
                                 onClick={() => {
                                   onOpenPlugins();
                                   setMoreMenuOpen(false);
                                 }}
-                                className="flex w-full items-center rounded-md px-2 py-1 text-left text-[11px] font-medium text-zenshi-primary hover:bg-[var(--zenshi-hover)]"
+                                className="flex w-full items-center rounded-md px-2 py-1.5 text-left text-[11px] font-medium text-zenshi-primary hover:bg-[var(--zenshi-hover)]"
                               >
                                 {isZh ? "管理全部插件…" : "Manage all plugins…"}
                               </button>

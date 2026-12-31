@@ -822,6 +822,14 @@ const messages: Readonly<Record<string, string>> = Object.freeze({
   "subagents.effortInherit": "Effort: Inherit",
   "updater.available": "Update available · v{version}",
   "updater.downloading": "Downloading update… {pct}%",
-  "updater.restartToUpdate": "Restart to update to v{version}"
+  "updater.restartToUpdate": "Restart to update to v{version}",
+  "settings.models.globalMaxWorkersDesc": "Bir vaqtda ishlaydigan subagentlar, Swarm ishchilari va parallel vosita slotlarini cheklaydi (boʻsh boʻlsa 8, 0 = cheksiz, 1–32); ortiqcha vazifalar navbatga tushadi.",
+  "settings.models.globalMaxWorkersPlaceholder": "Standart 8 (0 = cheksiz)",
+  "swarm.topology.activeOnly": "Faqat faollar",
+  "swarm.topology.activeOnlyTooltip": "Toʻxtatilgan, oflayn va toʻgʻridan-toʻgʻri eslatilmagan boʻsh aʼzolarni yashirish ({count} yashirildi)",
+  "swarm.topology.activeOnlyAllActive": "Toʻxtatilgan, oflayn va toʻgʻridan-toʻgʻri eslatilmagan boʻsh aʼzolarni yashirish (barchasi faol)",
+  "swarm.topology.expandAll": "@all ni yoyish",
+  "swarm.topology.expandAllTooltip": "@all xabarlarini barcha aʼzolarga uzuq chiziq sifatida koʻrsatish",
+  "swarm.topology.expandAllEmpty": "Taxtada @all xabarlari yoʻq"
 });
 export default messages;

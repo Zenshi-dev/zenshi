@@ -822,6 +822,14 @@ const messages: Readonly<Record<string, string>> = Object.freeze({
   "subagents.effortInherit": "Effort: Inherit",
   "updater.available": "Update available · v{version}",
   "updater.downloading": "Downloading update… {pct}%",
-  "updater.restartToUpdate": "Restart to update to v{version}"
+  "updater.restartToUpdate": "Restart to update to v{version}",
+  "settings.models.globalMaxWorkersDesc": "एक साथ चलने वाले सब-एजेंट, Swarm वर्कर और समानांतर टूल स्लॉट सीमित करता है (खाली होने पर डिफ़ॉल्ट 8, 0 = असीमित, 1–32); अतिरिक्त कार्य स्वतः कतार में लग जाते हैं।",
+  "settings.models.globalMaxWorkersPlaceholder": "डिफ़ॉल्ट 8 (0 = असीमित)",
+  "swarm.topology.activeOnly": "केवल सक्रिय",
+  "swarm.topology.activeOnlyTooltip": "रुके हुए, ऑफ़लाइन और बिना सीधे उल्लेख वाले निष्क्रिय सदस्य छिपाएं ({count} छिपे)",
+  "swarm.topology.activeOnlyAllActive": "रुके हुए, ऑफ़लाइन और बिना सीधे उल्लेख वाले निष्क्रिय सदस्य छिपाएं (सभी सक्रिय हैं)",
+  "swarm.topology.expandAll": "@all विस्तारित करें",
+  "swarm.topology.expandAllTooltip": "@all प्रसारण संदेशों को प्रत्येक सदस्य तक डैश्ड रेखाओं के रूप में दिखाएं",
+  "swarm.topology.expandAllEmpty": "बोर्ड पर कोई @all प्रसारण नहीं है"
 });
 export default messages;

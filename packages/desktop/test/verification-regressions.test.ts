@@ -86,7 +86,8 @@ describe("Desktop verification regressions: Swarm overview map, proxy-safe updat
 
     const svc = new WorkspaceService({ dataDir: stateDir });
     const overview = svc.getSwarmOverview(projDir);
-    expect(overview.active).toBe(true);
+    // Both members are reconciled to waiting after [done], so active reflects live working members only (#49).
+    expect(overview.active).toBe(false);
     expect(overview.goal).toBe("Parallel Refactor Swarm");
     expect(overview.members.map((m) => `${m.name}:${m.state}`)).toEqual([
       "coordinator:waiting",

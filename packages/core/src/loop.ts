@@ -215,6 +215,36 @@ export interface AgentLoopConfig {
   readonly drainSteering?: () => readonly string[];
   readonly dequeueFollowUp?: () => string | undefined;
   /**
+   * Optional callback invoked whenever the loop enters/leaves an interruptible
+   * step (LLM stream or tool batch) so explicit steer-with-interrupt can abort
+   * only the active step without cancelling the full session.
+   */
+  readonly onStepInterruptController?: (controller: AbortController | null) => void;
+  /**
+   * Optional per-step pre-flight hook (`step:before`) invoked immediately before
+   * each LLM generation call. Supports injecting a prompt or cleanly cancelling
+   * the step.
+   */
+  readonly onBeforeStep?: (info: {
+    readonly sessionId: string;
+    readonly cwd: string;
+    readonly turnIndex: number;
+    readonly stepIndex: number;
+    readonly model: string;
+    readonly messages: readonly AiMessage[];
+  }) =>
+    | Promise<{
+        readonly injectPrompt?: string;
+        readonly cancel?: boolean;
+        readonly reason?: string;
+      } | void>
+    | {
+        readonly injectPrompt?: string;
+        readonly cancel?: boolean;
+        readonly reason?: string;
+      }
+    | void;
+  /**
    * Optional pre-compaction hook (`PreCompact`). May veto proactive compaction
    * (`blocked: true`) or inject custom focus instructions.
    */
@@ -955,6 +985,35 @@ export async function* runAgentLoop(
         );
       }
     }
+    if (config.onBeforeStep) {
+      const preStep = await config.onBeforeStep({
+        sessionId,
+        cwd: config.cwd,
+        turnIndex,
+        stepIndex: turnIndex,
+        model,
+        messages: outboundMessages,
+      });
+      if (preStep?.cancel) {
+        const cancelMsg = preStep.reason ?? "Step cancelled by plugin hook.";
+        yield {
+          type: "error",
+          error: {
+            code: "PLUGIN_STEP_CANCELLED",
+            message: cancelMsg,
+            retryable: false,
+          },
+        };
+        lastStopReason = "cancelled";
+        break outerLoop;
+      }
+      if (preStep?.injectPrompt && preStep.injectPrompt.trim().length > 0) {
+        outboundMessages.push({
+          role: "user",
+          content: [{ type: "text", text: preStep.injectPrompt.trim() }],
+        });
+      }
+    }
     const clampedMaxOut =
       effectiveMaxOutputTokens !== undefined
         ? clampMaxTokensToContextWindow(
@@ -1001,25 +1060,38 @@ export async function* runAgentLoop(
     let turnStopReason: StopReason = "end_turn";
     let turnError: StreamErrorInfo | undefined;
     let resolvedModel = model;
+    let steeredDuringStream = false;
+
+    const streamStepController = new AbortController();
+    const onHardAbortStream = (): void => {
+      if (!streamStepController.signal.aborted) {
+        streamStepController.abort(config.signal?.reason);
+      }
+    };
+    if (config.signal) {
+      if (config.signal.aborted) {
+        onHardAbortStream();
+      } else {
+        config.signal.addEventListener("abort", onHardAbortStream, { once: true });
+      }
+    }
+    config.onStepInterruptController?.(streamStepController);
 
     let onStreamAbort: (() => void) | undefined;
     try {
-      const iterable = streamFn(
-        request,
-        config.signal ? { signal: config.signal } : undefined,
-      );
+      const iterable = streamFn(request, { signal: streamStepController.signal });
       const iterator = iterable[Symbol.asyncIterator]();
 
-      const abortPromise: Promise<IteratorResult<StreamEvent>> | undefined = config.signal
-        ? new Promise<IteratorResult<StreamEvent>>((resolve) => {
-            if (config.signal!.aborted) {
-              resolve({ done: true, value: undefined });
-              return;
-            }
-            onStreamAbort = () => resolve({ done: true, value: undefined });
-            config.signal!.addEventListener("abort", onStreamAbort, { once: true });
-          })
-        : undefined;
+      const abortPromise: Promise<IteratorResult<StreamEvent>> = new Promise<
+        IteratorResult<StreamEvent>
+      >((resolve) => {
+        if (streamStepController.signal.aborted) {
+          resolve({ done: true, value: undefined });
+          return;
+        }
+        onStreamAbort = () => resolve({ done: true, value: undefined });
+        streamStepController.signal.addEventListener("abort", onStreamAbort, { once: true });
+      });
 
       while (true) {
         if (config.signal?.aborted) {
@@ -1027,11 +1099,27 @@ export async function* runAgentLoop(
           void iterator.return?.();
           break;
         }
-        const nextResult = abortPromise
-          ? await Promise.race([iterator.next(), abortPromise])
-          : await iterator.next();
+        if (streamStepController.signal.aborted) {
+          if (config.hasSteering?.()) {
+            steeredDuringStream = true;
+          } else {
+            turnStopReason = "cancelled";
+          }
+          void iterator.return?.();
+          break;
+        }
+        const nextResult = await Promise.race([iterator.next(), abortPromise]);
         if (config.signal?.aborted) {
           turnStopReason = "cancelled";
+          void iterator.return?.();
+          break;
+        }
+        if (streamStepController.signal.aborted) {
+          if (config.hasSteering?.()) {
+            steeredDuringStream = true;
+          } else {
+            turnStopReason = "cancelled";
+          }
           void iterator.return?.();
           break;
         }
@@ -1108,15 +1196,42 @@ export async function* runAgentLoop(
     } catch (err) {
       if (config.signal?.aborted) {
         turnStopReason = "cancelled";
+      } else if (streamStepController.signal.aborted && config.hasSteering?.()) {
+        steeredDuringStream = true;
       } else {
         const msg = err instanceof Error ? err.message : String(err);
         turnError = { code: "STREAM_EXCEPTION", message: msg, retryable: false, cause: err };
         turnStopReason = "error";
       }
     } finally {
-      if (config.signal && onStreamAbort) {
-        config.signal.removeEventListener("abort", onStreamAbort);
+      if (onStreamAbort) {
+        streamStepController.signal.removeEventListener("abort", onStreamAbort);
       }
+      if (config.signal) {
+        config.signal.removeEventListener("abort", onHardAbortStream);
+      }
+      config.onStepInterruptController?.(null);
+    }
+
+    if (steeredDuringStream && !config.signal?.aborted) {
+      yield {
+        type: "turn_retry_reset",
+        attempt: 0,
+        maxAttempts: 0,
+        reason: "Interrupted active stream for user steering instruction.",
+      };
+      if (config.hasSteering?.() && config.drainSteering) {
+        const steered = config.drainSteering();
+        if (steered.length > 0) {
+          const merged = steered.join("\n\n");
+          await session.appendMessage({
+            role: "user",
+            content: [{ type: "text", text: merged }],
+          });
+          yield { type: "steering_injected", text: merged, texts: [...steered] };
+        }
+      }
+      continue outerLoop;
     }
 
     const assistantText = textChunks.join("");
@@ -1326,7 +1441,7 @@ export async function* runAgentLoop(
     while (cursor < pendingToolCalls.length) {
       const firstTc = pendingToolCalls[cursor]!;
 
-      if (steeredMidBatch || (cursor > 0 && config.hasSteering?.())) {
+      if (steeredMidBatch || config.hasSteering?.()) {
         steeredMidBatch = true;
         const skipReason = "Skipped remaining queued tool call due to user steering instruction.";
         await session.appendMessage({
@@ -1478,6 +1593,21 @@ export async function* runAgentLoop(
       }
 
       // Phase 2: Bounded concurrent execution across the prepared batch (caps parallel bursts)
+      const toolStepController = new AbortController();
+      const onHardAbortTools = (): void => {
+        if (!toolStepController.signal.aborted) {
+          toolStepController.abort(config.signal?.reason);
+        }
+      };
+      if (config.signal) {
+        if (config.signal.aborted) {
+          onHardAbortTools();
+        } else {
+          config.signal.addEventListener("abort", onHardAbortTools, { once: true });
+        }
+      }
+      config.onStepInterruptController?.(toolStepController);
+
       const maxParallelConcurrency = Math.max(
         1,
         Math.min(
@@ -1492,71 +1622,112 @@ export async function* runAgentLoop(
       }>(preparedBatch.length);
       let nextSlotIdx = 0;
       const workerCount = Math.min(maxParallelConcurrency, preparedBatch.length);
-      await Promise.all(
-        Array.from({ length: workerCount }, async () => {
-          while (true) {
-            const idx = nextSlotIdx++;
-            if (idx >= preparedBatch.length) return;
-            const slot = preparedBatch[idx]!;
-            const startedAt = Date.now();
-            if (slot.immediateError || !slot.tool) {
-              outcomes[idx] = {
-                slot,
-                result: slot.immediateError ?? { content: "Tool unavailable.", isError: true },
-                durationMs: 0,
-              };
-              continue;
-            }
-
-            let result: ToolResult;
-            try {
-              const extraCtx = config.toolContextProvider?.({
-                id: slot.tc.id,
-                name: slot.tc.name,
-                args: slot.effectiveArgs,
-              });
-              result = await slot.tool.execute(slot.effectiveArgs, {
-                ...(extraCtx ?? {}),
-                cwd,
-                ...(config.signal !== undefined ? { signal: config.signal } : {}),
-                ...(config.outputBudget !== undefined ? { outputBudget: config.outputBudget } : {}),
-                ...(config.onToolOutputDelta !== undefined
-                  ? {
-                      onOutputDelta: (chunk: string, stream: "stdout" | "stderr") => {
-                        config.onToolOutputDelta?.({
-                          type: "tool_output_delta",
-                          id: slot.tc.id,
-                          name: slot.tc.name,
-                          chunk,
-                          stream,
-                        });
-                      },
-                    }
-                  : {}),
-              });
-            } catch (err) {
-              const msg = err instanceof Error ? err.message : String(err);
-              result = { content: `Tool "${slot.tc.name}" threw error: ${msg}`, isError: true };
-            }
-
-            const durationMs = Date.now() - startedAt;
-            if (toolGuard.afterToolCall) {
-              try {
-                const modifiedResult = await toolGuard.afterToolCall({
-                  ...slot.hookCtx,
-                  result,
-                  durationMs,
-                });
-                if (modifiedResult) result = modifiedResult;
-              } catch {
-                // Preserve tool result if after-hook fails
+      try {
+        await Promise.all(
+          Array.from({ length: workerCount }, async () => {
+            while (true) {
+              const idx = nextSlotIdx++;
+              if (idx >= preparedBatch.length) return;
+              const slot = preparedBatch[idx]!;
+              const startedAt = Date.now();
+              if (slot.immediateError || !slot.tool) {
+                outcomes[idx] = {
+                  slot,
+                  result: slot.immediateError ?? { content: "Tool unavailable.", isError: true },
+                  durationMs: 0,
+                };
+                continue;
               }
-            }
 
-            outcomes[idx] = { slot, result, durationMs };
-          }
-        }),
-      );
+              let result: ToolResult;
+              let onToolStepAbort: (() => void) | undefined;
+              try {
+                const extraCtx = config.toolContextProvider?.({
+                  id: slot.tc.id,
+                  name: slot.tc.name,
+                  args: slot.effectiveArgs,
+                });
+                const execPromise = Promise.resolve(
+                  slot.tool.execute(slot.effectiveArgs, {
+                    ...(extraCtx ?? {}),
+                    cwd,
+                    signal: toolStepController.signal,
+                    ...(config.outputBudget !== undefined ? { outputBudget: config.outputBudget } : {}),
+                    ...(config.onToolOutputDelta !== undefined
+                      ? {
+                          onOutputDelta: (chunk: string, stream: "stdout" | "stderr") => {
+                            config.onToolOutputDelta?.({
+                              type: "tool_output_delta",
+                              id: slot.tc.id,
+                              name: slot.tc.name,
+                              chunk,
+                              stream,
+                            });
+                          },
+                        }
+                      : {}),
+                  }),
+                );
+                void execPromise.catch(() => undefined);
+                const abortRace = new Promise<ToolResult>((resolve) => {
+                  const makeAbortedResult = (): ToolResult =>
+                    config.signal?.aborted
+                      ? { content: "Tool execution cancelled by abort signal.", isError: true }
+                      : {
+                          content:
+                            "Tool execution interrupted to handle user steering instruction.",
+                          isError: true,
+                        };
+                  if (toolStepController.signal.aborted) {
+                    resolve(makeAbortedResult());
+                    return;
+                  }
+                  onToolStepAbort = () => resolve(makeAbortedResult());
+                  toolStepController.signal.addEventListener("abort", onToolStepAbort, {
+                    once: true,
+                  });
+                });
+                result = await Promise.race([execPromise, abortRace]);
+              } catch (err) {
+                if (toolStepController.signal.aborted && !config.signal?.aborted && config.hasSteering?.()) {
+                  result = {
+                    content: "Tool execution interrupted to handle user steering instruction.",
+                    isError: true,
+                  };
+                } else {
+                  const msg = err instanceof Error ? err.message : String(err);
+                  result = { content: `Tool "${slot.tc.name}" threw error: ${msg}`, isError: true };
+                }
+              } finally {
+                if (onToolStepAbort) {
+                  toolStepController.signal.removeEventListener("abort", onToolStepAbort);
+                }
+              }
+
+              const durationMs = Date.now() - startedAt;
+              if (toolGuard.afterToolCall) {
+                try {
+                  const modifiedResult = await toolGuard.afterToolCall({
+                    ...slot.hookCtx,
+                    result,
+                    durationMs,
+                  });
+                  if (modifiedResult) result = modifiedResult;
+                } catch {
+                  // Preserve tool result if after-hook fails
+                }
+              }
+
+              outcomes[idx] = { slot, result, durationMs };
+            }
+          }),
+        );
+      } finally {
+        if (config.signal) {
+          config.signal.removeEventListener("abort", onHardAbortTools);
+        }
+        config.onStepInterruptController?.(null);
+      }
 
       // Phase 3: Commit tool_result entries & emit events in deterministic source order
       for (const { slot, result, durationMs } of outcomes) {
@@ -1708,6 +1879,20 @@ export async function* runAgentLoop(
           content: [{ type: "text", text: nudge }],
         });
         yield { type: "followup_started", text: nudge };
+        continue outerLoop;
+      }
+    }
+
+    // Catch any steering instruction that arrived during onStopGate before exiting.
+    if (!config.signal?.aborted && config.hasSteering?.() && config.drainSteering) {
+      const lateSteered = config.drainSteering();
+      if (lateSteered.length > 0) {
+        const merged = lateSteered.join("\n\n");
+        await session.appendMessage({
+          role: "user",
+          content: [{ type: "text", text: merged }],
+        });
+        yield { type: "steering_injected", text: merged, texts: [...lateSteered] };
         continue outerLoop;
       }
     }

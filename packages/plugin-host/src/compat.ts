@@ -504,6 +504,9 @@ export function createV1CompatAdapter(
     providers: inner.providers,
     config: inner.config,
     session: inner.session,
+    ...(inner.llm !== undefined ? { llm: inner.llm } : {}),
+    ...(inner.ui !== undefined ? { ui: inner.ui } : {}),
+    ...(inner.rpc !== undefined ? { rpc: inner.rpc } : {}),
     get invalidated(): boolean {
       return inner.invalidated;
     },

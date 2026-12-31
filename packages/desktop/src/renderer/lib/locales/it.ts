@@ -822,6 +822,14 @@ const messages: Readonly<Record<string, string>> = Object.freeze({
   "subagents.effortInherit": "Effort: Inherit",
   "updater.available": "Update available · v{version}",
   "updater.downloading": "Downloading update… {pct}%",
-  "updater.restartToUpdate": "Restart to update to v{version}"
+  "updater.restartToUpdate": "Restart to update to v{version}",
+  "settings.models.globalMaxWorkersDesc": "Limita subagenti, worker Swarm e slot strumenti paralleli simultanei (predefinito 8 se vuoto, 0 = illimitato, 1–32); le attività in eccesso vengono accodate.",
+  "settings.models.globalMaxWorkersPlaceholder": "Predefinito 8 (0 = illimitato)",
+  "swarm.topology.activeOnly": "Solo attivi",
+  "swarm.topology.activeOnlyTooltip": "Nascondi membri fermi, offline o inattivi senza menzioni dirette ({count} nascosti)",
+  "swarm.topology.activeOnlyAllActive": "Nascondi membri fermi, offline o inattivi senza menzioni dirette (tutti attualmente attivi)",
+  "swarm.topology.expandAll": "Espandi @all",
+  "swarm.topology.expandAllTooltip": "Disegna i broadcast @all come linee tratteggiate verso ogni membro",
+  "swarm.topology.expandAllEmpty": "Nessun broadcast @all nella bacheca"
 });
 export default messages;

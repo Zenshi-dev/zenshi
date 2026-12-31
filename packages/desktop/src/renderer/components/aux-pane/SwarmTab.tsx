@@ -107,6 +107,8 @@ export interface SwarmTopologyGraph {
   readonly width: number;
   readonly height: number;
   readonly maxEdgeCount: number;
+  readonly inactiveCount: number;
+  readonly broadcastEdgeCount: number;
 }
 
 const MEMBER_STATE_ORDER: readonly SwarmMemberState[] = [
@@ -357,7 +359,7 @@ export function buildSwarmTopologyGraph(
   options: SwarmTopologyOptions = {},
 ): SwarmTopologyGraph {
   const hideInactive = options.hideInactive ?? false;
-  const expandBroadcast = options.expandBroadcast ?? true;
+  const expandBroadcast = options.expandBroadcast ?? false;
   const width = Math.max(320, Math.round(options.width ?? 520));
   const visibleMessages =
     options.maxStep !== undefined
@@ -366,7 +368,6 @@ export function buildSwarmTopologyGraph(
   const latestSeq = visibleMessages[visibleMessages.length - 1]?.seq;
 
   const rosterSet = new Set<string>();
-  const known = new Map<string, SwarmMemberState>();
   const channelSubs = new Map<string, readonly string[]>();
   for (const ch of snapshot.channels ?? []) {
     channelSubs.set(
@@ -377,10 +378,6 @@ export function buildSwarmTopologyGraph(
   for (const m of snapshot.members) {
     const lower = m.name.toLowerCase();
     rosterSet.add(lower);
-    if (hideInactive && (m.state === "stopped" || m.state === "killed")) {
-      continue;
-    }
-    known.set(lower, m.state);
     for (const c of m.channels ?? []) {
       const prev = channelSubs.get(c.toLowerCase()) ?? [];
       if (!prev.includes(lower)) {
@@ -388,22 +385,92 @@ export function buildSwarmTopologyGraph(
       }
     }
   }
-  if (!hideInactive) {
-    for (const msg of visibleMessages) {
-      const author = msg.agent.toLowerCase();
-      if (!known.has(author)) known.set(author, "waiting");
-      for (const target of msg.mentions) {
-        const clean = target.replace(/^@/, "").toLowerCase();
-        if (clean && clean !== "all" && !clean.startsWith("#") && !known.has(clean)) {
-          known.set(clean, "waiting");
+
+  // Pre-scan visible messages to identify direct @mention participants, outsiders, and @all/#channel broadcasts
+  const allRosterNames = [...rosterSet];
+  const directEdgeParticipants = new Set<string>();
+  const outsiderSet = new Set<string>();
+  let broadcastEdgeCount = 0;
+
+  for (const msg of visibleMessages) {
+    const author = msg.agent.toLowerCase();
+    if (!rosterSet.has(author)) outsiderSet.add(author);
+    let msgHasBroadcast = false;
+    for (const rawTarget of msg.mentions) {
+      const target = rawTarget.replace(/^@/, "").toLowerCase();
+      if (!target || target === author) continue;
+      if (target === "all" || target.startsWith("#")) {
+        msgHasBroadcast = true;
+        continue;
+      }
+      if (rosterSet.has(target)) {
+        directEdgeParticipants.add(author);
+        directEdgeParticipants.add(target);
+      } else {
+        const groupMatches = allRosterNames.filter(
+          (n) =>
+            n !== author &&
+            n.startsWith(`${target}-`) &&
+            /^\d+$/.test(n.slice(target.length + 1)),
+        );
+        if (groupMatches.length > 0) {
+          directEdgeParticipants.add(author);
+          for (const matched of groupMatches) {
+            directEdgeParticipants.add(matched);
+          }
+        } else {
+          outsiderSet.add(target);
+          directEdgeParticipants.add(author);
+          directEdgeParticipants.add(target);
         }
       }
+    }
+    if (msgHasBroadcast) {
+      broadcastEdgeCount += 1;
+    }
+  }
+
+  const activeRosterSet = new Set<string>();
+  let inactiveRosterCount = 0;
+  for (const m of snapshot.members) {
+    const lower = m.name.toLowerCase();
+    if (m.state === "stopped" || m.state === "killed") {
+      inactiveRosterCount += 1;
+      continue;
+    }
+    if (m.state === "working" || lower === "coordinator" || directEdgeParticipants.has(lower)) {
+      activeRosterSet.add(lower);
+    } else {
+      inactiveRosterCount += 1;
+    }
+  }
+  const inactiveCount = inactiveRosterCount + outsiderSet.size;
+
+  const known = new Map<string, SwarmMemberState>();
+  for (const m of snapshot.members) {
+    const lower = m.name.toLowerCase();
+    if (hideInactive && !activeRosterSet.has(lower)) {
+      continue;
+    }
+    known.set(lower, m.state);
+  }
+  if (!hideInactive) {
+    for (const outsider of outsiderSet) {
+      if (!known.has(outsider)) known.set(outsider, "waiting");
     }
   }
 
   const names = [...known.keys()];
   if (names.length === 0) {
-    return { nodes: [], edges: [], width, height: 180, maxEdgeCount: 1 };
+    return {
+      nodes: [],
+      edges: [],
+      width,
+      height: 180,
+      maxEdgeCount: 1,
+      inactiveCount,
+      broadcastEdgeCount,
+    };
   }
 
   const coordIdx = names.findIndex((n) => n === "coordinator");
@@ -586,6 +653,8 @@ export function buildSwarmTopologyGraph(
     width,
     height,
     maxEdgeCount,
+    inactiveCount,
+    broadcastEdgeCount,
   };
 }
 
@@ -905,7 +974,7 @@ export function SwarmTab({
   const [boardSearch, setBoardSearch] = useState("");
   const [boardFilter, setBoardFilter] = useState<BoardFilterMode>("all");
   const [hideInactive, setHideInactive] = useState(false);
-  const [expandBroadcast, setExpandBroadcast] = useState(true);
+  const [expandBroadcast, setExpandBroadcast] = useState(false);
   const [hoveredGraphAgent, setHoveredGraphAgent] = useState<string | null>(null);
   const graphContainerRef = useRef<HTMLDivElement | null>(null);
   const [graphWidth, setGraphWidth] = useState<number>(520);
@@ -1407,33 +1476,83 @@ export function SwarmTab({
         {/* VIEW 2: Directed @mention Collaboration Topology Graph (Capsule Pills, Curved Bezier Fan & Counts) */}
         {subView === "topology" && (
           <section className="border-b border-zenshi-border px-4 py-3" aria-label="Swarm topology">
-            <div className="mb-2.5 flex items-center justify-between gap-2 text-[11px]">
+            <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2 text-[11px]">
               <span className="font-mono text-zenshi-muted tabular-nums">
                 {topology.nodes.length} {isZh ? "节点" : "nodes"} · {topology.edges.length}{" "}
                 {isZh ? "连线" : "edges"}
               </span>
-              <div className="flex items-center gap-1">
+              <div className="flex items-center gap-1.5">
                 <button
                   type="button"
+                  role="switch"
+                  aria-checked={hideInactive}
+                  data-testid="swarm-topology-active-only"
+                  title={
+                    topology.inactiveCount === 0
+                      ? t("swarm.topology.activeOnlyAllActive")
+                      : t("swarm.topology.activeOnlyTooltip", { count: topology.inactiveCount })
+                  }
                   onClick={() => setHideInactive((v) => !v)}
-                  className={`inline-flex h-6 items-center rounded-md px-2 transition-colors duration-150 motion-reduce:transition-none ${
+                  className={`inline-flex h-6 items-center gap-1.5 rounded-full border px-2 text-[11px] font-medium outline-none transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none ${
                     hideInactive
-                      ? "bg-[var(--zenshi-fill-muted)] text-zenshi-fg"
-                      : "text-zenshi-muted hover:text-zenshi-fg"
+                      ? "border-zenshi-primary/45 bg-zenshi-primary/12 text-zenshi-fg"
+                      : "border-zenshi-border bg-zenshi-card text-zenshi-muted hover:border-zenshi-border-strong hover:text-zenshi-fg"
                   }`}
                 >
-                  {isZh ? "仅活跃" : "Active only"}
+                  <span
+                    aria-hidden="true"
+                    className={`relative inline-flex h-3 w-5 shrink-0 items-center rounded-full transition-colors duration-150 motion-reduce:transition-none ${
+                      hideInactive ? "bg-zenshi-primary" : "bg-zenshi-fg/20"
+                    }`}
+                  >
+                    <span
+                      className={`inline-block h-2 w-2 rounded-full bg-zenshi-card transition-transform duration-150 motion-reduce:transition-none ${
+                        hideInactive ? "translate-x-2.5" : "translate-x-0.5"
+                      }`}
+                    />
+                  </span>
+                  <span>{t("swarm.topology.activeOnly")}</span>
+                  {hideInactive && topology.inactiveCount > 0 ? (
+                    <span className="font-mono text-[11px] tabular-nums text-zenshi-muted">
+                      (-{topology.inactiveCount})
+                    </span>
+                  ) : null}
                 </button>
                 <button
                   type="button"
+                  role="switch"
+                  aria-checked={topology.broadcastEdgeCount > 0 && expandBroadcast}
+                  disabled={topology.broadcastEdgeCount === 0}
+                  data-testid="swarm-topology-expand-all"
+                  title={
+                    topology.broadcastEdgeCount === 0
+                      ? t("swarm.topology.expandAllEmpty")
+                      : t("swarm.topology.expandAllTooltip")
+                  }
                   onClick={() => setExpandBroadcast((v) => !v)}
-                  className={`inline-flex h-6 items-center rounded-md px-2 font-mono transition-colors duration-150 motion-reduce:transition-none ${
-                    expandBroadcast
-                      ? "bg-[var(--zenshi-fill-muted)] text-zenshi-fg"
-                      : "text-zenshi-muted hover:text-zenshi-fg"
+                  className={`inline-flex h-6 items-center gap-1.5 rounded-full border px-2 text-[11px] font-medium outline-none transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-[var(--zenshi-focus-ring)] disabled:cursor-not-allowed disabled:opacity-45 motion-reduce:transition-none ${
+                    topology.broadcastEdgeCount > 0 && expandBroadcast
+                      ? "border-zenshi-primary/45 bg-zenshi-primary/12 text-zenshi-fg"
+                      : "border-zenshi-border bg-zenshi-card text-zenshi-muted hover:border-zenshi-border-strong hover:text-zenshi-fg"
                   }`}
                 >
-                  @all
+                  <span
+                    aria-hidden="true"
+                    className={`relative inline-flex h-3 w-5 shrink-0 items-center rounded-full transition-colors duration-150 motion-reduce:transition-none ${
+                      topology.broadcastEdgeCount > 0 && expandBroadcast
+                        ? "bg-zenshi-primary"
+                        : "bg-zenshi-fg/20"
+                    }`}
+                  >
+                    <span
+                      className={`inline-block h-2 w-2 rounded-full bg-zenshi-card transition-transform duration-150 motion-reduce:transition-none ${
+                        topology.broadcastEdgeCount > 0 && expandBroadcast
+                          ? "translate-x-2.5"
+                          : "translate-x-0.5"
+                      }`}
+                    />
+                  </span>
+                  <span className="font-mono">{t("swarm.topology.expandAll")}</span>
                 </button>
               </div>
             </div>

@@ -822,6 +822,14 @@ const messages: Readonly<Record<string, string>> = Object.freeze({
   "subagents.effortInherit": "Effort: Inherit",
   "updater.available": "Update available · v{version}",
   "updater.downloading": "Downloading update… {pct}%",
-  "updater.restartToUpdate": "Restart to update to v{version}"
+  "updater.restartToUpdate": "Restart to update to v{version}",
+  "settings.models.globalMaxWorkersDesc": "Nililimitahan ang sabayang subagent, Swarm worker, at parallel tool slot (default 8 kung blangko, 0 = walang limitasyon, 1–32); awtomatikong pumipila ang sobra.",
+  "settings.models.globalMaxWorkersPlaceholder": "Default 8 (0 = walang limitasyon)",
+  "swarm.topology.activeOnly": "Aktibo lang",
+  "swarm.topology.activeOnlyTooltip": "Itago ang mga tumigil, offline, at idle na miyembro na walang direktang mention ({count} nakatago)",
+  "swarm.topology.activeOnlyAllActive": "Itago ang mga tumigil, offline, at idle na miyembro na walang direktang mention (lahat aktibo)",
+  "swarm.topology.expandAll": "Palawakin @all",
+  "swarm.topology.expandAllTooltip": "Ipakita ang @all broadcast bilang putol-putol na linya sa lahat ng miyembro",
+  "swarm.topology.expandAllEmpty": "Walang @all broadcast sa board"
 });
 export default messages;

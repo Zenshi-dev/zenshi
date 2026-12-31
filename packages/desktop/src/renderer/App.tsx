@@ -63,6 +63,7 @@ import {
 import { playApprovalNeededCue, playCompletionCue } from "./lib/sound-cues.js";
 import { applyStudioThemeToRoot } from "../shared/theme-presets.js";
 import { ChatCanvas } from "./components/chat/ChatCanvas.js";
+import { PluginDockModal } from "./components/sidebar/PluginSettingsPanel.js";
 import { RevertConfirmModal } from "./components/chat/RevertConfirmModal.js";
 import { SessionProgressBar } from "./components/chat/SessionProgressBar.js";
 import {
@@ -233,6 +234,13 @@ export function App({ client: injectedClient }: AppProps = {}) {
   const [backgroundTasks, setBackgroundTasks] = useState<readonly BackgroundTaskItem[]>([]);
   const [terminals, setTerminals] = useState<readonly TerminalSessionInfo[]>([]);
   const [artifacts, setArtifacts] = useState<readonly ArtifactSummary[]>([]);
+  const [scrollToBottomNonce, setScrollToBottomNonce] = useState(0);
+  const [pluginPanelModal, setPluginPanelModal] = useState<{
+    readonly pluginId: string;
+    readonly title: string;
+    readonly html: string;
+  } | null>(null);
+  const composerActionPluginMapRef = useRef<Map<string, string>>(new Map());
   const [gitStatus, setGitStatus] = useState<WorkspaceGitStatus | null>(null);
   const [routeTraces, setRouteTraces] = useState<readonly RouteTraceRecord[]>([]);
   const [browserState, setBrowserState] = useState<BrowserSnapshotState | null>(null);
@@ -570,6 +578,61 @@ export function App({ client: injectedClient }: AppProps = {}) {
       })
       .catch(() => undefined);
 
+    const flushPendingDeltaFor = (sessionId: string, messageId: string): void => {
+      const pendingKey = `${sessionId}::${messageId}`;
+      const buffered = pendingDeltasRef.current.get(pendingKey);
+      if (!buffered) return;
+      pendingDeltasRef.current.delete(pendingKey);
+      if (
+        pendingDeltasRef.current.size === 0 &&
+        deltaRafRef.current !== null &&
+        typeof window !== "undefined" &&
+        typeof window.cancelAnimationFrame === "function"
+      ) {
+        window.cancelAnimationFrame(deltaRafRef.current);
+        deltaRafRef.current = null;
+      }
+      if (!buffered.delta && !buffered.thinkingDelta) return;
+      const applyBuffered = (prev: SessionDetail | null): SessionDetail | null => {
+        if (!prev || prev.summary.id !== sessionId) return prev;
+        return {
+          ...prev,
+          messages: prev.messages.map((m) => {
+            if (m.id !== messageId) return m;
+            const startedMs = thinkingStartByMsgRef.current.get(m.id) ?? m.createdAt;
+            const freezeThink =
+              buffered.delta.length > 0 &&
+              Boolean(m.thinking || buffered.thinkingDelta) &&
+              m.thinkingDurationMs === undefined
+                ? Math.max(1000, Date.now() - startedMs)
+                : m.thinkingDurationMs;
+            let nextSegments = m.segments;
+            if (buffered.thinkingDelta) {
+              nextSegments = appendSegmentThinkingDelta(
+                nextSegments,
+                m.id,
+                buffered.thinkingDelta,
+              );
+            }
+            if (buffered.delta) {
+              nextSegments = appendSegmentTextDelta(nextSegments, m.id, buffered.delta);
+            }
+            return {
+              ...m,
+              content: `${m.content}${buffered.delta}`,
+              ...(buffered.thinkingDelta
+                ? { thinking: `${m.thinking ?? ""}${buffered.thinkingDelta}` }
+                : {}),
+              ...(nextSegments && nextSegments.length > 0 ? { segments: nextSegments } : {}),
+              ...(freezeThink !== undefined ? { thinkingDurationMs: freezeThink } : {}),
+            };
+          }),
+        };
+      };
+      setActiveSession(applyBuffered);
+      setSplitSession(applyBuffered);
+    };
+
     const unsubscribers: Array<() => void> = [
       client.on("window:state", (info) => {
         setWindowInfo(info);
@@ -629,11 +692,34 @@ export function App({ client: injectedClient }: AppProps = {}) {
         );
       }),
       client.on("session:message", ({ sessionId, message }) => {
+        // Discard any buffered streaming deltas for this message because the main-process
+        // snapshot is authoritative and already includes all characters up to this point.
+        const pendingKey = `${sessionId}::${message.id}`;
+        if (pendingDeltasRef.current.has(pendingKey)) {
+          pendingDeltasRef.current.delete(pendingKey);
+          if (
+            pendingDeltasRef.current.size === 0 &&
+            deltaRafRef.current !== null &&
+            typeof window !== "undefined" &&
+            typeof window.cancelAnimationFrame === "function"
+          ) {
+            window.cancelAnimationFrame(deltaRafRef.current);
+            deltaRafRef.current = null;
+          }
+        }
         if (message.artifacts && message.artifacts.length > 0) {
+          const stampedIncoming = message.artifacts.map((a) => ({
+            ...a,
+            sessionId: a.sessionId || sessionId,
+          }));
           setArtifacts((prev) => {
-            const ids = new Set(prev.map((a) => a.id));
-            const fresh = message.artifacts!.filter((a) => !ids.has(a.id));
-            return fresh.length > 0 ? [...fresh, ...prev] : prev;
+            const byId = new Map(prev.map((a) => [a.id, a]));
+            for (const art of stampedIncoming) {
+              byId.set(art.id, art);
+            }
+            const freshIds = new Set(stampedIncoming.map((a) => a.id));
+            const rest = prev.filter((a) => !freshIds.has(a.id));
+            return [...stampedIncoming, ...rest];
           });
         }
         setActiveSession((prev) => {
@@ -718,8 +804,19 @@ export function App({ client: injectedClient }: AppProps = {}) {
         }
         const existing = pendingDeltasRef.current.get(key);
         if (existing) {
-          existing.delta += delta;
-          if (thinkingDelta) existing.thinkingDelta += thinkingDelta;
+          // If a new thinking block starts after buffered text, flush the text first so segment order is preserved.
+          if (thinkingDelta && existing.delta.length > 0) {
+            flushPendingDeltaFor(sessionId, messageId);
+            pendingDeltasRef.current.set(key, {
+              sessionId,
+              messageId,
+              delta,
+              thinkingDelta,
+            });
+          } else {
+            existing.delta += delta;
+            if (thinkingDelta) existing.thinkingDelta += thinkingDelta;
+          }
         } else {
           pendingDeltasRef.current.set(key, {
             sessionId,
@@ -878,6 +975,9 @@ export function App({ client: injectedClient }: AppProps = {}) {
         }
       }),
       client.on("session:tool", ({ sessionId, messageId, toolCall }) => {
+        // Flush any buffered text/thinking BEFORE inserting the tool segment so earlier text
+        // is never appended AFTER the tool call and leaked outside the collapsed work fold.
+        flushPendingDeltaFor(sessionId, messageId);
         const applyTool = (prev: SessionDetail | null): SessionDetail | null => {
           if (!prev || prev.summary.id !== sessionId) return prev;
           return {
@@ -902,11 +1002,7 @@ export function App({ client: injectedClient }: AppProps = {}) {
         setSplitSession(applyTool);
       }),
       client.on("session:done", ({ sessionId, messageId, usage }) => {
-        const pendingKey = `${sessionId}::${messageId}`;
-        const leftover = pendingDeltasRef.current.get(pendingKey);
-        if (leftover) {
-          pendingDeltasRef.current.delete(pendingKey);
-        }
+        flushPendingDeltaFor(sessionId, messageId);
         const startedMs = thinkingStartByMsgRef.current.get(messageId);
         thinkingStartByMsgRef.current.delete(messageId);
 
@@ -916,32 +1012,14 @@ export function App({ client: injectedClient }: AppProps = {}) {
             ...prev,
             messages: prev.messages.map((m) => {
               if (m.id !== messageId) return m;
-              const nextContent = leftover ? `${m.content}${leftover.delta}` : m.content;
-              const nextThinking =
-                leftover && leftover.thinkingDelta
-                  ? `${m.thinking ?? ""}${leftover.thinkingDelta}`
-                  : m.thinking;
-              let nextSegments = m.segments;
-              if (leftover?.thinkingDelta) {
-                nextSegments = appendSegmentThinkingDelta(
-                  nextSegments,
-                  m.id,
-                  leftover.thinkingDelta,
-                );
-              }
-              if (leftover?.delta) {
-                nextSegments = appendSegmentTextDelta(nextSegments, m.id, leftover.delta);
-              }
-              nextSegments = freezeTrailingThinkingSegment(nextSegments);
+              const nextSegments = freezeTrailingThinkingSegment(m.segments);
               const finalThinkMs =
                 m.thinkingDurationMs ??
-                (nextThinking
+                (m.thinking
                   ? Math.max(1000, Date.now() - (startedMs ?? m.createdAt))
                   : undefined);
               return {
                 ...m,
-                content: nextContent,
-                ...(nextThinking !== undefined ? { thinking: nextThinking } : {}),
                 ...(nextSegments && nextSegments.length > 0 ? { segments: nextSegments } : {}),
                 ...(finalThinkMs !== undefined ? { thinkingDurationMs: finalThinkMs } : {}),
                 ...(usage ? { usage } : {}),
@@ -960,6 +1038,9 @@ export function App({ client: injectedClient }: AppProps = {}) {
       }),
       client.on("session:queue", ({ sessionId, queuedTurns }) => {
         setActiveSession((prev) =>
+          prev && prev.summary.id === sessionId ? { ...prev, queuedTurns } : prev,
+        );
+        setSplitSession((prev) =>
           prev && prev.summary.id === sessionId ? { ...prev, queuedTurns } : prev,
         );
       }),
@@ -1636,6 +1717,7 @@ export function App({ client: injectedClient }: AppProps = {}) {
   const handleSelectSession = useCallback(
     (sessionId: string) => {
       setActiveSection("chat");
+      setSelectedArtifactId(null);
       pushNavEntry({ section: "chat", sessionId });
       void client
         .invoke("session.get", { sessionId })
@@ -2211,12 +2293,14 @@ export function App({ client: injectedClient }: AppProps = {}) {
       if (action === "noop") return;
 
       setThreadDrafts((prev) => clearThreadDraftText(prev, sid));
+      setScrollToBottomNonce((n) => n + 1);
 
       try {
         if (action === "steer") {
           const res = await client.invoke("session.steer", {
             sessionId: sid,
             instruction: trimmed,
+            ...(attachments.length > 0 ? { attachments } : {}),
           });
           setActiveSession((prev) =>
             prev && prev.summary.id === sid ? { ...prev, queuedTurns: res.queuedTurns } : prev,
@@ -2228,6 +2312,7 @@ export function App({ client: injectedClient }: AppProps = {}) {
           const res = await client.invoke("session.followUp", {
             sessionId: sid,
             instruction: trimmed,
+            ...(attachments.length > 0 ? { attachments } : {}),
           });
           setActiveSession((prev) =>
             prev && prev.summary.id === sid ? { ...prev, queuedTurns: res.queuedTurns } : prev,
@@ -2532,10 +2617,15 @@ export function App({ client: injectedClient }: AppProps = {}) {
               ? { ...prev, queuedTurns: res.queuedTurns }
               : prev,
           );
+          if (!res.ok) {
+            showNotice(res.error ?? tApp("notice.sendFailed"));
+          }
         })
-        .catch(() => {});
+        .catch((err: unknown) => {
+          showNotice(err instanceof Error ? err.message : tApp("notice.sendFailed"));
+        });
     },
-    [activeSessionId, client],
+    [activeSessionId, client, showNotice, tApp],
   );
 
   const handleRespondApproval = useCallback(
@@ -2554,14 +2644,24 @@ export function App({ client: injectedClient }: AppProps = {}) {
     [client],
   );
 
-  const handleOpenArtifact = useCallback((artifact: ArtifactSummary) => {
-    setArtifacts((prev) =>
-      prev.some((a) => a.id === artifact.id) ? prev : [artifact, ...prev],
-    );
-    setSelectedArtifactId(artifact.id);
-    setAuxPaneTab("artifacts");
-    setAuxPaneOpen(true);
-  }, []);
+  const handleOpenArtifact = useCallback(
+    (artifact: ArtifactSummary) => {
+      const scoped: ArtifactSummary =
+        artifact.sessionId || !activeSessionId
+          ? artifact
+          : { ...artifact, sessionId: activeSessionId };
+      setArtifacts((prev) => {
+        const exists = prev.some((a) => a.id === scoped.id);
+        return exists
+          ? prev.map((a) => (a.id === scoped.id ? scoped : a))
+          : [scoped, ...prev];
+      });
+      setSelectedArtifactId(scoped.id);
+      setAuxPaneTab("artifacts");
+      setAuxPaneOpen(true);
+    },
+    [activeSessionId],
+  );
 
   const handleSelectSlashFromPalette = useCallback(
     (commandName: string) => {
@@ -2584,6 +2684,33 @@ export function App({ client: injectedClient }: AppProps = {}) {
     if (!activeSessionId) return [];
     return subagents.filter((s) => s.parentSessionId === activeSessionId);
   }, [shareAgentsAcrossSessions, subagents, activeSessionId]);
+
+  const visibleArtifacts = useMemo(() => {
+    if (!activeSessionId) return [];
+    const byKey = new Map<string, ArtifactSummary>();
+    const put = (art: ArtifactSummary) => {
+      const stamped: ArtifactSummary = { ...art, sessionId: activeSessionId };
+      const dedupeKey = stamped.path ? `${stamped.id}::${stamped.path.toLowerCase()}` : stamped.id;
+      const existing = byKey.get(dedupeKey) ?? byKey.get(stamped.id);
+      if (!existing || stamped.updatedAt >= existing.updatedAt) {
+        byKey.set(stamped.id, stamped);
+      }
+    };
+    for (const art of artifacts) {
+      if (art.sessionId === activeSessionId) {
+        put(art);
+      }
+    }
+    if (activeSession && activeSession.summary.id === activeSessionId) {
+      for (const msg of activeSession.messages) {
+        if (!msg.artifacts) continue;
+        for (const art of msg.artifacts) {
+          put(art);
+        }
+      }
+    }
+    return [...byKey.values()].sort((a, b) => b.updatedAt - a.updatedAt);
+  }, [activeSession, activeSessionId, artifacts]);
 
   const activeSessionHasSwarmActivity = useMemo(() => {
     if (!activeSession) return false;
@@ -3403,6 +3530,7 @@ export function App({ client: injectedClient }: AppProps = {}) {
                 )}
                 onRespondQuestion={handleRespondQuestion}
                 savedScrollTop={activeDraft.scrollTop}
+                scrollToBottomNonce={scrollToBottomNonce}
                 onScrollPositionChange={handleScrollPositionChange}
                 onForkMessage={handleForkMessage}
                 onRevertMessage={handleRequestRevertMessage}
@@ -3836,15 +3964,36 @@ export function App({ client: injectedClient }: AppProps = {}) {
                     .invoke("plugins.listComposerActions", {
                       ...(activeSessionId ? { sessionId: activeSessionId } : {}),
                     })
-                    .then((res) => res.actions)
+                    .then((res) => {
+                      const nextMap = new Map<string, string>();
+                      for (const act of res.actions) {
+                        nextMap.set(act.id, act.pluginId);
+                      }
+                      composerActionPluginMapRef.current = nextMap;
+                      return res.actions;
+                    })
                 }
-                onInvokeComposerAction={(actionId, draft) =>
-                  client.invoke("plugins.invokeComposerAction", {
+                onInvokeComposerAction={async (actionId, draft) => {
+                  const res = await client.invoke("plugins.invokeComposerAction", {
                     ...(activeSessionId ? { sessionId: activeSessionId } : {}),
                     actionId,
                     draft,
-                  })
-                }
+                  });
+                  if (res.notice) {
+                    showNotice(res.notice);
+                  }
+                  if (res.action === "openPanel" && res.html) {
+                    const pluginId =
+                      composerActionPluginMapRef.current.get(actionId) ??
+                      (actionId.includes(":") ? actionId.split(":")[0]! : actionId);
+                    setPluginPanelModal({
+                      pluginId,
+                      title: res.title || actionId,
+                      html: res.html,
+                    });
+                  }
+                  return res;
+                }}
                 onOpenProjectPath={handleOpenProjectPath}
                 onCreateWorktree={handleCreateWorktree}
                 onChangeExecutionPolicy={handleChangeExecutionPolicy}
@@ -4052,7 +4201,7 @@ export function App({ client: injectedClient }: AppProps = {}) {
                 : undefined
             }
             tasks={backgroundTasks}
-            artifacts={artifacts}
+            artifacts={visibleArtifacts}
             selectedArtifactId={selectedArtifactId}
             onSelectArtifact={setSelectedArtifactId}
             plugins={plugins}
@@ -4267,6 +4416,23 @@ export function App({ client: injectedClient }: AppProps = {}) {
         onConversationOnlyChange={handleConversationOnlyChange}
         onClose={() => setRevertModal(null)}
         onConfirm={handleConfirmRevert}
+      />
+      <PluginDockModal
+        open={Boolean(pluginPanelModal)}
+        pluginId={pluginPanelModal?.pluginId ?? ""}
+        title={pluginPanelModal?.title ?? ""}
+        html={pluginPanelModal?.html ?? ""}
+        sessionId={activeSessionId}
+        providers={(settings?.routing.endpoints ?? []).map((ep) => ({
+          id: ep.id,
+          name: ep.label?.trim() || ep.id,
+          model: ep.model,
+          protocol: ep.dialect,
+          ...(ep.baseUrl ? { baseUrl: ep.baseUrl } : {}),
+          enabled: ep.enabled !== false,
+        }))}
+        client={client}
+        onClose={() => setPluginPanelModal(null)}
       />
       <TooltipLayer />
       </div>

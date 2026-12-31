@@ -822,6 +822,14 @@ const messages: Readonly<Record<string, string>> = Object.freeze({
   "subagents.effortInherit": "Effort: Inherit",
   "updater.available": "Update available · v{version}",
   "updater.downloading": "Downloading update… {pct}%",
-  "updater.restartToUpdate": "Restart to update to v{version}"
+  "updater.restartToUpdate": "Restart to update to v{version}",
+  "settings.models.globalMaxWorkersDesc": "Limitează subagenții, workerii Swarm și sloturile paralele de instrumente active simultan (implicit 8 dacă e gol, 0 = nelimitat, 1–32); restul intră automat în coadă.",
+  "settings.models.globalMaxWorkersPlaceholder": "Implicit 8 (0 = nelimitat)",
+  "swarm.topology.activeOnly": "Doar activi",
+  "swarm.topology.activeOnlyTooltip": "Ascunde membrii opriți, offline sau inactivi fără mențiuni directe ({count} ascunși)",
+  "swarm.topology.activeOnlyAllActive": "Ascunde membrii opriți, offline sau inactivi fără mențiuni directe (toți sunt activi)",
+  "swarm.topology.expandAll": "Extinde @all",
+  "swarm.topology.expandAllTooltip": "Afișează mesajele @all ca linii punctate către fiecare membru",
+  "swarm.topology.expandAllEmpty": "Nu există difuzări @all pe tablă"
 });
 export default messages;

@@ -822,6 +822,14 @@ const messages: Readonly<Record<string, string>> = Object.freeze({
   "subagents.effortInherit": "思考レベル：継承",
   "updater.available": "Update available · v{version}",
   "updater.downloading": "Downloading update… {pct}%",
-  "updater.restartToUpdate": "Restart to update to v{version}"
+  "updater.restartToUpdate": "Restart to update to v{version}",
+  "settings.models.globalMaxWorkersDesc": "同時実行するサブエージェント、スウォームワーカー、並列ツールの枠数を制限します（空欄で既定 8、0 = 無制限、1–32）。超過分は自動で待機します。",
+  "settings.models.globalMaxWorkersPlaceholder": "既定 8（0 = 無制限）",
+  "swarm.topology.activeOnly": "アクティブのみ",
+  "swarm.topology.activeOnlyTooltip": "停止・オフラインおよび直接メンションのない待機メンバーを非表示（{count} 件非表示）",
+  "swarm.topology.activeOnlyAllActive": "停止・オフラインおよび直接メンションのない待機メンバーを非表示（現在すべてアクティブ）",
+  "swarm.topology.expandAll": "@all を展開",
+  "swarm.topology.expandAllTooltip": "@all ブロードキャストを全メンバーへの破線エッジとして描画します",
+  "swarm.topology.expandAllEmpty": "ボードに @all ブロードキャストがありません"
 });
 export default messages;

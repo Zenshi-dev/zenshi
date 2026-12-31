@@ -822,6 +822,14 @@ const messages: Readonly<Record<string, string>> = Object.freeze({
   "subagents.effortInherit": "Effort: Inherit",
   "updater.available": "Update available · v{version}",
   "updater.downloading": "Downloading update… {pct}%",
-  "updater.restartToUpdate": "Restart to update to v{version}"
+  "updater.restartToUpdate": "Restart to update to v{version}",
+  "settings.models.globalMaxWorkersDesc": "Omezuje souběžně běžící subagenty, Swarm workery a paralelní sloty nástrojů (výchozí 8, 0 = bez omezení, 1–32); nadbytečné úlohy se zařadí do fronty.",
+  "settings.models.globalMaxWorkersPlaceholder": "Výchozí 8 (0 = bez limitu)",
+  "swarm.topology.activeOnly": "Jen aktivní",
+  "swarm.topology.activeOnlyTooltip": "Skrýt zastavené, offline a nečinné členy bez přímých zmínek (skryto: {count})",
+  "swarm.topology.activeOnlyAllActive": "Skrýt zastavené, offline a nečinné členy bez přímých zmínek (všichni jsou aktivní)",
+  "swarm.topology.expandAll": "Rozbalit @all",
+  "swarm.topology.expandAllTooltip": "Vykreslit zprávy @all jako přerušované hrany ke všem členům",
+  "swarm.topology.expandAllEmpty": "Na nástěnce nejsou žádné zprávy @all"
 });
 export default messages;

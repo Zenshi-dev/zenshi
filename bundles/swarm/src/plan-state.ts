@@ -35,6 +35,7 @@ export interface PlanScreenshot {
 
 export interface SwarmPlanState {
   readonly schemaVersion: 1;
+  readonly sessionId?: string;
   readonly updatedAt: string;
   readonly goal: PlanGoal;
   readonly tasks: readonly PlanTask[];
@@ -174,6 +175,9 @@ export function validatePlanState(raw: unknown): SwarmPlanState {
 
   return {
     schemaVersion: 1,
+    ...(typeof raw.sessionId === "string" && raw.sessionId.trim().length > 0
+      ? { sessionId: raw.sessionId }
+      : {}),
     updatedAt:
       typeof raw.updatedAt === "string" ? raw.updatedAt : new Date().toISOString(),
     goal: {
@@ -186,9 +190,13 @@ export function validatePlanState(raw: unknown): SwarmPlanState {
   };
 }
 
-export function createEmptyPlanState(goal: PlanGoal = { title: "", line: "" }): SwarmPlanState {
+export function createEmptyPlanState(
+  goal: PlanGoal = { title: "", line: "" },
+  sessionId?: string,
+): SwarmPlanState {
   return {
     schemaVersion: 1,
+    ...(sessionId !== undefined ? { sessionId } : {}),
     updatedAt: new Date().toISOString(),
     goal,
     tasks: [],
@@ -226,13 +234,22 @@ export class PlanStateStore {
     await atomicWriteUtf8(this.filePath, `${JSON.stringify(plan, null, 2)}\n`);
   }
 
-  public async init(initialGoal?: PlanGoal): Promise<SwarmPlanState> {
+  public async init(initialGoal?: PlanGoal, sessionId?: string): Promise<SwarmPlanState> {
     return await withPathQueue(this.filePath, async () => {
       const existing = await this.readUnlocked();
       if (existing !== undefined) {
+        if (sessionId !== undefined && sessionId !== existing.sessionId) {
+          const updated: SwarmPlanState = {
+            ...existing,
+            sessionId,
+            updatedAt: new Date().toISOString(),
+          };
+          await this.writeUnlocked(updated);
+          return updated;
+        }
         return existing;
       }
-      const created = createEmptyPlanState(initialGoal);
+      const created = createEmptyPlanState(initialGoal, sessionId);
       await this.writeUnlocked(created);
       return created;
     });
@@ -251,6 +268,7 @@ export class PlanStateStore {
       const existing = await this.readUnlocked();
       const candidate: SwarmPlanState = validatePlanState({
         schemaVersion: 1,
+        ...(existing?.sessionId !== undefined ? { sessionId: existing.sessionId } : {}),
         updatedAt: new Date().toISOString(),
         goal: input.goal,
         tasks: input.tasks,

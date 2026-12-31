@@ -78,6 +78,9 @@ export type PluginHookEvent =
   | "turn:before"
   | "turn:after"
   | "turn:complete"
+  | "step:before"
+  | "subagent:start"
+  | "subagent:end"
   | "tool:before"
   | "tool:after"
   | "context:transform"
@@ -87,6 +90,36 @@ export type PluginHookEvent =
   | "providers:updated"
   | "plugin:reload"
   | (string & {});
+
+export interface StepBeforeHookData {
+  readonly sessionId: string;
+  readonly turn: number;
+  readonly step: number;
+  readonly providerId: string;
+  readonly model: string;
+  readonly callCount: number;
+  readonly callsByProvider: Readonly<Record<string, number>>;
+  readonly isSubagent: boolean;
+  readonly parentSessionId?: string;
+}
+
+export interface SubagentStartHookData {
+  readonly id: string;
+  readonly runId: string;
+  readonly name: string;
+  readonly parentSessionId: string;
+  readonly providerId?: string;
+  readonly model?: string;
+}
+
+export interface SubagentEndHookData {
+  readonly id: string;
+  readonly runId: string;
+  readonly name: string;
+  readonly parentSessionId: string;
+  readonly stopReason?: string;
+  readonly lastAssistantText?: string;
+}
 
 export interface PluginProviderInfo {
   /** Stable provider/endpoint ID matching `providerId` / `endpointId` in `request:beforeSend`. */
@@ -231,6 +264,78 @@ export interface PluginSessionSendMessageResult {
   readonly reason?: string;
 }
 
+export interface PluginSessionInfo {
+  readonly id: string;
+  readonly cwd: string;
+  readonly groupId?: string;
+  readonly providerId?: string;
+  readonly model: string;
+  readonly reasoningEffort?: string;
+  readonly status: "idle" | "running";
+  readonly callCount: number;
+  readonly callsByProvider: Readonly<Record<string, number>>;
+  readonly turnCount: number;
+  readonly queuedCount: number;
+  readonly isSubagent: boolean;
+  readonly parentSessionId?: string;
+}
+
+export interface PluginSessionMessageSnapshot {
+  readonly id: string;
+  readonly role: string;
+  readonly text: string;
+  readonly providerId?: string;
+  readonly model?: string;
+  readonly interrupted?: boolean;
+  readonly timestamp: number;
+}
+
+export interface PluginSessionCreateOptions {
+  readonly cwd?: string;
+  readonly groupId?: string;
+  readonly model?: string;
+  readonly reasoningEffort?: string;
+  readonly initialPrompt?: string;
+  readonly start?: boolean;
+  readonly parentSessionId?: string;
+  readonly metadata?: Readonly<Record<string, unknown>>;
+}
+
+export interface PluginSessionCreateResult {
+  readonly ok: boolean;
+  readonly sessionId?: string;
+  readonly error?: string;
+}
+
+export interface PluginSubagentInfo {
+  readonly id: string;
+  readonly runId: string;
+  readonly name: string;
+  readonly status: string;
+  readonly parentSessionId: string;
+  readonly providerId?: string;
+  readonly model?: string;
+}
+
+export type PluginRpcHandler = (
+  payload: unknown,
+  context: {
+    readonly method: string;
+    readonly signal: AbortSignal;
+  },
+) => Promise<unknown> | unknown;
+
+export interface PluginRpcFacade {
+  /** Register a host-guarded RPC method callable by UI surfaces via `window.zenshiPlugin.call(method, payload)`. */
+  handle(method: string, handler: PluginRpcHandler): Disposable;
+}
+
+export interface PluginRpcCallResult {
+  readonly ok: boolean;
+  readonly result?: unknown;
+  readonly error?: string;
+}
+
 export interface PluginLlmCompleteOptions {
   readonly prompt: string;
   readonly system?: string;
@@ -274,6 +379,12 @@ export type PluginComposerEditDirective =
       readonly notice?: string;
     }
   | {
+      readonly action: "openPanel";
+      readonly title: string;
+      readonly html: string;
+      readonly notice?: string;
+    }
+  | {
       readonly action: "noop";
       readonly notice?: string;
     };
@@ -282,6 +393,8 @@ export interface PluginComposerActionDefinition {
   readonly id: string;
   readonly label: string;
   readonly tooltip?: string;
+  /** Optional sandboxed HTML panel opened directly when triggered (backed by `window.zenshiPlugin.call`). */
+  readonly panelHtml?: string;
   readonly onTrigger: (
     draft: PluginComposerDraftSnapshot,
   ) => Promise<PluginComposerEditDirective | void> | PluginComposerEditDirective | void;
@@ -292,6 +405,7 @@ export interface PluginComposerActionSnapshot {
   readonly pluginId: string;
   readonly label: string;
   readonly tooltip?: string;
+  readonly panelHtml?: string;
 }
 
 export interface PluginUiFacade {
@@ -304,6 +418,22 @@ export interface PluginSessionFacade {
   compact(options?: PluginSessionCompactOptions): Promise<PluginSessionCompactResult>;
   /** Queue a guarded follow-up user message into the active session (e.g. for custom auto-continue plugins). */
   sendMessage?(text: string): Promise<PluginSessionSendMessageResult>;
+  /** Inspect current session metadata, status, and per-provider model call counters. */
+  getInfo?(sessionId?: string): Promise<PluginSessionInfo | undefined>;
+  /** Read recent message snapshots from the session (read-only). */
+  getMessages?(options?: {
+    readonly sessionId?: string;
+    readonly limit?: number;
+  }): Promise<readonly PluginSessionMessageSnapshot[]>;
+  /** Create a new host-managed session (guarded against re-entrancy and runaway loops). */
+  create?(options: PluginSessionCreateOptions): Promise<PluginSessionCreateResult>;
+  /** List subagents and swarm workers owned by the session. */
+  listSubagents?(sessionId?: string): Promise<readonly PluginSubagentInfo[]>;
+  /** Inject a mid-turn steering instruction into the session, optionally interrupting the current step. */
+  steer?(
+    text: string,
+    options?: { readonly sessionId?: string; readonly interrupt?: boolean },
+  ): Promise<PluginSessionSendMessageResult>;
 }
 
 export interface PluginHookPayload {
@@ -326,6 +456,8 @@ export interface PluginHookResult {
   readonly action?: "retry" | "abort" | "continue" | "default";
   /** Optional follow-up prompt returned by `turn:complete` / `session:idle` hooks when `action === "continue"`. */
   readonly continuePrompt?: string;
+  /** Optional prompt instruction appended cleanly by `step:before` hooks for that step. */
+  readonly injectPrompt?: string;
   /** Optional backoff delay override in ms returned by `request:afterError` hooks (clamped to 0..60000). */
   readonly delayMs?: number;
   /** Optional request to run guarded session compaction before retrying from `request:afterError`. */
@@ -366,6 +498,7 @@ export interface PluginContext {
   readonly session: PluginSessionFacade;
   readonly llm?: PluginLlmFacade;
   readonly ui?: PluginUiFacade;
+  readonly rpc?: PluginRpcFacade;
   readonly invalidated: boolean;
   onDispose(fn: DisposeFn): Disposable;
   provide<T>(seam: SeamToken<T>, impl: T): Disposable;

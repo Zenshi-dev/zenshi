@@ -3596,8 +3596,9 @@ export class WorkspaceService {
       }
     }
 
-    const active = members.length > 0 || messages.length > 0 || threads.length > 0;
-    if (active && !goal.trim()) {
+    const active = members.some((m) => m.state === "working");
+    const hasSwarmData = members.length > 0 || messages.length > 0 || threads.length > 0;
+    if (hasSwarmData && !goal.trim()) {
       const workerWithBrief = members.find(
         (m) => m.name.toLowerCase() !== "coordinator" && m.taskSummary && m.taskSummary.trim(),
       );
@@ -3632,10 +3633,10 @@ export class WorkspaceService {
       active,
       goal,
       cwd: root,
-      ...(typeof planRaw?.["sessionId"] === "string"
-        ? { sessionId: planRaw["sessionId"] }
-        : typeof membersRaw?.["sessionId"] === "string"
-          ? { sessionId: membersRaw["sessionId"] }
+      ...(typeof planRaw?.["sessionId"] === "string" && planRaw["sessionId"].trim().length > 0
+        ? { sessionId: planRaw["sessionId"].trim() }
+        : typeof membersRaw?.["sessionId"] === "string" && membersRaw["sessionId"].trim().length > 0
+          ? { sessionId: membersRaw["sessionId"].trim() }
           : {}),
       updatedAt: Date.now(),
       threads,

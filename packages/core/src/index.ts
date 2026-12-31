@@ -90,6 +90,7 @@ export {
   type AgentSessionStats,
   type CancelQueuedTurnTarget,
   type QueuedTurnsSnapshot,
+  type SteerOptions,
   type ZenshiAgentOptions,
 } from "./agent.js";
 

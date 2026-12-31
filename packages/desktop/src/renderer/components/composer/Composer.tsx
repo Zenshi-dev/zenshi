@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   ArrowRight,
   ArrowUp,
@@ -567,6 +568,7 @@ export interface ComposerProps {
       readonly pluginId: string;
       readonly label: string;
       readonly tooltip?: string;
+      readonly panelHtml?: string;
     }[]
   >;
   readonly onInvokeComposerAction?: (
@@ -578,9 +580,17 @@ export interface ComposerProps {
       readonly selectedText: string;
     },
   ) => Promise<{
-    readonly action: "insert" | "replaceSelection" | "replaceAll" | "setCursor" | "noop";
+    readonly action:
+      | "insert"
+      | "replaceSelection"
+      | "replaceAll"
+      | "setCursor"
+      | "openPanel"
+      | "noop";
     readonly text?: string;
     readonly cursor?: number;
+    readonly title?: string;
+    readonly html?: string;
     readonly notice?: string;
   }>;
 }
@@ -712,15 +722,24 @@ export function Composer({
 
   const applyPluginComposerDirective = (
     directive: {
-      readonly action: "insert" | "replaceSelection" | "replaceAll" | "setCursor" | "noop";
+      readonly action:
+        | "insert"
+        | "replaceSelection"
+        | "replaceAll"
+        | "setCursor"
+        | "openPanel"
+        | "noop";
       readonly text?: string;
       readonly cursor?: number;
+      readonly title?: string;
+      readonly html?: string;
+      readonly notice?: string;
     },
     start: number,
     end: number,
   ) => {
     const el = textareaRef.current;
-    if (directive.action === "noop") return;
+    if (directive.action === "noop" || directive.action === "openPanel") return;
     if (directive.action === "setCursor") {
       const pos = Math.max(0, Math.min(draftText.length, directive.cursor ?? end));
       requestAnimationFrame(() => {
@@ -981,6 +1000,18 @@ export function Composer({
     window.addEventListener("keydown", onEsc);
     return () => window.removeEventListener("keydown", onEsc);
   }, [openMenu]);
+  useEffect(() => {
+    if (!previewAttachment) return;
+    const onEsc = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") {
+        ev.preventDefault();
+        closeAttachmentModal();
+      }
+    };
+    window.addEventListener("keydown", onEsc);
+    return () => window.removeEventListener("keydown", onEsc);
+  }, [previewAttachment, closeAttachmentModal]);
+
   const effectiveCommands = slashCommands.length > 0 ? slashCommands : DEFAULT_SLASH_COMMANDS;
 
   const slashMatch = useMemo(
@@ -1858,112 +1889,141 @@ export function Composer({
               </div>
             ) : null}
 
-            {previewAttachment ? (
-              <div
-                className="zenshi-scrim fixed inset-0 z-50 flex items-center justify-center p-4"
-                onClick={closeAttachmentModal}
-                onKeyDown={(e) => {
-                  if (e.key === "Escape") {
-                    e.stopPropagation();
-                    closeAttachmentModal();
-                  }
-                }}
-              >
-                <div
-                  role="dialog"
-                  aria-modal="true"
-                  aria-label={previewAttachment.name}
-                  data-testid="composer-attachment-modal"
-                  onClick={(e) => e.stopPropagation()}
-                  className="flex w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-zenshi-border-strong bg-zenshi-surface p-4 text-xs"
-                  style={{ boxShadow: "var(--zenshi-shadow-md)" }}
-                >
-                  <div className="mb-3 flex items-center justify-between gap-3">
-                    <div className="flex min-w-0 items-center gap-2">
-                      <span className="truncate font-medium text-sm text-zenshi-fg">
-                        {previewAttachment.chipKind === "paste"
-                          ? locale.startsWith("zh")
-                            ? "粘贴代码片段"
-                            : "Pasted text"
-                          : previewAttachment.name}
-                      </span>
-                      {previewAttachment.textContent !== undefined ? (
-                        <span className="shrink-0 font-mono text-[11px] tabular-nums text-zenshi-muted">
-                          {locale.startsWith("zh")
-                            ? `${previewEditDraft.split(/\r?\n/).length} 行 · ${formatByteSize(previewEditDraft.length)}`
-                            : `${previewEditDraft.split(/\r?\n/).length} lines · ${formatByteSize(previewEditDraft.length)}`}
-                        </span>
-                      ) : null}
-                    </div>
-                    <button
-                      type="button"
-                      onClick={closeAttachmentModal}
-                      aria-label={t("common.cancel")}
-                      className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-zenshi-muted outline-none transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg focus-visible:ring-1 focus-visible:ring-zenshi-primary/40 motion-reduce:transition-none"
+            {previewAttachment && typeof document !== "undefined"
+              ? createPortal(
+                  <div
+                    data-state="open"
+                    className="zenshi-scrim fixed inset-0 z-[120] flex items-center justify-center p-4"
+                    style={{ backgroundColor: "var(--zenshi-scrim)" }}
+                    onClick={closeAttachmentModal}
+                    onKeyDown={(e) => {
+                      if (e.key === "Escape") {
+                        e.stopPropagation();
+                        closeAttachmentModal();
+                      }
+                    }}
+                  >
+                    <div
+                      role="dialog"
+                      aria-modal="true"
+                      aria-label={previewAttachment.name}
+                      data-testid="composer-attachment-modal"
+                      data-state="open"
+                      onClick={(e) => e.stopPropagation()}
+                      className="zenshi-dialog flex max-h-[min(85vh,calc(100vh-2rem))] w-full max-w-2xl flex-col overflow-hidden rounded-xl border border-zenshi-border bg-zenshi-bg text-xs shadow-2xl"
                     >
-                      <X className="h-3.5 w-3.5" aria-hidden="true" />
-                    </button>
-                  </div>
-
-                  {previewAttachment.previewDataUrl ? (
-                    <div className="flex items-center justify-center overflow-hidden rounded-xl border border-zenshi-border bg-zenshi-card p-1.5">
-                      <img
-                        src={previewAttachment.previewDataUrl}
-                        alt={previewAttachment.name}
-                        className="max-h-[65vh] rounded-md object-contain"
-                      />
-                    </div>
-                  ) : previewAttachment.textContent !== undefined ? (
-                    <>
-                      <div className="flex h-[min(60vh,480px)] flex-col overflow-hidden rounded-lg border border-zenshi-border bg-zenshi-card">
-                        <textarea
-                          value={previewEditDraft}
-                          onChange={(e) => setPreviewEditDraft(e.target.value)}
-                          onKeyDown={(e) => {
-                            if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
-                              e.preventDefault();
-                              if (previewEditDraft !== (previewAttachment.textContent ?? "")) {
-                                saveAttachmentEdit(previewAttachment, previewEditDraft);
-                              }
-                            }
-                          }}
-                          aria-label={
-                            locale.startsWith("zh") ? "编辑粘贴代码片段" : "Edit pasted text"
-                          }
-                          data-testid="pasted-attachment-editor"
-                          spellCheck={false}
-                          className="min-h-0 flex-1 resize-none bg-transparent p-3 font-mono text-xs leading-relaxed text-zenshi-fg outline-none focus-visible:ring-2 focus-visible:ring-zenshi-primary/40"
-                        />
-                      </div>
-                      <div className="mt-3 flex items-center justify-end gap-2">
+                      {/* Fixed Header */}
+                      <div className="flex shrink-0 items-center justify-between gap-3 border-b border-zenshi-border px-4 py-3">
+                        <div className="flex min-w-0 items-center gap-2">
+                          <span className="truncate text-sm font-medium text-zenshi-fg">
+                            {previewAttachment.chipKind === "paste"
+                              ? locale.startsWith("zh")
+                                ? "粘贴代码片段"
+                                : "Pasted text"
+                              : previewAttachment.name}
+                          </span>
+                          {previewAttachment.textContent !== undefined ? (
+                            <span className="shrink-0 font-mono text-[11px] tabular-nums text-zenshi-muted">
+                              {locale.startsWith("zh")
+                                ? `${previewEditDraft.split(/\r?\n/).length} 行 · ${formatByteSize(previewEditDraft.length)}`
+                                : `${previewEditDraft.split(/\r?\n/).length} lines · ${formatByteSize(previewEditDraft.length)}`}
+                            </span>
+                          ) : previewAttachment.sizeBytes !== undefined ? (
+                            <span className="shrink-0 font-mono text-[11px] tabular-nums text-zenshi-muted">
+                              {formatByteSize(previewAttachment.sizeBytes)}
+                            </span>
+                          ) : null}
+                        </div>
                         <button
                           type="button"
                           onClick={closeAttachmentModal}
-                          className="inline-flex h-8 items-center rounded-lg border border-zenshi-border bg-zenshi-bg px-3 text-xs text-zenshi-fg-secondary transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg motion-reduce:transition-none"
+                          aria-label={t("common.cancel")}
+                          className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-zenshi-muted outline-none transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg focus-visible:ring-2 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none"
                         >
-                          {t("common.cancel")}
-                        </button>
-                        <button
-                          type="button"
-                          data-testid="pasted-attachment-save-btn"
-                          disabled={previewEditDraft === (previewAttachment.textContent ?? "")}
-                          onClick={() =>
-                            saveAttachmentEdit(previewAttachment, previewEditDraft)
-                          }
-                          className="inline-flex h-8 items-center rounded-lg bg-zenshi-primary px-3.5 text-xs font-medium text-zenshi-primary-fg transition-opacity duration-150 hover:opacity-90 disabled:opacity-45 motion-reduce:transition-none"
-                        >
-                          {locale.startsWith("zh") ? "保存" : "Save"}
+                          <X className="h-3.5 w-3.5" aria-hidden="true" />
                         </button>
                       </div>
-                    </>
-                  ) : (
-                    <pre className="max-h-[60vh] overflow-auto rounded-lg border border-zenshi-border bg-zenshi-card p-3 font-mono text-[11px] text-zenshi-fg-secondary">
-                      {previewAttachment.path ?? previewAttachment.name}
-                    </pre>
-                  )}
-                </div>
-              </div>
-            ) : null}
+
+                      {/* Scrollable / Flexible Body */}
+                      {previewAttachment.previewDataUrl ? (
+                        <div className="flex min-h-0 flex-1 items-center justify-center overflow-auto bg-zenshi-card p-4">
+                          <img
+                            src={previewAttachment.previewDataUrl}
+                            alt={previewAttachment.name}
+                            className="max-h-full max-w-full rounded-md object-contain"
+                          />
+                        </div>
+                      ) : previewAttachment.textContent !== undefined ? (
+                        <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-zenshi-card">
+                          <textarea
+                            value={previewEditDraft}
+                            onChange={(e) => setPreviewEditDraft(e.target.value)}
+                            onKeyDown={(e) => {
+                              if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+                                e.preventDefault();
+                                if (previewEditDraft !== (previewAttachment.textContent ?? "")) {
+                                  saveAttachmentEdit(previewAttachment, previewEditDraft);
+                                }
+                              }
+                            }}
+                            aria-label={
+                              locale.startsWith("zh") ? "编辑粘贴代码片段" : "Edit pasted text"
+                            }
+                            data-testid="pasted-attachment-editor"
+                            spellCheck={false}
+                            className="min-h-[240px] w-full flex-1 resize-none overflow-y-auto bg-transparent px-4 py-3 font-mono text-xs leading-relaxed text-zenshi-fg outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--zenshi-focus-ring)]"
+                          />
+                        </div>
+                      ) : (
+                        <div className="flex min-h-0 flex-1 flex-col overflow-auto bg-zenshi-card p-4">
+                          <pre className="font-mono text-[11px] text-zenshi-fg-secondary">
+                            {previewAttachment.path ?? previewAttachment.name}
+                          </pre>
+                        </div>
+                      )}
+
+                      {/* Fixed Footer */}
+                      <div className="flex shrink-0 items-center justify-between gap-2 border-t border-zenshi-border px-4 py-3">
+                        <button
+                          type="button"
+                          data-testid="pasted-attachment-remove-btn"
+                          onClick={() => {
+                            const targetId = previewAttachment.id;
+                            closeAttachmentModal();
+                            onAttachmentsChange(attachments.filter((item) => item.id !== targetId));
+                          }}
+                          className="inline-flex h-8 items-center rounded-md px-2.5 text-xs text-zenshi-danger outline-none transition-colors duration-150 hover:bg-[var(--zenshi-hover)] focus-visible:ring-2 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none"
+                        >
+                          {locale.startsWith("zh") ? "移除" : "Remove"}
+                        </button>
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={closeAttachmentModal}
+                            className="inline-flex h-8 items-center rounded-md border border-zenshi-border bg-zenshi-card px-3 text-xs text-zenshi-fg-secondary outline-none transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg focus-visible:ring-2 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none"
+                          >
+                            {t("common.cancel")}
+                          </button>
+                          {previewAttachment.textContent !== undefined ? (
+                            <button
+                              type="button"
+                              data-testid="pasted-attachment-save-btn"
+                              disabled={previewEditDraft === (previewAttachment.textContent ?? "")}
+                              onClick={() =>
+                                saveAttachmentEdit(previewAttachment, previewEditDraft)
+                              }
+                              className="inline-flex h-8 items-center rounded-md bg-zenshi-primary px-3.5 text-xs font-medium text-zenshi-primary-fg outline-none transition-opacity duration-150 hover:opacity-90 focus-visible:ring-2 focus-visible:ring-[var(--zenshi-focus-ring)] disabled:opacity-45 motion-reduce:transition-none"
+                            >
+                              {locale.startsWith("zh") ? "保存" : "Save"}
+                            </button>
+                          ) : null}
+                        </div>
+                      </div>
+                    </div>
+                  </div>,
+                  document.body,
+                )
+              : null}
 
             {voiceErrorBanner ? (
               <div

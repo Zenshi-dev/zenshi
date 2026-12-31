@@ -822,6 +822,14 @@ const messages: Readonly<Record<string, string>> = Object.freeze({
   "subagents.effortInherit": "Effort: Inherit",
   "updater.available": "Update available · v{version}",
   "updater.downloading": "Downloading update… {pct}%",
-  "updater.restartToUpdate": "Restart to update to v{version}"
+  "updater.restartToUpdate": "Restart to update to v{version}",
+  "settings.models.globalMaxWorkersDesc": "Обмежує кількість одночасних субагентів, воркерів рою та паралельних інструментів (типово 8, 0 = без обмежень, 1–32); зайві завдання автоматично стають у чергу.",
+  "settings.models.globalMaxWorkersPlaceholder": "Типово 8 (0 = без обмежень)",
+  "swarm.topology.activeOnly": "Лише активні",
+  "swarm.topology.activeOnlyTooltip": "Приховати зупинених, офлайн і неактивних учасників без прямих згадок (приховано: {count})",
+  "swarm.topology.activeOnlyAllActive": "Приховати зупинених, офлайн і неактивних учасників без прямих згадок (усі активні)",
+  "swarm.topology.expandAll": "Розгорнути @all",
+  "swarm.topology.expandAllTooltip": "Відображати розсилки @all пунктирними лініями до кожного учасника",
+  "swarm.topology.expandAllEmpty": "На дошці немає розсилок @all"
 });
 export default messages;

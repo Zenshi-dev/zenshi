@@ -822,6 +822,14 @@ const messages: Readonly<Record<string, string>> = Object.freeze({
   "subagents.effortInherit": "Effort: Inherit",
   "updater.available": "Update available · v{version}",
   "updater.downloading": "Downloading update… {pct}%",
-  "updater.restartToUpdate": "Restart to update to v{version}"
+  "updater.restartToUpdate": "Restart to update to v{version}",
+  "settings.models.globalMaxWorkersDesc": "Mengehadkan sub-ejen, pekerja Swarm dan slot alat selari serentak (lalai 8 jika kosong, 0 = tanpa had, 1–32); tugas berlebihan beratur secara automatik.",
+  "settings.models.globalMaxWorkersPlaceholder": "Lalai 8 (0 = tanpa had)",
+  "swarm.topology.activeOnly": "Aktif sahaja",
+  "swarm.topology.activeOnlyTooltip": "Sembunyikan ahli berhenti, luar talian atau melahu tanpa sebutan langsung ({count} disembunyikan)",
+  "swarm.topology.activeOnlyAllActive": "Sembunyikan ahli berhenti, luar talian atau melahu tanpa sebutan langsung (semua aktif)",
+  "swarm.topology.expandAll": "Kembangkan @all",
+  "swarm.topology.expandAllTooltip": "Lukis siaran @all sebagai garisan putus-putus kepada setiap ahli",
+  "swarm.topology.expandAllEmpty": "Tiada siaran @all di papan"
 });
 export default messages;

@@ -822,6 +822,14 @@ const messages: Readonly<Record<string, string>> = Object.freeze({
   "subagents.effortInherit": "Effort: Inherit",
   "updater.available": "Update available · v{version}",
   "updater.downloading": "Downloading update… {pct}%",
-  "updater.restartToUpdate": "Restart to update to v{version}"
+  "updater.restartToUpdate": "Restart to update to v{version}",
+  "settings.models.globalMaxWorkersDesc": "සමගාමීව ක්‍රියාත්මක වන උප නියෝජිතයින්, Swarm සේවකයන් සහ සමාන්තර මෙවලම් ස්ථාන සීමා කරයි (හිස් නම් පෙරනිමිය 8, 0 = අසීමිතයි, 1–32); අතිරික්ත කාර්යයන් පෝලිම්ගත වේ.",
+  "settings.models.globalMaxWorkersPlaceholder": "පෙරනිමිය 8 (0 = අසීමිතයි)",
+  "swarm.topology.activeOnly": "සක්‍රීය පමණි",
+  "swarm.topology.activeOnlyTooltip": "නැවැත්වූ, නොබැඳි සහ සෘජු සඳහන් කිරීම් නැති නිෂ්ක්‍රීය සාමාජිකයන් සඟවන්න ({count} සැඟවී ඇත)",
+  "swarm.topology.activeOnlyAllActive": "නැවැත්වූ, නොබැඳි සහ සෘජු සඳහන් කිරීම් නැති නිෂ්ක්‍රීය සාමාජිකයන් සඟවන්න (සියල්ල සක්‍රීයයි)",
+  "swarm.topology.expandAll": "@all දිගහරින්න",
+  "swarm.topology.expandAllTooltip": "@all ප්‍රචාරණ පණිවිඩ සෑම සාමාජිකයෙකුටම කැඩුණු රේඛා ලෙස පෙන්වන්න",
+  "swarm.topology.expandAllEmpty": "පුවරුවේ @all ප්‍රචාරණ නොමැත"
 });
 export default messages;

@@ -257,9 +257,15 @@ interface LazySwarmModule {
   SwarmRuntime: new (opts: {
     readonly repoRoot: string;
     readonly stateDir: string;
+    readonly sessionId?: string;
     readonly title?: string;
     readonly defaultModel?: string;
     readonly maxConcurrentWorkers?: number;
+    readonly onWorkerEnqueued?: (record: {
+      readonly name: string;
+      readonly brief?: string;
+      readonly model?: string;
+    }) => void;
     readonly onStateChange?: () => void;
     readonly workerExecutor?: (ctx: {
       readonly name: string;
@@ -960,24 +966,76 @@ export function createOrchestrationToolset(
         const mod = await loadSwarmBundle();
         if (!mod) return null;
         const stateDir = path.join(resolvedDir, ".zenshi", "swarm");
+        const enqueuedWorkers = new Map<
+          string,
+          {
+            readonly id: string;
+            readonly startedAt: number;
+            readonly model: string;
+            readonly brief: string;
+          }
+        >();
+        const resolveWorkerModel = (rawModel?: string): string =>
+          rawModel && rawModel !== "inherit" && rawModel !== "default"
+            ? rawModel
+            : (options.getSwarmModel?.() || options.getModel());
+        const effectiveMaxConcurrentWorkers =
+          options.maxConcurrentWorkers === 0
+            ? Number.MAX_SAFE_INTEGER
+            : Math.max(1, Math.min(100, Math.floor(options.maxConcurrentWorkers ?? 8)));
         const runtime = new mod.SwarmRuntime({
           repoRoot: resolvedDir,
           stateDir,
+          sessionId: options.parentSessionId,
           title: "Zenshi Swarm Colony",
           defaultModel: options.getSwarmModel?.() || options.getModel(),
-          maxConcurrentWorkers: Math.max(
-            1,
-            Math.min(100, Math.floor(options.maxConcurrentWorkers ?? 3)),
-          ),
+          maxConcurrentWorkers: effectiveMaxConcurrentWorkers,
+          onWorkerEnqueued: (rec) => {
+            const workerSubId = `swarm_${rec.name}_${Date.now().toString(36)}`;
+            const startedAt = Date.now();
+            const workerModel = resolveWorkerModel(rec.model);
+            const brief = rec.brief ?? "";
+            enqueuedWorkers.set(rec.name, {
+              id: workerSubId,
+              startedAt,
+              model: workerModel,
+              brief,
+            });
+            options.onSubagentUpdate?.({
+              id: workerSubId,
+              parentSessionId: options.parentSessionId,
+              name: `@${rec.name}`,
+              role: `Swarm Worker (@${rec.name})`,
+              status: "waiting",
+              model: workerModel,
+              tokenUsage: {
+                inputTokens: 0,
+                outputTokens: 0,
+                cacheReadTokens: 0,
+                cacheWriteTokens: 0,
+                totalTokens: 0,
+              },
+              startedAt,
+              summary: brief.slice(0, 160),
+              transcript: brief
+                ? [
+                    {
+                      id: `${workerSubId}_u0`,
+                      role: "user",
+                      content: brief,
+                      timestamp: startedAt,
+                    },
+                  ]
+                : [],
+            });
+          },
           onStateChange: () => options.onSwarmUpdate?.(resolvedDir),
           workerExecutor: async (wctx) => {
             options.onSwarmUpdate?.(resolvedDir);
-            const workerSubId = `swarm_${wctx.name}_${Date.now().toString(36)}`;
-            const startedAt = Date.now();
-            const workerModel =
-              wctx.model && wctx.model !== "inherit" && wctx.model !== "default"
-                ? wctx.model
-                : (options.getSwarmModel?.() || options.getModel());
+            const enqueued = enqueuedWorkers.get(wctx.name);
+            const workerSubId = enqueued?.id ?? `swarm_${wctx.name}_${Date.now().toString(36)}`;
+            const startedAt = enqueued?.startedAt ?? Date.now();
+            const workerModel = resolveWorkerModel(wctx.model ?? enqueued?.model);
             const workerEffort =
               options.getSubagentReasoningEffort?.() ?? options.getReasoningEffort?.();
             const workerTranscript: SubagentTranscriptItem[] = [
@@ -1097,6 +1155,7 @@ export function createOrchestrationToolset(
               await wctx.postMessage(`@coordinator [stall] Worker encountered error: ${msg}`);
               emitWorkerSubagent("error", msg.slice(0, 200), readWorkerUsage(), Date.now());
             } finally {
+              enqueuedWorkers.delete(wctx.name);
               unsubWorker();
               await workerSession.close();
               options.onSwarmUpdate?.(resolvedDir);

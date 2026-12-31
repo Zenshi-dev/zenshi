@@ -40,6 +40,7 @@ export interface SwarmChannelRecord {
 export interface SwarmMembersFile {
   readonly schemaVersion: 1;
   readonly title: string;
+  readonly sessionId?: string;
   readonly updatedAt: string;
   readonly members: Readonly<Record<string, SwarmMemberRecord>>;
   readonly channels?: Readonly<Record<string, SwarmChannelRecord>>;
@@ -168,11 +169,12 @@ function parseChannelRecord(raw: unknown): SwarmChannelRecord | undefined {
   };
 }
 
-function createEmptyRoster(title = "Zenshi Swarm"): SwarmMembersFile {
+function createEmptyRoster(title = "Zenshi Swarm", sessionId?: string): SwarmMembersFile {
   const now = new Date().toISOString();
   return {
     schemaVersion: 1,
     title,
+    ...(sessionId !== undefined ? { sessionId } : {}),
     updatedAt: now,
     members: {},
     channels: {
@@ -200,14 +202,17 @@ export class MemberRosterStore {
     this.filePath = path.resolve(filePath);
   }
 
-  public async init(title?: string): Promise<SwarmMembersFile> {
+  public async init(title?: string, sessionId?: string): Promise<SwarmMembersFile> {
     return await withPathQueue(this.filePath, async () => {
       const existing = await this.readUnlocked();
       if (existing !== undefined) {
-        if (title !== undefined && title !== existing.title) {
+        const nextTitle = title !== undefined ? title : existing.title;
+        const nextSessionId = sessionId !== undefined ? sessionId : existing.sessionId;
+        if (nextTitle !== existing.title || nextSessionId !== existing.sessionId) {
           const updated: SwarmMembersFile = {
             ...existing,
-            title,
+            title: nextTitle,
+            ...(nextSessionId !== undefined ? { sessionId: nextSessionId } : {}),
             updatedAt: new Date().toISOString(),
           };
           await this.writeUnlocked(updated);
@@ -215,7 +220,7 @@ export class MemberRosterStore {
         }
         return existing;
       }
-      const initial = createEmptyRoster(title ?? "Zenshi Swarm");
+      const initial = createEmptyRoster(title ?? "Zenshi Swarm", sessionId);
       await this.writeUnlocked(initial);
       return initial;
     });
@@ -271,6 +276,9 @@ export class MemberRosterStore {
     return {
       schemaVersion: 1,
       title: typeof parsed.title === "string" ? parsed.title : "Zenshi Swarm",
+      ...(typeof parsed.sessionId === "string" && parsed.sessionId.trim().length > 0
+        ? { sessionId: parsed.sessionId }
+        : {}),
       updatedAt:
         typeof parsed.updatedAt === "string"
           ? parsed.updatedAt

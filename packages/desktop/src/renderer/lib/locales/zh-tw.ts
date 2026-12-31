@@ -822,6 +822,14 @@ const messages: Readonly<Record<string, string>> = Object.freeze({
   "subagents.effortInherit": "檔位：跟隨主對話",
   "updater.available": "發現新版本 · v{version}",
   "updater.downloading": "正在下載更新… {pct}%",
-  "updater.restartToUpdate": "重新啟動以更新至 v{version}"
+  "updater.restartToUpdate": "重新啟動以更新至 v{version}",
+  "settings.models.globalMaxWorkersDesc": "限制同時呼叫模型的子代理／蜂群 Worker 與並行工具數量（留空預設 8，填 0 表示不限制，可選 1–32），超出後自動排隊不遺失任務。",
+  "settings.models.globalMaxWorkersPlaceholder": "預設 8（0 = 不限制）",
+  "swarm.topology.activeOnly": "僅活躍",
+  "swarm.topology.activeOnlyTooltip": "隱藏已休眠、已離線及無直接協作的閒置成員（可隱藏 {count} 個）",
+  "swarm.topology.activeOnlyAllActive": "隱藏已休眠、已離線及無直接協作的閒置成員（目前全部成員均活躍）",
+  "swarm.topology.expandAll": "展開 @all",
+  "swarm.topology.expandAllTooltip": "將 @all 廣播訊息展開為指向所有成員的虛線連線",
+  "swarm.topology.expandAllEmpty": "目前看板暫無 @all 廣播"
 });
 export default messages;

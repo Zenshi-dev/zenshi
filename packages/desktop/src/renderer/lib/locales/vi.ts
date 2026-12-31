@@ -822,6 +822,14 @@ const messages: Readonly<Record<string, string>> = Object.freeze({
   "subagents.effortInherit": "Effort: Inherit",
   "updater.available": "Update available · v{version}",
   "updater.downloading": "Downloading update… {pct}%",
-  "updater.restartToUpdate": "Restart to update to v{version}"
+  "updater.restartToUpdate": "Restart to update to v{version}",
+  "settings.models.globalMaxWorkersDesc": "Giới hạn số subagent, worker Swarm và tác vụ công cụ chạy song song (mặc định 8 nếu để trống, 0 = không giới hạn, 1–32); tác vụ vượt mức tự động xếp hàng.",
+  "settings.models.globalMaxWorkersPlaceholder": "Mặc định 8 (0 = không giới hạn)",
+  "swarm.topology.activeOnly": "Chỉ đang hoạt động",
+  "swarm.topology.activeOnlyTooltip": "Ẩn thành viên đã dừng, ngoại tuyến hoặc rảnh không có nhắc trực tiếp (ẩn {count})",
+  "swarm.topology.activeOnlyAllActive": "Ẩn thành viên đã dừng, ngoại tuyến hoặc rảnh không có nhắc trực tiếp (tất cả đang hoạt động)",
+  "swarm.topology.expandAll": "Mở rộng @all",
+  "swarm.topology.expandAllTooltip": "Vẽ thông báo @all thành đường nét đứt tới mọi thành viên",
+  "swarm.topology.expandAllEmpty": "Chưa có thông báo @all trên bảng"
 });
 export default messages;

@@ -11,9 +11,16 @@
 import type {
   PluginProviderInfo,
   PluginRoutingGroupInfo,
+  PluginRpcCallResult,
   PluginSessionCompactOptions,
   PluginSessionCompactResult,
+  PluginSessionCreateOptions,
+  PluginSessionCreateResult,
+  PluginSessionInfo,
+  PluginSessionMessageSnapshot,
+  PluginSessionSendMessageResult,
   PluginSettingsPageSnapshot,
+  PluginSubagentInfo,
   ZenshiPluginManifest,
   PluginModuleExport,
 } from "@zenshi/plugin-sdk";
@@ -118,6 +125,54 @@ export class ZenshiPluginHost {
     ) => Promise<PluginSessionCompactResult>,
   ): void {
     this.kernel.setSessionCompactor(compactor);
+  }
+
+  setSessionInfoProvider(
+    provider: (
+      sessionId?: string,
+    ) => Promise<PluginSessionInfo | undefined> | PluginSessionInfo | undefined,
+  ): void {
+    this.kernel.setSessionInfoProvider(provider);
+  }
+
+  setSessionMessagesProvider(
+    provider: (options?: {
+      readonly sessionId?: string;
+      readonly limit?: number;
+    }) => Promise<readonly PluginSessionMessageSnapshot[]> | readonly PluginSessionMessageSnapshot[],
+  ): void {
+    this.kernel.setSessionMessagesProvider(provider);
+  }
+
+  setSessionCreator(
+    creator: (options: PluginSessionCreateOptions) => Promise<PluginSessionCreateResult>,
+  ): void {
+    this.kernel.setSessionCreator(creator);
+  }
+
+  setSubagentsProvider(
+    provider: (
+      sessionId?: string,
+    ) => Promise<readonly PluginSubagentInfo[]> | readonly PluginSubagentInfo[],
+  ): void {
+    this.kernel.setSubagentsProvider(provider);
+  }
+
+  setSessionSteerer(
+    steerer: (
+      text: string,
+      options?: { readonly sessionId?: string; readonly interrupt?: boolean },
+    ) => Promise<PluginSessionSendMessageResult>,
+  ): void {
+    this.kernel.setSessionSteerer(steerer);
+  }
+
+  async callPluginRpc(
+    pluginId: string,
+    method: string,
+    payload?: unknown,
+  ): Promise<PluginRpcCallResult> {
+    return await this.kernel.callPluginRpc(pluginId, method, payload);
   }
 
   private isDisabledByPatch(pluginId: string): boolean {

@@ -822,6 +822,14 @@ const messages: Readonly<Record<string, string>> = Object.freeze({
   "subagents.effortInherit": "Effort: Inherit",
   "updater.available": "Update available · v{version}",
   "updater.downloading": "Downloading update… {pct}%",
-  "updater.restartToUpdate": "Restart to update to v{version}"
+  "updater.restartToUpdate": "Restart to update to v{version}",
+  "settings.models.globalMaxWorkersDesc": "একসাথে চলা সাবএজেন্ট, Swarm কর্মী ও সমান্তরাল টুল স্লট সীমিত করে (খালি থাকলে ডিফল্ট 8, 0 = সীমাহীন, 1–32); অতিরিক্ত কাজ স্বয়ংক্রিয়ভাবে সারিবদ্ধ হয়।",
+  "settings.models.globalMaxWorkersPlaceholder": "ডিফল্ট 8 (0 = সীমাহীন)",
+  "swarm.topology.activeOnly": "শুধু সক্রিয়",
+  "swarm.topology.activeOnlyTooltip": "বন্ধ, অফলাইন এবং সরাসরি উল্লেখহীন নিষ্ক্রিয় সদস্য লুকান ({count} লুকানো)",
+  "swarm.topology.activeOnlyAllActive": "বন্ধ, অফলাইন এবং সরাসরি উল্লেখহীন নিষ্ক্রিয় সদস্য লুকান (সবাই সক্রিয়)",
+  "swarm.topology.expandAll": "@all প্রসারিত করুন",
+  "swarm.topology.expandAllTooltip": "@all ব্রডকাস্ট বার্তা প্রতিটি সদস্যের দিকে ড্যাশড রেখায় দেখান",
+  "swarm.topology.expandAllEmpty": "বোর্ডে কোনো @all ব্রডকাস্ট নেই"
 });
 export default messages;

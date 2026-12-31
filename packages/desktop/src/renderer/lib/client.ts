@@ -1486,11 +1486,30 @@ function createBrowserPreviewBridge(): ZenshiDesktopBridge {
               id: `q-${Math.random().toString(36).slice(2, 8)}`,
               text: p.instruction,
               mode: method === "session.steer" ? "steer" : "followUp",
+              ...(p.attachments && p.attachments.length > 0 ? { attachments: p.attachments } : {}),
               createdAt: Date.now(),
             };
             const queuedTurns = [...current.queuedTurns, item];
             sessions.set(p.sessionId, { ...current, queuedTurns });
+            emit({ type: "session:queue", payload: { sessionId: p.sessionId, queuedTurns } });
             return { ok: true, queuedTurns };
+          }
+          case "session.promoteQueued": {
+            const p = params as DesktopRpcMap["session.promoteQueued"]["params"];
+            const current = sessions.get(p.sessionId);
+            if (!current) throw new Error(`Unknown session "${p.sessionId}".`);
+            const target = current.queuedTurns.find((q) => q.id === p.turnId);
+            if (!target) {
+              return { ok: false, error: "Queued turn not found.", queuedTurns: current.queuedTurns };
+            }
+            const promoted: QueuedTurnItem = { ...target, mode: "steer" };
+            const queuedTurns = [
+              promoted,
+              ...current.queuedTurns.filter((q) => q.id !== p.turnId),
+            ];
+            sessions.set(p.sessionId, { ...current, queuedTurns });
+            emit({ type: "session:queue", payload: { sessionId: p.sessionId, queuedTurns } });
+            return { ok: true, mode: "steered" as const, queuedTurns };
           }
           case "session.cancelQueued": {
             const p = params as DesktopRpcMap["session.cancelQueued"]["params"];
@@ -2283,6 +2302,9 @@ function createBrowserPreviewBridge(): ZenshiDesktopBridge {
           }
           case "plugins.invokeComposerAction": {
             return { action: "noop" };
+          }
+          case "plugin.rpcCall": {
+            return { ok: false, error: "Plugin RPC is unavailable in browser preview mode." };
           }
           case "plugins.getConfig": {
             const p = params as DesktopRpcMap["plugins.getConfig"]["params"];

@@ -319,7 +319,7 @@ export const openaiResponsesTranslator: ProtocolTranslator = {
         return false;
       }
       return (
-        /(?:overloaded|server_error|rate_limit|too_many_requests|service_unavailable|temporarily|timeout|502|503|504|529|responses_error|upstream responses stream failed|stream.*fail|internal.*error|bad_gateway|connection.*reset|eof)/i.test(
+        /(?:overloaded|server_error|rate_limit|too_many_requests|service_unavailable|temporarily|timeout|502|503|504|529|responses_error|upstream responses stream failed|stream.*fail|upstream|internal.*error|bad_gateway|connection.*reset|eof)/i.test(
           combined,
         ) || UPSTREAM_GRAMMAR_FAULT_RE.test(combined)
       );

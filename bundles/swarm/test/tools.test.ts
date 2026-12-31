@@ -175,4 +175,90 @@ describe("Swarm plugin tool suite", () => {
 
     await runtime.dispose();
   });
+
+  it("Issue #49: tracks 3 working and 5 waiting accurately when spawning 8 workers with maxConcurrentWorkers=3 and persists sessionId", async () => {
+    const dir = await makeTempDir();
+    const stateDir = path.join(dir, "state-concurrency");
+
+    let activeCount = 0;
+    let peakActive = 0;
+    const releaseGates: Array<() => void> = [];
+    const startedNames: string[] = [];
+    const enqueuedNames: string[] = [];
+    const subagentStatusByName = new Map<string, string>();
+
+    const runtime = new SwarmRuntime({
+      repoRoot: dir,
+      stateDir,
+      sessionId: "sess-issue-49",
+      defaultModel: "model-alpha",
+      maxConcurrentWorkers: 3,
+      onWorkerEnqueued: (rec) => {
+        enqueuedNames.push(rec.name);
+        subagentStatusByName.set(rec.name, "waiting");
+      },
+      workerExecutor: async (ctx) => {
+        activeCount += 1;
+        peakActive = Math.max(peakActive, activeCount);
+        startedNames.push(ctx.name);
+        subagentStatusByName.set(ctx.name, "running");
+        await new Promise<void>((resolve) => {
+          releaseGates.push(resolve);
+        });
+        activeCount -= 1;
+        subagentStatusByName.set(ctx.name, "done");
+      },
+    });
+    await runtime.init("Issue 49 Test");
+
+    await runtime.addMember({
+      name: "worker",
+      brief: "Execute sharded slice",
+      workspace: "inherit",
+      n: 8,
+    });
+
+    // Wait until the 3 semaphore-admitted workers have acquired slots and persisted state="working"
+    const deadline = Date.now() + 3000;
+    while (startedNames.length < 3 && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    // Give roster.updateState a tick to flush members.json
+    await new Promise((r) => setTimeout(r, 40));
+
+    expect(enqueuedNames).toHaveLength(8);
+    expect(startedNames).toHaveLength(3);
+    expect(peakActive).toBe(3);
+
+    const rosterFile = await runtime.roster.load();
+    expect(rosterFile.sessionId).toBe("sess-issue-49");
+    const planFile = await runtime.plan.load();
+    expect(planFile.sessionId).toBe("sess-issue-49");
+
+    const workerRecords = Object.values(rosterFile.members).filter((m) => m.name !== "coordinator");
+    expect(workerRecords).toHaveLength(8);
+    const workingInDisk = workerRecords.filter((m) => m.state === "working");
+    const waitingInDisk = workerRecords.filter((m) => m.state === "waiting");
+    expect(workingInDisk).toHaveLength(3);
+    expect(waitingInDisk).toHaveLength(5);
+
+    // Subagent panel parity: 3 running + 5 waiting = 8 total
+    expect([...subagentStatusByName.values()].filter((s) => s === "running")).toHaveLength(3);
+    expect([...subagentStatusByName.values()].filter((s) => s === "waiting")).toHaveLength(5);
+
+    // Release all waves until all 8 workers finish
+    while (subagentStatusByName.size > 0 && [...subagentStatusByName.values()].some((s) => s !== "done")) {
+      const next = releaseGates.shift();
+      if (next) {
+        next();
+      } else {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+    }
+
+    await runtime.waitForAllWorkers();
+    expect(peakActive).toBe(3);
+    expect([...subagentStatusByName.values()].every((s) => s === "done")).toBe(true);
+    await runtime.dispose();
+  });
 });

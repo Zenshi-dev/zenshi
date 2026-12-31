@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Check, RefreshCw, Search } from "lucide-react";
+import { createPortal } from "react-dom";
+import { Check, RefreshCw, Search, X } from "lucide-react";
 import type {
   PluginProviderSummaryContract,
   PluginSettingsFieldContract,
@@ -16,7 +17,7 @@ export interface PluginSettingsPanelProps {
   readonly onRefreshProviders?: () => void;
 }
 
-function buildSandboxedSettingsHtml(
+export function buildSandboxedSettingsHtml(
   rawHtml: string,
   initialConfig: Readonly<Record<string, unknown>>,
   providers: readonly PluginProviderSummaryContract[],
@@ -26,6 +27,8 @@ function buildSandboxedSettingsHtml(
 (function(){
   var state = ${safeInit};
   var listeners = [];
+  var rpcSeq = 0;
+  var pendingRpc = Object.create(null);
   window.zenshiPlugin = {
     getProviders: function(){ return Promise.resolve(state.providers.slice()); },
     getConfig: function(){ return Promise.resolve(Object.assign({}, state.config)); },
@@ -33,6 +36,16 @@ function buildSandboxedSettingsHtml(
       state.config = Object.assign({}, state.config, patch || {});
       parent.postMessage({ type: "zenshi:plugin-settings:setConfig", patch: patch || {} }, "*");
       return Promise.resolve(Object.assign({}, state.config));
+    },
+    call: function(method, payload){
+      var callId = "rpc-" + (++rpcSeq) + "-" + Date.now();
+      return new Promise(function(resolve, reject){
+        pendingRpc[callId] = { resolve: resolve, reject: reject };
+        parent.postMessage({ type: "zenshi:plugin-settings:rpcCall", callId: callId, method: String(method || ""), payload: payload }, "*");
+      });
+    },
+    closePanel: function(){
+      parent.postMessage({ type: "zenshi:plugin-settings:close" }, "*");
     },
     onConfigChange: function(cb){
       if (typeof cb === "function") listeners.push(cb);
@@ -53,6 +66,15 @@ function buildSandboxedSettingsHtml(
     }
     if (msg.type === "zenshi:plugin-settings:providersUpdated" && Array.isArray(msg.providers)) {
       state.providers = msg.providers.slice();
+    }
+    if (msg.type === "zenshi:plugin-settings:rpcResult" && msg.callId && pendingRpc[msg.callId]) {
+      var entry = pendingRpc[msg.callId];
+      delete pendingRpc[msg.callId];
+      if (msg.ok) {
+        entry.resolve(msg.value !== undefined ? msg.value : msg.result);
+      } else {
+        entry.reject(new Error(msg.error || "Plugin RPC call failed"));
+      }
     }
   });
 })();
@@ -149,14 +171,55 @@ export function PluginSettingsPanel({
     if (!page.html) return;
     const onMessage = (ev: MessageEvent) => {
       if (!iframeRef.current || ev.source !== iframeRef.current.contentWindow) return;
-      const msg = ev.data as { readonly type?: string; readonly patch?: Record<string, unknown> } | null;
+      const msg = ev.data as {
+        readonly type?: string;
+        readonly patch?: Record<string, unknown>;
+        readonly callId?: string;
+        readonly method?: string;
+        readonly payload?: unknown;
+      } | null;
       if (msg?.type === "zenshi:plugin-settings:setConfig" && msg.patch && typeof msg.patch === "object") {
         void commitPatch(msg.patch);
+      } else if (
+        msg?.type === "zenshi:plugin-settings:rpcCall" &&
+        typeof msg.callId === "string" &&
+        typeof msg.method === "string"
+      ) {
+        const callId = msg.callId;
+        void client
+          .invoke("plugin.rpcCall", {
+            pluginId: page.pluginId,
+            method: msg.method,
+            ...(msg.payload !== undefined ? { payload: msg.payload } : {}),
+          })
+          .then((res) => {
+            iframeRef.current?.contentWindow?.postMessage(
+              {
+                type: "zenshi:plugin-settings:rpcResult",
+                callId,
+                ok: res.ok,
+                value: res.value !== undefined ? res.value : res.result,
+                ...(res.error ? { error: res.error } : {}),
+              },
+              "*",
+            );
+          })
+          .catch((err: unknown) => {
+            iframeRef.current?.contentWindow?.postMessage(
+              {
+                type: "zenshi:plugin-settings:rpcResult",
+                callId,
+                ok: false,
+                error: err instanceof Error ? err.message : String(err),
+              },
+              "*",
+            );
+          });
       }
     };
     window.addEventListener("message", onMessage);
     return () => window.removeEventListener("message", onMessage);
-  }, [page.html, page.pluginId]);
+  }, [client, page.html, page.pluginId]);
 
   const filteredProviders = useMemo(() => {
     const q = providerSearch.trim().toLowerCase();
@@ -620,5 +683,187 @@ export function PluginSettingsPanel({
         </div>
       ) : null}
     </div>
+  );
+}
+
+export interface PluginDockModalProps {
+  readonly open: boolean;
+  readonly pluginId: string;
+  readonly title: string;
+  readonly html: string;
+  readonly sessionId?: string | null;
+  readonly providers: readonly PluginProviderSummaryContract[];
+  readonly client: ZenshiDesktopClient;
+  readonly onClose: () => void;
+}
+
+export function PluginDockModal({
+  open,
+  pluginId,
+  title,
+  html,
+  sessionId,
+  providers,
+  client,
+  onClose,
+}: PluginDockModalProps) {
+  const [config, setConfig] = useState<Record<string, unknown>>({});
+  const [ready, setReady] = useState(false);
+  const iframeRef = useRef<HTMLIFrameElement | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    let cancelled = false;
+    setReady(false);
+    void client
+      .invoke("plugins.getConfig", { pluginId })
+      .then((res) => {
+        if (!cancelled) {
+          setConfig({ ...(res.config ?? {}) });
+          setReady(true);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setConfig({});
+          setReady(true);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [client, open, pluginId]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") {
+        ev.preventDefault();
+        onClose();
+      }
+    };
+    const onMessage = (ev: MessageEvent) => {
+      if (!iframeRef.current || ev.source !== iframeRef.current.contentWindow) return;
+      const msg = ev.data as {
+        readonly type?: string;
+        readonly patch?: Record<string, unknown>;
+        readonly callId?: string;
+        readonly method?: string;
+        readonly payload?: unknown;
+      } | null;
+      if (!msg?.type) return;
+      if (msg.type === "zenshi:plugin-settings:close") {
+        onClose();
+        return;
+      }
+      if (msg.type === "zenshi:plugin-settings:setConfig" && msg.patch && typeof msg.patch === "object") {
+        void client
+          .invoke("plugins.setConfig", { pluginId, patch: msg.patch })
+          .then((res) => {
+            setConfig({ ...(res.config ?? {}) });
+            iframeRef.current?.contentWindow?.postMessage(
+              { type: "zenshi:plugin-settings:configUpdated", config: res.config ?? {} },
+              "*",
+            );
+          })
+          .catch(() => {});
+        return;
+      }
+      if (
+        msg.type === "zenshi:plugin-settings:rpcCall" &&
+        typeof msg.callId === "string" &&
+        typeof msg.method === "string"
+      ) {
+        const callId = msg.callId;
+        void client
+          .invoke("plugin.rpcCall", {
+            pluginId,
+            method: msg.method,
+            ...(msg.payload !== undefined ? { payload: msg.payload } : {}),
+            ...(sessionId ? { sessionId } : {}),
+          })
+          .then((res) => {
+            iframeRef.current?.contentWindow?.postMessage(
+              {
+                type: "zenshi:plugin-settings:rpcResult",
+                callId,
+                ok: res.ok,
+                value: res.value !== undefined ? res.value : res.result,
+                ...(res.error ? { error: res.error } : {}),
+              },
+              "*",
+            );
+          })
+          .catch((err: unknown) => {
+            iframeRef.current?.contentWindow?.postMessage(
+              {
+                type: "zenshi:plugin-settings:rpcResult",
+                callId,
+                ok: false,
+                error: err instanceof Error ? err.message : String(err),
+              },
+              "*",
+            );
+          });
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    window.addEventListener("message", onMessage);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("message", onMessage);
+    };
+  }, [client, onClose, open, pluginId, sessionId]);
+
+  const sandboxedHtml = useMemo(
+    () => (open && ready ? buildSandboxedSettingsHtml(html, config, providers) : null),
+    [open, ready, html],
+  );
+
+  if (!open || typeof document === "undefined") return null;
+
+  return createPortal(
+    <div
+      data-testid="plugin-dock-modal-backdrop"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-zenshi-bg/60 p-4 backdrop-blur-xs"
+      onClick={(ev) => {
+        if (ev.target === ev.currentTarget) onClose();
+      }}
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label={title}
+        data-testid="plugin-dock-modal"
+        className="flex max-h-[85vh] w-full max-w-2xl flex-col overflow-hidden rounded-lg border border-zenshi-border bg-zenshi-card text-zenshi-fg"
+        style={{ boxShadow: "var(--zenshi-shadow-lg)" }}
+      >
+        <div className="flex shrink-0 items-center justify-between border-b border-zenshi-border px-4 py-3">
+          <h2 className="truncate text-sm font-semibold text-zenshi-fg">{title}</h2>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close plugin panel"
+            className="inline-flex h-7 w-7 items-center justify-center rounded-md text-zenshi-muted outline-none transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg focus-visible:ring-2 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none"
+          >
+            <X className="h-4 w-4" aria-hidden="true" />
+          </button>
+        </div>
+        <div className="min-h-0 flex-1 overflow-hidden">
+          {sandboxedHtml ? (
+            <iframe
+              ref={iframeRef}
+              title={title}
+              sandbox="allow-scripts"
+              srcDoc={sandboxedHtml}
+              className="h-[520px] max-h-[calc(85vh-3.5rem)] w-full border-0 bg-transparent"
+            />
+          ) : (
+            <div className="px-4 py-6 text-xs text-zenshi-muted">Loading...</div>
+          )}
+        </div>
+      </div>
+    </div>,
+    document.body,
   );
 }

@@ -3,6 +3,22 @@
 All notable changes to Zenshi are documented in this file.
 Full release downloads and platform installers are published on [GitHub Releases](https://github.com/Zenshi-dev/zenshi/releases).
 
+## [0.1.25] - 2027-01-01
+
+### Added
+- **Plugin SDK Session, Step & RPC Parity:** Expanded `PluginSessionFacade` with host-guarded `getInfo()` (including per-provider model call counts), `getMessages()`, `create()` (background successor session creation mirrored into the desktop sidebar), `listSubagents()`, and `steer()`; added `step:before` (with `injectPrompt` and `cancel` gating), `subagent:start`, and `subagent:end` lifecycle hooks; added `ctx.rpc.handle()` with `window.zenshiPlugin.call()` bridge and portaled `openPanel` interactive dialogs for composer actions.
+- **Drag-and-Drop Conversation Reordering (#51):** Fixed stale memo dependencies on manual ordering, enabled direct drag-and-drop reordering across all sidebar sort modes with directional insertion indicators, auto-switching to custom order seeded from the current visible list within the same workspace/pinned bucket.
+- **Per-Session Artifacts Isolation (#48):** Scoped the right auxiliary Artifacts tab and badge count strictly to the active conversation, hashed artifact IDs by `(sessionId, path)` to prevent cross-session collisions, backfilled `sessionId` onto persisted artifacts, and reset artifact selection on session switch.
+- **Auto-Scroll on Message Send (#50):** Unconditionally pinned the chat stream back to the bottom with multi-frame reflow alignment whenever the user submits a prompt, steer, or queued follow-up message, while continuing to respect manual upward scroll during passive streaming.
+
+### Fixed
+- **Inline Local Video & APNG Playback in Chat (#45):** Permitted `zenshi-media:` in renderer CSP (`img-src` / `media-src`) with `bypassCSP: true`, added `.ogv` to the media allowlist, replaced `net.fetch` with a proper HTTP byte-range (`200` / `206 Partial Content` / `416`) streaming handler with explicit MIME types, and supported spaces/angle-brackets in inline Markdown media links.
+- **Streaming Work-Fold Tail Leakage (#46):** Flushed buffered text deltas synchronously before tool/thinking/done transitions, cleared stale buffered deltas on authoritative `session:message` snapshots, and kept intermediate narration inside the collapsed work fold while a tool call is running.
+- **Swarm Topology Controls & Worker/Subagent State Parity (#47, #49):** Replaced borderless topology filters with clear pill toggle switches (`Active only` hiding stopped/killed/silent members + `Expand @all` defaulting off and disabling when no broadcasts exist), initialized newly spawned Swarm workers as `"waiting"` until acquiring a concurrency slot (updating default concurrency to 8 with `0 = unlimited`), emitted `"waiting"` subagent snapshots on enqueue so Swarm and Subagents panels stay 100% in sync, fixed `active` status when 0 workers are running, and persisted `sessionId` ownership in Swarm state.
+- **Clipped Pasted-Snippet Modal & Silent 32K Truncation (#52, #53):** Portaled the composer pasted-snippet editor modal to `document.body` with viewport-bounded scrolling and a pinned footer; raised inline text attachment limits from `32,000` to `200,000` chars and spilled larger pastes/files losslessly to disk with explicit head/tail previews and file paths (plus `@file` truncation notices at `48,000` chars).
+- **Mid-Turn Steering / "Send Now" Stuck in Queue (#54):** Forwarded attachments on `session.steer` / `session.followUp` / `session.promoteQueued` (and rendered attachment badges in queued turn rows), replaced split cancel+steer with an atomic `session.promoteQueued` RPC that rolls back UI state on error instead of swallowing failures, removed the `cursor > 0` tool-skip gate, and added step-level interrupt + wake-if-idle support in the core loop.
+- **Infinite Retry on Mid-Tool-Call `[RESPONSES_ERROR]` Stream Failures:** Allowed mid-stream retry recovery via `retry_reset` even after `tool_call_start`/`tool_call_delta` (before any tool executes), marked transient `RESPONSES_ERROR` / upstream stream failures retryable, enabled `request:afterError` hooks on mid-stream recovery, and stripped unexecuted streaming tool pills cleanly on `turn_retry_reset`.
+
 ## [0.1.24] - 2027-01-01
 
 ### Added

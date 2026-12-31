@@ -822,6 +822,14 @@ const messages: Readonly<Record<string, string>> = Object.freeze({
   "subagents.effortInherit": "Effort: Inherit",
   "updater.available": "Update available · v{version}",
   "updater.downloading": "Downloading update… {pct}%",
-  "updater.restartToUpdate": "Restart to update to v{version}"
+  "updater.restartToUpdate": "Restart to update to v{version}",
+  "settings.models.globalMaxWorkersDesc": "จำกัดจำนวนซับเอเจนต์ เวิร์กเกอร์ Swarm และสล็อตเครื่องมือที่รันพร้อมกัน (ค่าเริ่มต้น 8 หากเว้นว่าง, 0 = ไม่จำกัด, 1–32) งานที่เกินจะเข้าคิวอัตโนมัติ",
+  "settings.models.globalMaxWorkersPlaceholder": "ค่าเริ่มต้น 8 (0 = ไม่จำกัด)",
+  "swarm.topology.activeOnly": "เฉพาะที่ทำงานอยู่",
+  "swarm.topology.activeOnlyTooltip": "ซ่อนสมาชิกที่หยุด ออฟไลน์ หรือว่างโดยไม่มีการกล่าวถึงโดยตรง (ซ่อน {count})",
+  "swarm.topology.activeOnlyAllActive": "ซ่อนสมาชิกที่หยุด ออฟไลน์ หรือว่างโดยไม่มีการกล่าวถึงโดยตรง (ทุกคนกำลังทำงาน)",
+  "swarm.topology.expandAll": "ขยาย @all",
+  "swarm.topology.expandAllTooltip": "แสดงข้อความประกาศ @all เป็นเส้นประไปยังสมาชิกทุกคน",
+  "swarm.topology.expandAllEmpty": "ไม่มีประกาศ @all บนบอร์ด"
 });
 export default messages;

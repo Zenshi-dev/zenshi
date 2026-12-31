@@ -295,6 +295,52 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
     }
   };
 
+  const extractEffectiveTextWithAttachments = (params: Record<string, unknown>): {
+    readonly rawText: string;
+    readonly effectiveText: string;
+  } => {
+    const rawText = (
+      typeof params["instruction"] === "string"
+        ? params["instruction"]
+        : typeof params["text"] === "string"
+          ? params["text"]
+          : typeof params["prompt"] === "string"
+            ? params["prompt"]
+            : ""
+    ).trim();
+    const attachmentParts: string[] = [];
+    if (Array.isArray(params["attachments"])) {
+      for (const item of params["attachments"]) {
+        if (typeof item === "string" && item.trim().length > 0) {
+          attachmentParts.push(item.trim());
+        } else if (item && typeof item === "object") {
+          const rec = item as Record<string, unknown>;
+          const content =
+            typeof rec["text"] === "string" && rec["text"].trim().length > 0
+              ? rec["text"].trim()
+              : typeof rec["content"] === "string" && rec["content"].trim().length > 0
+                ? rec["content"].trim()
+                : "";
+          const label =
+            typeof rec["name"] === "string" && rec["name"].trim().length > 0
+              ? rec["name"].trim()
+              : typeof rec["path"] === "string" && rec["path"].trim().length > 0
+                ? rec["path"].trim()
+                : "";
+          if (content && label) {
+            attachmentParts.push(`[Attachment: ${label}]\n${content}`);
+          } else if (content) {
+            attachmentParts.push(content);
+          } else if (label) {
+            attachmentParts.push(`[Attachment: ${label}]`);
+          }
+        }
+      }
+    }
+    const effectiveText = [rawText, ...attachmentParts].filter(Boolean).join("\n\n").trim();
+    return { rawText, effectiveText };
+  };
+
   const dispatchMethod = async (
     method: string,
     params: Record<string, unknown>,
@@ -329,7 +375,7 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
         const maxParallelWorkers =
           typeof params["maxParallelWorkers"] === "number" &&
           Number.isFinite(params["maxParallelWorkers"]) &&
-          params["maxParallelWorkers"] >= 1
+          params["maxParallelWorkers"] >= 0
             ? Math.min(100, Math.floor(params["maxParallelWorkers"]))
             : undefined;
         const maxTurns =
@@ -419,6 +465,56 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
               ...(meta?.planSummary ? { planSummary: meta.planSummary } : {}),
             });
           },
+          onPluginSessionCreate: async (createOpts) => {
+            try {
+              const parentId = createOpts.parentSessionId ?? (sessionBinding.id || undefined);
+              const parentManaged = parentId ? sessions.get(parentId) : undefined;
+              const created = (await dispatchMethod("session.create", {
+                ...(createOpts.cwd
+                  ? { cwd: createOpts.cwd }
+                  : parentManaged
+                    ? { cwd: parentManaged.handle.cwd }
+                    : {}),
+                ...(createOpts.groupId ? { group: createOpts.groupId } : {}),
+                ...(createOpts.model ? { model: createOpts.model } : {}),
+                ...(createOpts.reasoningEffort
+                  ? { reasoningEffort: createOpts.reasoningEffort }
+                  : {}),
+                ...(parentId ? { parentSessionId: parentId } : {}),
+              })) as { readonly sessionId: string; readonly cwd: string; readonly model: string };
+              const shouldStart = Boolean(
+                createOpts.initialPrompt &&
+                  createOpts.initialPrompt.trim().length > 0 &&
+                  createOpts.start !== false,
+              );
+              sendNotification("plugin:session_create", {
+                sessionId: created.sessionId,
+                ...(parentId ? { parentSessionId: parentId } : {}),
+                cwd: created.cwd,
+                model: created.model,
+                ...(createOpts.groupId ? { groupId: createOpts.groupId } : {}),
+                ...(createOpts.initialPrompt ? { initialPrompt: createOpts.initialPrompt } : {}),
+                started: shouldStart,
+                ...(createOpts.metadata ? { metadata: createOpts.metadata } : {}),
+              });
+              if (shouldStart) {
+                const spawned = sessions.get(created.sessionId);
+                if (spawned) {
+                  void spawned.handle.prompt(createOpts.initialPrompt!).catch(() => undefined);
+                }
+              }
+              return { ok: true, sessionId: created.sessionId };
+            } catch (err) {
+              return {
+                ok: false,
+                error: err instanceof Error ? err.message : String(err),
+              };
+            }
+          },
+          ...(typeof params["parentSessionId"] === "string" &&
+          params["parentSessionId"].trim().length > 0
+            ? { parentSessionId: params["parentSessionId"].trim() }
+            : {}),
           ...(params["enableBrowserTool"] === true
             ? {
                 onBrowserRequest: (req) => requestClientBrowser(req, sessionBinding.id || undefined),
@@ -738,21 +834,17 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
       }
 
       case "session.steer": {
-        const text =
-          typeof params["instruction"] === "string"
-            ? params["instruction"]
-            : typeof params["text"] === "string"
-              ? params["text"]
-              : typeof params["prompt"] === "string"
-                ? params["prompt"]
-                : undefined;
-        if (!text || text.trim().length === 0) {
-          throw Object.assign(new Error("session.steer requires 'instruction' or 'text'."), {
+        const { effectiveText } = extractEffectiveTextWithAttachments(params);
+        if (!effectiveText) {
+          throw Object.assign(new Error("session.steer requires 'instruction', 'text', or attachments."), {
             rpcCode: ERR_INVALID_PARAMS,
           });
         }
         const handle = resolveSession(params);
-        handle.steer(text);
+        handle.steer(effectiveText, {
+          ...(params["interrupt"] === true ? { interrupt: true } : {}),
+          ...(params["wakeIfIdle"] === true ? { wakeIfIdle: true } : {}),
+        });
         return {
           ok: true,
           sessionId: handle.sessionId,
@@ -761,25 +853,52 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
       }
 
       case "session.followUp": {
-        const text =
-          typeof params["instruction"] === "string"
-            ? params["instruction"]
-            : typeof params["text"] === "string"
-              ? params["text"]
-              : typeof params["prompt"] === "string"
-                ? params["prompt"]
-                : undefined;
-        if (!text || text.trim().length === 0) {
-          throw Object.assign(new Error("session.followUp requires 'instruction' or 'text'."), {
+        const { effectiveText } = extractEffectiveTextWithAttachments(params);
+        if (!effectiveText) {
+          throw Object.assign(new Error("session.followUp requires 'instruction', 'text', or attachments."), {
             rpcCode: ERR_INVALID_PARAMS,
           });
         }
         const handle = resolveSession(params);
-        handle.followUp(text);
+        handle.followUp(effectiveText);
         return {
           ok: true,
           sessionId: handle.sessionId,
           pendingFollowUpCount: handle.agent.pendingFollowUpCount,
+        };
+      }
+
+      case "session.promoteQueued": {
+        const { rawText, effectiveText } = extractEffectiveTextWithAttachments(params);
+        if (!effectiveText) {
+          throw Object.assign(
+            new Error("session.promoteQueued requires a non-empty 'text', 'instruction', or attachments."),
+            { rpcCode: ERR_INVALID_PARAMS },
+          );
+        }
+        const handle = resolveSession(params);
+        if (rawText) {
+          handle.cancelQueuedTurn({ mode: "queue", text: rawText });
+        }
+        if (effectiveText !== rawText) {
+          handle.cancelQueuedTurn({ mode: "queue", text: effectiveText });
+        }
+        if (!handle.agent.isRunning) {
+          void handle.prompt(effectiveText).catch(() => undefined);
+          return {
+            ok: true,
+            sessionId: handle.sessionId,
+            mode: "prompted" as const,
+          };
+        }
+        handle.steer(effectiveText, {
+          interrupt: params["interrupt"] !== false,
+          wakeIfIdle: true,
+        });
+        return {
+          ok: true,
+          sessionId: handle.sessionId,
+          mode: "steered" as const,
         };
       }
 
@@ -1264,6 +1383,28 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
           selectionEnd,
           selectedText,
         });
+      }
+
+      case "plugin.rpcCall":
+      case "plugins.rpcCall": {
+        const pluginId = typeof params["pluginId"] === "string" ? params["pluginId"].trim() : "";
+        const rpcMethod = typeof params["method"] === "string" ? params["method"].trim() : "";
+        if (!pluginId || !rpcMethod) {
+          throw Object.assign(
+            new Error("plugin.rpcCall requires non-empty 'pluginId' and 'method'."),
+            { rpcCode: ERR_INVALID_PARAMS },
+          );
+        }
+        const targetSid =
+          typeof params["sessionId"] === "string" && sessions.has(params["sessionId"])
+            ? params["sessionId"]
+            : activeSessionId;
+        const managed =
+          (targetSid ? sessions.get(targetSid) : undefined) ?? sessions.values().next().value;
+        if (!managed) {
+          return { ok: false, error: "No active session." };
+        }
+        return await managed.handle.callPluginRpc(pluginId, rpcMethod, params["payload"]);
       }
 
       case "plugins.getConfig": {

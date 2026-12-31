@@ -1362,6 +1362,7 @@ export function AuxPane(props: AuxPaneProps) {
               ) : null}
               {activeTab === "artifacts" ? (
                 <ArtifactsTab
+                  key={activeSessionId ?? "none"}
                   artifacts={artifacts}
                   selectedArtifactId={selectedArtifactId}
                   onSelectArtifact={onSelectArtifact}

@@ -1187,6 +1187,7 @@ export interface QueuedTurnItem {
   readonly id: string;
   readonly text: string;
   readonly mode: "steer" | "followUp";
+  readonly attachments?: readonly ConversationAttachment[];
   readonly createdAt: number;
 }
 
@@ -2247,11 +2248,21 @@ export interface DesktopRpcMap {
     readonly result: { readonly ok: boolean; readonly messageId: string };
   };
   "session.steer": {
-    readonly params: { readonly sessionId: string; readonly instruction: string };
+    readonly params: {
+      readonly sessionId: string;
+      readonly instruction: string;
+      readonly attachments?: readonly ConversationAttachment[];
+      readonly interrupt?: boolean;
+    };
     readonly result: { readonly ok: boolean; readonly queuedTurns: readonly QueuedTurnItem[] };
   };
   "session.followUp": {
-    readonly params: { readonly sessionId: string; readonly instruction: string };
+    readonly params: {
+      readonly sessionId: string;
+      readonly instruction: string;
+      readonly attachments?: readonly ConversationAttachment[];
+      readonly interrupt?: boolean;
+    };
     readonly result: { readonly ok: boolean; readonly queuedTurns: readonly QueuedTurnItem[] };
   };
   "session.cancelQueued": {
@@ -2264,7 +2275,12 @@ export interface DesktopRpcMap {
   };
   "session.promoteQueued": {
     readonly params: { readonly sessionId: string; readonly turnId: string };
-    readonly result: { readonly ok: boolean; readonly queuedTurns: readonly QueuedTurnItem[] };
+    readonly result: {
+      readonly ok: boolean;
+      readonly queuedTurns: readonly QueuedTurnItem[];
+      readonly error?: string;
+      readonly mode?: "steered" | "prompted";
+    };
   };
   "session.abort": {
     readonly params: { readonly sessionId: string };
@@ -2746,6 +2762,7 @@ export interface DesktopRpcMap {
         readonly pluginId: string;
         readonly label: string;
         readonly tooltip?: string;
+        readonly panelHtml?: string;
       }[];
     };
   };
@@ -2761,10 +2778,32 @@ export interface DesktopRpcMap {
       };
     };
     readonly result: {
-      readonly action: "insert" | "replaceSelection" | "replaceAll" | "setCursor" | "noop";
+      readonly action:
+        | "insert"
+        | "replaceSelection"
+        | "replaceAll"
+        | "setCursor"
+        | "openPanel"
+        | "noop";
       readonly text?: string;
       readonly cursor?: number;
+      readonly title?: string;
+      readonly html?: string;
       readonly notice?: string;
+    };
+  };
+  "plugin.rpcCall": {
+    readonly params: {
+      readonly pluginId: string;
+      readonly method: string;
+      readonly payload?: unknown;
+      readonly sessionId?: string;
+    };
+    readonly result: {
+      readonly ok: boolean;
+      readonly value?: unknown;
+      readonly result?: unknown;
+      readonly error?: string;
     };
   };
   "plugins.getConfig": {

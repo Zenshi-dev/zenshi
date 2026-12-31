@@ -43,13 +43,21 @@ import {
   type PluginProvidersChangeListener,
   type PluginProvidersFacade,
   type PluginRoutingGroupInfo,
+  type PluginRpcCallResult,
+  type PluginRpcFacade,
+  type PluginRpcHandler,
   type PluginSessionCompactOptions,
   type PluginSessionCompactResult,
+  type PluginSessionCreateOptions,
+  type PluginSessionCreateResult,
   type PluginSessionFacade,
+  type PluginSessionInfo,
+  type PluginSessionMessageSnapshot,
   type PluginSessionSendMessageResult,
   type PluginSettingsPageDefinition,
   type PluginSettingsPageSnapshot,
   type PluginStorage,
+  type PluginSubagentInfo,
   type PluginToolDefinition,
   type PluginToolExecutionContext,
   type PluginToolResult,
@@ -115,6 +123,8 @@ export interface MicroSeamKernelOptions {
   readonly compactSession?: (
     options?: PluginSessionCompactOptions,
   ) => Promise<PluginSessionCompactResult>;
+  /** Optional cooldown (ms) between plugin-initiated `session.create()` calls (default: 500ms). */
+  readonly sessionCreateCooldownMs?: number;
   readonly onDeprecation?: (notice: DeprecationNotice) => void;
   readonly onLog?: (entry: KernelLogEntry) => void;
 }
@@ -282,6 +292,16 @@ export class MicroSeamKernel {
       readonly failurePolicy: FailurePolicy;
     }
   >();
+  private readonly rpcHandlers = new Map<
+    string,
+    {
+      readonly pluginId: string;
+      readonly method: string;
+      readonly handler: PluginRpcHandler;
+      readonly timeoutMs: number;
+      readonly failurePolicy: FailurePolicy;
+    }
+  >();
   private readonly providerListeners = new Set<PluginProvidersChangeListener>();
   private providers: readonly PluginProviderInfo[] = [];
   private routingGroups: readonly PluginRoutingGroupInfo[] = [];
@@ -291,13 +311,34 @@ export class MicroSeamKernel {
   private sessionMessageSender?: (
     text: string,
   ) => Promise<PluginSessionSendMessageResult>;
+  private sessionInfoProvider?: (
+    sessionId?: string,
+  ) => Promise<PluginSessionInfo | undefined> | PluginSessionInfo | undefined;
+  private sessionMessagesProvider?: (options?: {
+    readonly sessionId?: string;
+    readonly limit?: number;
+  }) => Promise<readonly PluginSessionMessageSnapshot[]> | readonly PluginSessionMessageSnapshot[];
+  private sessionCreator?: (
+    options: PluginSessionCreateOptions,
+  ) => Promise<PluginSessionCreateResult>;
+  private subagentsProvider?: (
+    sessionId?: string,
+  ) => Promise<readonly PluginSubagentInfo[]> | readonly PluginSubagentInfo[];
+  private sessionSteerer?: (
+    text: string,
+    options?: { readonly sessionId?: string; readonly interrupt?: boolean },
+  ) => Promise<PluginSessionSendMessageResult>;
   private llmCompleter?: (
     options: PluginLlmCompleteOptions,
   ) => Promise<PluginLlmCompleteResult>;
   private compactionInFlight = false;
+  private sessionCreateInFlight = false;
   private lastPluginCompactionAt = 0;
   private lastPluginSendAt = 0;
+  private lastPluginSteerAt = 0;
+  private lastPluginSessionCreateAt = 0;
   private lastPluginLlmAt = 0;
+  private readonly sessionCreateCooldownMs: number;
   private readonly storageDir?: string;
   private readonly deprecations: DeprecationNotice[] = [];
   private readonly logs: KernelLogEntry[] = [];
@@ -310,6 +351,7 @@ export class MicroSeamKernel {
     this.hostApiVersion = options.hostApiVersion ?? PLUGIN_SDK_API_VERSION;
     this.supportedApiVersions = options.supportedApiVersions ?? SUPPORTED_API_VERSIONS;
     this.defaultTimeoutMs = options.defaultTimeoutMs ?? DEFAULT_PLUGIN_TIMEOUT_MS;
+    this.sessionCreateCooldownMs = Math.max(0, options.sessionCreateCooldownMs ?? 500);
     this.capabilities = new Set<string>(options.capabilities ?? STANDARD_CAPABILITIES);
     this.versionExemptions = options.versionExemptions ?? {};
     if (options.storageDir) {
@@ -571,6 +613,46 @@ export class MicroSeamKernel {
     this.sessionMessageSender = sender;
   }
 
+  setSessionInfoProvider(
+    provider: (
+      sessionId?: string,
+    ) => Promise<PluginSessionInfo | undefined> | PluginSessionInfo | undefined,
+  ): void {
+    this.sessionInfoProvider = provider;
+  }
+
+  setSessionMessagesProvider(
+    provider: (options?: {
+      readonly sessionId?: string;
+      readonly limit?: number;
+    }) => Promise<readonly PluginSessionMessageSnapshot[]> | readonly PluginSessionMessageSnapshot[],
+  ): void {
+    this.sessionMessagesProvider = provider;
+  }
+
+  setSessionCreator(
+    creator: (options: PluginSessionCreateOptions) => Promise<PluginSessionCreateResult>,
+  ): void {
+    this.sessionCreator = creator;
+  }
+
+  setSubagentsProvider(
+    provider: (
+      sessionId?: string,
+    ) => Promise<readonly PluginSubagentInfo[]> | readonly PluginSubagentInfo[],
+  ): void {
+    this.subagentsProvider = provider;
+  }
+
+  setSessionSteerer(
+    steerer: (
+      text: string,
+      options?: { readonly sessionId?: string; readonly interrupt?: boolean },
+    ) => Promise<PluginSessionSendMessageResult>,
+  ): void {
+    this.sessionSteerer = steerer;
+  }
+
   setLlmCompleter(
     completer: (options: PluginLlmCompleteOptions) => Promise<PluginLlmCompleteResult>,
   ): void {
@@ -583,6 +665,7 @@ export class MicroSeamKernel {
       pluginId: entry.pluginId,
       label: entry.action.label,
       ...(entry.action.tooltip ? { tooltip: entry.action.tooltip } : {}),
+      ...(entry.action.panelHtml ? { panelHtml: entry.action.panelHtml } : {}),
     }));
   }
 
@@ -607,7 +690,198 @@ export class MicroSeamKernel {
     if (!guarded.ok) {
       return { action: "noop", notice: guarded.error.message };
     }
-    return guarded.value ?? { action: "noop" };
+    if (guarded.value) {
+      return guarded.value;
+    }
+    if (entry.action.panelHtml) {
+      return {
+        action: "openPanel",
+        title: entry.action.label,
+        html: entry.action.panelHtml,
+      };
+    }
+    return { action: "noop" };
+  }
+
+  async callPluginRpc(
+    pluginId: string,
+    method: string,
+    payload?: unknown,
+  ): Promise<PluginRpcCallResult> {
+    const cleanPluginId = pluginId.trim();
+    const cleanMethod = method.trim();
+    if (!cleanPluginId || !cleanMethod) {
+      return { ok: false, error: "Plugin RPC requires non-empty pluginId and method." };
+    }
+    const key = `${cleanPluginId}:${cleanMethod}`;
+    const entry = this.rpcHandlers.get(key);
+    if (!entry) {
+      return {
+        ok: false,
+        error: `Plugin RPC method "${cleanMethod}" is not registered on plugin "${cleanPluginId}".`,
+      };
+    }
+    const guarded = await executeGuarded(
+      entry.pluginId,
+      `rpc:${cleanMethod}`,
+      async (signal) => await entry.handler(payload, { method: cleanMethod, signal }),
+      {
+        timeoutMs: Math.max(entry.timeoutMs, 15_000),
+        failurePolicy: "fail-open",
+        quarantine: this.quarantine,
+      },
+    );
+    if (!guarded.ok) {
+      return { ok: false, error: guarded.error.message };
+    }
+    return { ok: true, result: guarded.value };
+  }
+
+  private async runGuardedSessionGetInfo(
+    pluginId: string,
+    sessionId?: string,
+  ): Promise<PluginSessionInfo | undefined> {
+    if (!this.sessionInfoProvider) {
+      return undefined;
+    }
+    const guarded = await executeGuarded(
+      pluginId,
+      "session.getInfo",
+      async () => await this.sessionInfoProvider!(sessionId),
+      {
+        timeoutMs: 10_000,
+        failurePolicy: "fail-open",
+        quarantine: this.quarantine,
+      },
+    );
+    return guarded.ok ? guarded.value : undefined;
+  }
+
+  private async runGuardedSessionGetMessages(
+    pluginId: string,
+    options?: { readonly sessionId?: string; readonly limit?: number },
+  ): Promise<readonly PluginSessionMessageSnapshot[]> {
+    if (!this.sessionMessagesProvider) {
+      return [];
+    }
+    const clampedLimit =
+      typeof options?.limit === "number" && Number.isFinite(options.limit)
+        ? Math.max(1, Math.min(500, Math.floor(options.limit)))
+        : undefined;
+    const guarded = await executeGuarded(
+      pluginId,
+      "session.getMessages",
+      async () =>
+        await this.sessionMessagesProvider!({
+          ...(options?.sessionId !== undefined ? { sessionId: options.sessionId } : {}),
+          ...(clampedLimit !== undefined ? { limit: clampedLimit } : {}),
+        }),
+      {
+        timeoutMs: 10_000,
+        failurePolicy: "fail-open",
+        quarantine: this.quarantine,
+      },
+    );
+    return guarded.ok ? [...guarded.value] : [];
+  }
+
+  private async runGuardedSessionCreate(
+    pluginId: string,
+    options: PluginSessionCreateOptions,
+  ): Promise<PluginSessionCreateResult> {
+    if (!this.sessionCreator) {
+      return { ok: false, error: "Session creation is unavailable in this host." };
+    }
+    if (this.sessionCreateInFlight) {
+      return { ok: false, error: "Session creation already in progress." };
+    }
+    const now = Date.now();
+    if (
+      this.sessionCreateCooldownMs > 0 &&
+      now - this.lastPluginSessionCreateAt < this.sessionCreateCooldownMs
+    ) {
+      return {
+        ok: false,
+        error: `Session creation rate-limited (${this.sessionCreateCooldownMs}ms cooldown).`,
+      };
+    }
+    this.sessionCreateInFlight = true;
+    try {
+      const guarded = await executeGuarded(
+        pluginId,
+        "session.create",
+        async () => await this.sessionCreator!(options),
+        {
+          timeoutMs: 30_000,
+          failurePolicy: "fail-open",
+          quarantine: this.quarantine,
+        },
+      );
+      if (!guarded.ok) {
+        return { ok: false, error: guarded.error.message };
+      }
+      if (guarded.value.ok) {
+        this.lastPluginSessionCreateAt = Date.now();
+      }
+      return guarded.value;
+    } finally {
+      this.sessionCreateInFlight = false;
+    }
+  }
+
+  private async runGuardedListSubagents(
+    pluginId: string,
+    sessionId?: string,
+  ): Promise<readonly PluginSubagentInfo[]> {
+    if (!this.subagentsProvider) {
+      return [];
+    }
+    const guarded = await executeGuarded(
+      pluginId,
+      "session.listSubagents",
+      async () => await this.subagentsProvider!(sessionId),
+      {
+        timeoutMs: 10_000,
+        failurePolicy: "fail-open",
+        quarantine: this.quarantine,
+      },
+    );
+    return guarded.ok ? [...guarded.value] : [];
+  }
+
+  private async runGuardedSessionSteer(
+    pluginId: string,
+    text: string,
+    options?: { readonly sessionId?: string; readonly interrupt?: boolean },
+  ): Promise<PluginSessionSendMessageResult> {
+    if (!this.sessionSteerer) {
+      return { queued: false, reason: "Session steering is unavailable in this host." };
+    }
+    const trimmed = text.trim();
+    if (!trimmed) {
+      return { queued: false, reason: "Empty steering text." };
+    }
+    const now = Date.now();
+    if (now - this.lastPluginSteerAt < 500) {
+      return { queued: false, reason: "Session steer rate-limited (500ms cooldown)." };
+    }
+    const guarded = await executeGuarded(
+      pluginId,
+      "session.steer",
+      async () => await this.sessionSteerer!(trimmed, options),
+      {
+        timeoutMs: 10_000,
+        failurePolicy: "fail-open",
+        quarantine: this.quarantine,
+      },
+    );
+    if (!guarded.ok) {
+      return { queued: false, reason: guarded.error.message };
+    }
+    if (guarded.value.queued) {
+      this.lastPluginSteerAt = Date.now();
+    }
+    return guarded.value;
   }
 
   private async runGuardedLlmComplete(
@@ -887,6 +1161,32 @@ export class MicroSeamKernel {
           assertActive();
           return await this.runGuardedSessionSendMessage(pluginId, text);
         },
+        getInfo: async (sessionId?: string): Promise<PluginSessionInfo | undefined> => {
+          assertActive();
+          return await this.runGuardedSessionGetInfo(pluginId, sessionId);
+        },
+        getMessages: async (msgOpts?: {
+          readonly sessionId?: string;
+          readonly limit?: number;
+        }): Promise<readonly PluginSessionMessageSnapshot[]> => {
+          assertActive();
+          return await this.runGuardedSessionGetMessages(pluginId, msgOpts);
+        },
+        create: async (createOpts: PluginSessionCreateOptions): Promise<PluginSessionCreateResult> => {
+          assertActive();
+          return await this.runGuardedSessionCreate(pluginId, createOpts);
+        },
+        listSubagents: async (sessionId?: string): Promise<readonly PluginSubagentInfo[]> => {
+          assertActive();
+          return await this.runGuardedListSubagents(pluginId, sessionId);
+        },
+        steer: async (
+          text: string,
+          steerOpts?: { readonly sessionId?: string; readonly interrupt?: boolean },
+        ): Promise<PluginSessionSendMessageResult> => {
+          assertActive();
+          return await this.runGuardedSessionSteer(pluginId, text, steerOpts);
+        },
       }),
       llm: Object.freeze<PluginLlmFacade>({
         complete: async (llmOpts: PluginLlmCompleteOptions): Promise<PluginLlmCompleteResult> => {
@@ -907,6 +1207,29 @@ export class MicroSeamKernel {
           return pluginScope.onDispose(() => {
             if (this.composerActions.get(qualifiedId) === entry) {
               this.composerActions.delete(qualifiedId);
+            }
+          });
+        },
+      }),
+      rpc: Object.freeze<PluginRpcFacade>({
+        handle: (method: string, handler: PluginRpcHandler): Disposable => {
+          assertActive();
+          const cleanMethod = method.trim();
+          if (!cleanMethod) {
+            throw new Error("Plugin RPC handler requires a non-empty method name.");
+          }
+          const key = `${pluginId}:${cleanMethod}`;
+          const entry = {
+            pluginId,
+            method: cleanMethod,
+            handler,
+            timeoutMs,
+            failurePolicy,
+          };
+          this.rpcHandlers.set(key, entry);
+          return pluginScope.onDispose(() => {
+            if (this.rpcHandlers.get(key) === entry) {
+              this.rpcHandlers.delete(key);
             }
           });
         },

@@ -3,7 +3,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 import {
   app,
   BrowserWindow,
@@ -96,12 +96,21 @@ function isCancelledToolOutput(output: string): boolean {
   return CANCELLED_TOOL_OUTPUT_RE.test(output.trim());
 }
 import {
+  ATTACHMENT_IMAGE_MIME_BY_EXT,
+  extractMultimodalAttachments,
+  MAX_MENTION_FILE_INLINE_CHARS,
+} from "./attachment-hydration.js";
+import {
   captureDesktopScreenPreviews,
   IsolatedBrowserController,
 } from "./browser-controller.js";
 import { DevServerManager } from "./dev-server-detector.js";
 import { DesktopIpcBus, type RpcHandlerRegistry } from "./ipc-bus.js";
 import { attachStartupLoadingOverlay } from "./loading-overlay.js";
+import {
+  MEDIA_VIEW_PROTOCOL,
+  serveLocalMediaRequest,
+} from "./media-protocol.js";
 import {
   PluginViewHostManager,
   type PluginViewAdapterHandle,
@@ -129,24 +138,6 @@ import {
 
 const currentDir = path.dirname(fileURLToPath(import.meta.url));
 
-const MEDIA_VIEW_PROTOCOL = "zenshi-media";
-const ALLOWED_MEDIA_EXTS = new Set([
-  ".png",
-  ".apng",
-  ".jpg",
-  ".jpeg",
-  ".gif",
-  ".webp",
-  ".svg",
-  ".ico",
-  ".avif",
-  ".bmp",
-  ".mp4",
-  ".webm",
-  ".mov",
-  ".m4v",
-]);
-
 protocol.registerSchemesAsPrivileged([
   {
     scheme: PLUGIN_VIEW_PROTOCOL,
@@ -165,6 +156,7 @@ protocol.registerSchemesAsPrivileged([
       supportFetchAPI: true,
       stream: true,
       corsEnabled: true,
+      bypassCSP: true,
     },
   },
 ]);
@@ -388,6 +380,7 @@ interface MainSessionRecord {
   remoteSessionId?: string;
   activeAssistantMsgId?: string;
   activeRunToken?: string;
+  activeAttemptToolIds?: Set<string>;
   abortedAssistantMsgIds?: Set<string>;
   needsParagraphBreak?: boolean;
   remoteLeafByMsgId?: Map<string, string | null>;
@@ -470,81 +463,6 @@ interface PendingApprovalEntry {
 interface PendingQuestionEntry {
   readonly item: PendingQuestionRequest;
   readonly resolve: (answers: Readonly<Record<string, readonly string[]>>) => void;
-}
-
-const ATTACHMENT_IMAGE_MIME_BY_EXT: Readonly<Record<string, string>> = {
-  ".png": "image/png",
-  ".jpg": "image/jpeg",
-  ".jpeg": "image/jpeg",
-  ".webp": "image/webp",
-  ".gif": "image/gif",
-};
-
-function extractMultimodalAttachments(
-  attachments: readonly ConversationAttachment[] | undefined,
-): {
-  readonly images: readonly { readonly mimeType: string; readonly base64: string }[];
-  readonly textContextSuffix: string;
-} {
-  if (!attachments || attachments.length === 0) {
-    return { images: [], textContextSuffix: "" };
-  }
-
-  const images: { readonly mimeType: string; readonly base64: string }[] = [];
-  const textBlocks: string[] = [];
-
-  for (const att of attachments) {
-    if (att.previewDataUrl && att.previewDataUrl.startsWith("data:image/")) {
-      const match = /^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/s.exec(att.previewDataUrl);
-      if (match && match[1] && match[2]) {
-        images.push({ mimeType: match[1], base64: match[2].trim() });
-        continue;
-      }
-    }
-
-    if (att.textContent && att.textContent.length > 0) {
-      const snippet = att.textContent.slice(0, 32_000);
-      const pathHint = att.path ? ` (${att.path})` : "";
-      textBlocks.push(`[Attached File: ${att.name}${pathHint}]\n\`\`\`\n${snippet}\n\`\`\``);
-      continue;
-    }
-
-    if (att.path && fs.existsSync(att.path)) {
-      const ext = path.extname(att.path).toLowerCase();
-      const imageMime = att.mimeType?.startsWith("image/")
-        ? att.mimeType
-        : ATTACHMENT_IMAGE_MIME_BY_EXT[ext];
-      try {
-        const st = fs.statSync(att.path);
-        if (imageMime && st.isFile() && st.size <= 10 * 1024 * 1024) {
-          images.push({
-            mimeType: imageMime,
-            base64: fs.readFileSync(att.path).toString("base64"),
-          });
-          continue;
-        }
-        if (st.isDirectory()) {
-          const entries = fs
-            .readdirSync(att.path, { withFileTypes: true })
-            .slice(0, 80)
-            .map((e) => (e.isDirectory() ? `${e.name}/` : e.name));
-          textBlocks.push(`[Attached Folder: ${att.name} (${att.path})]\n${entries.join(", ")}`);
-          continue;
-        }
-        if (st.isFile() && st.size <= 256 * 1024) {
-          const snippet = fs.readFileSync(att.path, "utf8").slice(0, 32_000);
-          textBlocks.push(`[Attached File: ${att.name} (${att.path})]\n\`\`\`\n${snippet}\n\`\`\``);
-        }
-      } catch {
-        // Ignore unreadable external attachment cleanly
-      }
-    }
-  }
-
-  return {
-    images,
-    textContextSuffix: textBlocks.join("\n\n"),
-  };
 }
 
 class DesktopMainRuntime {
@@ -898,8 +816,19 @@ class DesktopMainRuntime {
       if (rec.queuedTurns.length > 0) {
         for (const qt of rec.queuedTurns) {
           const rpcMethod = qt.mode === "steer" ? "session.steer" : "session.followUp";
+          const hydratedInstruction = this.hydrateQueuedInstruction(
+            rec.summary.id,
+            qt.text,
+            qt.attachments,
+          );
           await this.sidecar
-            .request(rpcMethod, { sessionId: rec.remoteSessionId, instruction: qt.text })
+            .request(rpcMethod, {
+              sessionId: rec.remoteSessionId,
+              instruction: hydratedInstruction,
+              ...(qt.attachments && qt.attachments.length > 0
+                ? { attachments: qt.attachments }
+                : {}),
+            })
             .catch(() => undefined);
         }
       }
@@ -1394,7 +1323,7 @@ class DesktopMainRuntime {
     if (!content) return null;
 
     const artifact: ArtifactSummary = {
-      id: `art-${crypto.createHash("sha256").update(resolved).digest("hex").slice(0, 10)}`,
+      id: `art-${crypto.createHash("sha256").update(`${sessionId}::${resolved}`).digest("hex").slice(0, 10)}`,
       title: path.basename(resolved),
       kind,
       path: resolved,
@@ -1534,24 +1463,149 @@ class DesktopMainRuntime {
               (s) => s.remoteSessionId === rawSwarmSid || s.summary.id === rawSwarmSid,
             )
           : undefined);
-      const ownerDesktopId = ownerRec?.summary.id ?? this.activeSessionId ?? undefined;
-      if (targetCwd && ownerDesktopId) {
-        this.swarmOwnerByCwd.set(targetCwd.toLowerCase(), ownerDesktopId);
-      }
       const rawSnap = this.workspace.getSwarmOverview(targetCwd);
+      const persistedOwner = rawSnap.sessionId
+        ? ([...this.sessions.values()].find(
+            (s) =>
+              s.remoteSessionId === rawSnap.sessionId || s.summary.id === rawSnap.sessionId,
+          )?.summary.id ?? rawSnap.sessionId)
+        : undefined;
       const resolvedOwner =
-        ownerDesktopId ??
-        (rawSnap.sessionId
-          ? ([...this.sessions.values()].find(
-              (s) =>
-                s.remoteSessionId === rawSnap.sessionId || s.summary.id === rawSnap.sessionId,
-            )?.summary.id ?? rawSnap.sessionId)
-          : undefined) ??
-        (targetCwd ? this.swarmOwnerByCwd.get(targetCwd.toLowerCase()) : undefined);
+        persistedOwner ??
+        ownerRec?.summary.id ??
+        (targetCwd ? this.swarmOwnerByCwd.get(targetCwd.toLowerCase()) : undefined) ??
+        (rawSnap.active ? (this.activeSessionId ?? undefined) : undefined);
+      if (targetCwd && resolvedOwner) {
+        this.swarmOwnerByCwd.set(targetCwd.toLowerCase(), resolvedOwner);
+      }
       const snapshot = resolvedOwner
         ? { ...rawSnap, sessionId: resolvedOwner }
         : rawSnap;
       this.emitEvent({ type: "swarm:updated", payload: snapshot });
+      return;
+    }
+
+    if (method === "plugin:session_create") {
+      const remoteSid = typeof rawObj["sessionId"] === "string" ? rawObj["sessionId"].trim() : "";
+      if (!remoteSid) return;
+      const existing = [...this.sessions.values()].find((s) => s.remoteSessionId === remoteSid);
+      if (existing) {
+        this.emitEvent({ type: "session:updated", payload: { session: existing.summary } });
+        return;
+      }
+      const parentRawSid =
+        typeof rawObj["parentSessionId"] === "string" ? rawObj["parentSessionId"].trim() : "";
+      const parentRec = parentRawSid
+        ? [...this.sessions.values()].find(
+            (s) => s.remoteSessionId === parentRawSid || s.summary.id === parentRawSid,
+          )
+        : undefined;
+      const targetCwd =
+        typeof rawObj["cwd"] === "string" && rawObj["cwd"].trim().length > 0
+          ? rawObj["cwd"].trim()
+          : (parentRec?.summary.cwd ?? this.resolveScratchDir());
+      const matchedProject = this.workspace
+        .listProjects()
+        .find((p) => p.path.toLowerCase() === targetCwd.toLowerCase());
+      const fullSettings = this.workspace.getSettings();
+      const routing = fullSettings.routing;
+      const groupId =
+        typeof rawObj["groupId"] === "string" && rawObj["groupId"].trim().length > 0
+          ? rawObj["groupId"].trim()
+          : (parentRec?.summary.groupId ?? routing.activeGroupId);
+      const modelLabel =
+        typeof rawObj["model"] === "string" && rawObj["model"].trim().length > 0
+          ? rawObj["model"].trim()
+          : (parentRec?.summary.model ?? groupId);
+      const initialPrompt =
+        typeof rawObj["initialPrompt"] === "string" ? rawObj["initialPrompt"].trim() : "";
+      const started = rawObj["started"] === true;
+      const meta =
+        typeof rawObj["metadata"] === "object" && rawObj["metadata"] !== null
+          ? (rawObj["metadata"] as Record<string, unknown>)
+          : undefined;
+      const customTitle =
+        typeof meta?.["title"] === "string" && meta["title"].trim().length > 0
+          ? meta["title"].trim()
+          : initialPrompt
+            ? initialPrompt.slice(0, 48)
+            : "Handoff Session";
+
+      const now = Date.now();
+      const localId = `sess-${crypto.randomUUID().slice(0, 8)}`;
+      const messages: ChatMessageItem[] = [];
+      let activeAssistantMsgId: string | undefined;
+      if (initialPrompt) {
+        const userMsg: ChatMessageItem = {
+          id: `msg-${crypto.randomUUID().slice(0, 8)}`,
+          parentId: null,
+          role: "user",
+          content: initialPrompt,
+          createdAt: now,
+        };
+        messages.push(userMsg);
+        if (started) {
+          const asstId = `msg-${crypto.randomUUID().slice(0, 8)}`;
+          const asstMsg: ChatMessageItem = {
+            id: asstId,
+            parentId: userMsg.id,
+            role: "assistant",
+            content: "",
+            model: modelLabel,
+            createdAt: now + 1,
+          };
+          messages.push(asstMsg);
+          activeAssistantMsgId = asstId;
+        }
+      }
+
+      const summary: SessionSummary = {
+        id: localId,
+        projectId: matchedProject?.id ?? parentRec?.summary.projectId ?? "",
+        title: customTitle,
+        cwd: targetCwd,
+        model: modelLabel,
+        groupId,
+        reasoningEffort:
+          parentRec?.summary.reasoningEffort ??
+          fullSettings.appearance.defaultReasoningEffort ??
+          "medium",
+        status: started ? "working" : "idle",
+        unreadCount: started ? 1 : 0,
+        messageCount: messages.length,
+        leafId: messages[messages.length - 1]?.id ?? null,
+        branchCount: 1,
+        updatedAt: now,
+        ...(started ? { lastPromptAt: now } : {}),
+        contextUsedTokens: 0,
+        contextWindowTokens: resolveRoutingGroupContextWindow(routing, groupId),
+        cacheHitRatePct: 0,
+        estimatedCostUsd: 0,
+      };
+      const newRec: MainSessionRecord = {
+        summary,
+        messages,
+        queuedTurns: [],
+        branches: [
+          {
+            branchId: "main",
+            leafId: summary.leafId ?? "root",
+            label: "main",
+            messageCount: messages.length,
+            updatedAt: now,
+          },
+        ],
+        remoteSessionId: remoteSid,
+        ...(activeAssistantMsgId
+          ? { activeAssistantMsgId, activeRunToken: activeAssistantMsgId }
+          : {}),
+      };
+      this.sessions.set(localId, newRec);
+      this.schedulePersistSessions();
+      this.emitEvent({ type: "session:updated", payload: { session: summary } });
+      for (const msg of messages) {
+        this.emitEvent({ type: "session:message", payload: { sessionId: localId, message: msg } });
+      }
       return;
     }
 
@@ -1693,17 +1747,33 @@ class DesktopMainRuntime {
 
       if (evType === "turn_retry_reset") {
         // Preserve already-completed tool/compaction steps from earlier turns in the same
-        // assistant message, discarding only the trailing partial draft from the failed stream.
-        const segs = activeMsg.segments ?? [];
+        // assistant message, discarding only unexecuted streaming tool calls and trailing
+        // partial text/thinking from the failed stream attempt.
+        const unexecutedToolIds = mappedSession.activeAttemptToolIds
+          ? new Set(mappedSession.activeAttemptToolIds)
+          : new Set<string>();
+        mappedSession.activeAttemptToolIds?.clear();
+
+        const cleanedToolCalls =
+          unexecutedToolIds.size > 0 && activeMsg.toolCalls
+            ? activeMsg.toolCalls.filter((tc) => !unexecutedToolIds.has(tc.id))
+            : activeMsg.toolCalls;
+
+        const cleanedSegs = (activeMsg.segments ?? []).flatMap((seg) => {
+          if (seg.kind !== "tools" || unexecutedToolIds.size === 0) return [seg];
+          const remainingIds = seg.toolCallIds.filter((id) => !unexecutedToolIds.has(id));
+          return remainingIds.length > 0 ? [{ ...seg, toolCallIds: remainingIds }] : [];
+        });
+
         let lastDurableIdx = -1;
-        for (let i = segs.length - 1; i >= 0; i -= 1) {
-          const s = segs[i];
+        for (let i = cleanedSegs.length - 1; i >= 0; i -= 1) {
+          const s = cleanedSegs[i];
           if (s && (s.kind === "tools" || s.kind === "compaction")) {
             lastDurableIdx = i;
             break;
           }
         }
-        const keptSegs = lastDurableIdx >= 0 ? segs.slice(0, lastDurableIdx + 1) : [];
+        const keptSegs = lastDurableIdx >= 0 ? cleanedSegs.slice(0, lastDurableIdx + 1) : [];
         const keptText = keptSegs
           .filter((s): s is Extract<typeof s, { readonly kind: "text" }> => s.kind === "text")
           .map((s) => s.content)
@@ -1716,6 +1786,7 @@ class DesktopMainRuntime {
           ...activeMsg,
           content: keptText,
           thinking: keptThinking,
+          ...(cleanedToolCalls !== undefined ? { toolCalls: cleanedToolCalls } : {}),
           segments: keptSegs,
         };
         mappedSession.messages[msgIdx] = resetMsg;
@@ -1916,6 +1987,7 @@ class DesktopMainRuntime {
       const commitMidTurnUserAndStartNextAssistant = (
         userText: string,
         prefix: "steer" | "followup",
+        attachments?: readonly ConversationAttachment[],
       ): void => {
         const now = Date.now();
         // 1. Freeze the previous assistant message cleanly so its turn settles above the user bubble
@@ -1940,6 +2012,7 @@ class DesktopMainRuntime {
           parentId: prevFrozen.id,
           role: "user",
           content: userText,
+          ...(attachments && attachments.length > 0 ? { attachments } : {}),
           createdAt: now,
         };
         mappedSession.messages.push(userMsg);
@@ -1992,15 +2065,47 @@ class DesktopMainRuntime {
               : [];
         if (consumedList.length > 0) {
           const consumedSet = new Set(consumedList.map((s) => s.trim()));
-          mappedSession.queuedTurns = mappedSession.queuedTurns.filter(
-            (q) => !(q.mode === "steer" && consumedSet.has(q.text.trim())),
-          );
+          const matchedSteers: QueuedTurnItem[] = [];
+          const remaining: QueuedTurnItem[] = [];
+          for (const q of mappedSession.queuedTurns) {
+            if (q.mode === "steer") {
+              const trimmedText = q.text.trim();
+              const hydrated = this.hydrateQueuedInstruction(sessionId, q.text, q.attachments).trim();
+              if (
+                (trimmedText && consumedSet.has(trimmedText)) ||
+                (hydrated && consumedSet.has(hydrated)) ||
+                (consumedList.some((c) => hydrated && c.trim() === hydrated))
+              ) {
+                matchedSteers.push(q);
+                continue;
+              }
+            }
+            remaining.push(q);
+          }
+          if (matchedSteers.length === 0) {
+            const firstSteerIdx = remaining.findIndex((q) => q.mode === "steer");
+            if (firstSteerIdx >= 0) {
+              matchedSteers.push(remaining.splice(firstSteerIdx, 1)[0]!);
+            }
+          }
+          mappedSession.queuedTurns = remaining;
           this.emitEvent({
             type: "session:queue",
             payload: { sessionId, queuedTurns: [...mappedSession.queuedTurns] },
           });
-          const echoedText = singleText || consumedList.join("\n\n");
-          commitMidTurnUserAndStartNextAssistant(echoedText, "steer");
+          const mergedAttachments = matchedSteers.flatMap((q) => q.attachments ?? []);
+          const echoedText =
+            matchedSteers.length > 0
+              ? matchedSteers
+                  .map((q) => q.text.trim())
+                  .filter(Boolean)
+                  .join("\n\n") || (mergedAttachments.length > 0 ? "" : singleText || consumedList.join("\n\n"))
+              : singleText || consumedList.join("\n\n");
+          commitMidTurnUserAndStartNextAssistant(
+            echoedText,
+            "steer",
+            mergedAttachments.length > 0 ? mergedAttachments : undefined,
+          );
         }
         return;
       }
@@ -2014,7 +2119,11 @@ class DesktopMainRuntime {
               : "";
         if (promptText.trim().length > 0) {
           let qIdx = mappedSession.queuedTurns.findIndex(
-            (q) => q.mode === "followUp" && q.text.trim() === promptText.trim(),
+            (q) =>
+              q.mode === "followUp" &&
+              (q.text.trim() === promptText.trim() ||
+                this.hydrateQueuedInstruction(sessionId, q.text, q.attachments).trim() ===
+                  promptText.trim()),
           );
           if (qIdx < 0) {
             qIdx = mappedSession.queuedTurns.findIndex((q) => q.mode === "followUp");
@@ -2025,7 +2134,11 @@ class DesktopMainRuntime {
               type: "session:queue",
               payload: { sessionId, queuedTurns: [...mappedSession.queuedTurns] },
             });
-            commitMidTurnUserAndStartNextAssistant(dequeued.text || promptText, "followup");
+            commitMidTurnUserAndStartNextAssistant(
+              dequeued.text || (dequeued.attachments?.length ? "" : promptText),
+              "followup",
+              dequeued.attachments,
+            );
           }
         }
         return;
@@ -2035,6 +2148,10 @@ class DesktopMainRuntime {
         const tcId = typeof ev["id"] === "string" ? ev["id"] : "";
         const name = typeof ev["name"] === "string" ? ev["name"] : "tool";
         if (tcId && !(activeMsg.toolCalls ?? []).some((c) => c.id === tcId)) {
+          if (!mappedSession.activeAttemptToolIds) {
+            mappedSession.activeAttemptToolIds = new Set();
+          }
+          mappedSession.activeAttemptToolIds.add(tcId);
           const earlyBlock: ToolCallBlock = {
             id: tcId,
             name,
@@ -2097,6 +2214,7 @@ class DesktopMainRuntime {
 
       if (evType === "tool_execution_start") {
         const tcId = typeof ev["id"] === "string" ? ev["id"] : `tc-${Date.now()}`;
+        mappedSession.activeAttemptToolIds?.delete(tcId);
         const name = typeof ev["name"] === "string" ? ev["name"] : "tool";
         const args =
           typeof ev["args"] === "object" && ev["args"] !== null
@@ -2148,6 +2266,7 @@ class DesktopMainRuntime {
 
       if (evType === "tool_execution_end" || evType === "tool_skipped") {
         const tcId = typeof ev["id"] === "string" ? ev["id"] : "";
+        mappedSession.activeAttemptToolIds?.delete(tcId);
         const name = typeof ev["name"] === "string" ? ev["name"] : "tool";
         const existing = (activeMsg.toolCalls ?? []).find((c) => c.id === tcId);
         const resObj = (ev["result"] as Record<string, unknown> | undefined) ?? {};
@@ -2419,8 +2538,18 @@ class DesktopMainRuntime {
         for (const msg of normalizedMessages) {
           if (msg.artifacts) {
             for (const art of msg.artifacts) {
-              if (!this.artifacts.some((a) => a.id === art.id)) {
-                this.artifacts.push(art);
+              const stamped: ArtifactSummary = {
+                ...art,
+                sessionId: art.sessionId || normalizedSummary.id,
+              };
+              const existingIdx = this.artifacts.findIndex((a) => a.id === stamped.id);
+              if (existingIdx >= 0) {
+                const existing = this.artifacts[existingIdx]!;
+                if (!existing.sessionId) {
+                  this.artifacts[existingIdx] = { ...existing, sessionId: normalizedSummary.id };
+                }
+              } else {
+                this.artifacts.push(stamped);
               }
             }
           }
@@ -2563,9 +2692,17 @@ class DesktopMainRuntime {
               const allLines = doc.content.split(/\r?\n/);
               body = allLines.slice(startLn - 1, endLn ?? startLn + 80).join("\n");
             }
-            blocks.push(
-              `[Referenced File ${doc.relPath}]\n\`\`\`\n${body.slice(0, 12_000)}\n\`\`\``,
-            );
+            if (body.length > MAX_MENTION_FILE_INLINE_CHARS) {
+              const totalLines = body.split(/\r?\n/).length;
+              const truncatedNotice = `[Truncated at ${MAX_MENTION_FILE_INLINE_CHARS.toLocaleString()} of ${body.length.toLocaleString()} chars (${totalLines} lines). Use read tool on ${doc.absPath} to inspect remaining lines.]`;
+              blocks.push(
+                `[Referenced File ${doc.relPath}]\n${truncatedNotice}\n\`\`\`\n${body.slice(0, MAX_MENTION_FILE_INLINE_CHARS)}\n\`\`\``,
+              );
+            } else {
+              blocks.push(
+                `[Referenced File ${doc.relPath}]\n\`\`\`\n${body}\n\`\`\``,
+              );
+            }
           }
         } catch {
           // Ignore unresolved @file tokens (e.g. @types/react package name)
@@ -2573,6 +2710,39 @@ class DesktopMainRuntime {
       }
     }
     return blocks.length > 0 ? `${rawPrompt}\n\n${blocks.join("\n\n")}` : rawPrompt;
+  }
+
+  private hydrateQueuedInstruction(
+    sessionId: string,
+    text: string,
+    attachments?: readonly ConversationAttachment[],
+  ): string {
+    const trimmed = text.trim();
+    const { textContextSuffix } = extractMultimodalAttachments(attachments, {
+      sessionsDir: this.sessionsDir,
+      sessionId,
+    });
+    if (!textContextSuffix) return trimmed;
+    return trimmed ? `${trimmed}\n\n${textContextSuffix}` : textContextSuffix;
+  }
+
+  private resolveSwarmOverviewForCwd(cwd?: string): import("../shared/contracts.js").SwarmOverviewSnapshot {
+    const rawSnap = this.workspace.getSwarmOverview(cwd);
+    const normCwd = (cwd ?? rawSnap.cwd ?? "").toLowerCase();
+    const mappedFromSnap = rawSnap.sessionId
+      ? ([...this.sessions.values()].find(
+          (s) =>
+            s.remoteSessionId === rawSnap.sessionId || s.summary.id === rawSnap.sessionId,
+        )?.summary.id ?? rawSnap.sessionId)
+      : undefined;
+    const ownerId =
+      mappedFromSnap ??
+      (normCwd ? this.swarmOwnerByCwd.get(normCwd) : undefined) ??
+      (rawSnap.active ? (this.activeSessionId ?? undefined) : undefined);
+    if (normCwd && ownerId) {
+      this.swarmOwnerByCwd.set(normCwd, ownerId);
+    }
+    return ownerId ? { ...rawSnap, sessionId: ownerId } : rawSnap;
   }
 
   private resolveScratchDir(): string {
@@ -2989,7 +3159,7 @@ class DesktopMainRuntime {
           plugins: this.workspace.listPlugins(),
           slashCommands,
           scheduledTasks: this.workspace.listScheduledTasks(),
-          swarm: this.workspace.getSwarmOverview(defaultCwd),
+          swarm: this.resolveSwarmOverviewForCwd(defaultCwd),
           subagents: [...this.subagents],
           backgroundTasks: [...this.backgroundTasks],
           terminals: this.terminals.list(),
@@ -3622,7 +3792,10 @@ class DesktopMainRuntime {
           ? await this.ensureRemoteSession(rec)
           : undefined;
 
-        const { images, textContextSuffix } = extractMultimodalAttachments(attachments);
+        const { images, textContextSuffix } = extractMultimodalAttachments(attachments, {
+          sessionsDir: this.sessionsDir,
+          sessionId,
+        });
         const desktopHydratedPrompt = await this.hydrateDesktopMentions(prompt, rec.summary.cwd);
         const effectivePrompt = textContextSuffix
           ? `${desktopHydratedPrompt}\n\n${textContextSuffix}`
@@ -3654,6 +3827,7 @@ class DesktopMainRuntime {
                 ) || runSummary?.stopReason === "cancelled";
               rec.abortedAssistantMsgIds?.delete(assistantId);
               rec.abortedAssistantMsgIds?.delete(finalAssistantId);
+              rec.activeAttemptToolIds?.clear();
               if (isCurrentRun || rec.activeAssistantMsgId === assistantId) {
                 delete rec.activeAssistantMsgId;
                 if (isCurrentRun) delete rec.activeRunToken;
@@ -3826,6 +4000,7 @@ class DesktopMainRuntime {
               );
               rec.abortedAssistantMsgIds?.delete(assistantId);
               rec.abortedAssistantMsgIds?.delete(errAssistantId);
+              rec.activeAttemptToolIds?.clear();
               if (isCurrentRunErr || rec.activeAssistantMsgId === assistantId) {
                 delete rec.activeAssistantMsgId;
                 if (isCurrentRunErr) delete rec.activeRunToken;
@@ -3999,12 +4174,13 @@ class DesktopMainRuntime {
         return { ok: true, messageId: userMsg.id };
       },
 
-      "session.steer": async ({ sessionId, instruction }) => {
+      "session.steer": async ({ sessionId, instruction, attachments, interrupt }) => {
         const rec = this.getSessionOrThrow(sessionId);
         const item: QueuedTurnItem = {
           id: `q-${crypto.randomUUID().slice(0, 8)}`,
           text: instruction,
           mode: "steer",
+          ...(attachments && attachments.length > 0 ? { attachments } : {}),
           createdAt: Date.now(),
         };
         rec.queuedTurns.push(item);
@@ -4013,19 +4189,30 @@ class DesktopMainRuntime {
           payload: { sessionId, queuedTurns: [...rec.queuedTurns] },
         });
         if (this.sidecar.getStatus().state === "ready" && rec.remoteSessionId) {
+          const hydratedInstruction = this.hydrateQueuedInstruction(
+            sessionId,
+            instruction,
+            attachments,
+          );
           await this.sidecar
-            .request("session.steer", { sessionId: rec.remoteSessionId, instruction })
+            .request("session.steer", {
+              sessionId: rec.remoteSessionId,
+              instruction: hydratedInstruction,
+              ...(attachments && attachments.length > 0 ? { attachments } : {}),
+              ...(interrupt !== undefined ? { interrupt } : {}),
+            })
             .catch(() => undefined);
         }
         return { ok: true, queuedTurns: [...rec.queuedTurns] };
       },
 
-      "session.followUp": async ({ sessionId, instruction }) => {
+      "session.followUp": async ({ sessionId, instruction, attachments }) => {
         const rec = this.getSessionOrThrow(sessionId);
         const item: QueuedTurnItem = {
           id: `q-${crypto.randomUUID().slice(0, 8)}`,
           text: instruction,
           mode: "followUp",
+          ...(attachments && attachments.length > 0 ? { attachments } : {}),
           createdAt: Date.now(),
         };
         rec.queuedTurns.push(item);
@@ -4034,8 +4221,17 @@ class DesktopMainRuntime {
           payload: { sessionId, queuedTurns: [...rec.queuedTurns] },
         });
         if (this.sidecar.getStatus().state === "ready" && rec.remoteSessionId) {
+          const hydratedInstruction = this.hydrateQueuedInstruction(
+            sessionId,
+            instruction,
+            attachments,
+          );
           await this.sidecar
-            .request("session.followUp", { sessionId: rec.remoteSessionId, instruction })
+            .request("session.followUp", {
+              sessionId: rec.remoteSessionId,
+              instruction: hydratedInstruction,
+              ...(attachments && attachments.length > 0 ? { attachments } : {}),
+            })
             .catch(() => undefined);
         }
         return { ok: true, queuedTurns: [...rec.queuedTurns] };
@@ -4088,12 +4284,21 @@ class DesktopMainRuntime {
         const rec = this.getSessionOrThrow(sessionId);
         const idx = rec.queuedTurns.findIndex((t) => t.id === turnId);
         if (idx === -1) {
-          return { ok: false, queuedTurns: [...rec.queuedTurns] };
+          return { ok: false, error: "Queued turn not found.", queuedTurns: [...rec.queuedTurns] };
         }
         const target = rec.queuedTurns[idx]!;
         if (target.mode === "steer") {
-          return { ok: true, queuedTurns: [...rec.queuedTurns] };
+          return { ok: true, mode: "steered", queuedTurns: [...rec.queuedTurns] };
         }
+        if (this.sidecar.getStatus().state !== "ready" || !rec.remoteSessionId) {
+          return {
+            ok: false,
+            error: "Session engine is not ready to promote this queued message.",
+            queuedTurns: [...rec.queuedTurns],
+          };
+        }
+
+        const prevQueued = [...rec.queuedTurns];
         const promoted: QueuedTurnItem = { ...target, mode: "steer" };
         rec.queuedTurns = [
           promoted,
@@ -4104,26 +4309,96 @@ class DesktopMainRuntime {
           type: "session:queue",
           payload: { sessionId, queuedTurns: [...rec.queuedTurns] },
         });
-        if (this.sidecar.getStatus().state === "ready" && rec.remoteSessionId) {
-          await this.sidecar
-            .request("session.cancelQueued", {
-              sessionId: rec.remoteSessionId,
-              mode: "queue",
-              text: target.text,
-            })
-            .catch(() => undefined);
-          await this.sidecar
-            .request("session.steer", {
-              sessionId: rec.remoteSessionId,
-              instruction: target.text,
-            })
-            .catch(() => undefined);
+
+        try {
+          const hydratedInstruction = this.hydrateQueuedInstruction(
+            sessionId,
+            target.text,
+            target.attachments,
+          );
+          const rpcRes = await this.sidecar.request<{
+            readonly ok?: boolean;
+            readonly mode?: "steered" | "prompted";
+            readonly error?: string;
+          }>("session.promoteQueued", {
+            sessionId: rec.remoteSessionId,
+            text: target.text,
+            instruction: hydratedInstruction,
+            ...(target.attachments && target.attachments.length > 0
+              ? { attachments: target.attachments }
+              : {}),
+            interrupt: true,
+          });
+          if (!rpcRes || rpcRes.ok === false) {
+            throw new Error(rpcRes?.error || "Failed to promote queued message.");
+          }
+          if (rpcRes.mode === "prompted") {
+            rec.queuedTurns = rec.queuedTurns.filter((t) => t.id !== turnId);
+            const now = Date.now();
+            const lastMsg = rec.messages[rec.messages.length - 1];
+            const alreadyEmitted =
+              lastMsg?.role === "user" && lastMsg.content.trim() === target.text.trim();
+            if (!alreadyEmitted) {
+              const userMsg: ChatMessageItem = {
+                id: `msg-promoted-${crypto.randomUUID().slice(0, 8)}`,
+                parentId: lastMsg?.id ?? null,
+                role: "user",
+                content: target.text,
+                ...(target.attachments && target.attachments.length > 0
+                  ? { attachments: target.attachments }
+                  : {}),
+                createdAt: now,
+              };
+              const asstId = `msg-${crypto.randomUUID().slice(0, 8)}`;
+              const asstMsg: ChatMessageItem = {
+                id: asstId,
+                parentId: userMsg.id,
+                role: "assistant",
+                content: "",
+                model: rec.summary.model,
+                createdAt: now + 1,
+              };
+              rec.messages.push(userMsg, asstMsg);
+              rec.activeAssistantMsgId = asstId;
+              rec.activeRunToken = asstId;
+              rec.summary = {
+                ...rec.summary,
+                status: "working",
+                messageCount: rec.messages.length,
+                leafId: asstId,
+                updatedAt: now + 1,
+                lastPromptAt: now,
+              };
+              this.emitEvent({ type: "session:message", payload: { sessionId, message: userMsg } });
+              this.emitEvent({ type: "session:message", payload: { sessionId, message: asstMsg } });
+              this.emitEvent({ type: "session:updated", payload: { session: rec.summary } });
+            }
+            this.schedulePersistSessions();
+            this.emitEvent({
+              type: "session:queue",
+              payload: { sessionId, queuedTurns: [...rec.queuedTurns] },
+            });
+            return { ok: true, mode: "prompted", queuedTurns: [...rec.queuedTurns] };
+          }
+          return { ok: true, mode: "steered", queuedTurns: [...rec.queuedTurns] };
+        } catch (err) {
+          rec.queuedTurns = prevQueued;
+          this.schedulePersistSessions();
+          this.emitEvent({
+            type: "session:queue",
+            payload: { sessionId, queuedTurns: [...rec.queuedTurns] },
+          });
+          return {
+            ok: false,
+            error: err instanceof Error ? err.message : String(err),
+            queuedTurns: [...rec.queuedTurns],
+          };
         }
-        return { ok: true, queuedTurns: [...rec.queuedTurns] };
       },
 
       "session.abort": async ({ sessionId }) => {
         const rec = this.getSessionOrThrow(sessionId);
+        rec.activeAttemptToolIds?.clear();
         if (rec.activeAssistantMsgId) {
           if (!rec.abortedAssistantMsgIds) {
             rec.abortedAssistantMsgIds = new Set();
@@ -5126,19 +5401,7 @@ class DesktopMainRuntime {
         return this.workspace.getPublicSettings();
       },
 
-      "swarm.getOverview": ({ cwd }) => {
-        const rawSnap = this.workspace.getSwarmOverview(cwd);
-        const normCwd = (cwd ?? rawSnap.cwd ?? "").toLowerCase();
-        const mappedFromSnap = rawSnap.sessionId
-          ? ([...this.sessions.values()].find(
-              (s) =>
-                s.remoteSessionId === rawSnap.sessionId || s.summary.id === rawSnap.sessionId,
-            )?.summary.id ?? rawSnap.sessionId)
-          : undefined;
-        const ownerId =
-          (normCwd ? this.swarmOwnerByCwd.get(normCwd) : undefined) ?? mappedFromSnap;
-        return ownerId ? { ...rawSnap, sessionId: ownerId } : rawSnap;
-      },
+      "swarm.getOverview": ({ cwd }) => this.resolveSwarmOverviewForCwd(cwd),
 
       "tasks.list": () => [...this.backgroundTasks],
       "tasks.sendInput": async ({ taskId, input }) => {
@@ -5269,6 +5532,7 @@ class DesktopMainRuntime {
               readonly pluginId: string;
               readonly label: string;
               readonly tooltip?: string;
+              readonly panelHtml?: string;
             }[];
           }>("plugins.listComposerActions", {
             ...(rec?.remoteSessionId ? { sessionId: rec.remoteSessionId } : {}),
@@ -5285,9 +5549,17 @@ class DesktopMainRuntime {
         try {
           const rec = sessionId ? this.sessions.get(sessionId) : undefined;
           return await this.sidecar.request<{
-            readonly action: "insert" | "replaceSelection" | "replaceAll" | "setCursor" | "noop";
+            readonly action:
+              | "insert"
+              | "replaceSelection"
+              | "replaceAll"
+              | "setCursor"
+              | "openPanel"
+              | "noop";
             readonly text?: string;
             readonly cursor?: number;
+            readonly title?: string;
+            readonly html?: string;
             readonly notice?: string;
           }>("plugins.invokeComposerAction", {
             ...(rec?.remoteSessionId ? { sessionId: rec.remoteSessionId } : {}),
@@ -5298,6 +5570,38 @@ class DesktopMainRuntime {
           return {
             action: "noop",
             notice: err instanceof Error ? err.message : String(err),
+          };
+        }
+      },
+      "plugin.rpcCall": async ({ pluginId, method, payload, sessionId }) => {
+        if (this.sidecar.getStatus().state !== "ready") {
+          return { ok: false, error: "Sidecar is not ready." };
+        }
+        try {
+          const targetRec =
+            (sessionId ? this.sessions.get(sessionId) : undefined) ??
+            (this.activeSessionId ? this.sessions.get(this.activeSessionId) : undefined);
+          const res = await this.sidecar.request<{
+            readonly ok?: boolean;
+            readonly result?: unknown;
+            readonly value?: unknown;
+            readonly error?: string;
+          }>("plugin.rpcCall", {
+            pluginId,
+            method,
+            ...(payload !== undefined ? { payload } : {}),
+            ...(targetRec?.remoteSessionId ? { sessionId: targetRec.remoteSessionId } : {}),
+          });
+          const val = res?.result !== undefined ? res.result : res?.value;
+          return {
+            ok: Boolean(res?.ok),
+            ...(val !== undefined ? { value: val, result: val } : {}),
+            ...(res?.error ? { error: res.error } : {}),
+          };
+        } catch (err) {
+          return {
+            ok: false,
+            error: err instanceof Error ? err.message : String(err),
           };
         }
       },
@@ -6679,26 +6983,9 @@ if (!gotSingleLock) {
 
   void app.whenReady().then(() => {
     try {
-      electronSession.defaultSession.protocol.handle(MEDIA_VIEW_PROTOCOL, (request) => {
-        try {
-          const u = new URL(request.url);
-          const rawTarget = u.searchParams.get("path");
-          if (!rawTarget || !path.isAbsolute(rawTarget)) {
-            return new Response("Forbidden", { status: 403 });
-          }
-          const resolved = path.resolve(rawTarget);
-          const ext = path.extname(resolved).toLowerCase();
-          if (!ALLOWED_MEDIA_EXTS.has(ext) || !fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) {
-            return new Response("Not Found", { status: 404 });
-          }
-          const rangeHeader = request.headers.get("range");
-          return net.fetch(pathToFileURL(resolved).href, {
-            ...(rangeHeader ? { headers: { range: rangeHeader } } : {}),
-          });
-        } catch {
-          return new Response("Bad Request", { status: 400 });
-        }
-      });
+      electronSession.defaultSession.protocol.handle(MEDIA_VIEW_PROTOCOL, (request) =>
+        serveLocalMediaRequest(request),
+      );
     } catch {
       // Ignore if already registered
     }

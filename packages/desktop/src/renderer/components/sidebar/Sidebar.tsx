@@ -225,7 +225,10 @@ export const Sidebar = memo(function Sidebar({
   const [viewPrefs, setViewPrefs] = useState<SidebarViewPrefs>(loadSidebarPrefs);
   const [manualOrder, setManualOrder] = useState<readonly string[]>(loadManualOrder);
   const [dragSessionId, setDragSessionId] = useState<string | null>(null);
-  const [dropTargetId, setDropTargetId] = useState<string | null>(null);
+  const [dropTarget, setDropTarget] = useState<{
+    readonly id: string;
+    readonly position: "before" | "after";
+  } | null>(null);
   const [pinnedMenuOpen, setPinnedMenuOpen] = useState(false);
   const [pinnedMenuPos, setPinnedMenuPos] = useState<{ left: number; top: number }>({
     left: 12,
@@ -376,26 +379,25 @@ export const Sidebar = memo(function Sidebar({
     return copy.sort((a, b) => b.updatedAt - a.updatedAt);
   };
 
-  const reorderManualSession = (sourceId: string, targetId: string) => {
-    if (!sourceId || !targetId || sourceId === targetId) return;
-    setManualOrder((prev) => {
-      const baseIds = prev.length > 0 ? [...prev] : sessions.map((s) => s.id);
-      for (const s of sessions) {
-        if (!baseIds.includes(s.id)) baseIds.push(s.id);
-      }
-      const fromIdx = baseIds.indexOf(sourceId);
-      const toIdx = baseIds.indexOf(targetId);
-      if (fromIdx < 0 || toIdx < 0) return prev;
-      const [moved] = baseIds.splice(fromIdx, 1);
-      if (!moved) return prev;
-      baseIds.splice(toIdx, 0, moved);
-      try {
-        window.localStorage.setItem(SIDEBAR_MANUAL_ORDER_KEY, JSON.stringify(baseIds));
-      } catch {
-        // Ignore storage quota errors
-      }
-      return baseIds;
-    });
+  const getSessionBucketKey = (s: SessionSummary): string => {
+    if (viewPrefs.archivedOnly || s.archived) return "archived";
+    if (viewPrefs.groupBy === "project") {
+      if (s.pinned && s.status !== "waiting") return "pinned";
+      return `proj:${s.projectId && s.projectId.trim().length > 0 ? s.projectId : "__none__"}`;
+    }
+    if (viewPrefs.groupBy === "none") {
+      if (s.pinned && s.status !== "waiting") return "pinned";
+      return "all";
+    }
+    if (s.status === "waiting") return "needsInput";
+    if (s.pinned) return "pinned";
+    if (s.status === "working") return "working";
+    return "idle";
+  };
+
+  const canDropInSameBucket = (source: SessionSummary, target: SessionSummary): boolean => {
+    if (source.id === target.id) return false;
+    return getSessionBucketKey(source) === getSessionBucketKey(target);
   };
 
   const visibleSessions = useMemo(() => {
@@ -419,7 +421,7 @@ export const Sidebar = memo(function Sidebar({
       return true;
     });
     return sortSessions(filtered, viewPrefs.sortBy);
-  }, [sessions, viewPrefs, activeProjectId, threadDraftIds]);
+  }, [sessions, viewPrefs, activeProjectId, threadDraftIds, manualOrder]);
 
   const { needsInputList, pinnedList, workingList, idleList, archivedList, projectGroups } =
     useMemo(() => {
@@ -475,7 +477,64 @@ export const Sidebar = memo(function Sidebar({
         archivedList: archived,
         projectGroups: groups,
       };
-    }, [visibleSessions, projects, isZh, viewPrefs.pinnedSortBy]);
+    }, [visibleSessions, projects, isZh, viewPrefs.pinnedSortBy, manualOrder]);
+
+  const reorderManualSession = (
+    sourceId: string,
+    targetId: string,
+    position: "before" | "after",
+  ) => {
+    if (!sourceId || !targetId || sourceId === targetId) return;
+    const sourceSession = sessions.find((s) => s.id === sourceId);
+    const targetSession = sessions.find((s) => s.id === targetId);
+    if (!sourceSession || !targetSession || !canDropInSameBucket(sourceSession, targetSession)) {
+      return;
+    }
+
+    const isPinnedBucket = getSessionBucketKey(targetSession) === "pinned";
+
+    setManualOrder((prev) => {
+      const seen = new Set<string>();
+      const baseIds: string[] = [];
+      const pushUnique = (id: string) => {
+        if (!seen.has(id)) {
+          seen.add(id);
+          baseIds.push(id);
+        }
+      };
+
+      // Seed from the currently rendered visible order first so the initial drag never causes unrelated rows to jump
+      for (const s of pinnedList) pushUnique(s.id);
+      for (const s of visibleSessions) pushUnique(s.id);
+      for (const id of prev) {
+        if (sessions.some((s) => s.id === id)) pushUnique(id);
+      }
+      for (const s of sessions) pushUnique(s.id);
+
+      const fromIdx = baseIds.indexOf(sourceId);
+      if (fromIdx < 0 || !seen.has(targetId)) return prev;
+      const [moved] = baseIds.splice(fromIdx, 1);
+      if (!moved) return prev;
+      const targetIdx = baseIds.indexOf(targetId);
+      if (targetIdx < 0) return prev;
+      const insertIdx = position === "after" ? targetIdx + 1 : targetIdx;
+      baseIds.splice(insertIdx, 0, moved);
+      try {
+        window.localStorage.setItem(SIDEBAR_MANUAL_ORDER_KEY, JSON.stringify(baseIds));
+      } catch {
+        // Ignore storage quota errors
+      }
+      return baseIds;
+    });
+
+    if (isPinnedBucket) {
+      if (viewPrefs.pinnedSortBy !== "manual") {
+        updateViewPrefs({ pinnedSortBy: "manual" });
+      }
+    } else if (viewPrefs.sortBy !== "manual") {
+      updateViewPrefs({ sortBy: "manual" });
+    }
+  };
 
   if (!open) return null;
 
@@ -531,43 +590,64 @@ export const Sidebar = memo(function Sidebar({
 
     const rowPendingApproval = isWaiting ? pendingApprovalBySession.get(session.id) : undefined;
 
+    const isDropTarget = dropTarget?.id === session.id;
+    const dropPosition = isDropTarget ? dropTarget.position : null;
+
     return (
       <div
         key={session.id}
         data-selected={isSelected ? "true" : undefined}
         data-thread-status={session.status}
-        draggable={
-          !isEditing &&
-          (session.pinned
-            ? viewPrefs.pinnedSortBy === "manual"
-            : viewPrefs.sortBy === "manual")
-        }
+        draggable={!isEditing}
         onDragStart={(e) => {
           setDragSessionId(session.id);
+          setDropTarget(null);
           e.dataTransfer.effectAllowed = "move";
           e.dataTransfer.setData("text/plain", session.id);
         }}
         onDragOver={(e) => {
           if (!dragSessionId || dragSessionId === session.id) return;
+          const sourceSession = sessions.find((s) => s.id === dragSessionId);
+          if (!sourceSession || !canDropInSameBucket(sourceSession, session)) {
+            if (dropTarget?.id === session.id) setDropTarget(null);
+            return;
+          }
           e.preventDefault();
           e.dataTransfer.dropEffect = "move";
-          if (dropTargetId !== session.id) setDropTargetId(session.id);
+          const rect = e.currentTarget.getBoundingClientRect();
+          const position: "before" | "after" =
+            e.clientY < rect.top + rect.height / 2 ? "before" : "after";
+          if (dropTarget?.id !== session.id || dropTarget.position !== position) {
+            setDropTarget({ id: session.id, position });
+          }
         }}
-        onDragLeave={() => {
-          if (dropTargetId === session.id) setDropTargetId(null);
+        onDragLeave={(e) => {
+          if (
+            dropTarget?.id === session.id &&
+            !e.currentTarget.contains(e.relatedTarget as Node | null)
+          ) {
+            setDropTarget(null);
+          }
         }}
         onDrop={(e) => {
           e.preventDefault();
           const sourceId = dragSessionId || e.dataTransfer.getData("text/plain");
+          const rect = e.currentTarget.getBoundingClientRect();
+          const position: "before" | "after" =
+            dropTarget?.id === session.id
+              ? dropTarget.position
+              : e.clientY < rect.top + rect.height / 2
+                ? "before"
+                : "after";
           setDragSessionId(null);
-          setDropTargetId(null);
+          setDropTarget(null);
           if (sourceId && sourceId !== session.id) {
-            reorderManualSession(sourceId, session.id);
+            reorderManualSession(sourceId, session.id, position);
           }
         }}
         onDragEnd={() => {
           setDragSessionId(null);
-          setDropTargetId(null);
+          setDropTarget(null);
         }}
         onMouseEnter={(e) => {
           if (!rowPendingApproval || !onRespondApproval) return;
@@ -596,13 +676,23 @@ export const Sidebar = memo(function Sidebar({
           setContextMenu({ sessionId: session.id, x: menuX, y: menuY });
         }}
         className={`zenshi-row group/thread relative flex w-full items-center rounded-lg text-sm transition-colors duration-150 ease-out motion-reduce:transition-none ${
-          dropTargetId === session.id ? "ring-1 ring-zenshi-primary" : ""
+          dragSessionId === session.id ? "opacity-50" : ""
         } ${
           isSelected
             ? "bg-[var(--zenshi-fill-muted)] font-medium text-zenshi-fg"
             : "text-zenshi-fg-secondary hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg"
         }`}
       >
+        {dropPosition ? (
+          <span
+            aria-hidden="true"
+            data-testid="sidebar-drop-indicator"
+            data-drop-position={dropPosition}
+            className={`pointer-events-none absolute right-2 left-2 z-10 h-0.5 rounded-full bg-zenshi-primary ${
+              dropPosition === "before" ? "-top-px" : "-bottom-px"
+            }`}
+          />
+        ) : null}
         <button
           type="button"
           onClick={() => {

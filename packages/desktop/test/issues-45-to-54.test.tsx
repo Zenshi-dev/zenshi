@@ -1,0 +1,647 @@
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { describe, expect, it } from "vitest";
+import {
+  extractMultimodalAttachments,
+  MAX_INLINE_TEXT_ATTACHMENT_CHARS,
+} from "../src/main/attachment-hydration.js";
+import {
+  getMediaMimeType,
+  parseByteRange,
+  serveLocalMediaRequest,
+} from "../src/main/media-protocol.js";
+import { WorkspaceService } from "../src/main/workspace-service.js";
+import { ArtifactsTab } from "../src/renderer/components/aux-pane/ArtifactsTab.js";
+import {
+  buildSwarmTopologyGraph,
+  SwarmTab,
+} from "../src/renderer/components/aux-pane/SwarmTab.js";
+import {
+  ChatCanvas,
+  resolveInlineMediaTarget,
+} from "../src/renderer/components/chat/ChatCanvas.js";
+import { buildSandboxedSettingsHtml } from "../src/renderer/components/sidebar/PluginSettingsPanel.js";
+import { Sidebar } from "../src/renderer/components/sidebar/Sidebar.js";
+import { createDesktopClient } from "../src/renderer/lib/client.js";
+import { I18nProvider } from "../src/renderer/lib/i18n.js";
+import type {
+  ArtifactSummary,
+  SessionDetail,
+  SessionSummary,
+  SwarmOverviewSnapshot,
+} from "../src/shared/contracts.js";
+
+function makeSessionSummary(overrides: Partial<SessionSummary> = {}): SessionSummary {
+  const now = Date.now();
+  return {
+    id: "sess-default",
+    projectId: "proj-1",
+    title: "Test Session",
+    cwd: "D:\\Workspace\\Demo",
+    model: "gpt-5.4",
+    groupId: "group/default",
+    reasoningEffort: "medium",
+    status: "idle",
+    unreadCount: 0,
+    messageCount: 1,
+    leafId: "m1",
+    branchCount: 1,
+    updatedAt: now,
+    contextUsedTokens: 0,
+    contextWindowTokens: 128_000,
+    cacheHitRatePct: 0,
+    estimatedCostUsd: 0,
+    ...overrides,
+  };
+}
+
+describe("Issues #45–#54 desktop regressions", () => {
+  it("#45: parseByteRange and serveLocalMediaRequest handle 200, 206, 416, and MIME types cleanly", async () => {
+    expect(parseByteRange(null, 100)).toEqual({ status: 200 });
+    expect(parseByteRange("bytes=0-9", 100)).toEqual({ status: 206, start: 0, end: 9 });
+    expect(parseByteRange("bytes=50-", 100)).toEqual({ status: 206, start: 50, end: 99 });
+    expect(parseByteRange("bytes=-20", 100)).toEqual({ status: 206, start: 80, end: 99 });
+    expect(parseByteRange("bytes=90-500", 100)).toEqual({ status: 206, start: 90, end: 99 });
+    expect(parseByteRange("bytes=100-120", 100)).toEqual({ status: 416 });
+    expect(parseByteRange("bytes=50-20", 100)).toEqual({ status: 416 });
+    expect(parseByteRange("bytes=0-1", 0)).toEqual({ status: 416 });
+    expect(getMediaMimeType("demo.webm")).toBe("video/webm");
+    expect(getMediaMimeType("clip.ogv")).toBe("video/ogg");
+
+    const dir = mkdtempSync(join(tmpdir(), "zenshi-media-test-"));
+    try {
+      const filePath = join(dir, "clip with spaces.webm");
+      const payload = Buffer.from("0123456789ABCDEF");
+      writeFileSync(filePath, payload);
+
+      const url = `zenshi-media://local/file?path=${encodeURIComponent(filePath)}`;
+      const res200 = await serveLocalMediaRequest(new Request(url));
+      expect(res200.status).toBe(200);
+      expect(res200.headers.get("content-type")).toBe("video/webm");
+      expect(res200.headers.get("accept-ranges")).toBe("bytes");
+      expect(res200.headers.get("content-length")).toBe(String(payload.length));
+      expect(Buffer.from(await res200.arrayBuffer()).toString()).toBe("0123456789ABCDEF");
+
+      const res206 = await serveLocalMediaRequest(
+        new Request(url, { headers: { range: "bytes=4-11" } }),
+      );
+      expect(res206.status).toBe(206);
+      expect(res206.headers.get("content-range")).toBe("bytes 4-11/16");
+      expect(res206.headers.get("content-length")).toBe("8");
+      expect(Buffer.from(await res206.arrayBuffer()).toString()).toBe("456789AB");
+
+      const res416 = await serveLocalMediaRequest(
+        new Request(url, { headers: { range: "bytes=100-200" } }),
+      );
+      expect(res416.status).toBe(416);
+      expect(res416.headers.get("content-range")).toBe("bytes */16");
+
+      const resForbidden = await serveLocalMediaRequest(
+        new Request("zenshi-media://local/file?path=relative/video.webm"),
+      );
+      expect(resForbidden.status).toBe(403);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("#45: CSP allows zenshi-media:, bypassCSP is enabled, and inline media resolves paths with spaces & streamer blur", () => {
+    const htmlDoc = readFileSync(resolve(__dirname, "../src/renderer/index.html"), "utf8");
+    expect(htmlDoc).toMatch(/img-src[^;]*zenshi-media:/);
+    expect(htmlDoc).toMatch(/media-src[^;]*zenshi-media:/);
+
+    const mainSrc = readFileSync(resolve(__dirname, "../src/main/index.ts"), "utf8");
+    expect(mainSrc).toContain("bypassCSP: true");
+
+    const spaced = resolveInlineMediaTarget("<Saved/My Clips/demo run.ogv>", "D:\\Workspace\\Demo");
+    expect(spaced).toEqual({
+      mediaKind: "video",
+      url: `zenshi-media://local/file?path=${encodeURIComponent("D:\\Workspace\\Demo\\Saved\\My Clips\\demo run.ogv")}`,
+      filePath: "D:\\Workspace\\Demo\\Saved\\My Clips\\demo run.ogv",
+    });
+
+    const relParent = resolveInlineMediaTarget("../Shared Media/shot 1.png", "D:\\Workspace\\Demo");
+    expect(relParent?.filePath).toBe("D:\\Workspace\\Shared Media\\shot 1.png");
+
+    const now = Date.now();
+    const streamerHtml = renderToStaticMarkup(
+      createElement(
+        I18nProvider,
+        { mode: "zh-CN" },
+        createElement(ChatCanvas, {
+          conversationWidth: "760px",
+          savedScrollTop: 0,
+          streamerMode: true,
+          session: {
+            summary: makeSessionSummary({ cwd: "D:\\Workspace\\Demo" }),
+            branches: [],
+            queuedTurns: [],
+            messages: [
+              {
+                id: "a-media",
+                parentId: null,
+                role: "assistant",
+                content: "Inline preview ![demo clip](Saved/My Clips/flight test.webm) here.",
+                createdAt: now,
+              },
+            ],
+          },
+          onScrollPositionChange: () => {},
+          onForkMessage: () => {},
+          onOpenArtifact: () => {},
+          onCancelQueued: () => {},
+          onReorderQueued: () => {},
+          onQuickPrompt: () => {},
+        }),
+      ),
+    );
+    expect(streamerHtml).toContain("<video");
+    expect(streamerHtml).toContain("zenshi-streamer-blur");
+    expect(streamerHtml).toContain(encodeURIComponent("D:\\Workspace\\Demo\\Saved\\My Clips\\flight test.webm"));
+  });
+
+  it("#46: ChatCanvas keeps intermediate text folded while a tool call is running and App flushes deltas before tool/message boundaries", () => {
+    const now = Date.now();
+    const runningSession: SessionDetail = {
+      summary: makeSessionSummary({ status: "working" }),
+      branches: [],
+      queuedTurns: [],
+      messages: [
+        { id: "u1", parentId: null, role: "user", content: "Inspect build", createdAt: now - 5000 },
+        {
+          id: "a1",
+          parentId: "u1",
+          role: "assistant",
+          content: "INTERMEDIATE_NARRATION_MUST_STAY_FOLDED",
+          toolCalls: [
+            {
+              id: "tc-run-1",
+              name: "read",
+              argsSummary: "path=package.json",
+              argsJson: '{"path":"package.json"}',
+              status: "running",
+              startedAt: now - 1500,
+            },
+          ],
+          segments: [
+            { id: "seg-1", kind: "tools", toolCallIds: ["tc-run-1"] },
+            { id: "seg-2", kind: "text", content: "INTERMEDIATE_NARRATION_MUST_STAY_FOLDED" },
+          ],
+          createdAt: now - 4000,
+        },
+      ],
+    };
+
+    const htmlWhileRunning = renderToStaticMarkup(
+      createElement(
+        I18nProvider,
+        { mode: "zh-CN" },
+        createElement(ChatCanvas, {
+          conversationWidth: "760px",
+          savedScrollTop: 0,
+          session: runningSession,
+          onScrollPositionChange: () => {},
+          onForkMessage: () => {},
+          onOpenArtifact: () => {},
+          onCancelQueued: () => {},
+          onReorderQueued: () => {},
+          onQuickPrompt: () => {},
+        }),
+      ),
+    );
+    expect(htmlWhileRunning).not.toContain("INTERMEDIATE_NARRATION_MUST_STAY_FOLDED");
+
+    const doneSession: SessionDetail = {
+      ...runningSession,
+      summary: makeSessionSummary({ status: "working" }),
+      messages: [
+        runningSession.messages[0]!,
+        {
+          ...runningSession.messages[1]!,
+          content: "FINAL_VISIBLE_ANSWER_OUTSIDE_FOLD",
+          toolCalls: [
+            {
+              id: "tc-run-1",
+              name: "read",
+              argsSummary: "path=package.json",
+              argsJson: '{"path":"package.json"}',
+              status: "done",
+              output: "{}",
+              durationMs: 42,
+              startedAt: now - 1500,
+            },
+          ],
+          segments: [
+            { id: "seg-1", kind: "tools", toolCallIds: ["tc-run-1"] },
+            { id: "seg-2", kind: "text", content: "FINAL_VISIBLE_ANSWER_OUTSIDE_FOLD" },
+          ],
+        },
+      ],
+    };
+
+    const htmlAfterToolDone = renderToStaticMarkup(
+      createElement(
+        I18nProvider,
+        { mode: "zh-CN" },
+        createElement(ChatCanvas, {
+          conversationWidth: "760px",
+          savedScrollTop: 0,
+          session: doneSession,
+          onScrollPositionChange: () => {},
+          onForkMessage: () => {},
+          onOpenArtifact: () => {},
+          onCancelQueued: () => {},
+          onReorderQueued: () => {},
+          onQuickPrompt: () => {},
+        }),
+      ),
+    );
+    expect(htmlAfterToolDone).toContain("FINAL_VISIBLE_ANSWER_OUTSIDE_FOLD");
+
+    const appSrc = readFileSync(resolve(__dirname, "../src/renderer/App.tsx"), "utf8");
+    expect(appSrc).toContain("const flushPendingDeltaFor =");
+    expect(appSrc).toContain("flushPendingDeltaFor(sessionId, messageId)");
+    expect(appSrc).toContain("pendingDeltasRef.current.delete(pendingKey)");
+  });
+
+  it("#47: SwarmTab topology defaults expandBroadcast off, counts inactive/broadcast edges, and uses switch toggles", () => {
+    const now = Date.now();
+    const snapshot: SwarmOverviewSnapshot = {
+      active: true,
+      goal: "Parallel audit",
+      updatedAt: now,
+      threads: [],
+      members: [
+        { name: "coordinator", role: "Lead", model: "gpt-5.4", state: "working", workspaceMode: "inherit", lastSeenAt: now },
+        { name: "worker-1", role: "Builder", model: "gpt-5.4", state: "working", workspaceMode: "share", lastSeenAt: now },
+        { name: "worker-idle", role: "Idle", model: "gpt-5.4", state: "waiting", workspaceMode: "share", lastSeenAt: now },
+        { name: "worker-stopped", role: "Stopped", model: "gpt-5.4", state: "stopped", workspaceMode: "share", lastSeenAt: now },
+      ],
+      messages: [
+        {
+          seq: 1,
+          agent: "coordinator",
+          text: "@worker-1 start module A",
+          kind: "brief",
+          mentions: ["@worker-1"],
+          timestamp: new Date(now).toISOString(),
+        },
+      ],
+      screenshots: [],
+    };
+
+    const fullGraph = buildSwarmTopologyGraph(snapshot);
+    expect(fullGraph.broadcastEdgeCount).toBe(0);
+    expect(fullGraph.inactiveCount).toBe(2);
+    expect(fullGraph.nodes.length).toBe(4);
+
+    const activeOnlyGraph = buildSwarmTopologyGraph(snapshot, { hideInactive: true });
+    expect(activeOnlyGraph.nodes.map((n) => n.name).sort()).toEqual(["coordinator", "worker-1"]);
+
+    const swarmTabSrc = readFileSync(
+      resolve(__dirname, "../src/renderer/components/aux-pane/SwarmTab.tsx"),
+      "utf8",
+    );
+    expect(swarmTabSrc).toContain('data-testid="swarm-topology-active-only"');
+    expect(swarmTabSrc).toContain('data-testid="swarm-topology-expand-all"');
+    expect(swarmTabSrc).toContain('role="switch"');
+    expect(swarmTabSrc).toContain("disabled={topology.broadcastEdgeCount === 0}");
+
+    const renderedSwarm = renderToStaticMarkup(
+      createElement(
+        I18nProvider,
+        { mode: "zh-CN" },
+        createElement(SwarmTab, { swarm: snapshot }),
+      ),
+    );
+    expect(renderedSwarm).toContain("aux-swarm-tab");
+  });
+
+  it("#48: Artifacts are strictly scoped per session across main promotion, App visibleArtifacts, and AuxPane", () => {
+    const mainSrc = readFileSync(resolve(__dirname, "../src/main/index.ts"), "utf8");
+    expect(mainSrc).toContain('update(`${sessionId}::${resolved}`)');
+
+    const appSrc = readFileSync(resolve(__dirname, "../src/renderer/App.tsx"), "utf8");
+    expect(appSrc).toContain("const visibleArtifacts = useMemo");
+    expect(appSrc).toContain("artifacts={visibleArtifacts}");
+    expect(appSrc).toContain("setSelectedArtifactId(null)");
+
+    const auxSrc = readFileSync(
+      resolve(__dirname, "../src/renderer/components/aux-pane/AuxPane.tsx"),
+      "utf8",
+    );
+    expect(auxSrc).toContain('key={activeSessionId ?? "none"}');
+
+    const sessionAArtifacts: ArtifactSummary[] = [
+      {
+        id: "art-a",
+        title: "Session A Spec",
+        kind: "markdown",
+        content: "# Spec A",
+        updatedAt: Date.now(),
+        sessionId: "sess-a",
+      },
+    ];
+    const html = renderToStaticMarkup(
+      createElement(
+        I18nProvider,
+        { mode: "zh-CN" },
+        createElement(ArtifactsTab, {
+          artifacts: sessionAArtifacts,
+          selectedArtifactId: "art-a",
+          onSelectArtifact: () => {},
+          resolvedTheme: "dark",
+        }),
+      ),
+    );
+    expect(html).toContain("Session A Spec");
+    expect(html).not.toContain("Session B Spec");
+  });
+
+  it("#49: WorkspaceService.getSwarmOverview sets active=false when all members are waiting and preserves persisted sessionId", () => {
+    const root = mkdtempSync(join(tmpdir(), "zenshi-swarm-status-"));
+    const stateDir = join(root, "state");
+    const wsDir = join(root, "repo");
+    const swarmDir = join(wsDir, ".zenshi", "swarm");
+    mkdirSync(swarmDir, { recursive: true });
+    try {
+      writeFileSync(
+        join(swarmDir, "members.json"),
+        JSON.stringify(
+          {
+            schemaVersion: 1,
+            title: "Build Swarm",
+            sessionId: "sess-owner-49",
+            updatedAt: new Date().toISOString(),
+            members: {
+              coordinator: { name: "coordinator", role: "Lead", model: "gpt-5.4", state: "waiting", workspaceMode: "inherit" },
+              "worker-1": { name: "worker-1", role: "Dev", model: "gpt-5.4", state: "waiting", workspaceMode: "share" },
+            },
+          },
+          null,
+          2,
+        ),
+        "utf8",
+      );
+      const svc = new WorkspaceService({ dataDir: stateDir });
+      const idleSnap = svc.getSwarmOverview(wsDir);
+      expect(idleSnap.active).toBe(false);
+      expect(idleSnap.sessionId).toBe("sess-owner-49");
+      expect(idleSnap.members.length).toBe(2);
+
+      writeFileSync(
+        join(swarmDir, "members.json"),
+        JSON.stringify(
+          {
+            schemaVersion: 1,
+            title: "Build Swarm",
+            sessionId: "sess-owner-49",
+            updatedAt: new Date().toISOString(),
+            members: {
+              coordinator: { name: "coordinator", role: "Lead", model: "gpt-5.4", state: "working", workspaceMode: "inherit" },
+              "worker-1": { name: "worker-1", role: "Dev", model: "gpt-5.4", state: "working", workspaceMode: "share" },
+            },
+          },
+          null,
+          2,
+        ),
+        "utf8",
+      );
+      const workingSnap = svc.getSwarmOverview(wsDir);
+      expect(workingSnap.active).toBe(true);
+      expect(workingSnap.sessionId).toBe("sess-owner-49");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("#50: ChatCanvas force-scrolls to bottom on scrollToBottomNonce and tracks queuedTurns length", () => {
+    const canvasSrc = readFileSync(
+      resolve(__dirname, "../src/renderer/components/chat/ChatCanvas.tsx"),
+      "utf8",
+    );
+    expect(canvasSrc).toContain("readonly scrollToBottomNonce?: number;");
+    expect(canvasSrc).toContain("[scrollToBottomNonce]");
+    expect(canvasSrc).toContain("const queuedCount = session?.queuedTurns.length ?? 0;");
+
+    const appSrc = readFileSync(resolve(__dirname, "../src/renderer/App.tsx"), "utf8");
+    expect(appSrc).toContain("setScrollToBottomNonce((n) => n + 1)");
+    expect(appSrc).toContain("scrollToBottomNonce={scrollToBottomNonce}");
+  });
+
+  it("#51: Sidebar enables drag-and-drop in default updated sort mode and includes manualOrder in visibleSessions memo", () => {
+    const now = Date.now();
+    const sessions: SessionSummary[] = [
+      makeSessionSummary({ id: "s1", title: "Thread One", updatedAt: now }),
+      makeSessionSummary({ id: "s2", title: "Thread Two", updatedAt: now - 10_000 }),
+    ];
+
+    const html = renderToStaticMarkup(
+      createElement(
+        I18nProvider,
+        { mode: "zh-CN" },
+        createElement(Sidebar, {
+          open: true,
+          widthPx: 264,
+          projects: [{ id: "proj-1", name: "Demo", path: "D:\\Workspace\\Demo", worktrees: [], lastOpenedAt: now }],
+          activeProjectId: "proj-1",
+          sessions,
+          activeSessionId: "s1",
+          activeSection: "chat",
+          activeRoutingGroupLabel: "Smart Auto-Router",
+          scheduledTasksCount: 0,
+          enabledPluginsCount: 0,
+          threadDraftIds: new Set<string>(),
+          onNewConversation: () => {},
+          onSelectProject: () => {},
+          onOpenProjectPath: () => {},
+          onSelectSession: () => {},
+          onSelectSection: () => {},
+          onOpenSettingsTab: () => {},
+        }),
+      ),
+    );
+    expect(html).toContain('draggable="true"');
+    expect(html).toContain("Thread One");
+    expect(html).toContain("Thread Two");
+
+    const sidebarSrc = readFileSync(
+      resolve(__dirname, "../src/renderer/components/sidebar/Sidebar.tsx"),
+      "utf8",
+    );
+    expect(sidebarSrc).toContain("[sessions, viewPrefs, activeProjectId, threadDraftIds, manualOrder]");
+    expect(sidebarSrc).toContain('updateViewPrefs({ sortBy: "manual" })');
+  });
+
+  it("#52: Composer portals pasted snippet modal to document.body with viewport-safe height and pinned footer", () => {
+    const composerSrc = readFileSync(
+      resolve(__dirname, "../src/renderer/components/composer/Composer.tsx"),
+      "utf8",
+    );
+    expect(composerSrc).toContain('data-testid="composer-attachment-modal"');
+    expect(composerSrc).toContain("max-h-[min(85vh,calc(100vh-2rem))]");
+    expect(composerSrc).toContain("document.body");
+    expect(composerSrc).toContain('data-testid="pasted-attachment-save-btn"');
+  });
+
+  it("#53: extractMultimodalAttachments preserves 5,000-line / 60KB pastes losslessly and spills >200K pastes to disk", () => {
+    const sessionsDir = mkdtempSync(join(tmpdir(), "zenshi-att-test-"));
+    try {
+      const fiveThousandLines = Array.from(
+        { length: 5000 },
+        (_, idx) => `line-${idx + 1}: payload-data-segment`,
+      ).join("\n");
+      expect(fiveThousandLines.length).toBeGreaterThan(50_000);
+      expect(fiveThousandLines.length).toBeLessThan(MAX_INLINE_TEXT_ATTACHMENT_CHARS);
+
+      const inlineRes = extractMultimodalAttachments(
+        [
+          {
+            id: "att-5k",
+            kind: "context",
+            chipKind: "paste",
+            name: "Pasted text",
+            textContent: fiveThousandLines,
+          },
+        ],
+        { sessionsDir, sessionId: "sess-53" },
+      );
+      expect(inlineRes.textContextSuffix).toContain("line-1: payload-data-segment");
+      expect(inlineRes.textContextSuffix).toContain("line-5000: payload-data-segment");
+      expect(inlineRes.textContextSuffix).not.toContain("Content truncated for inline display");
+
+      const hugePaste = `${"A".repeat(150_000)}\nMIDDLE_MARKER\n${"Z".repeat(80_000)}`;
+      expect(hugePaste.length).toBeGreaterThan(MAX_INLINE_TEXT_ATTACHMENT_CHARS);
+
+      const spillRes = extractMultimodalAttachments(
+        [
+          {
+            id: "att-huge",
+            kind: "context",
+            chipKind: "paste",
+            name: "Huge log",
+            textContent: hugePaste,
+          },
+        ],
+        { sessionsDir, sessionId: "sess-53" },
+      );
+      expect(spillRes.textContextSuffix).toContain("Content truncated for inline display");
+      expect(spillRes.textContextSuffix).toContain("Use the read tool with offset/limit");
+
+      const pathMatch = /Full untruncated content saved to: ([^\n]+?)\. Use the read tool/.exec(
+        spillRes.textContextSuffix,
+      );
+      expect(pathMatch?.[1]).toBeTruthy();
+      const spilledContent = readFileSync(pathMatch![1]!, "utf8");
+      expect(spilledContent).toBe(hugePaste);
+
+      const largeDiskFile = join(sessionsDir, "large-report.txt");
+      writeFileSync(largeDiskFile, "LINE_CONTENT_1234567890\n".repeat(30_000), "utf8");
+      const diskRes = extractMultimodalAttachments(
+        [
+          {
+            id: "att-disk",
+            kind: "file",
+            chipKind: "file",
+            name: "large-report.txt",
+            path: largeDiskFile,
+          },
+        ],
+        { sessionsDir, sessionId: "sess-53" },
+      );
+      expect(diskRes.textContextSuffix).toContain("full file on disk; use read tool with offset/limit");
+      expect(diskRes.textContextSuffix).toContain("LINE_CONTENT_1234567890");
+    } finally {
+      rmSync(sessionsDir, { recursive: true, force: true });
+    }
+  });
+
+  it("#54 & plugin RPC bridge: ChatCanvas renders attachment-only queued turn clearly and sandbox bridge exposes zenshiPlugin.call", async () => {
+    const now = Date.now();
+    const html = renderToStaticMarkup(
+      createElement(
+        I18nProvider,
+        { mode: "zh-CN" },
+        createElement(ChatCanvas, {
+          conversationWidth: "760px",
+          savedScrollTop: 0,
+          session: {
+            summary: makeSessionSummary({ status: "working" }),
+            branches: [],
+            messages: [
+              { id: "u1", parentId: null, role: "user", content: "Working", createdAt: now - 2000 },
+              { id: "a1", parentId: "u1", role: "assistant", content: "Running...", createdAt: now - 1000 },
+            ],
+            queuedTurns: [
+              {
+                id: "q-att-only",
+                text: "",
+                mode: "followUp",
+                attachments: [
+                  {
+                    id: "att-p1",
+                    kind: "context",
+                    chipKind: "paste",
+                    name: "Pasted text",
+                    textContent: "const x = 1;\n".repeat(42),
+                    meta: { lineCount: 42 },
+                  },
+                ],
+                createdAt: now,
+              },
+            ],
+          },
+          onScrollPositionChange: () => {},
+          onForkMessage: () => {},
+          onOpenArtifact: () => {},
+          onCancelQueued: () => {},
+          onReorderQueued: () => {},
+          onPromoteQueued: () => {},
+          onQuickPrompt: () => {},
+        }),
+      ),
+    );
+    expect(html).toContain('data-testid="queued-turn-attachment-att-p1"');
+    expect(html).toContain("Pasted text");
+    expect(html).toContain("(42L)");
+
+    const sandboxHtml = buildSandboxedSettingsHtml("<div>Hello</div>", { enabled: true }, []);
+    expect(sandboxHtml).toContain("call: function(method, payload)");
+    expect(sandboxHtml).toContain("zenshi:plugin-settings:rpcCall");
+    expect(sandboxHtml).toContain("zenshi:plugin-settings:rpcResult");
+
+    const previewClient = createDesktopClient();
+    const boot = await previewClient.invoke("system.getBootstrap", {});
+    const sid = boot.sessions[0]!.id;
+    const queued = await previewClient.invoke("session.followUp", {
+      sessionId: sid,
+      instruction: "",
+      attachments: [
+        {
+          id: "att-q1",
+          kind: "context",
+          chipKind: "paste",
+          name: "Snippet",
+          textContent: "hello world",
+        },
+      ],
+    });
+    expect(queued.queuedTurns[0]?.attachments?.[0]?.name).toBe("Snippet");
+    const promoted = await previewClient.invoke("session.promoteQueued", {
+      sessionId: sid,
+      turnId: queued.queuedTurns[0]!.id,
+    });
+    expect(promoted.ok).toBe(true);
+    expect(promoted.mode).toBe("steered");
+    expect(promoted.queuedTurns[0]?.mode).toBe("steer");
+
+    const rpcRes = await previewClient.invoke("plugin.rpcCall", {
+      pluginId: "demo",
+      method: "ping",
+    });
+    expect(rpcRes.ok).toBe(false);
+  });
+});

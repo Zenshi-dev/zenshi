@@ -822,6 +822,14 @@ const messages: Readonly<Record<string, string>> = Object.freeze({
   "subagents.effortInherit": "Effort: Inherit",
   "updater.available": "Update available · v{version}",
   "updater.downloading": "Downloading update… {pct}%",
-  "updater.restartToUpdate": "Restart to update to v{version}"
+  "updater.restartToUpdate": "Restart to update to v{version}",
+  "settings.models.globalMaxWorkersDesc": "Begränsar samtidigt aktiva subagenter, Swarm-arbetare och parallella verktygsplatser (standard 8 om tomt, 0 = obegränsat, 1–32); överskjutande uppgifter köas.",
+  "settings.models.globalMaxWorkersPlaceholder": "Standard 8 (0 = obegränsat)",
+  "swarm.topology.activeOnly": "Endast aktiva",
+  "swarm.topology.activeOnlyTooltip": "Dölj stoppade, offline- och vilande medlemmar utan direkta omnämnanden ({count} dolda)",
+  "swarm.topology.activeOnlyAllActive": "Dölj stoppade, offline- och vilande medlemmar utan direkta omnämnanden (alla är aktiva)",
+  "swarm.topology.expandAll": "Expandera @all",
+  "swarm.topology.expandAllTooltip": "Rita @all-utskick som streckade linjer till varje medlem",
+  "swarm.topology.expandAllEmpty": "Inga @all-utskick på tavlan"
 });
 export default messages;

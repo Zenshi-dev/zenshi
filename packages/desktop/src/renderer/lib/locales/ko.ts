@@ -822,6 +822,14 @@ const messages: Readonly<Record<string, string>> = Object.freeze({
   "subagents.effortInherit": "수준: 상속",
   "updater.available": "Update available · v{version}",
   "updater.downloading": "Downloading update… {pct}%",
-  "updater.restartToUpdate": "Restart to update to v{version}"
+  "updater.restartToUpdate": "Restart to update to v{version}",
+  "settings.models.globalMaxWorkersDesc": "동시 실행되는 서브에이전트, 스웜 워커 및 병렬 도구 슬롯을 제한합니다(비워 두면 기본 8, 0 = 무제한, 1–32). 초과 작업은 자동으로 대기열에 들어갑니다.",
+  "settings.models.globalMaxWorkersPlaceholder": "기본 8 (0 = 무제한)",
+  "swarm.topology.activeOnly": "활성만 표시",
+  "swarm.topology.activeOnlyTooltip": "중지·오프라인 및 직접 멘션 없는 유휴 멤버 숨기기({count}명 숨김)",
+  "swarm.topology.activeOnlyAllActive": "중지·오프라인 및 직접 멘션 없는 유휴 멤버 숨기기(현재 모든 멤버 활성)",
+  "swarm.topology.expandAll": "@all 펼치기",
+  "swarm.topology.expandAllTooltip": "@all 브로드캐스트 메시지를 모든 멤버로의 점선 연결로 표시합니다",
+  "swarm.topology.expandAllEmpty": "보드에 @all 브로드캐스트가 없습니다"
 });
 export default messages;

@@ -51,14 +51,17 @@ export type WorkerExecutor = (ctx: WorkerContext) => Promise<void>;
 export interface SwarmRuntimeOptions {
   readonly repoRoot: string;
   readonly stateDir: string;
+  readonly sessionId?: string;
   readonly title?: string;
   readonly initialGoal?: PlanGoal;
   readonly defaultModel?: string;
   readonly availableModels?: readonly string[];
   readonly branchPrefix?: string;
   readonly workerExecutor?: WorkerExecutor;
-  /** Maximum concurrently executing swarm workers (default: 3 to prevent upstream RPM 429 bursts). */
+  /** Maximum concurrently executing swarm workers (default: 8; pass 0 for unlimited). */
   readonly maxConcurrentWorkers?: number;
+  /** Optional callback fired immediately when a worker is enqueued in `"waiting"` state before acquiring a slot. */
+  readonly onWorkerEnqueued?: (record: SwarmMemberRecord) => void;
   readonly onStateChange?: () => void;
   readonly boardPollIntervalMs?: number;
 }
@@ -85,6 +88,7 @@ export interface KillMemberOptions extends CleanupWorkspaceOptions {
 
 export interface SwarmStatusSnapshot {
   readonly title: string;
+  readonly sessionId?: string;
   readonly head: number;
   readonly members: readonly SwarmMemberRecord[];
   readonly channels: readonly SwarmChannelRecord[];
@@ -111,9 +115,11 @@ export class SwarmRuntime {
   public readonly worktrees: GitWorktreeIsolator;
   public readonly availableModels: readonly string[];
 
+  private readonly sessionId?: string;
   private readonly defaultModel: string;
   private readonly defaultExecutor?: WorkerExecutor;
   private readonly maxConcurrentWorkers: number;
+  private readonly onWorkerEnqueued?: (record: SwarmMemberRecord) => void;
   private readonly onStateChange?: () => void;
   private activeWorkerSlots = 0;
   private readonly workerWaitQueue: Array<() => void> = [];
@@ -126,13 +132,15 @@ export class SwarmRuntime {
   public constructor(options: SwarmRuntimeOptions) {
     this.repoRoot = path.resolve(options.repoRoot);
     this.stateDir = path.resolve(options.stateDir);
+    this.sessionId = options.sessionId;
     this.defaultModel = options.defaultModel ?? "default";
     this.availableModels = options.availableModels ?? [this.defaultModel];
     this.defaultExecutor = options.workerExecutor;
-    this.maxConcurrentWorkers = Math.max(
-      1,
-      Math.floor(options.maxConcurrentWorkers ?? 3),
-    );
+    this.maxConcurrentWorkers =
+      options.maxConcurrentWorkers === 0
+        ? Number.MAX_SAFE_INTEGER
+        : Math.max(1, Math.floor(options.maxConcurrentWorkers ?? 8));
+    this.onWorkerEnqueued = options.onWorkerEnqueued;
     this.onStateChange = options.onStateChange;
 
     this.board = new SwarmBoard({
@@ -152,8 +160,8 @@ export class SwarmRuntime {
       return;
     }
     await this.board.init();
-    await this.roster.init(title);
-    await this.plan.init(initialGoal);
+    await this.roster.init(title, this.sessionId);
+    await this.plan.init(initialGoal, this.sessionId);
 
     const existingCoordinator = await this.roster.getMember("coordinator");
     if (!existingCoordinator) {
@@ -267,7 +275,7 @@ export class SwarmRuntime {
       const record = await this.roster.upsertMember({
         name: spec.name,
         role: options.role ?? "worker",
-        state: executor ? "working" : "waiting",
+        state: "waiting",
         workspaceMode,
         workspacePath: provisioned.workspacePath,
         ...(provisioned.branchName !== undefined ? { branchName: provisioned.branchName } : {}),
@@ -297,7 +305,11 @@ export class SwarmRuntime {
       });
 
       if (executor) {
+        this.onWorkerEnqueued?.(record);
+        this.onStateChange?.();
         this.launchWorker(record, spec.brief, executor);
+      } else {
+        this.onStateChange?.();
       }
 
       created.push(record);
@@ -375,6 +387,13 @@ export class SwarmRuntime {
       try {
         acquired = await acquireWorkerSlot();
         if (!acquired || controller.signal.aborted) return;
+        const currentBeforeStart = await this.roster.getMember(record.name).catch(() => undefined);
+        if (currentBeforeStart && currentBeforeStart.state !== "killed") {
+          await this.roster
+            .updateState(record.name, "working", { waitSince: null })
+            .catch(() => undefined);
+          this.onStateChange?.();
+        }
         await executor(ctx);
       } catch (err) {
         if (!controller.signal.aborted) {
@@ -723,6 +742,7 @@ export class SwarmRuntime {
     ]);
     return {
       title: rosterFile.title,
+      ...(rosterFile.sessionId !== undefined ? { sessionId: rosterFile.sessionId } : {}),
       head,
       members: Object.values(rosterFile.members),
       channels: Object.values(rosterFile.channels ?? {}),

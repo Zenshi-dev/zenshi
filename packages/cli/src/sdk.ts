@@ -37,6 +37,7 @@ import {
   type OutputBudgetOptions,
   type PromptImageInput,
   type QueuedTurnsSnapshot,
+  type SteerOptions,
   type StopGateContext,
   type StopGateDecision,
   type StreamGeneratorFn,
@@ -187,7 +188,7 @@ export type {
   SubagentTranscriptItem,
   SubagentUsageSnapshot,
 } from "./orchestration-tools.js";
-export type { CancelQueuedTurnTarget, QueuedTurnsSnapshot } from "@zenshi/core";
+export type { CancelQueuedTurnTarget, QueuedTurnsSnapshot, SteerOptions } from "@zenshi/core";
 
 export const CLI_VERSION = "0.1.0";
 
@@ -364,6 +365,9 @@ interface LoadedPluginHostAdapter {
       | "turn:before"
       | "turn:after"
       | "turn:complete"
+      | "step:before"
+      | "subagent:start"
+      | "subagent:end"
       | "session:idle"
       | "context:transform"
       | "request:beforeSend"
@@ -375,6 +379,7 @@ interface LoadedPluginHostAdapter {
     readonly cancelReason?: string;
     readonly modifiedArgs?: Record<string, unknown>;
     readonly additionalContext?: string;
+    readonly injectPrompt?: string;
     readonly transformedMessages?: readonly unknown[];
     readonly maxOutputTokens?: number;
     readonly nextMaxOutputTokens?: number;
@@ -402,6 +407,70 @@ interface LoadedPluginHostAdapter {
   setSessionMessageSender(
     sender: (text: string) => Promise<{ readonly queued: boolean; readonly reason?: string }>,
   ): void;
+  setSessionInfoProvider(
+    provider: (sessionId?: string) => Promise<
+      | {
+          readonly id: string;
+          readonly cwd: string;
+          readonly groupId?: string;
+          readonly providerId?: string;
+          readonly model: string;
+          readonly reasoningEffort?: string;
+          readonly status: "idle" | "running";
+          readonly callCount: number;
+          readonly callsByProvider: Readonly<Record<string, number>>;
+          readonly turnCount: number;
+          readonly queuedCount: number;
+          readonly isSubagent: boolean;
+          readonly parentSessionId?: string;
+        }
+      | undefined
+    >,
+  ): void;
+  setSessionMessagesProvider(
+    provider: (opts?: { readonly sessionId?: string; readonly limit?: number }) => Promise<
+      readonly {
+        readonly id: string;
+        readonly role: string;
+        readonly text: string;
+        readonly providerId?: string;
+        readonly model?: string;
+        readonly interrupted?: boolean;
+        readonly timestamp: number;
+      }[]
+    >,
+  ): void;
+  setSessionCreator(
+    creator: (opts: {
+      readonly cwd?: string;
+      readonly groupId?: string;
+      readonly model?: string;
+      readonly reasoningEffort?: string;
+      readonly initialPrompt?: string;
+      readonly start?: boolean;
+      readonly parentSessionId?: string;
+      readonly metadata?: Readonly<Record<string, unknown>>;
+    }) => Promise<{ readonly ok: boolean; readonly sessionId?: string; readonly error?: string }>,
+  ): void;
+  setSubagentsProvider(
+    provider: (sessionId?: string) => Promise<
+      readonly {
+        readonly id: string;
+        readonly runId: string;
+        readonly name: string;
+        readonly status: string;
+        readonly parentSessionId: string;
+        readonly providerId?: string;
+        readonly model?: string;
+      }[]
+    >,
+  ): void;
+  setSessionSteerer(
+    steerer: (
+      text: string,
+      opts?: { readonly sessionId?: string; readonly interrupt?: boolean },
+    ) => Promise<{ readonly queued: boolean; readonly reason?: string }>,
+  ): void;
   setLlmCompleter(
     completer: (options: {
       readonly prompt: string;
@@ -422,6 +491,7 @@ interface LoadedPluginHostAdapter {
     readonly pluginId: string;
     readonly label: string;
     readonly tooltip?: string;
+    readonly panelHtml?: string;
   }[];
   invokeComposerAction(
     actionId: string,
@@ -432,11 +502,18 @@ interface LoadedPluginHostAdapter {
       readonly selectedText: string;
     },
   ): Promise<{
-    readonly action: "insert" | "replaceSelection" | "replaceAll" | "setCursor" | "noop";
+    readonly action: "insert" | "replaceSelection" | "replaceAll" | "setCursor" | "openPanel" | "noop";
     readonly text?: string;
     readonly cursor?: number;
+    readonly title?: string;
+    readonly html?: string;
     readonly notice?: string;
   }>;
+  callPluginRpc(
+    pluginId: string,
+    method: string,
+    payload?: unknown,
+  ): Promise<{ readonly ok: boolean; readonly result?: unknown; readonly error?: string }>;
   updateProviders(
     endpoints: readonly ModelEndpoint[],
     groups: readonly RoutingGroup[],
@@ -955,6 +1032,9 @@ async function loadOptionalLocalPlugins(
                   | "turn:before"
                   | "turn:after"
                   | "turn:complete"
+                  | "step:before"
+                  | "subagent:start"
+                  | "subagent:end"
                   | "session:idle"
                   | "context:transform"
                   | "request:beforeSend"
@@ -974,6 +1054,7 @@ async function loadOptionalLocalPlugins(
                   url?: string;
                   action?: "retry" | "abort" | "continue" | "default";
                   continuePrompt?: string;
+                  injectPrompt?: string;
                   delayMs?: number;
                   compactFirst?: boolean;
                 }[];
@@ -1006,6 +1087,31 @@ async function loadOptionalLocalPlugins(
                   readonly reason?: string;
                 }>,
               ): void;
+              setSessionInfoProvider?(
+                provider: (sessionId?: string) => Promise<Record<string, unknown> | undefined>,
+              ): void;
+              setSessionMessagesProvider?(
+                provider: (opts?: {
+                  readonly sessionId?: string;
+                  readonly limit?: number;
+                }) => Promise<readonly Record<string, unknown>[]>,
+              ): void;
+              setSessionCreator?(
+                creator: (opts: Record<string, unknown>) => Promise<{
+                  readonly ok: boolean;
+                  readonly sessionId?: string;
+                  readonly error?: string;
+                }>,
+              ): void;
+              setSubagentsProvider?(
+                provider: (sessionId?: string) => Promise<readonly Record<string, unknown>[]>,
+              ): void;
+              setSessionSteerer?(
+                steerer: (
+                  text: string,
+                  opts?: { readonly sessionId?: string; readonly interrupt?: boolean },
+                ) => Promise<{ readonly queued: boolean; readonly reason?: string }>,
+              ): void;
               setLlmCompleter?(
                 completer: (options: {
                   readonly prompt: string;
@@ -1026,6 +1132,7 @@ async function loadOptionalLocalPlugins(
                 readonly pluginId: string;
                 readonly label: string;
                 readonly tooltip?: string;
+                readonly panelHtml?: string;
               }[];
               invokeComposerAction?(
                 actionId: string,
@@ -1036,11 +1143,24 @@ async function loadOptionalLocalPlugins(
                   readonly selectedText: string;
                 },
               ): Promise<{
-                readonly action: "insert" | "replaceSelection" | "replaceAll" | "setCursor" | "noop";
+                readonly action:
+                  | "insert"
+                  | "replaceSelection"
+                  | "replaceAll"
+                  | "setCursor"
+                  | "openPanel"
+                  | "noop";
                 readonly text?: string;
                 readonly cursor?: number;
+                readonly title?: string;
+                readonly html?: string;
                 readonly notice?: string;
               }>;
+              callPluginRpc?(
+                pluginId: string,
+                method: string,
+                payload?: unknown,
+              ): Promise<{ readonly ok: boolean; readonly result?: unknown; readonly error?: string }>;
             };
             loadLocalPlugins(): Promise<unknown>;
             reloadAll(): Promise<unknown>;
@@ -1139,6 +1259,7 @@ async function loadOptionalLocalPlugins(
               let compactFirst: boolean | undefined;
               let reason: string | undefined;
               const contextSnippets: string[] = [];
+              const injectedPrompts: string[] = [];
               for (const item of report.results) {
                 const payloadObj = item.data ?? item.patch;
                 if (payloadObj && typeof payloadObj["args"] === "object" && payloadObj["args"] !== null) {
@@ -1155,6 +1276,16 @@ async function loadOptionalLocalPlugins(
                 }
                 if (payloadObj && typeof payloadObj["additionalContext"] === "string") {
                   contextSnippets.push(payloadObj["additionalContext"]);
+                }
+                const nextInject =
+                  typeof item.injectPrompt === "string" && item.injectPrompt.trim().length > 0
+                    ? item.injectPrompt.trim()
+                    : typeof payloadObj?.["injectPrompt"] === "string" &&
+                        (payloadObj["injectPrompt"] as string).trim().length > 0
+                      ? (payloadObj["injectPrompt"] as string).trim()
+                      : undefined;
+                if (nextInject !== undefined) {
+                  injectedPrompts.push(nextInject);
                 }
                 const nextBody = item.body !== undefined ? item.body : payloadObj?.["body"];
                 if (nextBody !== undefined) {
@@ -1243,6 +1374,9 @@ async function loadOptionalLocalPlugins(
                 ...(contextSnippets.length > 0
                   ? { additionalContext: contextSnippets.join("\n") }
                   : {}),
+                ...(injectedPrompts.length > 0
+                  ? { injectPrompt: injectedPrompts.join("\n\n") }
+                  : {}),
               };
             },
             setSessionCompactor: (compactor) => {
@@ -1250,6 +1384,36 @@ async function loadOptionalLocalPlugins(
             },
             setSessionMessageSender: (sender) => {
               host.kernel.setSessionMessageSender?.(sender);
+            },
+            setSessionInfoProvider: (provider) => {
+              host.kernel.setSessionInfoProvider?.(
+                provider as (sessionId?: string) => Promise<Record<string, unknown> | undefined>,
+              );
+            },
+            setSessionMessagesProvider: (provider) => {
+              host.kernel.setSessionMessagesProvider?.(
+                provider as (opts?: {
+                  readonly sessionId?: string;
+                  readonly limit?: number;
+                }) => Promise<readonly Record<string, unknown>[]>,
+              );
+            },
+            setSessionCreator: (creator) => {
+              host.kernel.setSessionCreator?.(
+                creator as (opts: Record<string, unknown>) => Promise<{
+                  readonly ok: boolean;
+                  readonly sessionId?: string;
+                  readonly error?: string;
+                }>,
+              );
+            },
+            setSubagentsProvider: (provider) => {
+              host.kernel.setSubagentsProvider?.(
+                provider as (sessionId?: string) => Promise<readonly Record<string, unknown>[]>,
+              );
+            },
+            setSessionSteerer: (steerer) => {
+              host.kernel.setSessionSteerer?.(steerer);
             },
             setLlmCompleter: (completer) => {
               host.kernel.setLlmCompleter?.(completer);
@@ -1260,6 +1424,12 @@ async function loadOptionalLocalPlugins(
                 return { action: "noop", notice: "Composer action host unavailable." };
               }
               return await host.kernel.invokeComposerAction(actionId, draft);
+            },
+            callPluginRpc: async (pluginId, method, payload) => {
+              if (!host.kernel.callPluginRpc) {
+                return { ok: false, error: "Plugin RPC host unavailable." };
+              }
+              return await host.kernel.callPluginRpc(pluginId, method, payload);
             },
             updateProviders: async (endpoints, groups) => {
               const snap = buildPluginProvidersSnapshot(endpoints, groups);
@@ -1492,6 +1662,21 @@ export interface CreateAgentSessionOptions {
   readonly secretMasker?: SecretMasker;
   /** Optional retry policy (off / limited custom count / infinite). */
   readonly retryPolicy?: RetryPolicyConfig;
+  /** Optional parent session ID when this session was spawned as a child/handoff session. */
+  readonly parentSessionId?: string;
+  /** Whether this session is running as a subagent. */
+  readonly isSubagent?: boolean;
+  /** Optional host callback delegating plugin-initiated `ctx.session.create()` calls. */
+  readonly onPluginSessionCreate?: (options: {
+    readonly cwd?: string;
+    readonly groupId?: string;
+    readonly model?: string;
+    readonly reasoningEffort?: string;
+    readonly initialPrompt?: string;
+    readonly start?: boolean;
+    readonly parentSessionId?: string;
+    readonly metadata?: Readonly<Record<string, unknown>>;
+  }) => Promise<{ readonly ok: boolean; readonly sessionId?: string; readonly error?: string }>;
   readonly fetch?: typeof globalThis.fetch;
 }
 
@@ -1515,7 +1700,7 @@ export interface AgentSessionHandle {
   ): AsyncGenerator<AgentEvent, AgentRunSummary, void>;
   /** Ask an ephemeral side-question (`/btw`) without mutating session history or interrupting an active turn. */
   askSideQuestion(question: string, options?: { readonly signal?: AbortSignal }): Promise<string>;
-  steer(instruction: string): void;
+  steer(instruction: string, options?: SteerOptions): void;
   followUp(instruction: string): void;
   listQueuedTurns(): QueuedTurnsSnapshot;
   cancelQueuedTurn(target: CancelQueuedTurnTarget): boolean;
@@ -1555,6 +1740,7 @@ export interface AgentSessionHandle {
     readonly pluginId: string;
     readonly label: string;
     readonly tooltip?: string;
+    readonly panelHtml?: string;
   }[];
   invokePluginComposerAction(
     actionId: string,
@@ -1565,11 +1751,24 @@ export interface AgentSessionHandle {
       readonly selectedText: string;
     },
   ): Promise<{
-    readonly action: "insert" | "replaceSelection" | "replaceAll" | "setCursor" | "noop";
+    readonly action:
+      | "insert"
+      | "replaceSelection"
+      | "replaceAll"
+      | "setCursor"
+      | "openPanel"
+      | "noop";
     readonly text?: string;
     readonly cursor?: number;
+    readonly title?: string;
+    readonly html?: string;
     readonly notice?: string;
   }>;
+  callPluginRpc(
+    pluginId: string,
+    method: string,
+    payload?: unknown,
+  ): Promise<{ readonly ok: boolean; readonly result?: unknown; readonly error?: string }>;
   getPluginConfig(pluginId: string): Readonly<Record<string, unknown>>;
   setPluginConfig(
     pluginId: string,
@@ -2405,6 +2604,18 @@ export async function createAgentSession(
 
   let pluginHostHandle: LoadedPluginHostAdapter | null = null;
   let activeRetryPolicy: RetryPolicyConfig | undefined = options.retryPolicy;
+  let totalModelCalls = 0;
+  const modelCallsByProvider: Record<string, number> = {};
+  let lastResolvedProviderId: string | undefined;
+  const subagentSnapshots = new Map<string, SubagentTelemetrySnapshot>();
+
+  const recordModelCall = (providerKey: string): void => {
+    const cleanKey = providerKey.trim() || "default";
+    lastResolvedProviderId = cleanKey;
+    totalModelCalls += 1;
+    modelCallsByProvider[cleanKey] = (modelCallsByProvider[cleanKey] ?? 0) + 1;
+  };
+
   let agentCompactorRef:
     | ((opts?: {
         readonly customInstructions?: string;
@@ -2413,6 +2624,7 @@ export async function createAgentSession(
     | null = null;
 
   const dispatchBeforeSendRequest: BeforeSendRequestHook = async (ctx) => {
+    recordModelCall(ctx.endpointId || ctx.providerId || ctx.model);
     if (!pluginHostHandle) return undefined;
     const res = await pluginHostHandle
       .emitPluginHook(
@@ -2501,15 +2713,25 @@ export async function createAgentSession(
     activeModel = built.defaultModel;
   }
 
+  const routerTracksViaBeforeSend = Boolean(
+    activeRouter && !options.router,
+  );
+
   // Dynamic stream indirection so `reconfigureRouter()` hot-swaps endpoints live
-  const dynamicStreamFn: StreamGeneratorFn =
-    options.streamFn ??
-    ((req, opts) => {
-      if (!activeRouter) {
-        throw new Error("No active SmartRouter configured.");
+  const dynamicStreamFn: StreamGeneratorFn = options.streamFn
+    ? (req, opts) => {
+        recordModelCall(req.model || currentModelLabel);
+        return options.streamFn!(req, opts);
       }
-      return activeRouter.stream(req, opts?.signal ? { signal: opts.signal } : undefined);
-    });
+    : (req, opts) => {
+        if (!activeRouter) {
+          throw new Error("No active SmartRouter configured.");
+        }
+        if (!routerTracksViaBeforeSend) {
+          recordModelCall(req.model || currentModelLabel);
+        }
+        return activeRouter.stream(req, opts?.signal ? { signal: opts.signal } : undefined);
+      };
 
   let currentModelLabel = activeModel;
   let activeAuxiliaryEndpointId = options.auxiliaryEndpointId?.trim() || undefined;
@@ -3239,33 +3461,61 @@ export async function createAgentSession(
       searchTools: [...loadedSearchTools, ...loadedWebTools],
       baseGuard: effectiveGuard,
       onSubagentUpdate: (snap) => {
+        subagentSnapshots.set(snap.id, snap);
         const wasActive = activeSubagentIds.has(snap.id);
         if (snap.status === "running" || snap.status === "waiting") {
           activeSubagentIds.add(snap.id);
-          if (!wasActive && hookRunner) {
-            void hookRunner
-              .dispatch({
-                event: "SubagentStart",
-                sessionId,
-                cwd,
-                timestamp: new Date().toISOString(),
-                extra: { subagentId: snap.id, role: snap.role, model: snap.model },
-              })
-              .catch(() => undefined);
+          if (!wasActive) {
+            if (hookRunner) {
+              void hookRunner
+                .dispatch({
+                  event: "SubagentStart",
+                  sessionId,
+                  cwd,
+                  timestamp: new Date().toISOString(),
+                  extra: { subagentId: snap.id, role: snap.role, model: snap.model },
+                })
+                .catch(() => undefined);
+            }
+            if (pluginHostHandle) {
+              void pluginHostHandle
+                .emitPluginHook("subagent:start", {
+                  id: snap.id,
+                  runId: snap.id,
+                  name: snap.name,
+                  parentSessionId: sessionId,
+                  model: snap.model,
+                })
+                .catch(() => undefined);
+            }
           }
         } else {
           activeSubagentIds.delete(snap.id);
-          if (wasActive && hookRunner) {
-            void hookRunner
-              .dispatch({
-                event: "SubagentStop",
-                sessionId,
-                cwd,
-                timestamp: new Date().toISOString(),
-                stopReason: snap.status,
-                extra: { subagentId: snap.id, role: snap.role, summary: snap.summary },
-              })
-              .catch(() => undefined);
+          if (wasActive) {
+            if (hookRunner) {
+              void hookRunner
+                .dispatch({
+                  event: "SubagentStop",
+                  sessionId,
+                  cwd,
+                  timestamp: new Date().toISOString(),
+                  stopReason: snap.status,
+                  extra: { subagentId: snap.id, role: snap.role, summary: snap.summary },
+                })
+                .catch(() => undefined);
+            }
+            if (pluginHostHandle) {
+              void pluginHostHandle
+                .emitPluginHook("subagent:end", {
+                  id: snap.id,
+                  runId: snap.id,
+                  name: snap.name,
+                  parentSessionId: sessionId,
+                  stopReason: snap.status === "done" ? "completed" : "error",
+                  lastAssistantText: snap.summary,
+                })
+                .catch(() => undefined);
+            }
           }
         }
         options.onSubagentUpdate?.(snap);
@@ -4087,6 +4337,31 @@ export async function createAgentSession(
         ...(res.additionalContext ? { additionalContext: res.additionalContext } : {}),
       };
     },
+    onBeforeStep: async (info) => {
+      if (!pluginHostHandle) return undefined;
+      const res = await pluginHostHandle
+        .emitPluginHook("step:before", {
+          sessionId: info.sessionId,
+          turn: info.turnIndex,
+          step: info.stepIndex,
+          providerId: lastResolvedProviderId ?? currentModelLabel,
+          model: info.model,
+          callCount: totalModelCalls,
+          callsByProvider: { ...modelCallsByProvider },
+          isSubagent: Boolean(options.isSubagent),
+          ...(options.parentSessionId !== undefined
+            ? { parentSessionId: options.parentSessionId }
+            : {}),
+        })
+        .catch(() => undefined);
+      if (!res) return undefined;
+      return {
+        ...(res.cancelled
+          ? { cancel: true, ...(res.cancelReason ? { reason: res.cancelReason } : {}) }
+          : {}),
+        ...(res.injectPrompt ? { injectPrompt: res.injectPrompt } : {}),
+      };
+    },
     onAfterTurn: async (info) => {
       if (!pluginHostHandle) return undefined;
       const res = await pluginHostHandle
@@ -4127,6 +4402,97 @@ export async function createAgentSession(
     pluginHostHandle.setSessionMessageSender(async (text) => {
       agent.followUp(text);
       return { queued: true };
+    });
+    pluginHostHandle.setSessionInfoProvider(async () => {
+      const stats = agent.getStats();
+      return {
+        id: sessionId,
+        cwd,
+        groupId: currentModelLabel,
+        providerId: lastResolvedProviderId ?? currentModelLabel,
+        model: agent.model,
+        ...(agent.reasoningEffort !== undefined ? { reasoningEffort: agent.reasoningEffort } : {}),
+        status: agent.isRunning ? "running" : "idle",
+        callCount: totalModelCalls,
+        callsByProvider: { ...modelCallsByProvider },
+        turnCount: stats.turns,
+        queuedCount: agent.pendingSteeringCount + agent.pendingFollowUpCount,
+        isSubagent: Boolean(options.isSubagent),
+        ...(options.parentSessionId !== undefined
+          ? { parentSessionId: options.parentSessionId }
+          : {}),
+      };
+    });
+    pluginHostHandle.setSessionMessagesProvider(async (msgOpts) => {
+      const limit = Math.max(1, Math.min(500, Math.floor(msgOpts?.limit ?? 50)));
+      const branch = session.getBranch();
+      const messageEntries = branch.filter(
+        (e): e is Extract<typeof e, { kind: "message" }> => e.kind === "message",
+      );
+      return messageEntries.slice(-limit).map((e) => {
+        const text = e.content
+          .filter((p): p is { readonly type: "text"; readonly text: string } => p.type === "text")
+          .map((p) => p.text)
+          .join("\n");
+        return {
+          id: e.id,
+          role: e.role,
+          text,
+          ...(lastResolvedProviderId ? { providerId: lastResolvedProviderId } : {}),
+          ...(e.model !== undefined ? { model: e.model } : {}),
+          ...(e.stopReason === "cancelled" ? { interrupted: true } : {}),
+          timestamp: e.timestamp,
+        };
+      });
+    });
+    pluginHostHandle.setSubagentsProvider(async () => {
+      return [...subagentSnapshots.values()].map((s) => ({
+        id: s.id,
+        runId: s.id,
+        name: s.name,
+        status: s.status === "done" ? "completed" : s.status,
+        parentSessionId: s.parentSessionId,
+        model: s.model,
+      }));
+    });
+    pluginHostHandle.setSessionSteerer(async (text, steerOpts) => {
+      agent.steer(text, {
+        ...(steerOpts?.interrupt !== undefined ? { interrupt: steerOpts.interrupt } : {}),
+        wakeIfIdle: true,
+      });
+      return { queued: true };
+    });
+    pluginHostHandle.setSessionCreator(async (createOpts) => {
+      if (options.onPluginSessionCreate) {
+        return await options.onPluginSessionCreate({
+          ...createOpts,
+          parentSessionId: createOpts.parentSessionId ?? sessionId,
+        });
+      }
+      try {
+        const childHandle = await createAgentSession({
+          cwd: createOpts.cwd ?? cwd,
+          homeDir,
+          ...(createOpts.groupId ? { group: createOpts.groupId } : {}),
+          ...(createOpts.model ? { model: createOpts.model } : {}),
+          ...(createOpts.reasoningEffort
+            ? { reasoningEffort: createOpts.reasoningEffort as ReasoningEffort }
+            : {}),
+          ...(activeRouter ? { router: activeRouter } : {}),
+          ...(options.streamFn ? { streamFn: options.streamFn } : {}),
+          parentSessionId: createOpts.parentSessionId ?? sessionId,
+          enableLocalPlugins: false,
+        });
+        if (createOpts.initialPrompt && createOpts.initialPrompt.trim().length > 0 && createOpts.start !== false) {
+          void childHandle.prompt(createOpts.initialPrompt).catch(() => undefined);
+        }
+        return { ok: true, sessionId: childHandle.sessionId };
+      } catch (err) {
+        return {
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
     });
     pluginHostHandle.setLlmCompleter(async (llmOpts) => {
       if (!activeRouter) {
@@ -5077,7 +5443,7 @@ export async function createAgentSession(
         streamFn: dynamicStreamFn,
         ...(opts?.signal ? { signal: opts.signal } : {}),
       }),
-    steer: (instruction) => agent.steer(instruction),
+    steer: (instruction, steerOpts) => agent.steer(instruction, steerOpts),
     followUp: (instruction) => agent.followUp(instruction),
     listQueuedTurns: () => agent.listQueuedTurns(),
     cancelQueuedTurn: (target) => agent.cancelQueuedTurn(target),
@@ -5157,6 +5523,12 @@ export async function createAgentSession(
         return { action: "noop", notice: "Plugin host not loaded." };
       }
       return await pluginHostHandle.invokeComposerAction(actionId, draft);
+    },
+    callPluginRpc: async (pluginId, method, payload) => {
+      if (!pluginHostHandle) {
+        return { ok: false, error: "Plugin host not loaded." };
+      }
+      return await pluginHostHandle.callPluginRpc(pluginId, method, payload);
     },
     getPluginConfig: (pluginId: string) =>
       pluginHostHandle?.getPluginConfig(pluginId) ?? readPersistedPluginConfig(pluginId, homeDir),

@@ -94,6 +94,7 @@ export interface ChatCanvasProps {
     answers: Readonly<Record<string, readonly string[]>>,
   ) => void;
   readonly savedScrollTop: number;
+  readonly scrollToBottomNonce?: number;
   readonly onScrollPositionChange: (sessionId: string, scrollTop: number) => void;
   readonly onForkMessage: (messageId: string) => void;
   readonly onRevertMessage?: (messageId: string) => void;
@@ -424,7 +425,11 @@ export function resolveInlineMediaTarget(
   rawSrc: string,
   sessionCwd?: string,
 ): ResolvedInlineMediaTarget | null {
-  const trimmed = rawSrc.trim().replace(/^<|>$/g, "");
+  const withoutTitle = rawSrc
+    .trim()
+    .replace(/\s+(?:"[^"]*"|'[^']*')$/, "")
+    .trim();
+  const trimmed = withoutTitle.replace(/^<|>$/g, "").trim();
   if (!trimmed) return null;
 
   if (/^data:image\//i.test(trimmed)) {
@@ -466,8 +471,25 @@ export function resolveInlineMediaTarget(
   if (!isAbs) {
     const base = sessionCwd?.trim();
     if (!base || base === ".") return null;
-    const sep = base.includes("\\") ? "\\" : "/";
-    absPath = `${base.replace(/[\\/]+$/, "")}${sep}${absPath.replace(/^[./\\]+/, "")}`;
+    const useWinSep = base.includes("\\");
+    const sep = useWinSep ? "\\" : "/";
+    const baseParts = base.replace(/[\\/]+$/, "").split(/[\\/]+/);
+    const relParts = absPath.replace(/^[./\\]+/, (m) => (m.startsWith("..") ? m : "")).split(/[\\/]+/);
+    const minDepth = /^[A-Za-z]:$/.test(baseParts[0] ?? "") ? 1 : base.startsWith("/") ? 1 : 0;
+    const resolvedParts = [...baseParts];
+    for (const part of relParts) {
+      if (!part || part === ".") continue;
+      if (part === "..") {
+        if (resolvedParts.length > minDepth) {
+          resolvedParts.pop();
+        }
+      } else {
+        resolvedParts.push(part);
+      }
+    }
+    absPath = resolvedParts.join(sep);
+  } else if (/^[A-Za-z]:\\/.test(absPath)) {
+    absPath = absPath.replace(/\//g, "\\");
   }
 
   return {
@@ -491,7 +513,7 @@ function renderInlineMarkdown(
 ): React.ReactNode[] {
   const nodes: React.ReactNode[] = [];
   const pattern =
-    /(<br\s*\/?>|`[^`]+`|\*\*[^*]+\*\*|\*[^*]+\*|!\[([^\]]*)\]\(([^)\s]+)\)|\[([^\]]+)\]\(([^)\s]+)\))/gi;
+    /(<br\s*\/?>|`[^`]+`|\*\*[^*]+\*\*|\*[^*]+\*|!\[([^\]]*)\]\(([^)\r\n]+)\)|\[([^\]]+)\]\(([^)\r\n]+)\))/gi;
   let lastIndex = 0;
   let match: RegExpExecArray | null;
   let key = 0;
@@ -546,6 +568,17 @@ function renderInlineMarkdown(
               alt={alt}
               loading="lazy"
               className="zenshi-streamer-blur my-2 max-h-80 max-w-full rounded-md border border-zenshi-border object-contain"
+            />,
+          );
+        } else if (media && media.mediaKind === "video") {
+          nodes.push(
+            <video
+              key={key++}
+              src={media.url}
+              controls
+              playsInline
+              preload="metadata"
+              className="zenshi-streamer-blur my-2 block max-h-[420px] w-full rounded-md border border-zenshi-border bg-zenshi-bg object-contain"
             />,
           );
         } else {
@@ -851,7 +884,7 @@ export function parseMarkdownBlocks(markdown: string): readonly MarkdownBlock[] 
       continue;
     }
     const standaloneVideoLinkMatch =
-      /^(?:\*\*)?\[([^\]]+)\]\(([^)\r\n]+\.(?:mp4|webm|mov|m4v|ogv)(?:[?#][^)\r\n]*)?)\)(?:\*\*)?$/i.exec(
+      /^(?:\*\*)?\[([^\]]+)\]\(([^)\r\n]+\.(?:mp4|webm|mov|m4v|ogv)(?:[?#][^)\r\n>]*)?>?)\)(?:\*\*)?$/i.exec(
         trimmed,
       );
     if (standaloneVideoLinkMatch && standaloneVideoLinkMatch[2]) {
@@ -4213,6 +4246,10 @@ const ChatMessageRow = memo(function ChatMessageRow({
             // Final streaming prose (`text`) and single-line collapsed live thinking (`正在思考…`)
             // stay visible below `已工作 Xs >`, while running tool cards NEVER pop in and out
             // below a collapsed work group — instead a calm single-line shimmer status displays the active tool.
+            const workToolCalls = (msg.toolCalls ?? []).filter((tc) => !isStepOrFocusToolName(tc.name));
+            const runningToolCall = isActiveStreaming
+              ? [...workToolCalls].reverse().find((tc) => tc.status === "running") ?? null
+              : null;
             const tailIsStreamingText =
               resolvedSegments.length > 0 &&
               resolvedSegments[resolvedSegments.length - 1]?.kind === "text";
@@ -4220,17 +4257,15 @@ const ChatMessageRow = memo(function ChatMessageRow({
               isActiveStreaming &&
               tailSeg?.kind === "thinking" &&
               tailSeg.durationMs === undefined;
-            const keepTailOutsideFold = tailIsStreamingText || tailIsLiveThinking;
+            const keepTailOutsideFold =
+              (tailIsStreamingText && !(isActiveStreaming && runningToolCall !== null)) ||
+              tailIsLiveThinking;
             const splitIdx = keepTailOutsideFold
               ? resolvedSegments.length - 1
               : resolvedSegments.length;
             const workSegments = resolvedSegments.slice(0, splitIdx);
             const trailingLiveSeg = keepTailOutsideFold
               ? resolvedSegments[resolvedSegments.length - 1]
-              : null;
-            const workToolCalls = (msg.toolCalls ?? []).filter((tc) => !isStepOrFocusToolName(tc.name));
-            const runningToolCall = isActiveStreaming
-              ? [...workToolCalls].reverse().find((tc) => tc.status === "running") ?? null
               : null;
             let runningToolStatusText: string | null = null;
             if (runningToolCall) {
@@ -4514,6 +4549,7 @@ export const ChatCanvas = memo(function ChatCanvas({
   pendingQuestions = [],
   onRespondQuestion,
   savedScrollTop,
+  scrollToBottomNonce = 0,
   onScrollPositionChange,
   onForkMessage,
   onRevertMessage,
@@ -4647,12 +4683,41 @@ export const ChatCanvas = memo(function ChatCanvas({
   }, [session?.summary.id]);
   void savedScrollTop;
 
+  // Force-scroll to bottom immediately whenever the user submits a message (prompt, steer, or followUp)
+  useLayoutEffect(() => {
+    if (!scrollToBottomNonce || scrollToBottomNonce <= 0) return;
+    const el = scrollRef.current;
+    stickToBottomRef.current = true;
+    setShowScrollBottomBtn(false);
+    if (!el) return;
+    el.scrollTop = el.scrollHeight;
+    let raf1 = 0;
+    let raf2 = 0;
+    if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
+      raf1 = window.requestAnimationFrame(() => {
+        if (scrollRef.current) {
+          scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+        }
+        raf2 = window.requestAnimationFrame(() => {
+          if (scrollRef.current) {
+            scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+          }
+        });
+      });
+    }
+    return () => {
+      if (raf1 && typeof window !== "undefined") window.cancelAnimationFrame(raf1);
+      if (raf2 && typeof window !== "undefined") window.cancelAnimationFrame(raf2);
+    };
+  }, [scrollToBottomNonce]);
+
   // Auto-follow streaming output when user is near the bottom
   const lastMessage = session?.messages[session.messages.length - 1];
   const lastContentLen = lastMessage?.content.length ?? 0;
   const lastThinkingLen = lastMessage?.thinking?.length ?? 0;
   const lastToolsLen = lastMessage?.toolCalls?.length ?? 0;
   const messageCount = session?.messages.length ?? 0;
+  const queuedCount = session?.queuedTurns.length ?? 0;
 
   useEffect(() => {
     const el = scrollRef.current;
@@ -4664,6 +4729,7 @@ export const ChatCanvas = memo(function ChatCanvas({
     lastContentLen,
     lastThinkingLen,
     lastToolsLen,
+    queuedCount,
     pendingApprovals.length,
     pendingQuestions.length,
   ]);
@@ -5045,7 +5111,13 @@ export const ChatCanvas = memo(function ChatCanvas({
                 {...(onContinueTurn ? { onContinueTurn } : {})}
                 {...(onConfigureEndpoints ? { onConfigureEndpoints } : {})}
                 {...(onEditMessage ? { onEdit: onEditMessage } : {})}
-                onOpenArtifact={onOpenArtifact}
+                onOpenArtifact={(art) =>
+                  onOpenArtifact(
+                    art.sessionId || !session?.summary.id
+                      ? art
+                      : { ...art, sessionId: session.summary.id },
+                  )
+                }
                 {...(onOpenChangesPane ? { onOpenChangesPane } : {})}
                 {...(onOpenAuxTab ? { onOpenAuxTab } : {})}
                 {...(onOpenWorkspaceFile ? { onOpenWorkspaceFile } : {})}
@@ -5126,7 +5198,28 @@ export const ChatCanvas = memo(function ChatCanvas({
                       >
                         {isSending ? t("chat.queueSending") : t("chat.queueQueued")}
                       </span>
-                      <span className="truncate text-zenshi-fg">{item.text}</span>
+                      {item.text.trim() ? (
+                        <span className="truncate text-zenshi-fg">{item.text}</span>
+                      ) : null}
+                      {item.attachments && item.attachments.length > 0 ? (
+                        <div className="flex min-w-0 items-center gap-1 overflow-hidden">
+                          {item.attachments.map((att) => (
+                            <span
+                              key={att.id}
+                              data-testid={`queued-turn-attachment-${att.id}`}
+                              className="inline-flex max-w-44 shrink-0 items-center gap-1 truncate rounded-md border border-zenshi-border bg-zenshi-surface px-1.5 py-0.5 text-[11px] text-zenshi-fg-secondary"
+                              title={att.name}
+                            >
+                              <span className="truncate">{att.name}</span>
+                              {att.meta?.lineCount ? (
+                                <span className="shrink-0 tabular-nums text-zenshi-muted">
+                                  ({att.meta.lineCount}L)
+                                </span>
+                              ) : null}
+                            </span>
+                          ))}
+                        </div>
+                      ) : null}
                     </div>
                     <div className="flex shrink-0 items-center gap-1">
                       {!isSending && onPromoteQueued ? (

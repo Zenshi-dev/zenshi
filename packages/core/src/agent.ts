@@ -52,6 +52,16 @@ export interface QueuedTurnsSnapshot {
 }
 
 /**
+ * Optional behavior flags when queueing a mid-turn steering instruction.
+ */
+export interface SteerOptions {
+  /** Abort only the currently streaming LLM call or in-flight tool batch so steering takes effect immediately. */
+  readonly interrupt?: boolean;
+  /** If the agent is idle (or finishes settling just before the steering message is consumed), automatically start a prompt run. */
+  readonly wakeIfIdle?: boolean;
+}
+
+/**
  * Selector for cancelling a pending steering or follow-up turn.
  */
 export interface CancelQueuedTurnTarget {
@@ -126,6 +136,7 @@ export interface ZenshiAgentOptions {
   ) => Promise<string | undefined> | string | undefined;
   readonly onTransformContext?: AgentLoopConfig["onTransformContext"];
   readonly onBeforeTurn?: AgentLoopConfig["onBeforeTurn"];
+  readonly onBeforeStep?: AgentLoopConfig["onBeforeStep"];
   readonly onAfterTurn?: AgentLoopConfig["onAfterTurn"];
   readonly onStopGate?: (ctx: StopGateContext) => Promise<StopGateDecision | void>;
   /**
@@ -176,6 +187,7 @@ export class ZenshiAgent {
   readonly #onAfterCompaction?: ZenshiAgentOptions["onAfterCompaction"];
   readonly #onTransformContext?: AgentLoopConfig["onTransformContext"];
   readonly #onBeforeTurn?: AgentLoopConfig["onBeforeTurn"];
+  readonly #onBeforeStep?: AgentLoopConfig["onBeforeStep"];
   readonly #onAfterTurn?: AgentLoopConfig["onAfterTurn"];
   readonly #onStopGate?: (ctx: StopGateContext) => Promise<StopGateDecision | void>;
   readonly #requestMetadata?: Readonly<Record<string, string>>;
@@ -186,6 +198,8 @@ export class ZenshiAgent {
   readonly #steeringQueue: string[] = [];
   readonly #followUpQueue: string[] = [];
   #activeAbort: AbortController | null = null;
+  #stepAbort: AbortController | null = null;
+  #wakeIfIdlePending = false;
   #runningPromise: Promise<void> | null = null;
 
   #totalTurns = 0;
@@ -238,6 +252,7 @@ export class ZenshiAgent {
     this.#onAfterCompaction = options.onAfterCompaction;
     this.#onTransformContext = options.onTransformContext;
     this.#onBeforeTurn = options.onBeforeTurn;
+    this.#onBeforeStep = options.onBeforeStep;
     this.#onAfterTurn = options.onAfterTurn;
     this.#onStopGate = options.onStopGate;
     this.#toolContextProvider = options.toolContextProvider;
@@ -400,10 +415,20 @@ export class ZenshiAgent {
    * boundary (skipping remaining queued tools in the current batch) and injects
    * immediately on the next turn.
    */
-  steer(instruction: string): void {
+  steer(instruction: string, options?: SteerOptions): void {
     const trimmed = instruction.trim();
     if (trimmed.length === 0) return;
+    if (options?.wakeIfIdle && !this.isRunning) {
+      void this.prompt(trimmed).catch(() => undefined);
+      return;
+    }
     this.#steeringQueue.push(trimmed);
+    if (options?.wakeIfIdle) {
+      this.#wakeIfIdlePending = true;
+    }
+    if (options?.interrupt && this.#stepAbort && !this.#stepAbort.signal.aborted) {
+      this.#stepAbort.abort(new Error("Steer interrupt"));
+    }
   }
 
   /**
@@ -496,6 +521,8 @@ export class ZenshiAgent {
   abort(): void {
     this.#steeringQueue.length = 0;
     this.#followUpQueue.length = 0;
+    this.#wakeIfIdlePending = false;
+    this.#stepAbort?.abort();
     this.#activeAbort?.abort();
   }
 
@@ -587,6 +614,9 @@ export class ZenshiAgent {
         ...(this.#onBeforeTurn !== undefined
           ? { onBeforeTurn: this.#onBeforeTurn }
           : {}),
+        ...(this.#onBeforeStep !== undefined
+          ? { onBeforeStep: this.#onBeforeStep }
+          : {}),
         ...(this.#onAfterTurn !== undefined
           ? { onAfterTurn: this.#onAfterTurn }
           : {}),
@@ -596,6 +626,12 @@ export class ZenshiAgent {
           ? { toolContextProvider: this.#toolContextProvider }
           : {}),
         signal: abortController.signal,
+        onStepInterruptController: (ctrl) => {
+          this.#stepAbort = ctrl;
+          if (ctrl && this.#steeringQueue.length > 0 && this.#wakeIfIdlePending) {
+            // Leave normal queue consumption to the loop; interrupt only fires on explicit steer({ interrupt: true })
+          }
+        },
         hasSteering: () => this.#steeringQueue.length > 0,
         drainSteering: () => this.#steeringQueue.splice(0, this.#steeringQueue.length),
         dequeueFollowUp: () => this.#followUpQueue.shift(),
@@ -636,9 +672,25 @@ export class ZenshiAgent {
       if (externalSignal) {
         externalSignal.removeEventListener("abort", onExternalAbort);
       }
+      const shouldWakeStranded =
+        this.#wakeIfIdlePending &&
+        this.#steeringQueue.length > 0 &&
+        !abortController.signal.aborted;
+      const strandedSteering = shouldWakeStranded
+        ? this.#steeringQueue.splice(0, this.#steeringQueue.length).join("\n\n")
+        : undefined;
+      this.#wakeIfIdlePending = false;
+      this.#stepAbort = null;
       this.#activeAbort = null;
       this.#runningPromise = null;
       resolveIdle();
+      if (strandedSteering) {
+        queueMicrotask(() => {
+          if (!this.isRunning) {
+            void this.prompt(strandedSteering).catch(() => undefined);
+          }
+        });
+      }
     }
   }
 

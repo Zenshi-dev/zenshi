@@ -6538,34 +6538,40 @@ export function SettingsView({
                               {t("settings.models.globalMaxWorkers")}
                             </div>
                             <p className="mt-0.5 max-w-[60ch] text-xs text-zenshi-muted">
-                              {locale.startsWith("zh")
-                                ? "限制同时调用模型的子代理/蜂群 Worker 与并行工具批数量（1–100），超出后自动排队不丢任务。"
-                                : "Caps concurrently running subagents, swarm workers, and parallel tool slots (1–100); excess tasks queue automatically."}
+                              {t("settings.models.globalMaxWorkersDesc")}
                             </p>
                           </div>
                           <input
                             type="number"
-                            min={1}
-                            max={100}
+                            min={0}
+                            max={32}
                             data-testid="global-max-workers-input"
                             defaultValue={settings.routing.maxParallelWorkers ?? ""}
                             onBlur={(e) => {
                               const raw = e.target.value.trim();
                               const val = Number(raw);
                               const nextRouting = { ...latestSettingsRef.current.routing };
-                              if (raw && Number.isFinite(val) && val >= 1) {
+                              if (raw !== "" && Number.isFinite(val) && val === 0) {
                                 void commitRouting({
                                   ...nextRouting,
-                                  maxParallelWorkers: Math.min(100, Math.floor(val)),
+                                  maxParallelWorkers: 0,
+                                });
+                              } else if (raw !== "" && Number.isFinite(val) && val >= 1) {
+                                const clamped = Math.min(32, Math.floor(val));
+                                e.target.value = String(clamped);
+                                void commitRouting({
+                                  ...nextRouting,
+                                  maxParallelWorkers: clamped,
                                 });
                               } else {
+                                e.target.value = "";
                                 const cleaned = { ...nextRouting };
                                 delete (cleaned as { maxParallelWorkers?: number }).maxParallelWorkers;
                                 void commitRouting(cleaned);
                               }
                             }}
-                            placeholder={t("settings.models.unlimitedPlaceholder")}
-                            className="h-8 w-24 rounded-md border border-zenshi-border-strong bg-zenshi-bg px-2.5 text-right font-mono text-xs tabular-nums text-zenshi-fg"
+                            placeholder={t("settings.models.globalMaxWorkersPlaceholder")}
+                            className="h-8 w-44 rounded-md border border-zenshi-border-strong bg-zenshi-bg px-2.5 text-right font-mono text-xs tabular-nums text-zenshi-fg outline-none focus-visible:ring-2 focus-visible:ring-[var(--zenshi-focus-ring)]"
                           />
                         </div>
 

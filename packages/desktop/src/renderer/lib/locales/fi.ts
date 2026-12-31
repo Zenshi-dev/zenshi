@@ -822,6 +822,14 @@ const messages: Readonly<Record<string, string>> = Object.freeze({
   "subagents.effortInherit": "Effort: Inherit",
   "updater.available": "Update available · v{version}",
   "updater.downloading": "Downloading update… {pct}%",
-  "updater.restartToUpdate": "Restart to update to v{version}"
+  "updater.restartToUpdate": "Restart to update to v{version}",
+  "settings.models.globalMaxWorkersDesc": "Rajoittaa samanaikaisia aliagentteja, Swarm-työläisiä ja rinnakkaisia työkalupaikkoja (oletus 8, 0 = rajoittamaton, 1–32); ylimääräiset tehtävät jonottavat.",
+  "settings.models.globalMaxWorkersPlaceholder": "Oletus 8 (0 = rajoittamaton)",
+  "swarm.topology.activeOnly": "Vain aktiiviset",
+  "swarm.topology.activeOnlyTooltip": "Piilota pysäytetyt, offline- ja joutilaat jäsenet ilman suoria mainintoja ({count} piilotettu)",
+  "swarm.topology.activeOnlyAllActive": "Piilota pysäytetyt, offline- ja joutilaat jäsenet ilman suoria mainintoja (kaikki aktiivisia)",
+  "swarm.topology.expandAll": "Laajenna @all",
+  "swarm.topology.expandAllTooltip": "Piirrä @all-lähetykset katkoviivoina jokaiselle jäsenelle",
+  "swarm.topology.expandAllEmpty": "Ei @all-lähetyksiä taululla"
 });
 export default messages;

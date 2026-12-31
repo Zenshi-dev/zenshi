@@ -957,7 +957,7 @@ export async function* executeWithFailover(
               retryPolicy && retryPolicy.mode !== "off",
             );
             const canRecoverStreamError =
-              !hasEmittedToolCall &&
+              (!hasEmittedToolCall || allowMidStreamRecovery) &&
               (!hasCommittedOutput || allowMidStreamRecovery) &&
               (isInfiniteRetry ||
                 event.error.retryable ||
@@ -1202,7 +1202,13 @@ export async function* executeWithFailover(
       let pluginCompactFirst = false;
       let pluginAbortReason: string | undefined;
 
-      if (!hasCommittedOutput && !callerSignal?.aborted && options.onAfterRequestError) {
+      const allowMidStreamRetry = Boolean(retryPolicy && retryPolicy.mode !== "off");
+
+      if (
+        (!hasCommittedOutput || allowMidStreamRetry) &&
+        !callerSignal?.aborted &&
+        options.onAfterRequestError
+      ) {
         try {
           const hookRes = await options.onAfterRequestError({
             providerId: endpoint.id,
@@ -1269,9 +1275,8 @@ export async function* executeWithFailover(
               : transientRetriesUsed < maxTransientRetries) &&
             (keywordMatched || isTransientSameNodeRetryable(attemptError, allowedRetryCategories));
 
-      const allowMidStreamRetry = Boolean(retryPolicy && retryPolicy.mode !== "off");
       if (
-        !hasEmittedToolCall &&
+        (!hasEmittedToolCall || allowMidStreamRetry) &&
         (!hasCommittedOutput || allowMidStreamRetry) &&
         (canRetryPluginForced || canRetryByPolicy) &&
         !callerSignal?.aborted
@@ -1344,7 +1349,7 @@ export async function* executeWithFailover(
             yield { type: "error", error: abortedInfo };
             return;
           }
-          if (hasCommittedOutput) {
+          if (hasCommittedOutput || hasEmittedToolCall) {
             yield {
               type: "retry_reset",
               attempt: retryNumber,

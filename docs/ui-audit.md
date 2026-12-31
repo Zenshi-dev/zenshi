@@ -2,7 +2,7 @@
 
 ## 1. Taste Baseline
 
-1. **Product Intent**: Software engineers directing local-first coding, terminal, visual browser, and multi-agent workflows inside a precision editorial developer instrument — quiet cool-stone and obsidian surfaces, zero synthetic telemetry, high signal density, and physical motion only where state transitions earn it.
+1. **Product Intent**: Software engineers directing coding, terminal, visual browser, and multi-agent workflows on their own machine inside a quiet cool-stone and obsidian desktop workbench with high signal density and restrained motion.
 2. **Design-System Revisions (Hypotheses Tested Against Live Screens)**:
    - **Typography Stack** (`packages/desktop/DESIGN.md`, `packages/desktop/tokens.json`, `src/renderer/styles/design-tokens.css` — triggered by Home, Sidebar, and Settings Modal on Windows 11): Replaced unbundled webfonts (`Instrument Sans`, `IBM Plex Sans`) with native variable UI + CJK precision typography (`Segoe UI Variable Display`, `Segoe UI Variable Text`, `Segoe UI`, `PingFang SC`, `HarmonyOS Sans SC`, `Microsoft YaHei UI`) paired with `JetBrains Mono` / `Cascadia Mono`, `400` regular prose weight, and `500` control weight.
    - **Choreographed Motion Budget** (`packages/desktop/DESIGN.md`, `bundles/ui-slop-linter/src/rules.ts` — triggered by Startup Onboarding Gate & Chat Thinking Disclosure): Kept interactive micro/modal transitions strictly `<= 360ms` while authorizing velocity-matched first-run brand unblur-and-rise choreography (`onboardingIntro*`, `onboardingContent*`) and continuous low-contrast status text-mask shimmer (`shimmer-text-*`), both honoring `prefers-reduced-motion` and Calm Mode.

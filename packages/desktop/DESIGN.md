@@ -17,7 +17,7 @@ This document and its companion W3C DTCG manifest ([tokens.json](./tokens.json))
 
 ## 0. Taste Baseline & Audited Contract Revisions
 
-1. **Product Intent**: Software engineers directing local-first coding, terminal, visual browser, and multi-agent workflows inside a calm, precision editorial developer instrument — quiet monochrome paper/obsidian surfaces, zero synthetic telemetry, high signal density, and physical motion only where state transitions earn it.
+1. **Product Intent**: Software engineers directing coding, terminal, visual browser, and multi-agent workflows on their own machine inside a quiet monochrome paper/obsidian desktop workbench with high signal density and restrained motion.
 2. **Design-System Revisions Triggered by Live Audit**:
    - **Typography Stack (Triggered by Home, Sidebar & Settings Modal on Windows 11)**: Replaced unbundled webfont assumptions (`Instrument Sans`, `IBM Plex Sans`) with native variable UI + CJK precision stacks (`Segoe UI Variable Display` / `Segoe UI Variable Text`, `Segoe UI`, `PingFang SC`, `HarmonyOS Sans SC`, `Microsoft YaHei UI`) paired with `JetBrains Mono` / `Cascadia Mono`, `400` prose weight, and `500` control weight.
    - **Choreographed First-Run & Ambient Status Motion (Triggered by Startup Onboarding Gate & Chat Thinking Disclosure)**: Standard interactive hover/press/dialog transitions remain strictly `<= 360ms`. Two earned exceptions are authorized: velocity-matched first-run brand unblur-and-rise choreography (`onboarding-intro-*`) and continuous low-contrast status text-mask shimmer (`shimmer-text-*`, `infinite`), both honoring `prefers-reduced-motion: reduce` and explicit Calm Mode.

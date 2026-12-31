@@ -69,6 +69,7 @@ export interface AuxPaneProps {
   readonly onWidthChange?: (width: number) => void;
   readonly client?: ZenshiDesktopClient;
   readonly resolvedTheme?: ResolvedTheme;
+  readonly activeSessionId?: string | null;
   readonly activeCwd?: string;
   readonly swarm: SwarmOverviewSnapshot;
   readonly subagents: readonly SubagentItem[];
@@ -216,6 +217,7 @@ export function AuxPane(props: AuxPaneProps) {
     onWidthChange,
     client: providedClient,
     resolvedTheme: controlledTheme,
+    activeSessionId,
     activeCwd,
     swarm,
     subagents,
@@ -1303,6 +1305,7 @@ export function AuxPane(props: AuxPaneProps) {
               {activeTab === "editor" ? null : null}
               {activeTab === "swarm" ? (
                 <SwarmTab
+                  key={activeSessionId ?? "none"}
                   swarm={swarm}
                   endpoints={endpoints}
                   activeSwarmModel={activeSwarmModel}
@@ -1316,6 +1319,7 @@ export function AuxPane(props: AuxPaneProps) {
               ) : null}
               {activeTab === "subagents" ? (
                 <SubagentsTab
+                  key={activeSessionId ?? "none"}
                   subagents={subagents}
                   endpoints={endpoints}
                   streamerMode={streamerMode}

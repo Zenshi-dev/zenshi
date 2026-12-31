@@ -374,7 +374,10 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
             sendNotification("task.updated", task);
           },
           onSwarmUpdate: (swarmCwd) => {
-            sendNotification("swarm.updated", { cwd: swarmCwd });
+            sendNotification("swarm.updated", {
+              cwd: swarmCwd,
+              ...(sessionBinding.id ? { sessionId: sessionBinding.id } : {}),
+            });
           },
           onTodoUpdate: (todoSnap) => {
             sendNotification("todo.updated", {

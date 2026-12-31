@@ -33,7 +33,7 @@ import {
 import { resolveEndpointFetch } from "./transport.js";
 import type { ModelEndpoint } from "./types.js";
 
-export const ZENSHI_CLIENT_USER_AGENT = "Zenshi/0.1.9";
+export const ZENSHI_CLIENT_USER_AGENT = "Zenshi/0.1.10";
 export const ZENSHI_CLIENT_TITLE = "Zenshi";
 export const ZENSHI_CLIENT_REFERER = "https://github.com/koko2376/zenshi";
 

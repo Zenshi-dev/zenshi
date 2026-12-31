@@ -2495,26 +2495,26 @@ export function App({ client: injectedClient }: AppProps = {}) {
     return subagents.filter((s) => s.parentSessionId === activeSessionId);
   }, [shareAgentsAcrossSessions, subagents, activeSessionId]);
 
-  const visibleSwarm = useMemo<SwarmOverviewSnapshot>(() => {
-    if (!swarm) {
-      return {
-        active: false,
-        goal: "",
-        updatedAt: 0,
-        threads: [],
-        members: [],
-        messages: [],
-        screenshots: [],
-      };
+  const activeSessionHasSwarmActivity = useMemo(() => {
+    if (!activeSession) return false;
+    for (const msg of activeSession.messages) {
+      if (!msg.toolCalls) continue;
+      for (const tc of msg.toolCalls) {
+        if (
+          tc.name === "swarm" ||
+          tc.name === "post_message" ||
+          tc.name === "read_board" ||
+          tc.name === "swarm_wait"
+        ) {
+          return true;
+        }
+      }
     }
-    if (shareAgentsAcrossSessions) return swarm;
-    const activeCwd = activeSession?.summary.cwd;
-    const matchesSession =
-      !swarm.sessionId || !activeSessionId || swarm.sessionId === activeSessionId;
-    const matchesCwd =
-      !swarm.cwd || !activeCwd || swarm.cwd.toLowerCase() === activeCwd.toLowerCase();
-    if (matchesSession && matchesCwd) return swarm;
-    return {
+    return false;
+  }, [activeSession]);
+
+  const visibleSwarm = useMemo<SwarmOverviewSnapshot>(() => {
+    const emptySwarm: SwarmOverviewSnapshot = {
       active: false,
       goal: "",
       updatedAt: 0,
@@ -2523,7 +2523,25 @@ export function App({ client: injectedClient }: AppProps = {}) {
       messages: [],
       screenshots: [],
     };
-  }, [shareAgentsAcrossSessions, swarm, activeSession?.summary.cwd, activeSessionId]);
+    if (!swarm) return emptySwarm;
+    if (shareAgentsAcrossSessions) return swarm;
+    if (!activeSessionId) return emptySwarm;
+    const activeCwd = activeSession?.summary.cwd;
+    const matchesCwd =
+      !swarm.cwd || !activeCwd || swarm.cwd.toLowerCase() === activeCwd.toLowerCase();
+    if (!matchesCwd) return emptySwarm;
+    if (swarm.sessionId) {
+      return swarm.sessionId === activeSessionId ? swarm : emptySwarm;
+    }
+    // Legacy on-disk swarm without sessionId: only display on a session that actually ran Swarm tools.
+    return activeSessionHasSwarmActivity ? swarm : emptySwarm;
+  }, [
+    shareAgentsAcrossSessions,
+    swarm,
+    activeSession?.summary.cwd,
+    activeSessionId,
+    activeSessionHasSwarmActivity,
+  ]);
 
   const activeAgentCount = useMemo(() => {
     const workingSessions = sessions.filter((s) => s.status === "working").length;
@@ -3515,8 +3533,8 @@ export function App({ client: injectedClient }: AppProps = {}) {
                   activeSessionId && goalBySession[activeSessionId]?.status === "active",
                 )}
                 swarmWorkerCount={
-                  (swarm?.members.filter((m) => m.name !== "coordinator").length ?? 0) +
-                  subagents.filter((s) => s.status === "running").length
+                  visibleSwarm.members.filter((m) => m.name !== "coordinator").length +
+                  visibleSubagents.filter((s) => s.status === "running").length
                 }
                 latestRouteTrace={
                   routeTraces.find(
@@ -3852,6 +3870,7 @@ export function App({ client: injectedClient }: AppProps = {}) {
             widthPx={auxPaneWidth}
             onWidthChange={setAuxPaneWidth}
             resolvedTheme={windowInfo.resolvedTheme}
+            activeSessionId={activeSessionId}
             swarm={visibleSwarm}
             subagents={visibleSubagents}
             endpoints={settings?.routing.endpoints ?? []}

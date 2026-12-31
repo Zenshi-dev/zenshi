@@ -535,6 +535,7 @@ class DesktopMainRuntime {
   private activeSessionId: string | null = null;
   private readonly sessionBrowserTabs = new Map<string, string>();
   private readonly subagents: SubagentItem[] = [];
+  private readonly swarmOwnerByCwd = new Map<string, string>();
   private readonly backgroundTasks: BackgroundTaskItem[] = [];
   private readonly artifacts: ArtifactSummary[] = [];
   private readonly routeTraces: RouteTraceRecord[] = [];
@@ -1417,7 +1418,9 @@ class DesktopMainRuntime {
     if (method === "subagent.updated") {
       const snap = rawObj as unknown as SubagentItem;
       const parentMapped = [...this.sessions.values()].find(
-        (s) => s.remoteSessionId === snap.parentSessionId,
+        (s) =>
+          s.remoteSessionId === snap.parentSessionId ||
+          s.summary.id === snap.parentSessionId,
       );
       const normalized: SubagentItem = {
         ...snap,
@@ -1444,7 +1447,32 @@ class DesktopMainRuntime {
         typeof rawObj["cwd"] === "string"
           ? rawObj["cwd"]
           : (mappedSession?.summary.cwd ?? this.workspace.listProjects()[0]?.path);
-      const snapshot = this.workspace.getSwarmOverview(targetCwd);
+      const rawSwarmSid =
+        typeof rawObj["sessionId"] === "string" ? rawObj["sessionId"] : undefined;
+      const ownerRec =
+        mappedSession ??
+        (rawSwarmSid
+          ? [...this.sessions.values()].find(
+              (s) => s.remoteSessionId === rawSwarmSid || s.summary.id === rawSwarmSid,
+            )
+          : undefined);
+      const ownerDesktopId = ownerRec?.summary.id ?? this.activeSessionId ?? undefined;
+      if (targetCwd && ownerDesktopId) {
+        this.swarmOwnerByCwd.set(targetCwd.toLowerCase(), ownerDesktopId);
+      }
+      const rawSnap = this.workspace.getSwarmOverview(targetCwd);
+      const resolvedOwner =
+        ownerDesktopId ??
+        (rawSnap.sessionId
+          ? ([...this.sessions.values()].find(
+              (s) =>
+                s.remoteSessionId === rawSnap.sessionId || s.summary.id === rawSnap.sessionId,
+            )?.summary.id ?? rawSnap.sessionId)
+          : undefined) ??
+        (targetCwd ? this.swarmOwnerByCwd.get(targetCwd.toLowerCase()) : undefined);
+      const snapshot = resolvedOwner
+        ? { ...rawSnap, sessionId: resolvedOwner }
+        : rawSnap;
       this.emitEvent({ type: "swarm:updated", payload: snapshot });
       return;
     }
@@ -4930,7 +4958,19 @@ class DesktopMainRuntime {
         return this.workspace.getPublicSettings();
       },
 
-      "swarm.getOverview": ({ cwd }) => this.workspace.getSwarmOverview(cwd),
+      "swarm.getOverview": ({ cwd }) => {
+        const rawSnap = this.workspace.getSwarmOverview(cwd);
+        const normCwd = (cwd ?? rawSnap.cwd ?? "").toLowerCase();
+        const mappedFromSnap = rawSnap.sessionId
+          ? ([...this.sessions.values()].find(
+              (s) =>
+                s.remoteSessionId === rawSnap.sessionId || s.summary.id === rawSnap.sessionId,
+            )?.summary.id ?? rawSnap.sessionId)
+          : undefined;
+        const ownerId =
+          (normCwd ? this.swarmOwnerByCwd.get(normCwd) : undefined) ?? mappedFromSnap;
+        return ownerId ? { ...rawSnap, sessionId: ownerId } : rawSnap;
+      },
 
       "tasks.list": () => [...this.backgroundTasks],
       "tasks.sendInput": async ({ taskId, input }) => {

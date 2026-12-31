@@ -2655,7 +2655,12 @@ export function App({ client: injectedClient }: AppProps = {}) {
         onSplitSession={handleSplitSession}
         onCopySessionMeta={handleCopySessionMeta}
         onDuplicateSession={handleDuplicateSession}
+        plugins={plugins}
         onOpenPlugins={() => setActiveSection("plugins")}
+        onSelectPlugin={() => {
+          setPluginsTopTab("installed");
+          setActiveSection("plugins");
+        }}
         streamerMode={settings.appearance.streamerMode === true}
         onToggleStreamerMode={() => {
           const nextStreamer = !(settings.appearance.streamerMode === true);

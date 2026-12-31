@@ -18,6 +18,7 @@ export type LiquidThemeVariant = "light" | "sakura" | "dark";
 export interface LiquidWaveOptions {
   readonly mode?: "center" | "bottom";
   readonly peel?: boolean;
+  readonly overlayOnly?: boolean;
   readonly snapshot?: HTMLCanvasElement | null;
   readonly palette?: readonly RgbTuple[];
   readonly aheadRgb?: RgbTuple;
@@ -565,6 +566,7 @@ const WAVE_FS = [
   "uniform float uSwell;",
   "uniform float uLight;",
   "uniform float uPeel;",
+  "uniform float uOverlayOnly;",
   "uniform float uDpr;",
   "uniform vec3 uPal[7];",
   "uniform vec3 uAhead;",
@@ -686,7 +688,9 @@ const WAVE_FS = [
   "  float blurPx = (uEnergy * 16.0 * exp(-bu * bu)) + (uGravity * 0.28 * exp(-r / 420.0));",
   "  float moved = max(smoothstep(0.15, 1.2, length(s - p)), smoothstep(0.15, 1.0, length(split)));",
   "  float own = max(moved, smoothstep(0.2, 1.4, blurPx));",
-  "  if (uPeel > 0.5) {",
+  "  if (uOverlayOnly > 0.5) {",
+  "    own = 0.0;",
+  "  } else if (uPeel > 0.5) {",
   "    float cover = smoothstep(-78.0, 78.0, d);",
   "    own = max(own, cover);",
   "  }",
@@ -801,8 +805,16 @@ export function spawnLiquidWave(
     const oy = y ?? (mode === "bottom" ? h * 0.94 : h * 0.48);
     const baseSpine = mode === "bottom" ? Math.min(w * 0.34, 420) : 0;
     const peel = opts.peel ? 1.0 : 0.0;
+    const overlayOnly = opts.overlayOnly ? 1.0 : 0.0;
 
-    const snap = opts.snapshot ?? snapshotViewport(w, h, dpr);
+    let snap: HTMLCanvasElement | null;
+    if (opts.overlayOnly) {
+      snap = document.createElement("canvas");
+      snap.width = 1;
+      snap.height = 1;
+    } else {
+      snap = opts.snapshot ?? snapshotViewport(w, h, dpr);
+    }
     if (!snap) return;
 
     const canvas = document.createElement("canvas");
@@ -882,6 +894,7 @@ export function spawnLiquidWave(
       "uSwell",
       "uLight",
       "uPeel",
+      "uOverlayOnly",
       "uDpr",
       "uPal",
       "uAhead",
@@ -909,6 +922,7 @@ export function spawnLiquidWave(
     gl.uniform3fv(u.uBehind, new Float32Array(behindLab));
     gl.uniform1f(u.uLight, darkWave ? 0.0 : 1.0);
     gl.uniform1f(u.uPeel, peel);
+    gl.uniform1f(u.uOverlayOnly, overlayOnly);
     gl.uniform1f(u.uDpr, dpr);
 
     const anticDur = opts.anticDur ?? (opts.peel ? 0.34 : 0.14);

@@ -1290,14 +1290,17 @@ button:disabled,
   position: absolute;
   inset-inline: 0;
   bottom: 0;
-  height: 32%;
+  height: 28%;
+  border-bottom-left-radius: inherit;
+  border-bottom-right-radius: inherit;
+  overflow: hidden;
   pointer-events: none;
   z-index: 0;
   transform-origin: 50% 100%;
   opacity: 1;
   transition: opacity 360ms var(--zenshi-ease-expo-out);
-  -webkit-mask-image: linear-gradient(to top, rgb(0 0 0 / 0.96) 0%, rgb(0 0 0 / 0.56) 52%, transparent 100%);
-  mask-image: linear-gradient(to top, rgb(0 0 0 / 0.96) 0%, rgb(0 0 0 / 0.56) 52%, transparent 100%);
+  -webkit-mask-image: linear-gradient(to top, rgb(0 0 0 / 0.9) 0%, rgb(0 0 0 / 0.44) 46%, transparent 100%);
+  mask-image: linear-gradient(to top, rgb(0 0 0 / 0.9) 0%, rgb(0 0 0 / 0.44) 46%, transparent 100%);
 }
 
 .zenshi-conv-aura-canvas {
@@ -1309,9 +1312,9 @@ button:disabled,
 
 .zenshi-conv-aura-host[data-aura-phase="idle"] {
   background: radial-gradient(
-    86% 90% at 50% 104%,
-    color-mix(in srgb, var(--zenshi-primary) 7%, transparent) 0%,
-    transparent 76%
+    80% 84% at 50% 108%,
+    color-mix(in srgb, var(--zenshi-primary) 4.5%, transparent) 0%,
+    transparent 72%
   );
 }
 
@@ -1392,10 +1395,10 @@ body.zenshi-liquid-emerging main {
 
 @keyframes zenshi-bed-breathe {
   0%, 100% {
-    transform: translateX(38px) rotate(90deg) scale(1);
+    transform: translateX(42px) rotate(90deg) scale(1);
   }
   50% {
-    transform: translateX(38px) rotate(90deg) scale(1.03);
+    transform: translateX(42px) rotate(90deg) scale(1.03);
   }
 }
 
@@ -1416,9 +1419,9 @@ body.zenshi-liquid-emerging main {
 .zenshi-celestial-switch {
   position: relative;
   display: inline-block;
-  width: 68px;
-  height: 30px;
-  min-width: 68px;
+  width: 72px;
+  height: 32px;
+  min-width: 72px;
   padding: 0;
   border: 0;
   border-radius: var(--zenshi-radius-full);
@@ -1460,18 +1463,20 @@ body.zenshi-liquid-emerging main {
   box-shadow: inset 0 1px 3px rgb(0 0 0 / 0.42);
 }
 
-/* Two-tone quilted blanket sweeping across from the left */
+/* Two-tone quilted blanket fully hidden off-screen in light mode (zero sliver leak) */
 .zenshi-celestial-switch .z-bed-blanket {
   position: absolute;
   top: 0;
   bottom: 0;
-  left: -46px;
-  width: 52px;
+  left: -60px;
+  width: 56px;
   border-radius: 0 var(--zenshi-radius-full) var(--zenshi-radius-full) 0;
   background: #2563C9;
-  box-shadow: inset -6px 0 0 0 #58B9FF, 2px 0 6px rgb(0 0 0 / 0.14);
+  box-shadow: inset -7px 0 0 0 #58B9FF, 2px 0 8px rgb(0 0 0 / 0.18);
   transform: translateX(0);
+  opacity: 0;
   transition: transform 380ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 180ms ease,
     background-color 320ms ease,
     box-shadow 320ms ease;
   z-index: 3;
@@ -1480,21 +1485,23 @@ body.zenshi-liquid-emerging main {
 
 .zenshi-celestial-switch.is-pink .z-bed-blanket {
   background: #EC629E;
-  box-shadow: inset -6px 0 0 0 #FBCFE8, 2px 0 6px rgb(190 24 93 / 0.18);
-  transform: translateX(26px);
+  box-shadow: inset -7px 0 0 0 #FBCFE8, 2px 0 6px rgb(190 24 93 / 0.18);
+  transform: translateX(34px);
+  opacity: 1;
 }
 
 .zenshi-celestial-switch.is-night .z-bed-blanket {
   background: #2563C9;
-  box-shadow: inset -7px 0 0 0 #58B9FF, 2px 0 8px rgb(0 0 0 / 0.28);
-  transform: translateX(42px);
+  box-shadow: inset -8px 0 0 0 #58B9FF, 2px 0 8px rgb(0 0 0 / 0.28);
+  transform: translateX(52px);
+  opacity: 1;
 }
 
 /* Borderless pixel mascot thumb (Zen / Shi) resting directly on the track — no white sticker backing */
 .zenshi-celestial-switch .z-bed-knob {
   position: absolute;
-  top: 2px;
-  left: 3px;
+  top: 3px;
+  left: 4px;
   width: 24px;
   height: 24px;
   border-radius: var(--zenshi-radius-full);
@@ -1511,18 +1518,18 @@ body.zenshi-liquid-emerging main {
 
 .zenshi-celestial-switch.is-pink .z-bed-knob {
   background: transparent;
-  transform: translateX(19px) rotate(12deg);
+  transform: translateX(20px) rotate(10deg);
 }
 
 .zenshi-celestial-switch.is-night .z-bed-knob {
   background: transparent;
-  transform: translateX(38px) rotate(90deg);
+  transform: translateX(42px) rotate(90deg);
   animation: zenshi-bed-breathe 3.6s ease-in-out 500ms infinite;
 }
 
 .zenshi-celestial-switch .z-bed-mascot {
-  width: 22px;
-  height: 22px;
+  width: 24px;
+  height: 24px;
   image-rendering: pixelated;
   display: block;
 }

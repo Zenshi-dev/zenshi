@@ -238,30 +238,44 @@ export function PeriodicModelConsole({
     activeEndpoint && KNOWN_FIXED_NON_REASONING_RE.test(activeEndpoint.model),
   );
 
+  const waveDelayRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (waveDelayRef.current) clearTimeout(waveDelayRef.current);
+    };
+  }, []);
+
   const triggerMaxEffortInhaleWave = (origin?: {
     readonly clientX: number;
     readonly clientY: number;
   }) => {
     if (typeof window === "undefined") return;
+    if (waveDelayRef.current) clearTimeout(waveDelayRef.current);
     const rect = sliderTrackRef.current?.getBoundingClientRect();
     const ox =
       origin?.clientX ?? (rect ? rect.left + rect.width - 14 : window.innerWidth * 0.5);
     const oy =
       origin?.clientY ?? (rect ? rect.top + rect.height / 2 : window.innerHeight - 120);
-    const variant = detectCurrentLiquidVariant();
-    spawnLiquidWave(ox, oy, variant === "dark", {
-      mode: "center",
-      peel: false,
-      palette:
-        variant === "sakura"
-          ? SAKURA_WAVE_PALETTE
-          : variant === "dark"
-            ? NIGHT_WAVE_PALETTE
-            : DAYLIGHT_WAVE_PALETTE,
-      anticDur: 0.34,
-      travelDur: 1.9,
-      totalDur: 2.95,
-    });
+    // Defer WebGL2 mount until after the slider spring frame renders so dragging never hitches
+    waveDelayRef.current = setTimeout(() => {
+      waveDelayRef.current = null;
+      const variant = detectCurrentLiquidVariant();
+      spawnLiquidWave(ox, oy, variant === "dark", {
+        mode: "center",
+        peel: false,
+        overlayOnly: true,
+        palette:
+          variant === "sakura"
+            ? SAKURA_WAVE_PALETTE
+            : variant === "dark"
+              ? NIGHT_WAVE_PALETTE
+              : DAYLIGHT_WAVE_PALETTE,
+        anticDur: 0.28,
+        travelDur: 1.75,
+        totalDur: 2.65,
+      });
+    }, 65);
   };
 
   const applyEffortChange = (

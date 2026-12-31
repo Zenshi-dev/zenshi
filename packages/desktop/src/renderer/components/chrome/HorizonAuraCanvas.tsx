@@ -64,6 +64,7 @@ uniform vec3 uStopA;
 uniform vec3 uStopB;
 uniform vec3 uStopC;
 uniform vec3 uStopD;
+uniform vec4 uRipples[4];
 out vec4 outColor;
 
 const float TAU = 6.2831853;
@@ -194,12 +195,31 @@ void main() {
     col = mix(col, mix(uStopB, vec3(0.84, 0.94, 1.0), uDark * 0.5), clamp(arcBoost * 0.65, 0.0, 0.78));
   }
 
-  float dotMask = clamp((smoothstep(0.18, 0.46, density) * (1.0 - smoothstep(0.76, 0.99, density)) * 0.74 + dotBoost) * topFeather, 0.0, 1.0);
-  float dots = dotMask > 0.002 ? halftoneDots(px, res, uv.y, t, 10.5, dotMask) : 0.0;
+  // Interactive pointer-click expanding optical wave ripples
+  float rippleGlow = 0.0;
+  float rippleDot = 0.0;
+  for (int i = 0; i < 4; i++) {
+    vec4 rp = uRipples[i];
+    if (rp.z <= 0.001) continue;
+    float age = rp.w;
+    float aspect = res.x / max(res.y, 1.0);
+    vec2 diff = (uv - rp.xy) * vec2(aspect, 1.0);
+    float dist = length(diff);
+    float rad = age * 0.92;
+    float band = (dist - rad) / 0.095;
+    float ring = exp(-band * band) * (1.0 - smoothstep(0.55, 1.35, age)) * rp.z;
+    rippleGlow += ring;
+    rippleDot += ring * 0.65;
+  }
 
-  float darkScale = mix(0.68, 0.76, uDark);
-  float alpha = clamp(density * uStrength * darkScale, 0.0, uDark > 0.5 ? 0.64 : 0.52);
-  float dotAlpha = clamp(dots * sqrt(alpha) * (uDark > 0.5 ? 0.62 : 0.44), 0.0, 0.54);
+  float sideFade = smoothstep(0.0, 0.14, uv.x) * (1.0 - smoothstep(0.86, 1.0, uv.x));
+  float dotMask = clamp((smoothstep(0.24, 0.52, density) * (1.0 - smoothstep(0.76, 0.99, density)) * 0.48 + dotBoost + rippleDot) * topFeather * sideFade, 0.0, 1.0);
+  float dots = dotMask > 0.003 ? halftoneDots(px, res, uv.y, t, 11.0, dotMask) : 0.0;
+
+  float darkScale = mix(0.52, 0.68, uDark);
+  float alpha = clamp((density * uStrength * darkScale + rippleGlow * mix(0.22, 0.34, uDark)) * sideFade, 0.0, uDark > 0.5 ? 0.54 : 0.36);
+  float dotAlpha = clamp(dots * sqrt(max(alpha, 0.04)) * (uDark > 0.5 ? 0.52 : 0.34), 0.0, 0.44);
+  col = mix(col, mix(uStopA, uStopB, 0.65), clamp(rippleGlow * 0.85, 0.0, 0.85));
 
   vec3 rgb = uDark > 0.5 ? col * (1.05 + 0.18 * density) : mix(col, col * 0.88, 0.35);
   vec3 dotRgb = uDark > 0.5 ? min(col * 1.28 + 0.08, vec3(1.0)) : col * 0.82;
@@ -252,20 +272,20 @@ function resolveSpectrumStops(dark: boolean, palette: SurfacePaletteId): Palette
         ];
   }
   if (dark) {
-    // Non-violet luminous aurora: cobalt -> sky cyan -> seafoam emerald -> warm horizon gold
+    // Non-violet luminous aurora: cobalt -> sky cyan -> seafoam emerald -> crisp ice-blue
     return [
-      [0.24, 0.52, 0.96],
-      [0.22, 0.74, 0.96],
-      [0.16, 0.68, 0.56],
-      [0.86, 0.62, 0.24],
+      [0.22, 0.50, 0.96],
+      [0.20, 0.72, 0.98],
+      [0.18, 0.68, 0.68],
+      [0.36, 0.64, 0.96],
     ];
   }
-  // Crisp daylight cobalt -> cerulean -> teal -> warm amber hint
+  // Clean airy daylight cobalt -> sky cyan -> cerulean -> ice mist (zero muddy green/yellow wash)
   return [
-    [0.15, 0.39, 0.86],
-    [0.05, 0.65, 0.91],
-    [0.06, 0.62, 0.48],
-    [0.88, 0.56, 0.16],
+    [0.18, 0.44, 0.92],
+    [0.12, 0.66, 0.95],
+    [0.32, 0.74, 0.96],
+    [0.22, 0.56, 0.90],
   ];
 }
 
@@ -286,9 +306,9 @@ function computeOptics(
 ): OpticsFrame {
   const tSec = nowMs * 0.001;
   const idleWave = 0.65 * Math.sin(tSec * 0.84) + 0.35 * Math.sin(tSec * 0.51 + 1.3);
-  const idleStr = dark ? 0.36 : 0.42;
-  const idleReach = dark ? 0.56 : 0.48;
-  const idleChroma = dark ? 0.62 : 0.28;
+  const idleStr = dark ? 0.28 : 0.24;
+  const idleReach = dark ? 0.48 : 0.38;
+  const idleChroma = dark ? 0.56 : 0.22;
 
   if (phase === "start") {
     const p = Math.min(1, Math.max(0, phaseAgeMs / START_MS));
@@ -383,14 +403,22 @@ function compileShader(gl: WebGL2RenderingContext, type: number, src: string): W
   return sh;
 }
 
+interface RippleSeed {
+  x: number;
+  y: number;
+  startedAt: number;
+}
+
 function draw2DFallback(
   ctx: CanvasRenderingContext2D,
   w: number,
   h: number,
   tSec: number,
+  nowMs: number,
   dark: boolean,
   stops: PaletteStops,
   opt: OpticsFrame,
+  ripples: readonly RippleSeed[],
 ): void {
   ctx.clearRect(0, 0, w, h);
   const toRgba = (c: Rgb01, a: number) =>
@@ -398,32 +426,44 @@ function draw2DFallback(
 
   const sway = Math.sin(tSec * 0.7) * w * 0.06;
   const cx = w * 0.5 + sway;
-  const bandH = h * Math.min(1, Math.max(0.28, opt.reach * 1.15));
+  const bandH = h * Math.min(1, Math.max(0.24, opt.reach * 1.05));
   const c0 = opt.semantic === 1 ? ([0.96, 0.65, 0.14] as const) : opt.semantic > 1.5 && opt.semantic < 2.5 ? ([0.92, 0.34, 0.30] as const) : opt.semantic > 2.5 ? ([0.14, 0.76, 0.56] as const) : stops[0];
   const c1 = opt.semantic > 0.5 ? c0 : stops[1];
   const c2 = opt.semantic > 0.5 ? c0 : stops[2];
 
-  const g = ctx.createRadialGradient(cx, h * 1.04, 0, cx, h * 1.04, Math.max(w * 0.62, bandH * 2.1));
-  g.addColorStop(0, toRgba(c0, opt.strength * (dark ? 0.38 : 0.28)));
-  g.addColorStop(0.42, toRgba(c1, opt.strength * (dark ? 0.2 : 0.14)));
-  g.addColorStop(0.75, toRgba(c2, opt.strength * 0.05));
+  const g = ctx.createRadialGradient(cx, h * 1.08, 0, cx, h * 1.08, Math.max(w * 0.58, bandH * 2.0));
+  g.addColorStop(0, toRgba(c0, opt.strength * (dark ? 0.34 : 0.22)));
+  g.addColorStop(0.45, toRgba(c1, opt.strength * (dark ? 0.16 : 0.10)));
+  g.addColorStop(0.75, toRgba(c2, opt.strength * 0.03));
   g.addColorStop(1, "rgba(0,0,0,0)");
   ctx.fillStyle = g;
   ctx.fillRect(0, 0, w, h);
 
   // Subtle undulating halftone dot veil along the crest
   const dotSpacing = 12;
-  ctx.fillStyle = toRgba(c1, opt.strength * (dark ? 0.26 : 0.18));
-  for (let x = 6; x < w; x += dotSpacing) {
-    const waveY = h - bandH * (0.38 + 0.14 * Math.sin(x * 0.012 - tSec * 0.8) + 0.06 * Math.sin(x * 0.025 + tSec * 0.5));
-    for (let row = 0; row < 4; row += 1) {
+  ctx.fillStyle = toRgba(c1, opt.strength * (dark ? 0.22 : 0.14));
+  for (let x = 16; x < w - 16; x += dotSpacing) {
+    const waveY = h - bandH * (0.34 + 0.12 * Math.sin(x * 0.012 - tSec * 0.8) + 0.05 * Math.sin(x * 0.025 + tSec * 0.5));
+    for (let row = 0; row < 3; row += 1) {
       const y = waveY + row * dotSpacing;
       if (y < 0 || y > h) continue;
-      const r = Math.max(0.5, (1.4 - row * 0.24) * (0.65 + 0.35 * opt.strength));
+      const r = Math.max(0.5, (1.25 - row * 0.26) * (0.65 + 0.35 * opt.strength));
       ctx.beginPath();
       ctx.arc(x, y, r, 0, Math.PI * 2);
       ctx.fill();
     }
+  }
+
+  // Interactive pointer-click expanding rings
+  for (const rp of ripples) {
+    const age = (nowMs - rp.startedAt) * 0.001;
+    if (age < 0 || age > 1.35) continue;
+    const alpha = (1 - age / 1.35) * (dark ? 0.36 : 0.24);
+    ctx.strokeStyle = toRgba(c1, alpha);
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(rp.x * w, (1 - rp.y) * h, age * Math.max(w, h) * 0.65, 0, Math.PI * 2);
+    ctx.stroke();
   }
 }
 
@@ -509,6 +549,7 @@ export const HorizonAuraCanvas = memo(function HorizonAuraCanvas({
               "uStopB",
               "uStopC",
               "uStopD",
+              "uRipples[0]",
             ]) {
               uniforms[name] = gl.getUniformLocation(prog, name);
             }
@@ -530,6 +571,28 @@ export const HorizonAuraCanvas = memo(function HorizonAuraCanvas({
     let simTimeSec = 0;
     let lastNowMs = performance.now();
     let disposed = false;
+    const ripples: RippleSeed[] = [];
+    const rippleBuf = new Float32Array(16);
+
+    const onPointerDown = (ev: PointerEvent) => {
+      const rect = host.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
+      const parentRect = host.parentElement?.getBoundingClientRect() ?? rect;
+      if (
+        ev.clientX < parentRect.left ||
+        ev.clientX > parentRect.right ||
+        ev.clientY < parentRect.top ||
+        ev.clientY > parentRect.bottom
+      ) {
+        return;
+      }
+      const nx = Math.min(1, Math.max(0, (ev.clientX - rect.left) / rect.width));
+      const ny = Math.min(1, Math.max(-0.4, (rect.bottom - ev.clientY) / rect.height));
+      ripples.unshift({ x: nx, y: ny, startedAt: performance.now() });
+      if (ripples.length > 4) ripples.length = 4;
+      lastDrawMs = 0;
+    };
+    window.addEventListener("pointerdown", onPointerDown, { passive: true });
 
     const resize = () => {
       const rect = host.getBoundingClientRect();
@@ -574,9 +637,24 @@ export const HorizonAuraCanvas = memo(function HorizonAuraCanvas({
         gl.uniform3f(uniforms["uStopB"] ?? null, stops[1][0], stops[1][1], stops[1][2]);
         gl.uniform3f(uniforms["uStopC"] ?? null, stops[2][0], stops[2][1], stops[2][2]);
         gl.uniform3f(uniforms["uStopD"] ?? null, stops[3][0], stops[3][1], stops[3][2]);
+        rippleBuf.fill(0);
+        let activeRipples = 0;
+        for (let i = 0; i < ripples.length && activeRipples < 4; i += 1) {
+          const rp = ripples[i]!;
+          const ageSec = (nowMs - rp.startedAt) * 0.001;
+          if (ageSec >= 0 && ageSec <= 1.35) {
+            const off = activeRipples * 4;
+            rippleBuf[off] = rp.x;
+            rippleBuf[off + 1] = rp.y;
+            rippleBuf[off + 2] = 1.0;
+            rippleBuf[off + 3] = ageSec;
+            activeRipples += 1;
+          }
+        }
+        gl.uniform4fv(uniforms["uRipples[0]"] ?? null, rippleBuf);
         gl.drawArrays(gl.TRIANGLES, 0, 3);
       } else if (ctx2d) {
-        draw2DFallback(ctx2d, canvas.width, canvas.height, simTimeSec, st.dark, stops, opt);
+        draw2DFallback(ctx2d, canvas.width, canvas.height, simTimeSec, nowMs, st.dark, stops, opt, ripples);
       }
     };
 
@@ -585,12 +663,13 @@ export const HorizonAuraCanvas = memo(function HorizonAuraCanvas({
       const st = stateRef.current;
       const hidden = typeof document !== "undefined" && document.hidden;
       const blurred = typeof document !== "undefined" && typeof document.hasFocus === "function" && !document.hasFocus();
+      const hasLiveRipple = ripples.some((r) => nowMs - r.startedAt < 1380);
       const gapMs =
         st.reducedMotion || hidden || blurred
           ? 2000
-          : st.effectivePhase === "idle"
-            ? 56
-            : 28;
+          : hasLiveRipple || st.effectivePhase !== "idle"
+            ? 24
+            : 56;
       if (nowMs - lastDrawMs >= gapMs || lastDrawMs === 0) {
         lastDrawMs = nowMs;
         const dpr = resize();
@@ -621,6 +700,7 @@ export const HorizonAuraCanvas = memo(function HorizonAuraCanvas({
     return () => {
       disposed = true;
       if (rafId) window.cancelAnimationFrame(rafId);
+      window.removeEventListener("pointerdown", onPointerDown);
       ro?.disconnect();
       if (gl && prog) {
         gl.deleteProgram(prog);

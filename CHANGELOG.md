@@ -3,6 +3,11 @@
 All notable changes to Zenshi are documented in this file.
 Full release downloads and platform installers are published on [GitHub Releases](https://github.com/Zenshi-dev/zenshi/releases).
 
+## [0.1.19] - 2026-12-31
+
+### Fixed
+- **Empty Default Base URL on Add Provider:** Left the Base URL field empty by default (with protocol-aware placeholder hints instead of pre-filled `https://api.openai.com/v1`) and cleared it after saving so users can immediately type or paste their own endpoint URL or cURL snippet.
+
 ## [0.1.18] - 2026-12-31
 
 ### Changed

@@ -728,7 +728,7 @@ export function SettingsView({
   }>({
     label: "",
     dialect: "openai-chat",
-    baseUrl: "https://api.openai.com/v1",
+    baseUrl: "",
     model: "",
     apiKey: "",
     authMode: "auto",
@@ -1507,6 +1507,7 @@ export function SettingsView({
     setDraftEndpoint((prev) => ({
       ...prev,
       label: "",
+      baseUrl: "",
       model: "",
       apiKey: "",
       contextWindow: "",
@@ -1666,6 +1667,7 @@ export function SettingsView({
     setDraftEndpoint((prev) => ({
       ...prev,
       label: "",
+      baseUrl: "",
       model: "",
       apiKey: "",
       contextWindow: "",
@@ -4129,7 +4131,13 @@ export function SettingsView({
                                         baseUrl: e.target.value,
                                       }))
                                     }
-                                    placeholder="https://api.openai.com/v1"
+                                    placeholder={
+                                      draftEndpoint.dialect === "anthropic-messages"
+                                        ? "https://api.anthropic.com"
+                                        : draftEndpoint.dialect === "gemini"
+                                          ? "https://generativelanguage.googleapis.com"
+                                          : "https://api.openai.com/v1"
+                                    }
                                     aria-label={t("settings.field.baseUrl")}
                                     className="h-8 w-full rounded-md border border-zenshi-border-strong bg-zenshi-card px-2.5 font-mono text-xs text-zenshi-fg"
                                   />
@@ -5790,7 +5798,7 @@ export function SettingsView({
                                         setDraftEndpoint({
                                           label: isCustomPreset ? "" : preset.label,
                                           dialect: preset.dialect,
-                                          baseUrl: preset.baseUrl,
+                                          baseUrl: isCustomPreset ? "" : preset.baseUrl,
                                           model: preset.model,
                                           apiKey: "",
                                           authMode: "auto",

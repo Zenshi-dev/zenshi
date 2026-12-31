@@ -540,10 +540,12 @@ export function ZenshiSwarmUnitSprite({
   state,
   isCoordinator = false,
   name,
+  frameless = false,
 }: {
   readonly state: SwarmMemberState;
   readonly isCoordinator?: boolean;
   readonly name?: string;
+  readonly frameless?: boolean;
 }) {
   const isWorking = state === "working";
   const isWaiting = state === "waiting";
@@ -562,18 +564,18 @@ export function ZenshiSwarmUnitSprite({
 
   const palette = isCoordinator
     ? {
-        hi: "var(--zenshi-warning-soft)",
-        mid: "var(--zenshi-warning)",
-        sh: "var(--zenshi-mascot-shade)",
-        stripe: "var(--zenshi-fg)",
-        tileBg: "var(--zenshi-fg)",
+        hi: "var(--zenshi-bee-0-hi)",
+        mid: "var(--zenshi-bee-0-mid)",
+        sh: "var(--zenshi-bee-0-sh)",
+        stripe: "var(--zenshi-bee-outline)",
+        tileBg: "var(--zenshi-bee-queen-tile)",
       }
     : {
         hi: `var(--zenshi-bee-${hueIndex}-hi)`,
         mid: `var(--zenshi-bee-${hueIndex}-mid)`,
         sh: `var(--zenshi-bee-${hueIndex}-sh)`,
-        stripe: "var(--zenshi-fg)",
-        tileBg: `color-mix(in srgb, var(--zenshi-bee-${hueIndex}-mid) 16%, var(--zenshi-card))`,
+        stripe: "var(--zenshi-bee-outline)",
+        tileBg: `color-mix(in srgb, var(--zenshi-bee-${hueIndex}-mid) 18%, var(--zenshi-card))`,
       };
 
   const bodyMid = isOffline ? "var(--zenshi-muted)" : palette.mid;
@@ -585,11 +587,21 @@ export function ZenshiSwarmUnitSprite({
   return (
     <span
       aria-hidden="true"
-      className="relative inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-lg border border-zenshi-border"
-      style={{
-        backgroundColor: isOffline ? "var(--zenshi-bg)" : palette.tileBg,
-        opacity: isOffline ? 0.5 : 1,
-      }}
+      className={
+        frameless
+          ? "relative inline-flex h-10 w-10 shrink-0 items-center justify-center"
+          : `relative inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-lg border border-zenshi-border ${
+              isCoordinator && !isOffline ? "zenshi-bee-queen-tile" : ""
+            }`
+      }
+      style={
+        frameless
+          ? { opacity: isOffline ? 0.5 : 1 }
+          : {
+              backgroundColor: isOffline ? "var(--zenshi-bg)" : palette.tileBg,
+              opacity: isOffline ? 0.5 : 1,
+            }
+      }
     >
       <svg
         viewBox="0 0 22 18"
@@ -1003,7 +1015,7 @@ export function SwarmTab({
 
               {visibleMembers.length === 0 ? (
                 <div className="flex items-center gap-3 py-2">
-                  <ZenshiSwarmUnitSprite state="stopped" isCoordinator />
+                  <ZenshiSwarmUnitSprite state="stopped" isCoordinator frameless />
                   <p className="text-xs text-zenshi-muted">{t("swarm.noMembers")}</p>
                 </div>
               ) : (

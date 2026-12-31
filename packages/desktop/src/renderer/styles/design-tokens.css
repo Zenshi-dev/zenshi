@@ -1681,12 +1681,17 @@ body.zenshi-liquid-emerging main {
 /* Swarm pixel-bee pastel hue ramps (light/dark safe) */
 :root {
   --zenshi-bee-outline: #2D1E18;
+  --zenshi-bee-queen-tile: #1C1B22;
   --zenshi-bee-0-hi: #FDE68A; --zenshi-bee-0-mid: #F59E0B; --zenshi-bee-0-sh: #B45309;
   --zenshi-bee-1-hi: #BAE6FD; --zenshi-bee-1-mid: #38BDF8; --zenshi-bee-1-sh: #0369A1;
   --zenshi-bee-2-hi: #BBF7D0; --zenshi-bee-2-mid: #4ADE80; --zenshi-bee-2-sh: #15803D;
   --zenshi-bee-3-hi: #FBCFE8; --zenshi-bee-3-mid: #F472B6; --zenshi-bee-3-sh: #BE185D;
   --zenshi-bee-4-hi: #FED7AA; --zenshi-bee-4-mid: #FB923C; --zenshi-bee-4-sh: #C2410C;
   --zenshi-bee-5-hi: #99F6E4; --zenshi-bee-5-mid: #2DD4BF; --zenshi-bee-5-sh: #0F766E;
+}
+.zenshi-bee-queen-tile {
+  background-color: var(--zenshi-bee-queen-tile);
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='20.8' viewBox='0 0 28 24.25'%3E%3Cpath d='M14 0l12.12 7v14l-12.12 7L1.88 21V7z' fill='none' stroke='rgba(255,255,255,0.09)' stroke-width='1.2'/%3E%3C/svg%3E");
 }
 .zenshi-heatmap-cell:hover,
 .zenshi-heatmap-cell:focus-visible {

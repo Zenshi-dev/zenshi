@@ -10,168 +10,147 @@
 
 **English** · [简体中文](./README.zh-CN.md)
 
-[![License](https://img.shields.io/badge/License-Apache_2.0-2563C9?style=flat-square)](./LICENSE)
-[![Node](https://img.shields.io/badge/Node-%3E%3D22.0-111215?style=flat-square)](https://nodejs.org/)
-[![Routing](https://img.shields.io/badge/Router-15_Strategies-2563C9?style=flat-square)](./docs/SMART-ROUTING.md)
-[![Skills](https://img.shields.io/badge/Skills-16_Built--in-3F424B?style=flat-square)](./docs/SKILLS-GUIDE.md)
-[![Locales](https://img.shields.io/badge/Locales-30-3F424B?style=flat-square)](./packages/desktop/src/renderer/lib/locales-30.ts)
+<p>
+  Local-first AI coding workbench, multi-protocol model router, and multi-agent swarm studio.<br/>
+  Native desktop app for <strong>Windows, macOS, and Linux</strong> plus a 6-mode CLI &amp; TypeScript SDK — powered by an ultra-lean &lt;1K-token kernel and a bundled <strong>Rust 2024</strong> OS sandbox &amp; search engine.
+</p>
+
+<p>
+  <a href="https://github.com/koko2376/zenshi/releases/latest"><strong>Download Zenshi Desktop</strong></a>
+  ·
+  <a href="#screenshots">Screenshots</a>
+  ·
+  <a href="#quick-start">Quick Start</a>
+  ·
+  <a href="https://github.com/koko2376/zenshi-plugins">Plugins Registry</a>
+</p>
+
+<p>
+  <a href="https://github.com/koko2376/zenshi/releases/latest"><img src="https://img.shields.io/github/v/release/koko2376/zenshi?style=flat-square&color=2563C9" alt="Latest Release"/></a>
+  <a href="https://github.com/koko2376/zenshi/stargazers"><img src="https://img.shields.io/github/stars/koko2376/zenshi?style=flat-square&color=111215" alt="GitHub Stars"/></a>
+  <a href="./LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-2563C9?style=flat-square" alt="License"/></a>
+  <a href="./crates/zenshi-native/Cargo.toml"><img src="https://img.shields.io/badge/Rust-2024_Edition-3F424B?style=flat-square" alt="Rust 2024"/></a>
+  <a href="./packages/desktop/src/renderer/lib/locales-30.ts"><img src="https://img.shields.io/badge/Locales-30-3F424B?style=flat-square" alt="30 Locales"/></a>
+</p>
+
+<img src="./docs/assets/shot-hero-workbench.png" alt="Zenshi Desktop Workbench — Daylight canvas with glyph wave field, horizon aura, and multi-model smart router" width="960"/>
 
 </div>
 
-Zenshi is an open-source, local-first coding agent, multi-protocol model router, and modular desktop workbench engineered for low latency, sub-1K prompt overhead, real OS sandboxing, and calm visual craft.
+**Download:** Prebuilt installers for **Windows** (`.exe` installer & portable), **macOS** (Apple Silicon `.dmg` / `.zip`), and **Linux** (`.AppImage` / `.deb`) — all shipping with the precompiled Rust `zenshi-native` binary and built-in auto-updates — are published on [GitHub Releases](https://github.com/koko2376/zenshi/releases/latest). You don't need to build anything to get started.
 
 ---
 
 ## Screenshots
 
-<table>
-  <tr>
-    <td width="50%">
-      <img src="./docs/assets/shot-onboarding.png" alt="First-run onboarding gate" />
-      <p align="center"><sub>Clean local-first onboarding & salted account gate</sub></p>
-    </td>
-    <td width="50%">
-      <img src="./docs/assets/shot-model-picker-sakura.png" alt="Model picker and dual-model Orchestrator" />
-      <p align="center"><sub>Model picker with <code>Orchestrator</code> role-pair & accent-linked effort slider</sub></p>
-    </td>
-  </tr>
-  <tr>
-    <td width="50%">
-      <img src="./docs/assets/shot-route-graph.png" alt="Real-time multi-model route graph" />
-      <p align="center"><sub>Live routing topology & dry-run next-hop preview</sub></p>
-    </td>
-    <td width="50%">
-      <img src="./docs/assets/shot-context-popover.png" alt="Context ring and segmented token bar" />
-      <p align="center"><sub>Minimal context ring & segmented prefix/message/tool breakdown</sub></p>
-    </td>
-  </tr>
-  <tr>
-    <td width="50%">
-      <img src="./docs/assets/shot-usage-heatmap-dark.png" alt="Dark Warm 6-tier token heatmap" />
-      <p align="center"><sub>6-tier accent-linked token heatmap — Dark Warm</sub></p>
-    </td>
-    <td width="50%">
-      <img src="./docs/assets/shot-usage-heatmap-sakura.png" alt="Sakura Light 6-tier token heatmap" />
-      <p align="center"><sub>6-tier accent-linked token heatmap — Sakura Daylight</sub></p>
-    </td>
-  </tr>
-</table>
+Captured directly from the **v0.1.6** desktop build (demo workspace, zero personal data).
+
+| Model Console & Persistent Reasoning | Multi-Agent Swarm Topology |
+| --- | --- |
+| [![Compact model console with effort slider and persistent reasoning](./docs/assets/shot-model-picker-sakura.png)](./docs/assets/shot-model-picker-sakura.png) | [![Dark mode workbench with Swarm topology graph](./docs/assets/shot-swarm-board.png)](./docs/assets/shot-swarm-board.png) |
+| Compact model picker, dual-model `Orchestrator`, damped effort slider, and protocol-adaptive persistent reasoning (`∞`). | Multi-agent Swarm coordinator, live worker topology graph, shared board, and git worktree isolation. |
+
+<details>
+<summary>More views: Smart Routing 5+1 &amp; Pipeline, Plugins Marketplace</summary>
+
+<br/>
+
+| Smart Routing & Failover Pipeline | Plugins Marketplace |
+| --- | --- |
+| [![Smart routing 5+1 strategies and live topology](./docs/assets/shot-route-graph.png)](./docs/assets/shot-route-graph.png) | [![Plugins marketplace with verified badges and rankings](./docs/assets/shot-plugins-market.png)](./docs/assets/shot-plugins-market.png) |
+| 5 core routing strategies (`smart`, `orchestrator`, `sequential`, `round-robin`, `weighted`) + expandable catalog, live topology, floating chat HUD, and endpoint pipeline ordering. | Official & community plugin catalog with Trending / Most Liked / Most Used sorting, Verified filters, local folder loading, and Git URL install. |
+
+</details>
 
 ---
 
-## Architecture Highlights
+## Engineered to Stay Light
 
-- **Ultra-Lean 4-Primitive Kernel (`@zenshi/core`)**: Strictly 4 built-in primitives (`read`, `write`, `edit`, `bash`), a CI-enforced sub-1,000-token base prompt budget (`check:budget`), byte-identical prefix construction for KV prompt caching (`buildStablePromptPrefix`), steering & follow-up queues, deterministic tool output budgeting, end-to-end `requestMetadata` propagation (`workspace`, `isSubagent`, `isCompaction`), and pluggable `ToolGuard` policies.
-- **4-Dialect, 15-Strategy Smart Router (`@zenshi/ai`)**: Unified streaming IR with bidirectional translators across `openai-chat`, `openai-responses`, `anthropic-messages`, and `gemini`. Multi-account/multi-key pooling with **15 routing strategies** (`smart`, `orchestrator`, `fastest`, `cheapest`, `context-fit`, `drain`, `pace`, `pace-drain`, `free-cheap`, `manual`, `sequential`, `round-robin`, `least-used`, `free-first`, `weighted`), automatic failover with per-key cooldowns and TTFT timeouts, live flight telemetry (`RouteTelemetryBus`), and opt-in stream-safe local secret masking (`SecretMasker`).
-- **Branchable Session Tree (`@zenshi/session`)**: Crash-safe, append-only JSONL session log with parent-linked branching (`forkAt`), cache-preserving context reconstruction, and tool-boundary-safe compaction.
-- **Native Rust Sandbox & Search Worker (`crates/zenshi-native`)**: Optional OS kernel-level write confinement plus warm zero-spawn glob, grep, and symbol outline execution.
-- **Frozen Plugin ABI & Dual-Distribution Ecosystem (`@zenshi/plugin-sdk`, `@zenshi/plugin-host`)**: Frozen `apiVersion: "1.0"` public ABI, static private-import boundary enforcement, zero-upload local plugins and single-file `.zenshi/extensions/*.ts` hot `/reload`, verified registry `.lpkg` distribution with SHA-256 + Ed25519 signatures, and automatic quarantine/rollback.
-- **16 Progressive-Disclosure Skills & Lifecycle Hooks (`@zenshi/skills`)**: On-demand skill loading across 4 disclosure layers, 5-level discovery priority, rule token budgeting, and command hooks (`SessionStart`, `PreToolUse`, `PostToolUse`, `PreInvocation`, `PostInvocation`, `Stop`).
-- **Anti-Slop UI Craft Harness (`@zenshi/bundle-ui-slop-linter`, `@zenshi/bundle-ui-playwright-audit`)**: W3C DTCG `tokens.json` validation, WCAG 2.2 contrast checking, 20-rule static anti-slop linting (`13 BLOCK + 7 WARN`, CI-enforced at `0 BLOCK / 0 WARN`), and optional 3-viewport runtime audit tooling.
-- **Desktop Workbench (`@zenshi/desktop`)**: Electron + React 19 + Tailwind v4 client featuring 30 locales, dual-mode theme engine (Light, Dark, Crystal, Alabaster, Sakura, Obsidian, Warm), built-in preview browser, multi-tab code editor, real PCM WAV waveform voice dictation, subagents & background tasks inspector, multi-agent swarm board, automations, plugins marketplace, and 6-tier accent-linked usage analytics.
-
----
-
-## Privacy & Local-First Data Isolation
-
-All runtime user data — conversation histories, local salted accounts, encrypted API keys, routing traces, and usage ledgers — is stored strictly outside the repository in your OS application data directory (e.g. `%APPDATA%\Zenshi\zenshi-state\` on Windows). Zero telemetry leaves your machine unless you explicitly configure a model endpoint.
+| Metric | Measured Value |
+| --- | --- |
+| Base system prompt budget | **&lt; 1,000 tokens** (CI-enforced via `check:budget`, byte-stable KV cache prefix) |
+| CLI cold-start overhead | **~0 ms** above bare Node.js (`~215 ms` total `--version`, `~10 ms` SDK init) |
+| Idle desktop memory (all 4 Electron processes) | **~237 MB** total working set (30 locales lazy-loaded on demand) |
+| Desktop installer / hot-sidecar delta | **~94 MB** Win x64 setup · **~210 KB** `.tar.gz` hot-sidecar runtime delta |
+| 4K / multi-GPU rendering | Offscreen glyph backdrop cache + WebGL2 hardware D3D11 + dynamic resolution scaling (DRS) |
 
 ---
 
-## 5-Minute Quick Start
+## Core Capabilities
 
-### Requirements
+| Area | What Zenshi provides |
+| --- | --- |
+| **4-Primitive Agent Kernel** | Strictly 4 core primitives (`read`, `write`, `edit`, `bash`) in `@zenshi/core` with deterministic tool output budgeting, steering / follow-up queues, proactive persistent memory (`USER.md` / `MEMORY.md`), and pluggable `ToolGuard` policies. |
+| **4-Dialect Smart Router** | Unified streaming IR with bidirectional translation across `openai-chat`, `openai-responses`, `anthropic-messages`, and `gemini`. Multi-key provider pools, automatic 429/5xx failover with per-key cooldowns, floating route HUD, and stream-safe secret masking. |
+| **Confirmation-Preview Revert** | One-click **Undo to this point** on any user turn with a workspace file-change preview modal (`Create` / `Delete` / `+N -M` + inline unified diff), optional conversation-only rewind, and automatic prompt + attachment restoration into the composer. |
+| **Rust 2024 Native Engine** | Bundled `crates/zenshi-native` provides OS kernel-level write confinement (Win32 Restricted Token / Low-IL, Linux/macOS sandboxing) plus a warm zero-spawn `glob`, `grep`, and symbol-outline worker. |
+| **Swarm & Subagents** | Parallel isolated subagents, per-worker model & effort routing, shared Swarm message board, visual Bezier topology graph, and git worktree isolation. |
+| **Privacy & Streamer Mode** | Selective live privacy redaction (API keys, emails, IPs, credentials) plus lightweight hover-to-reveal visual mosaic blur for local paths, filenames, and usernames. All runtime state lives strictly outside the repo in OS app data (`%APPDATA%\Zenshi\zenshi-state\`). |
+| **Frozen Plugin ABI & Skills** | Versioned `apiVersion: "1.0"` plugin SDK, zero-upload local `.zenshi/extensions/*.ts` hot `/reload`, verified `.lpkg` marketplace distribution, 16 progressive-disclosure skills, and lifecycle hooks. |
+| **Built-in Workbench Tools** | Sandboxed preview browser, multi-tab code editor, persistent PTY terminals, cron automations, PCM WAV voice dictation, 30 locales, Light / Sakura / Dark themes, and system-proxy-aware streaming auto-updates. |
 
-- Node.js `>= 22.0.0`
-- pnpm `>= 9.0.0`
+---
 
-### 1. Install and Build
+## Quick Start
 
-**POSIX (bash / zsh):**
+### 1. Desktop App (Recommended)
+
+Download the latest installer for Windows, macOS, or Linux from [GitHub Releases](https://github.com/koko2376/zenshi/releases/latest), configure any model endpoint (OpenAI, Anthropic, Gemini, DeepSeek, OpenRouter, Ollama, or custom OpenAI-compatible API), and start working immediately.
+
+### 2. Build from Source
+
+Requirements: **Node.js `>= 22.0`**, **pnpm `>= 9.0`** (optional: **Rust `1.85+`** if rebuilding `crates/zenshi-native`).
 
 ```bash
 pnpm install
 pnpm build
-```
 
-**Windows PowerShell 5.1:**
-
-```powershell
-pnpm.cmd install
-pnpm.cmd build
-```
-
-### 2. Run the CLI (6 Modes)
-
-| Mode | Command / Entry | Purpose |
-| --- | --- | --- |
-| **1. Interactive TUI** | `node packages/cli/dist/bin.js` | Terminal workbench with Zenshi banner and interactive turn loop |
-| **2. Headless Print** | `node packages/cli/dist/bin.js -p "Inspect src/index.ts"` | Single-shot non-interactive output for scripts and CI |
-| **3. NDJSON Stream** | `node packages/cli/dist/bin.js --mode json -p "Summarize repo"` | Structured newline-delimited JSON event stream |
-| **4. JSON-RPC 2.0** | `node packages/cli/dist/bin.js --mode rpc` | Bidirectional stdio JSON-RPC 2.0 sidecar server |
-| **5. ACP Stdio** | `node packages/cli/dist/bin.js --mode acp` | Standard Agent Client Protocol stdio adapter |
-| **6. Embedded SDK** | `import { createAgentSession } from "@zenshi/cli"` | In-process TypeScript agent embedding |
-
-Common flags: `--cwd <path>`, `--model <id>`, `--group <routing-group>`, `--protocol <openai-chat|openai-responses|anthropic-messages|gemini>`, `--base-url <url>`, `--session <file.jsonl>`.
-
-### 3. Launch the Desktop Workbench
-
-```bash
-# Development HMR
+# Launch desktop workbench in dev mode
 pnpm --filter @zenshi/desktop dev
 
 # Build production Electron bundle
 pnpm --filter @zenshi/desktop build:electron
-
-# Build unpacked local QA directory package
-pnpm --filter @zenshi/desktop pack:dir
 ```
 
-On Windows PowerShell 5.1, replace `pnpm` with `pnpm.cmd`.
+On Windows PowerShell 5.1, use `pnpm.cmd` instead of `pnpm`.
+
+### 3. CLI (6 Runtime Modes)
+
+| Mode | Command / Entry | Purpose |
+| --- | --- | --- |
+| **Interactive TUI** | `node packages/cli/dist/bin.js` | Terminal workbench with interactive turn loop |
+| **Headless Print** | `node packages/cli/dist/bin.js -p "Inspect src/index.ts"` | Single-shot output for scripts and CI |
+| **NDJSON Stream** | `node packages/cli/dist/bin.js --mode json -p "Summarize repo"` | Structured newline-delimited JSON events |
+| **JSON-RPC 2.0** | `node packages/cli/dist/bin.js --mode rpc` | Bidirectional stdio sidecar server |
+| **ACP Stdio** | `node packages/cli/dist/bin.js --mode acp` | Standard Agent Client Protocol adapter |
+| **Embedded SDK** | `import { createAgentSession } from "@zenshi/cli"` | In-process TypeScript embedding |
 
 ---
 
-## Monorepo Layout
+## Repository Layout
 
-```text
-├── packages/
-│   ├── ai/                  # @zenshi/ai          — Streaming IR, 4-dialect translators, 15-strategy router & masker
-│   ├── session/             # @zenshi/session     — Append-only JSONL session tree, branching & compaction
-│   ├── core/                # @zenshi/core        — 4-primitive <1K token kernel & prefix-stable prompt builder
-│   ├── cli/                 # @zenshi/cli         — 6-mode CLI (TUI, print, JSON, JSON-RPC 2.0, ACP) & SDK
-│   ├── plugin-sdk/          # @zenshi/plugin-sdk  — Frozen versioned public ABI (`apiVersion: "1.0"`) & test kit
-│   ├── plugin-host/         # @zenshi/plugin-host — Micro-Seam Kernel, local/registry loaders, compat & quarantine
-│   ├── skills/              # @zenshi/skills      — Progressive-disclosure skill loader, hooks & workflow engines
-│   └── desktop/             # @zenshi/desktop     — Electron workbench, route graph, editor, browser & updater
-├── bundles/
-│   ├── mcp-client/          # @zenshi/bundle-mcp-client          — Zero-dep MCP Stdio & Streamable HTTP client
-│   ├── sandbox/             # @zenshi/bundle-sandbox             — Pluggable ToolGuard & workspace policy engine
-│   ├── scheduler/           # @zenshi/bundle-scheduler           — 5-field cron & persistent task scheduler
-│   ├── search/              # @zenshi/bundle-search              — Glob & grep search tools with .gitignore filtering
-│   ├── swarm/               # @zenshi/bundle-swarm               — Multi-agent shared board & git worktree isolator
-│   ├── ui-slop-linter/      # @zenshi/bundle-ui-slop-linter      — 20-rule static UI linter, DTCG & WCAG 2.2 validator
-│   └── ui-playwright-audit/ # @zenshi/bundle-ui-playwright-audit — Optional 3-viewport runtime audit & blind critique
-├── crates/
-│   └── zenshi-native/       # Rust OS sandbox, warm zero-spawn search & symbol outline worker
-├── skills/                  # 16 built-in progressive-disclosure skills
-├── profiles/                # Declarative layered runtime presets (minimal, coding, desktop)
-├── scripts/                 # Brand hygiene, token budget, workspace tsc & Apache-2.0 license gates
-└── docs/                    # Architecture, plugin, skills, routing, audit & release documentation
-```
+| Path | What it is |
+| --- | --- |
+| `packages/ai/` | Streaming IR, 4-dialect protocol translators, multi-key smart router, failover, and `SecretMasker` |
+| `packages/session/` | Crash-safe append-only JSONL session tree, branching (`forkAt`), and tool-safe compaction |
+| `packages/core/` | 4-primitive `<1K`-token kernel, prefix-stable prompt builder, and steering/follow-up queues |
+| `packages/cli/` | 6-mode CLI, JSON-RPC / ACP servers, filesystem checkpoint time-machine, and embedded SDK |
+| `packages/desktop/` | Electron + React 19 + Tailwind v4 workbench, Swarm board, route graph, browser, editor, and updater |
+| `packages/plugin-sdk/` | Frozen `apiVersion: "1.0"` public plugin ABI and test harness |
+| `packages/plugin-host/` | Micro-seam plugin loader, compatibility checks, Ed25519/SHA-256 verification, and quarantine |
+| `packages/skills/` | Progressive-disclosure skill loader, rule token budgeting, and lifecycle hooks |
+| `bundles/` | Modular capabilities: `mcp-client`, `sandbox`, `scheduler`, `search`, `swarm`, `ui-slop-linter`, `ui-playwright-audit` |
+| `crates/zenshi-native/` | Rust 2024 OS kernel sandbox and warm zero-spawn search/symbol worker |
+| `skills/` & `profiles/` | 16 built-in progressive-disclosure skills and layered runtime profiles |
+| `docs/` | Architecture, plugin development, skills, routing, audit, and release guides |
 
 ---
 
 ## Verification & Quality Gates
 
 ```bash
-# Full workspace gate (brand hygiene + <1K token budget + strict typecheck + all Vitest suites)
-pnpm check:all
-
-# Apache-2.0 dependency license compliance check (blocks GPL/AGPL/SSPL/BUSL/CC-BY-NC)
-pnpm check:licenses
-
-# Static 20-rule anti-slop UI linter (enforced at 0 BLOCK / 0 WARN)
-node bundles/ui-slop-linter/dist/cli.js packages/desktop/src/renderer
+pnpm check:all       # Brand hygiene + <1K token budget + strict workspace tsc + full Vitest suites
+pnpm check:licenses  # Apache-2.0 dependency license compliance check
 ```
 
 ---
@@ -183,9 +162,7 @@ node bundles/ui-slop-linter/dist/cli.js packages/desktop/src/renderer
 - [Skills, Progressive Disclosure & Hooks Guide](./docs/SKILLS-GUIDE.md)
 - [Smart Routing & Multi-Dialect Failover](./docs/SMART-ROUTING.md)
 - [Enterprise Release & Hot-Sidecar QA Workflow](./docs/RELEASE-AND-QA-WORKFLOW.md)
-- [Desktop UI Audit Notes](./docs/ui-audit.md)
-- [Contributing Guidelines](./CONTRIBUTING.md)
-- [Third-Party License Notices](./THIRD-PARTY-NOTICES.md)
+- [Contributing Guidelines](./CONTRIBUTING.md) · [Third-Party Notices](./THIRD-PARTY-NOTICES.md)
 
 ---
 

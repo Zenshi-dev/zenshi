@@ -681,7 +681,9 @@ class DesktopMainRuntime {
       isPackaged: app.isPackaged,
       ...(customFeedUrl ? { feedBaseUrl: customFeedUrl } : {}),
       runtimeManager: this.runtimeManager,
-      fetchImpl: createProxySafeUpdaterFetch((url) => net.fetch(url)),
+      fetchImpl: createProxySafeUpdaterFetch((url) =>
+        net.fetch(url, { cache: "no-store" }),
+      ),
       getSidecarStatus: () => this.sidecar.getStatus(),
       onApplyInstall: (downloadedPath) => {
         if (process.platform === "win32" && downloadedPath.toLowerCase().endsWith(".exe")) {

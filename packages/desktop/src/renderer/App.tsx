@@ -2928,10 +2928,23 @@ export function App({ client: injectedClient }: AppProps = {}) {
             .invoke("updater.check", { channel: updaterState?.channel ?? "stable" })
             .then((next) => {
               setUpdaterState(next);
+              const isZhCheck = activeLocale.startsWith("zh");
               showNotice(
                 next.status === "available" && next.availableRelease
-                  ? `发现新版本 v${next.availableRelease.version}`
-                  : `当前已是最新版本 v${next.currentVersion}`,
+                  ? isZhCheck
+                    ? `发现新版本 v${next.availableRelease.version}`
+                    : `Update available: v${next.availableRelease.version}`
+                  : next.status === "downloaded" && next.availableRelease
+                    ? isZhCheck
+                      ? `新版本 v${next.availableRelease.version} 已就绪，可重启更新`
+                      : `v${next.availableRelease.version} downloaded and ready to install`
+                    : next.status === "error"
+                      ? isZhCheck
+                        ? `检查更新失败：${next.lastError || "无法连接更新源"}`
+                        : `Update check failed: ${next.lastError || "Unable to reach update feed"}`
+                      : isZhCheck
+                        ? `当前已是最新版本 v${next.currentVersion}`
+                        : `You're up to date (v${next.currentVersion})`,
               );
             })
             .catch(() => showNotice("检查更新失败，请稍后重试"));

@@ -497,12 +497,55 @@ describe("TerminalsTab ANSI parsing & AuxPane width clamping", () => {
     const graph = buildSwarmTopologyGraph(swarmWithEdges);
     expect(graph.nodes).toHaveLength(2);
     expect(graph.nodes[0]?.isCoordinator).toBe(true);
+    expect(graph.nodes[0]?.w).toBeGreaterThanOrEqual(88);
+    expect(graph.nodes[0]?.h).toBe(28);
     expect(graph.edges).toHaveLength(2);
     expect(graph.edges.find((e) => e.from === "ui-worker")?.lastKind).toBe("done");
 
     const step1Graph = buildSwarmTopologyGraph(swarmWithEdges, { maxStep: 1 });
     expect(step1Graph.edges).toHaveLength(1);
     expect(step1Graph.edges[0]?.from).toBe("coordinator");
+
+    // Large swarm (>16 members) switches to hierarchical staggered grid with coordinator anchored at top
+    const largeSwarm: SwarmOverviewSnapshot = {
+      ...swarmWithEdges,
+      members: [
+        swarmWithEdges.members[0]!,
+        ...Array.from({ length: 20 }, (_, i) => ({
+          name: `worker-${i + 1}`,
+          role: "worker",
+          model: "deepseek-v4.1-flash-1017",
+          state: (i % 3 === 0 ? "working" : "waiting") as "working" | "waiting",
+          workspaceMode: "share" as const,
+          unreadCount: 0,
+        })),
+      ],
+      messages: [
+        {
+          seq: 1,
+          agent: "coordinator",
+          text: "@all kick off batch",
+          kind: "post",
+          mentions: ["all"],
+          timestamp: "2026-12-25T00:00:00Z",
+        },
+        {
+          seq: 2,
+          agent: "worker-1",
+          text: "@coordinator done",
+          kind: "done",
+          mentions: ["coordinator"],
+          timestamp: "2026-12-25T00:01:00Z",
+        },
+      ],
+    };
+    const largeGraph = buildSwarmTopologyGraph(largeSwarm, { width: 720, expandBroadcast: false });
+    expect(largeGraph.nodes).toHaveLength(21);
+    const coordNode = largeGraph.nodes.find((n) => n.isCoordinator)!;
+    const workerNodes = largeGraph.nodes.filter((n) => !n.isCoordinator);
+    expect(coordNode.y).toBeLessThan(Math.min(...workerNodes.map((w) => w.y)));
+    expect(coordNode.broadcastCount).toBe(1);
+    expect(largeGraph.height).toBeGreaterThan(220);
 
     const spriteMarkup = renderToStaticMarkup(
       createElement(ZenshiSwarmUnitSprite, { state: "working", isCoordinator: true }),

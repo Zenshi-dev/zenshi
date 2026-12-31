@@ -75,6 +75,8 @@ export interface SwarmTopologyEdge {
   readonly from: string;
   readonly to: string;
   readonly count: number;
+  readonly directCount?: number;
+  readonly viaAllCount?: number;
   readonly lastKind: "mention" | "done" | "stall";
   readonly isLatestStep?: boolean;
 }
@@ -83,17 +85,28 @@ export interface SwarmTopologyOptions {
   readonly maxStep?: number;
   readonly hideInactive?: boolean;
   readonly expandBroadcast?: boolean;
+  readonly width?: number;
+}
+
+export interface SwarmTopologyNode {
+  readonly name: string;
+  readonly state: SwarmMemberState;
+  readonly isCoordinator: boolean;
+  readonly outsider?: boolean;
+  readonly unaddressedCount?: number;
+  readonly broadcastCount?: number;
+  readonly x: number;
+  readonly y: number;
+  readonly w: number;
+  readonly h: number;
 }
 
 export interface SwarmTopologyGraph {
-  readonly nodes: readonly {
-    readonly name: string;
-    readonly state: SwarmMemberState;
-    readonly isCoordinator: boolean;
-    readonly x: number;
-    readonly y: number;
-  }[];
+  readonly nodes: readonly SwarmTopologyNode[];
   readonly edges: readonly SwarmTopologyEdge[];
+  readonly width: number;
+  readonly height: number;
+  readonly maxEdgeCount: number;
 }
 
 const MEMBER_STATE_ORDER: readonly SwarmMemberState[] = [
@@ -286,10 +299,58 @@ export function tokenizeBoardMessage(text: string): readonly BoardTextSegment[] 
   return segments;
 }
 
+function computeSwarmPillWidth(id: string, maxW: number): number {
+  const est = 46 + id.length * 6.8;
+  return Math.round(Math.min(maxW, Math.max(88, est)));
+}
+
+function computeSwarmEdgeGeom(
+  a: { readonly x: number; readonly y: number; readonly w: number; readonly h: number },
+  b: { readonly x: number; readonly y: number; readonly w: number; readonly h: number },
+): {
+  readonly d: string;
+  readonly mx: number;
+  readonly my: number;
+} {
+  const dx = b.x - a.x;
+  const dy = b.y - a.y;
+  const len = Math.hypot(dx, dy) || 1;
+  const nx = -dy / len;
+  const ny = dx / len;
+  const bend = 24;
+  const mx = (a.x + b.x) / 2 + nx * bend;
+  const my = (a.y + b.y) / 2 + ny * bend;
+
+  const trim = (
+    p: { readonly x: number; readonly y: number; readonly w: number; readonly h: number },
+    q: { readonly x: number; readonly y: number },
+  ) => {
+    const tx = q.x - p.x;
+    const ty = q.y - p.y;
+    const l = Math.hypot(tx, ty) || 1;
+    const ux = tx / l;
+    const uy = ty / l;
+    const toBorder = Math.min(
+      ux ? p.w / 2 / Math.abs(ux) : Infinity,
+      uy ? p.h / 2 / Math.abs(uy) : Infinity,
+    );
+    const t = Math.min(0.45 * l, toBorder + 4);
+    return { x: p.x + ux * t, y: p.y + uy * t };
+  };
+
+  const s1 = trim(a, { x: mx, y: my });
+  const e1 = trim(b, { x: mx, y: my });
+  return {
+    d: `M${s1.x.toFixed(1)},${s1.y.toFixed(1)} Q${mx.toFixed(1)},${my.toFixed(1)} ${e1.x.toFixed(1)},${e1.y.toFixed(1)}`,
+    mx: Math.round(mx),
+    my: Math.round(my),
+  };
+}
+
 /**
- * Build radial `@mention` collaboration topology coordinates and directed edges
- * from swarm members and message board history (supporting post-by-post replay slicing,
- * inactive filtering, and `@all` / `@#channel` broadcast expansion).
+ * Build adaptive `@mention` collaboration topology coordinates and directed curved edges:
+ * - `<= 16` members: clean ellipse with coordinator anchored at top center so peer edges arc cleanly as chords.
+ * - `> 16` members: hierarchical multi-row staggered grid with coordinator centered at top and worker fan converging below.
  */
 export function buildSwarmTopologyGraph(
   snapshot: SwarmOverviewSnapshot,
@@ -297,12 +358,14 @@ export function buildSwarmTopologyGraph(
 ): SwarmTopologyGraph {
   const hideInactive = options.hideInactive ?? false;
   const expandBroadcast = options.expandBroadcast ?? true;
+  const width = Math.max(320, Math.round(options.width ?? 520));
   const visibleMessages =
     options.maxStep !== undefined
       ? snapshot.messages.slice(0, Math.max(0, Math.min(options.maxStep, snapshot.messages.length)))
       : snapshot.messages;
   const latestSeq = visibleMessages[visibleMessages.length - 1]?.seq;
 
+  const rosterSet = new Set<string>();
   const known = new Map<string, SwarmMemberState>();
   const channelSubs = new Map<string, readonly string[]>();
   for (const ch of snapshot.channels ?? []) {
@@ -312,14 +375,16 @@ export function buildSwarmTopologyGraph(
     );
   }
   for (const m of snapshot.members) {
+    const lower = m.name.toLowerCase();
+    rosterSet.add(lower);
     if (hideInactive && (m.state === "stopped" || m.state === "killed")) {
       continue;
     }
-    known.set(m.name.toLowerCase(), m.state);
+    known.set(lower, m.state);
     for (const c of m.channels ?? []) {
       const prev = channelSubs.get(c.toLowerCase()) ?? [];
-      if (!prev.includes(m.name.toLowerCase())) {
-        channelSubs.set(c.toLowerCase(), [...prev, m.name.toLowerCase()]);
+      if (!prev.includes(lower)) {
+        channelSubs.set(c.toLowerCase(), [...prev, lower]);
       }
     }
   }
@@ -338,42 +403,29 @@ export function buildSwarmTopologyGraph(
 
   const names = [...known.keys()];
   if (names.length === 0) {
-    return { nodes: [], edges: [] };
+    return { nodes: [], edges: [], width, height: 180, maxEdgeCount: 1 };
   }
-
-  const cx = 160;
-  const cy = 110;
-  const radius = names.length <= 2 ? 64 : 78;
 
   const coordIdx = names.findIndex((n) => n === "coordinator");
   const ordered =
-    coordIdx >= 0 ? ["coordinator", ...names.filter((n) => n !== "coordinator")] : names;
+    coordIdx >= 0
+      ? ["coordinator", ...names.filter((n) => n !== "coordinator").sort((a, b) => a.localeCompare(b))]
+      : [...names].sort((a, b) => a.localeCompare(b));
 
-  const nodes = ordered.map((name, idx) => {
-    const isCoordinator = name === "coordinator";
-    if (isCoordinator && ordered.length > 2) {
-      return {
-        name,
-        state: known.get(name) ?? "working",
-        isCoordinator: true,
-        x: cx,
-        y: cy,
-      };
+  const unaddressedMap = new Map<string, number>();
+  const broadcastMap = new Map<string, number>();
+  const edgeMap = new Map<
+    string,
+    {
+      from: string;
+      to: string;
+      directCount: number;
+      viaAllCount: number;
+      lastKind: SwarmTopologyEdge["lastKind"];
+      isLatestStep: boolean;
     }
-    const ringIndex = ordered[0] === "coordinator" && ordered.length > 2 ? idx - 1 : idx;
-    const ringTotal =
-      ordered[0] === "coordinator" && ordered.length > 2 ? ordered.length - 1 : ordered.length;
-    const angle = (ringIndex / Math.max(1, ringTotal)) * Math.PI * 2 - Math.PI / 2;
-    return {
-      name,
-      state: known.get(name) ?? "waiting",
-      isCoordinator,
-      x: Math.round(cx + Math.cos(angle) * radius),
-      y: Math.round(cy + Math.sin(angle) * radius),
-    };
-  });
+  >();
 
-  const edgeMap = new Map<string, SwarmTopologyEdge>();
   for (const msg of visibleMessages) {
     const from = msg.agent.toLowerCase();
     if (!known.has(from)) continue;
@@ -386,16 +438,23 @@ export function buildSwarmTopologyGraph(
         : "mention";
     const isLatestStep = latestSeq !== undefined && msg.seq === latestSeq;
 
+    let addressedAny = false;
+    let postedAll = false;
+
     for (const rawTarget of msg.mentions) {
       const target = rawTarget.replace(/^@/, "").toLowerCase();
       if (!target || target === from) continue;
 
       let targets: string[] = [];
+      let isBroadcastTarget = false;
       if (target === "all") {
+        postedAll = true;
+        isBroadcastTarget = true;
         if (expandBroadcast) {
           targets = ordered.filter((n) => n !== from);
         }
       } else if (target.startsWith("#")) {
+        isBroadcastTarget = true;
         if (expandBroadcast) {
           const chName = target.slice(1);
           targets = (channelSubs.get(chName) ?? []).filter((n) => n !== from && known.has(n));
@@ -414,22 +473,119 @@ export function buildSwarmTopologyGraph(
 
       for (const to of targets) {
         if (!known.has(to)) continue;
+        addressedAny = true;
         const key = `${from}->${to}`;
         const prev = edgeMap.get(key);
         edgeMap.set(key, {
           from,
           to,
-          count: (prev?.count ?? 0) + 1,
+          directCount: (prev?.directCount ?? 0) + (isBroadcastTarget ? 0 : 1),
+          viaAllCount: (prev?.viaAllCount ?? 0) + (isBroadcastTarget ? 1 : 0),
           lastKind: edgeKind,
-          isLatestStep: isLatestStep || prev?.isLatestStep === true && msg.seq === latestSeq,
+          isLatestStep: isLatestStep || (prev?.isLatestStep === true && msg.seq === latestSeq),
         });
       }
     }
+
+    if (postedAll) {
+      broadcastMap.set(from, (broadcastMap.get(from) ?? 0) + 1);
+    }
+    if (!addressedAny && !postedAll) {
+      unaddressedMap.set(from, (unaddressedMap.get(from) ?? 0) + 1);
+    }
   }
+
+  // Adaptive capsule pill layout matching large-swarm staggered grid and small-swarm ellipse
+  const nodeH = 28;
+  const posMap = new Map<string, { x: number; y: number; w: number; h: number }>();
+  let height = 220;
+
+  if (ordered.length <= 16) {
+    const n = ordered.length;
+    const maxW = Math.min(162, Math.max(108, width / Math.max(4, Math.ceil(n / 2) + 1) - 10));
+    const rx = Math.max(58, width / 2 - maxW / 2 - 16);
+    const ry = n <= 2 ? 58 : Math.min(200, Math.max(96, n * 18));
+    const cx = width / 2;
+    const cy = ry + nodeH / 2 + 22;
+    ordered.forEach((name, i) => {
+      const a = -Math.PI / 2 + (2 * Math.PI * i) / n;
+      posMap.set(name, {
+        x: Math.round(cx + rx * Math.cos(a)),
+        y: Math.round(cy + ry * Math.sin(a)),
+        w: computeSwarmPillWidth(name, maxW),
+        h: nodeH,
+      });
+    });
+    height = Math.round(cy + ry + nodeH / 2 + 22);
+  } else {
+    const coordList = ordered.filter((n) => n === "coordinator");
+    const workerList = ordered.filter((n) => n !== "coordinator" && rosterSet.has(n));
+    const outsiderList = ordered.filter((n) => n !== "coordinator" && !rosterSet.has(n));
+    const bands = [coordList, workerList, outsiderList].filter((b) => b.length > 0);
+    const minNodeW = 104;
+    const lineH = 58;
+    const bandGap = 30;
+    const perLine = Math.max(2, Math.floor((width - 24) / (minNodeW + 10)));
+    let y = 30;
+    for (const band of bands) {
+      for (let i = 0; i < band.length; i += perLine) {
+        const line = band.slice(i, i + perLine);
+        const gap = width / (line.length + 1);
+        const maxW = Math.min(154, Math.max(minNodeW, gap - 10));
+        line.forEach((name, j) => {
+          posMap.set(name, {
+            x: Math.round(gap * (j + 1)),
+            y: Math.round(y + (line.length > 3 && j % 2 === 1 ? 14 : 0)),
+            w: computeSwarmPillWidth(name, Math.min(maxW, gap - 6)),
+            h: nodeH,
+          });
+        });
+        y += lineH;
+      }
+      y += bandGap;
+    }
+    height = Math.max(220, y - bandGap + 18);
+  }
+
+  const nodes: SwarmTopologyNode[] = ordered.map((name) => {
+    const p = posMap.get(name) ?? { x: width / 2, y: 40, w: 112, h: nodeH };
+    const unaddressed = unaddressedMap.get(name) ?? 0;
+    const bcast = broadcastMap.get(name) ?? 0;
+    return {
+      name,
+      state: known.get(name) ?? "waiting",
+      isCoordinator: name === "coordinator",
+      outsider: !rosterSet.has(name),
+      ...(unaddressed > 0 ? { unaddressedCount: unaddressed } : {}),
+      ...(bcast > 0 ? { broadcastCount: bcast } : {}),
+      x: p.x,
+      y: p.y,
+      w: p.w,
+      h: p.h,
+    };
+  });
+
+  let maxEdgeCount = 1;
+  const edges: SwarmTopologyEdge[] = [...edgeMap.values()].map((e) => {
+    const total = e.directCount + e.viaAllCount;
+    if (total > maxEdgeCount) maxEdgeCount = total;
+    return {
+      from: e.from,
+      to: e.to,
+      count: total,
+      directCount: e.directCount,
+      viaAllCount: e.viaAllCount,
+      lastKind: e.lastKind,
+      isLatestStep: e.isLatestStep,
+    };
+  });
 
   return {
     nodes,
-    edges: [...edgeMap.values()],
+    edges,
+    width,
+    height,
+    maxEdgeCount,
   };
 }
 
@@ -590,7 +746,7 @@ export function ZenshiSwarmUnitSprite({
       className={
         frameless
           ? "relative inline-flex h-10 w-10 shrink-0 items-center justify-center"
-          : `relative inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-lg border border-zenshi-border ${
+          : `relative inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-md border border-zenshi-border ${
               isCoordinator && !isOffline ? "zenshi-bee-queen-tile" : ""
             }`
       }
@@ -750,6 +906,9 @@ export function SwarmTab({
   const [boardFilter, setBoardFilter] = useState<BoardFilterMode>("all");
   const [hideInactive, setHideInactive] = useState(false);
   const [expandBroadcast, setExpandBroadcast] = useState(true);
+  const [hoveredGraphAgent, setHoveredGraphAgent] = useState<string | null>(null);
+  const graphContainerRef = useRef<HTMLDivElement | null>(null);
+  const [graphWidth, setGraphWidth] = useState<number>(520);
   const [activeRawFile, setActiveRawFile] = useState<RawFileId>("members.json");
   const [copiedRaw, setCopiedRaw] = useState(false);
   const copyRawTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -761,6 +920,20 @@ export function SwarmTab({
     };
   }, []);
 
+  useEffect(() => {
+    if (subView !== "topology") return;
+    const el = graphContainerRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const measure = () => {
+      const next = Math.max(320, Math.round(el.clientWidth));
+      setGraphWidth((prev) => (Math.abs(prev - next) >= 12 ? next : prev));
+    };
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [subView]);
+
   const summary = useMemo(() => groupSwarmThreadsAndMembers(swarm), [swarm]);
 
   const topology = useMemo(
@@ -768,8 +941,9 @@ export function SwarmTab({
       buildSwarmTopologyGraph(swarm, {
         hideInactive,
         expandBroadcast,
+        width: graphWidth,
       }),
-    [swarm, hideInactive, expandBroadcast],
+    [swarm, hideInactive, expandBroadcast, graphWidth],
   );
 
   const stateLabel = (state: SwarmMemberState): string => {
@@ -1230,139 +1404,380 @@ export function SwarmTab({
           </>
         )}
 
-        {/* VIEW 2: Clean Directed @mention Collaboration Topology Graph */}
+        {/* VIEW 2: Directed @mention Collaboration Topology Graph (Capsule Pills, Curved Bezier Fan & Counts) */}
         {subView === "topology" && (
           <section className="border-b border-zenshi-border px-4 py-3" aria-label="Swarm topology">
-            <div className="mb-2.5 flex items-center justify-end gap-1 text-[11px]">
-              <button
-                type="button"
-                onClick={() => setHideInactive((v) => !v)}
-                className={`inline-flex h-6 items-center rounded px-2 transition-colors ${
-                  hideInactive
-                    ? "bg-[var(--zenshi-fill-muted)] text-zenshi-fg"
-                    : "text-zenshi-muted hover:text-zenshi-fg"
-                }`}
-              >
-                {isZh ? "仅活跃" : "Active only"}
-              </button>
-              <button
-                type="button"
-                onClick={() => setExpandBroadcast((v) => !v)}
-                className={`inline-flex h-6 items-center rounded px-2 font-mono transition-colors ${
-                  expandBroadcast
-                    ? "bg-[var(--zenshi-fill-muted)] text-zenshi-fg"
-                    : "text-zenshi-muted hover:text-zenshi-fg"
-                }`}
-              >
-                @all
-              </button>
+            <div className="mb-2.5 flex items-center justify-between gap-2 text-[11px]">
+              <span className="font-mono text-zenshi-muted tabular-nums">
+                {topology.nodes.length} {isZh ? "节点" : "nodes"} · {topology.edges.length}{" "}
+                {isZh ? "连线" : "edges"}
+              </span>
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => setHideInactive((v) => !v)}
+                  className={`inline-flex h-6 items-center rounded-md px-2 transition-colors duration-150 motion-reduce:transition-none ${
+                    hideInactive
+                      ? "bg-[var(--zenshi-fill-muted)] text-zenshi-fg"
+                      : "text-zenshi-muted hover:text-zenshi-fg"
+                  }`}
+                >
+                  {isZh ? "仅活跃" : "Active only"}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setExpandBroadcast((v) => !v)}
+                  className={`inline-flex h-6 items-center rounded-md px-2 font-mono transition-colors duration-150 motion-reduce:transition-none ${
+                    expandBroadcast
+                      ? "bg-[var(--zenshi-fill-muted)] text-zenshi-fg"
+                      : "text-zenshi-muted hover:text-zenshi-fg"
+                  }`}
+                >
+                  @all
+                </button>
+              </div>
             </div>
 
             {topology.nodes.length === 0 ? (
               <p className="py-6 text-center text-xs text-zenshi-muted">{t("swarm.topologyEmpty")}</p>
             ) : (
-              <div className="flex flex-col items-center">
-                <svg
-                  viewBox="0 0 320 220"
-                  className="h-56 w-full rounded-md border border-zenshi-border bg-zenshi-surface"
-                  role="img"
-                  aria-label="Swarm @mention collaboration graph"
-                >
-                  <defs>
-                    <marker
-                      id="zenshi-swarm-arrow"
-                      viewBox="0 0 8 8"
-                      refX="7"
-                      refY="4"
-                      markerWidth="5"
-                      markerHeight="5"
-                      orient="auto-start-reverse"
-                    >
-                      <path d="M 0 1 L 8 4 L 0 7 z" fill="var(--zenshi-border-strong)" />
-                    </marker>
-                  </defs>
+              <div ref={graphContainerRef} className="w-full">
+                {(() => {
+                  const focusAgent = (hoveredGraphAgent ?? selectedAgent)?.toLowerCase() ?? null;
+                  const nodeByName = new Map(topology.nodes.map((n) => [n.name, n]));
+                  const connectedToFocus = new Set<string>();
+                  if (focusAgent) {
+                    connectedToFocus.add(focusAgent);
+                    for (const edge of topology.edges) {
+                      if (edge.from === focusAgent || edge.to === focusAgent) {
+                        connectedToFocus.add(edge.from);
+                        connectedToFocus.add(edge.to);
+                      }
+                    }
+                  }
 
-                  {topology.edges.map((edge) => {
-                    const src = topology.nodes.find((n) => n.name === edge.from);
-                    const dst = topology.nodes.find((n) => n.name === edge.to);
-                    if (!src || !dst) return null;
-                    const strokeColor =
-                      edge.lastKind === "done"
-                        ? "var(--zenshi-success)"
-                        : edge.lastKind === "stall"
-                          ? "var(--zenshi-warning)"
-                          : "var(--zenshi-primary)";
+                  const renderedEdges = topology.edges
+                    .map((edge) => {
+                      const src = nodeByName.get(edge.from);
+                      const dst = nodeByName.get(edge.to);
+                      if (!src || !dst) return null;
+                      const geom = computeSwarmEdgeGeom(src, dst);
+                      const strokeWidth = Number(
+                        (1 + (3 * edge.count) / Math.max(1, topology.maxEdgeCount)).toFixed(2),
+                      );
+                      const isViaAllOnly = (edge.directCount ?? edge.count) === 0 && (edge.viaAllCount ?? 0) > 0;
+                      const isIncident =
+                        focusAgent !== null && (edge.from === focusAgent || edge.to === focusAgent);
+                      const dimmed = focusAgent !== null && !isIncident;
+                      return {
+                        edge,
+                        geom,
+                        strokeWidth,
+                        isViaAllOnly,
+                        isIncident,
+                        dimmed,
+                      };
+                    })
+                    .filter((item): item is NonNullable<typeof item> => item !== null);
 
-                    return (
-                      <g key={`${edge.from}->${edge.to}`}>
-                        <line
-                          x1={src.x}
-                          y1={src.y}
-                          x2={dst.x}
-                          y2={dst.y}
-                          stroke={strokeColor}
-                          strokeOpacity={edge.isLatestStep ? "0.95" : "0.45"}
-                          strokeWidth={edge.isLatestStep ? "2.25" : "1.5"}
-                          markerEnd="url(#zenshi-swarm-arrow)"
-                        />
-                        <circle r={edge.isLatestStep ? "3" : "2.2"} fill={strokeColor}>
-                          <animateMotion
-                            dur={edge.isLatestStep ? "1.1s" : "2.1s"}
-                            repeatCount="indefinite"
-                            path={`M ${src.x} ${src.y} L ${dst.x} ${dst.y}`}
-                          />
-                        </circle>
-                      </g>
-                    );
-                  })}
-
-                  {topology.nodes.map((node) => {
-                    const selected = selectedAgent?.toLowerCase() === node.name;
-                    return (
-                      <g
-                        key={node.name}
-                        transform={`translate(${node.x}, ${node.y})`}
-                        onClick={() =>
-                          setSelectedAgent((prev) =>
-                            prev?.toLowerCase() === node.name ? null : node.name,
-                          )
-                        }
-                        className="cursor-pointer"
-                      >
-                        <circle
-                          r={node.isCoordinator ? 18 : 14}
-                          fill="var(--zenshi-card)"
-                          stroke={selected ? "var(--zenshi-primary)" : getMemberDotColor(node.state)}
-                          strokeWidth={selected ? "2.5" : "1.75"}
-                        />
-                        <circle
-                          cx={node.isCoordinator ? 12 : 10}
-                          cy={node.isCoordinator ? -12 : -10}
-                          r="3.5"
-                          fill={getMemberDotColor(node.state)}
-                        />
-                        <text
-                          y="3"
-                          textAnchor="middle"
-                          fontSize="11"
-                          fill="var(--zenshi-fg)"
-                          fontFamily="var(--zenshi-font-mono)"
+                  return (
+                    <>
+                      <div className="overflow-x-auto rounded-xl border border-zenshi-border bg-zenshi-bg">
+                        <svg
+                          viewBox={`0 0 ${topology.width} ${topology.height}`}
+                          style={{ height: `${topology.height}px`, minHeight: "220px" }}
+                          className="zenshi-swarm-graph block w-full"
+                          role="img"
+                          data-testid="swarm-topology-svg"
+                          aria-label="Swarm @mention collaboration graph"
                         >
-                          {node.name.slice(0, 4)}
-                        </text>
-                        <text
-                          y={node.isCoordinator ? 30 : 26}
-                          textAnchor="middle"
-                          fontSize="11"
-                          fill="var(--zenshi-muted)"
-                          fontFamily="var(--zenshi-font-mono)"
-                        >
-                          @{node.name}
-                        </text>
-                      </g>
-                    );
-                  })}
-                </svg>
+                          <defs>
+                            <marker
+                              id="zenshi-swarm-arrow"
+                              viewBox="0 0 10 10"
+                              refX="8.5"
+                              refY="5"
+                              markerUnits="userSpaceOnUse"
+                              markerWidth="8"
+                              markerHeight="8"
+                              orient="auto-start-reverse"
+                            >
+                              <path
+                                className="zenshi-swarm-arrowhead"
+                                d="M1,1.2 L9,5 L1,8.8 Q2.6,5 1,1.2 z"
+                              />
+                            </marker>
+                            <marker
+                              id="zenshi-swarm-arrow-hot"
+                              viewBox="0 0 10 10"
+                              refX="8.5"
+                              refY="5"
+                              markerUnits="userSpaceOnUse"
+                              markerWidth="8"
+                              markerHeight="8"
+                              orient="auto-start-reverse"
+                            >
+                              <path
+                                fill="var(--zenshi-fg)"
+                                d="M1,1.2 L9,5 L1,8.8 Q2.6,5 1,1.2 z"
+                              />
+                            </marker>
+                          </defs>
+
+                          {/* Layer 1: Curved Quadratic Bezier Edges */}
+                          <g>
+                            {renderedEdges.map(({ edge, geom, strokeWidth, isViaAllOnly, isIncident, dimmed }) => (
+                              <path
+                                key={`${edge.from}->${edge.to}`}
+                                d={geom.d}
+                                strokeWidth={strokeWidth}
+                                markerEnd={
+                                  isIncident || edge.isLatestStep
+                                    ? "url(#zenshi-swarm-arrow-hot)"
+                                    : "url(#zenshi-swarm-arrow)"
+                                }
+                                className={`zenshi-swarm-edge${isViaAllOnly ? " is-via-all" : ""}${
+                                  isIncident || edge.isLatestStep ? " is-hot" : ""
+                                }${dimmed ? " is-dim" : ""}`}
+                              >
+                                <title>
+                                  {`${edge.from} → ${edge.to}: ${edge.count}`}
+                                </title>
+                              </path>
+                            ))}
+                          </g>
+
+                          {/* Layer 2: Halod Edge Message Count Badges */}
+                          <g>
+                            {renderedEdges.map(({ edge, geom, dimmed }) =>
+                              edge.count > 1 ? (
+                                <text
+                                  key={`cnt:${edge.from}->${edge.to}`}
+                                  x={geom.mx}
+                                  y={geom.my + 3}
+                                  textAnchor="middle"
+                                  className={`zenshi-swarm-count${dimmed ? " is-dim" : ""}`}
+                                >
+                                  {edge.count}
+                                </text>
+                              ) : null,
+                            )}
+                          </g>
+
+                          {/* Layer 3: Capsule Pill Nodes with Outer Dashed Halo, Mini Pixel Bee & @all Badge */}
+                          <g>
+                            {topology.nodes.map((node) => {
+                              const isSelected = selectedAgent?.toLowerCase() === node.name;
+                              const isHovered = hoveredGraphAgent?.toLowerCase() === node.name;
+                              const isHot = isSelected || isHovered;
+                              const isDim = focusAgent !== null && !connectedToFocus.has(node.name);
+                              const isKilled = node.state === "killed";
+                              const isWorking = node.state === "working";
+                              const isWaiting = node.state === "waiting";
+                              const showHaloRing =
+                                !node.isCoordinator &&
+                                ((node.unaddressedCount ?? 0) > 0 || !isKilled);
+                              const beeX = node.x - node.w / 2 + 8;
+                              const beeY = node.y - 7;
+                              const dotX = beeX + 18;
+                              const dotY = node.y - 6;
+                              const labelX = beeX + 24;
+                              const maxChars = Math.max(
+                                4,
+                                Math.floor((node.x + node.w / 2 - 10 - labelX) / 6.8),
+                              );
+                              const displayName =
+                                node.name.length > maxChars
+                                  ? `${node.name.slice(0, maxChars - 1)}…`
+                                  : node.name;
+                              const showBcastBadge =
+                                !expandBroadcast && (node.broadcastCount ?? 0) > 0;
+                              const bcastText = `@all ${node.broadcastCount ?? 0}`;
+                              const bcastW = 36 + String(node.broadcastCount ?? 0).length * 6;
+
+                              // Deterministic subtle bee hue matching ZenshiSwarmUnitSprite
+                              let h = 7;
+                              for (let i = 0; i < node.name.length; i += 1) {
+                                h = (h * 31 + node.name.charCodeAt(i)) >>> 0;
+                              }
+                              const hueIdx = node.isCoordinator ? 0 : h % 6;
+                              const beeBody = isKilled
+                                ? "var(--zenshi-muted)"
+                                : `var(--zenshi-bee-${hueIdx}-mid)`;
+                              const beeHi = isKilled
+                                ? "var(--zenshi-border-strong)"
+                                : `var(--zenshi-bee-${hueIdx}-hi)`;
+                              const beeStripe = isKilled
+                                ? "var(--zenshi-border-strong)"
+                                : "var(--zenshi-bee-outline)";
+
+                              return (
+                                <g
+                                  key={node.name}
+                                  data-testid={`swarm-node-${node.name}`}
+                                  onMouseEnter={() => setHoveredGraphAgent(node.name)}
+                                  onMouseLeave={() => setHoveredGraphAgent(null)}
+                                  onClick={() =>
+                                    setSelectedAgent((prev) =>
+                                      prev?.toLowerCase() === node.name ? null : node.name,
+                                    )
+                                  }
+                                  className={`zenshi-swarm-node${isHot ? " is-hot" : ""}${
+                                    isDim ? " is-dim" : ""
+                                  }${isKilled ? " is-killed" : ""}${
+                                    node.outsider ? " is-outsider" : ""
+                                  }`}
+                                >
+                                  <title>
+                                    {`${node.name} · ${stateLabel(node.state)}${
+                                      node.unaddressedCount
+                                        ? ` · ${node.unaddressedCount} unaddressed`
+                                        : ""
+                                    }${node.broadcastCount ? ` · ${node.broadcastCount} @all` : ""}`}
+                                  </title>
+
+                                  {showHaloRing ? (
+                                    <rect
+                                      className="zenshi-swarm-ring"
+                                      x={node.x - node.w / 2 - 4}
+                                      y={node.y - node.h / 2 - 4}
+                                      width={node.w + 8}
+                                      height={node.h + 8}
+                                      rx={node.h / 2 + 4}
+                                    />
+                                  ) : null}
+
+                                  <rect
+                                    className="zenshi-swarm-node-box"
+                                    x={node.x - node.w / 2}
+                                    y={node.y - node.h / 2}
+                                    width={node.w}
+                                    height={node.h}
+                                    rx={node.h / 2}
+                                  />
+
+                                  {/* Miniature Pixel Bee Emblem inside Pill */}
+                                  <g
+                                    transform={`translate(${beeX}, ${beeY})`}
+                                    shapeRendering="crispEdges"
+                                    opacity={isKilled ? "0.45" : "1"}
+                                  >
+                                    {/* Wings */}
+                                    <rect x="6" y="1" width="4" height="3" fill="var(--zenshi-fg)" opacity="0.28" />
+                                    {/* Coordinator 3-point crown */}
+                                    {node.isCoordinator ? (
+                                      <>
+                                        <rect x="2" y="2" width="1" height="2" fill={beeHi} />
+                                        <rect x="4" y="1" width="1" height="3" fill={beeHi} />
+                                        <rect x="6" y="2" width="1" height="2" fill={beeHi} />
+                                      </>
+                                    ) : null}
+                                    {/* Body + stripes */}
+                                    <rect x="2" y="5" width="10" height="6" fill={beeBody} />
+                                    <rect x="3" y="4" width="8" height="1" fill={beeHi} />
+                                    <rect x="6" y="5" width="2" height="6" fill={beeStripe} />
+                                    <rect x="10" y="5" width="2" height="6" fill={beeStripe} />
+                                    {/* Eye */}
+                                    <rect x="3" y="6" width="2" height="2" fill={beeStripe} />
+                                    <rect x="3" y="6" width="1" height="1" fill="var(--zenshi-card)" />
+                                  </g>
+
+                                  {/* Live shoulder status dot */}
+                                  <circle
+                                    cx={dotX}
+                                    cy={dotY}
+                                    r="2.8"
+                                    className={`zenshi-swarm-status-dot ${
+                                      isWorking
+                                        ? "is-working"
+                                        : isWaiting
+                                          ? "is-waiting"
+                                          : "is-muted"
+                                    }`}
+                                  />
+
+                                  {/* Pill Label */}
+                                  <text
+                                    x={labelX}
+                                    y={node.y + 4}
+                                    className={`zenshi-swarm-node-label${
+                                      node.isCoordinator ? " is-coord" : ""
+                                    }${isKilled ? " is-killed" : ""}`}
+                                  >
+                                    {displayName}
+                                  </text>
+
+                                  {/* @all Broadcast Pill Badge */}
+                                  {showBcastBadge ? (
+                                    <g
+                                      className="zenshi-swarm-bcast"
+                                      transform={`translate(${node.x + node.w / 2 - bcastW + 6}, ${
+                                        node.y - node.h / 2 - 12
+                                      })`}
+                                    >
+                                      <rect width={bcastW} height={16} rx={8} />
+                                      <text x={bcastW / 2} y={11.5} textAnchor="middle">
+                                        {bcastText}
+                                      </text>
+                                    </g>
+                                  ) : null}
+                                </g>
+                              );
+                            })}
+                          </g>
+                        </svg>
+                      </div>
+
+                      {/* Quiet Monochrome Graph Legend */}
+                      <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-zenshi-muted">
+                        <span className="inline-flex items-center gap-1.5">
+                          <svg width="20" height="8" viewBox="0 0 20 8" aria-hidden="true">
+                            <line
+                              x1="0"
+                              y1="4"
+                              x2="14"
+                              y2="4"
+                              stroke="currentColor"
+                              strokeWidth="1.5"
+                            />
+                            <path d="M13,1.5 L19,4 L13,6.5 z" fill="currentColor" />
+                          </svg>
+                          <span>{isZh ? "直接 @提及" : "Direct @mention"}</span>
+                        </span>
+                        <span className="inline-flex items-center gap-1.5">
+                          <svg width="20" height="8" viewBox="0 0 20 8" aria-hidden="true">
+                            <line
+                              x1="0"
+                              y1="4"
+                              x2="14"
+                              y2="4"
+                              stroke="currentColor"
+                              strokeWidth="1.5"
+                              strokeDasharray="3 2.5"
+                            />
+                            <path d="M13,1.5 L19,4 L13,6.5 z" fill="currentColor" />
+                          </svg>
+                          <span>{isZh ? "@all 广播" : "@all broadcast"}</span>
+                        </span>
+                        <span className="inline-flex items-center gap-1.5">
+                          <svg width="16" height="10" viewBox="0 0 16 10" aria-hidden="true">
+                            <rect
+                              x="1"
+                              y="1"
+                              width="14"
+                              height="8"
+                              rx="4"
+                              fill="none"
+                              stroke="currentColor"
+                              strokeDasharray="2 2"
+                            />
+                          </svg>
+                          <span>{isZh ? "活跃节点环" : "Active node halo"}</span>
+                        </span>
+                      </div>
+                    </>
+                  );
+                })()}
 
                 {topology.edges.length === 0 ? (
                   <p className="mt-2 text-[11px] text-zenshi-muted">{t("swarm.topologyEmpty")}</p>

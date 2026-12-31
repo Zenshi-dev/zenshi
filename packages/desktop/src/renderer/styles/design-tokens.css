@@ -2143,6 +2143,141 @@ body.zenshi-liquid-emerging main {
   animation: zenshi-effort-rise 240ms cubic-bezier(0.2, 0.85, 0.25, 1);
 }
 
+/* Swarm Collaboration Topology Graph (Capsule Pills, Curved Bezier Fan, Haloed Counts) */
+.zenshi-swarm-graph text {
+  font-family: var(--zenshi-font-sans);
+}
+
+.zenshi-swarm-edge {
+  fill: none;
+  stroke: var(--zenshi-fg);
+  stroke-opacity: 0.28;
+  stroke-linecap: round;
+  transition: stroke-opacity 180ms ease;
+}
+
+.zenshi-swarm-edge.is-via-all {
+  stroke-dasharray: 4 4;
+  stroke-opacity: 0.18;
+}
+
+.zenshi-swarm-edge.is-hot {
+  stroke-opacity: 0.88;
+}
+
+.zenshi-swarm-edge.is-dim {
+  stroke-opacity: 0.08;
+}
+
+.zenshi-swarm-arrowhead {
+  fill: color-mix(in srgb, var(--zenshi-fg) 48%, transparent);
+}
+
+.zenshi-swarm-count {
+  font-size: 11px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  fill: var(--zenshi-muted);
+  paint-order: stroke;
+  stroke: var(--zenshi-bg);
+  stroke-width: 4px;
+  stroke-linejoin: round;
+  pointer-events: none;
+  transition: opacity 180ms ease;
+}
+
+.zenshi-swarm-count.is-dim {
+  opacity: 0.14;
+}
+
+.zenshi-swarm-node {
+  cursor: pointer;
+  transition: opacity 220ms ease;
+}
+
+.zenshi-swarm-node.is-dim {
+  opacity: 0.2;
+}
+
+.zenshi-swarm-node-box {
+  fill: var(--zenshi-card);
+  stroke: color-mix(in srgb, var(--zenshi-fg) 22%, transparent);
+  stroke-width: 1;
+  transition: stroke 160ms ease, fill 160ms ease;
+}
+
+.zenshi-swarm-node:hover .zenshi-swarm-node-box {
+  stroke: color-mix(in srgb, var(--zenshi-fg) 52%, transparent);
+}
+
+.zenshi-swarm-node.is-hot .zenshi-swarm-node-box {
+  stroke: var(--zenshi-fg);
+  stroke-width: 1.5;
+  fill: var(--zenshi-fill-muted);
+}
+
+.zenshi-swarm-node.is-outsider .zenshi-swarm-node-box {
+  stroke-dasharray: 3 2;
+}
+
+.zenshi-swarm-node.is-killed .zenshi-swarm-node-box {
+  stroke-dasharray: 2 2;
+}
+
+.zenshi-swarm-ring {
+  fill: none;
+  stroke: color-mix(in srgb, var(--zenshi-fg) 28%, transparent);
+  stroke-dasharray: 2 2.5;
+  stroke-width: 1;
+  pointer-events: none;
+}
+
+.zenshi-swarm-node-label {
+  fill: var(--zenshi-fg);
+  font-size: 12px;
+  font-weight: 500;
+  pointer-events: none;
+}
+
+.zenshi-swarm-node-label.is-coord {
+  font-weight: 600;
+}
+
+.zenshi-swarm-node-label.is-killed {
+  fill: var(--zenshi-muted);
+  text-decoration: line-through;
+}
+
+.zenshi-swarm-status-dot.is-working {
+  fill: var(--zenshi-success);
+  stroke: none;
+}
+
+.zenshi-swarm-status-dot.is-waiting {
+  fill: none;
+  stroke: var(--zenshi-muted);
+  stroke-width: 1.4;
+}
+
+.zenshi-swarm-status-dot.is-muted {
+  fill: var(--zenshi-muted);
+  opacity: 0.65;
+  stroke: none;
+}
+
+.zenshi-swarm-bcast rect {
+  fill: var(--zenshi-card);
+  stroke: color-mix(in srgb, var(--zenshi-fg) 20%, transparent);
+  stroke-width: 1;
+}
+
+.zenshi-swarm-bcast text {
+  fill: var(--zenshi-muted);
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
 /* Reduced Motion Guarantee */
 @media (prefers-reduced-motion: reduce) {
   *,

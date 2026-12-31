@@ -254,13 +254,15 @@ describe("Inline unified diff hunk parser", () => {
       "| --- | --- | --- |",
       "| Shell Spawn | 291ms | 1.3ms |",
       "",
+      "---",
+      "",
       '<agent-embed title="Latency Meter">',
       '<div class="flex justify-between"><span>TTFT</span><span class="tabular-nums">180ms</span></div>',
       "</agent-embed>",
     ].join("\n");
 
     const blocks = parseMarkdownBlocks(md);
-    expect(blocks.map((b) => b.kind)).toEqual(["alert", "table", "embed"]);
+    expect(blocks.map((b) => b.kind)).toEqual(["alert", "table", "hr", "embed"]);
     if (blocks[0]?.kind === "alert") {
       expect(blocks[0].alertKind).toBe("IMPORTANT");
     }
@@ -268,9 +270,9 @@ describe("Inline unified diff hunk parser", () => {
       expect(blocks[1].headers).toEqual(["Metric", "Before", "After"]);
       expect(blocks[1].rows[0]).toEqual(["Shell Spawn", "291ms", "1.3ms"]);
     }
-    if (blocks[2]?.kind === "embed") {
-      expect(blocks[2].title).toBe("Latency Meter");
-      expect(blocks[2].html).toContain("180ms");
+    if (blocks[3]?.kind === "embed") {
+      expect(blocks[3].title).toBe("Latency Meter");
+      expect(blocks[3].html).toContain("180ms");
     }
   });
 

@@ -1642,8 +1642,10 @@ const StudioFileDiffCard = memo(function StudioFileDiffCard({
             return next;
           })
         }
-        className={`flex cursor-pointer items-center justify-between gap-2 bg-[var(--zenshi-fill-subtle)] px-3 py-1.5 text-xs transition-colors duration-150 hover:bg-[var(--zenshi-hover)] motion-reduce:transition-none ${
-          expanded ? "border-b border-zenshi-border" : ""
+        className={`flex cursor-pointer items-center justify-between gap-2 px-3 py-1.5 text-xs transition-colors duration-150 motion-reduce:transition-none ${
+          expanded
+            ? "border-b border-zenshi-border bg-[var(--zenshi-fill-subtle)] hover:bg-[var(--zenshi-hover)]"
+            : "bg-zenshi-card hover:bg-[var(--zenshi-fill-subtle)]"
         }`}
       >
         <div className="flex min-w-0 items-center gap-2">
@@ -1852,14 +1854,14 @@ function ExplorationGroupBar({
                 type="button"
                 onClick={() => onOpenWorkspaceFile(chip.fullPath)}
                 title={chip.fullPath}
-                className="inline-flex h-6 items-center rounded-md bg-[var(--zenshi-fill-subtle)] px-2 font-mono text-[11px] text-zenshi-fg-secondary transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg motion-reduce:transition-none"
+                className="zenshi-file-link font-mono text-[11px]"
               >
                 {chip.basename}
               </button>
             ) : (
               <span
                 key={chip.fullPath}
-                className="inline-flex h-6 items-center rounded-md bg-[var(--zenshi-fill-subtle)] px-2 font-mono text-[11px] text-zenshi-fg-secondary"
+                className="font-mono text-[11px] text-zenshi-muted"
               >
                 {chip.basename}
               </span>

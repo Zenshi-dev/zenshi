@@ -15,7 +15,6 @@ import {
   Copy,
   Cpu,
   Download,
-  ExternalLink,
   Eye,
   EyeOff,
   Folder,
@@ -37,8 +36,6 @@ import {
   Search,
   Settings,
   Shield,
-  ShieldAlert,
-  ShieldCheck,
   Sparkles,
   Star,
   Sun,
@@ -117,6 +114,8 @@ import { StudioSelect } from "../common/StudioSelect.js";
 import { RouteGraphCanvas } from "../route-graph/RouteGraphCanvas.js";
 import { RoutingGroupsCard } from "./RoutingGroupsCard.js";
 import { SkillsSettingsTab } from "./SkillsSettingsTab.js";
+import { ProjectSettingsTab } from "./ProjectSettingsTab.js";
+import { AboutAppTab } from "./AboutAppTab.js";
 import { parseCurlProviderSnippet } from "../../lib/curl-import.js";
 
 export interface SettingsViewProps {
@@ -816,13 +815,6 @@ export function SettingsView({
   const [selectedSettingsProjectId, setSelectedSettingsProjectId] = useState<string>(
     activeProjectId ?? projects[0]?.id ?? "",
   );
-  const [editingProjectName, setEditingProjectName] = useState(false);
-  const [projectNameDraft, setProjectNameDraft] = useState("");
-  const [expandedBudgetGroups, setExpandedBudgetGroups] = useState<ReadonlySet<string>>(
-    () => new Set(),
-  );
-  const [projectSkillsOpen, setProjectSkillsOpen] = useState(true);
-  const [copiedProjectSkillId, setCopiedProjectSkillId] = useState<string | null>(null);
   const [passwordFormOpen, setPasswordFormOpen] = useState(false);
   const [currentPasswordInput, setCurrentPasswordInput] = useState("");
   const [newPasswordInput, setNewPasswordInput] = useState("");
@@ -2323,7 +2315,6 @@ export function SettingsView({
                     onClick={() => {
                       setSelectedSettingsProjectId(proj.id);
                       setScope(proj.id);
-                      setEditingProjectName(false);
                       setTab("project");
                     }}
                     className={`flex h-9 w-full items-center gap-2.5 rounded-md px-2.5 text-sm transition-colors duration-150 motion-reduce:transition-none ${
@@ -8517,650 +8508,36 @@ export function SettingsView({
             </div>
           ) : null}
 
-          {/* 11. PROJECT MANAGEMENT (`项目设置` — Folders, Trust, Customization Token Budget & Skills) */}
-          {currentTab === "project" ? (() => {
-            const isZhP = locale.startsWith("zh");
-            const activeProj =
-              projects.find((p) => p.id === selectedSettingsProjectId) ?? projects[0] ?? null;
-            if (!activeProj) {
-              return (
-                <div className="py-12 text-center text-sm text-zenshi-muted">
-                  {isZhP ? "暂未打开任何项目工作区。" : "No project workspaces opened yet."}
-                </div>
-              );
-            }
-            const projOverride = settings.projectOverrides[activeProj.id];
-            const displayName = projOverride?.customName?.trim() || activeProj.name;
-            const isTrusted = projOverride?.trusted === true;
-            const extraFolders = projOverride?.extraFolders ?? [];
-            const allFolders = [
-              { path: activeProj.path, label: `${activeProj.name}/`, isPrimary: true },
-              ...extraFolders.map((f) => ({
-                path: f,
-                label: `${f.split(/[\\/]/).filter(Boolean).pop() ?? f}/`,
-                isPrimary: false,
-              })),
-            ];
+          {/* 11. PROJECT MANAGEMENT */}
+          {currentTab === "project" ? (
+            <ProjectSettingsTab
+              project={projects.find((p) => p.id === selectedSettingsProjectId) ?? projects[0] ?? null}
+              settings={settings}
+              plugins={plugins}
+              {...(client ? { client } : {})}
+              {...(onSettingsChange ? { onSettingsChange } : {})}
+              onSavedFeedback={setSaveFeedback}
+              onOpenProjectPermissions={(projectId) => {
+                setScope(projectId);
+                setPermSubview("main");
+                setTab("execution-permissions");
+              }}
+            />
+          ) : null}
 
-            const saveProjOverridePatch = (patch: Partial<ProjectSettingsOverride>) => {
-              const nextOverride: ProjectSettingsOverride = {
-                ...(projOverride ?? { projectId: activeProj.id }),
-                ...patch,
-                projectId: activeProj.id,
-              };
-              const nextSettings: DesktopSettings = {
-                ...settings,
-                projectOverrides: {
-                  ...settings.projectOverrides,
-                  [activeProj.id]: nextOverride,
-                },
-              };
-              onSettingsChange?.(nextSettings);
-              setSaveFeedback(t("settings.saved"));
-              if (client) {
-                void client
-                  .invoke("settings.updateProjectOverride", { override: nextOverride })
-                  .then((updated) => onSettingsChange?.(updated))
-                  .catch(() => {});
-              }
-            };
-
-            const BUDGET_LIMIT = 20_000;
-            const installedSkills = plugins.filter((p) => p.category === "skill" && p.installed);
-            const installedMcps = plugins.filter((p) => p.category === "mcp" && p.installed);
-            const skillItems = installedSkills
-              .map((p) => ({
-                id: p.id,
-                name: p.name,
-                desc: (isZhP && p.descriptionZh) ? p.descriptionZh : p.description,
-                source: p.source,
-                author: p.author,
-                tokens: Math.max(85, Math.round((p.name.length + p.description.length) * 1.6)),
-              }))
-              .sort((a, b) => b.tokens - a.tokens);
-            const mcpItems = installedMcps
-              .map((p) => ({
-                id: p.id,
-                name: p.name,
-                desc: (isZhP && p.descriptionZh) ? p.descriptionZh : p.description,
-                tokens: Math.max(140, (p.capabilities?.length ?? 2) * 120 + p.description.length),
-              }))
-              .sort((a, b) => b.tokens - a.tokens);
-            const skillTokens = skillItems.reduce((sum, x) => sum + x.tokens, 0);
-            const mcpTokens = mcpItems.reduce((sum, x) => sum + x.tokens, 0);
-            const totalTokens = skillTokens + mcpTokens;
-            const totalPct = Math.min(100, (totalTokens / BUDGET_LIMIT) * 100);
-            const skillPct = (skillTokens / BUDGET_LIMIT) * 100;
-            const mcpPct = (mcpTokens / BUDGET_LIMIT) * 100;
-
-            const toggleBudgetGroup = (gid: string) => {
-              setExpandedBudgetGroups((prev) => {
-                const next = new Set(prev);
-                if (next.has(gid)) next.delete(gid);
-                else next.add(gid);
-                return next;
-              });
-            };
-
-            return (
-              <div className="space-y-6" data-testid="settings-project-view">
-                {/* Header + Inline Rename */}
-                <div>
-                  <div className="flex items-center gap-2">
-                    {editingProjectName ? (
-                      <form
-                        onSubmit={(e) => {
-                          e.preventDefault();
-                          const clean = projectNameDraft.trim();
-                          if (clean) {
-                            saveProjOverridePatch({ customName: clean });
-                          }
-                          setEditingProjectName(false);
-                        }}
-                        className="flex items-center gap-1.5"
-                      >
-                        <input
-                          type="text"
-                          value={projectNameDraft}
-                          onChange={(e) => setProjectNameDraft(e.target.value)}
-                          autoFocus
-                          aria-label={isZhP ? "项目名称" : "Project name"}
-                          className="h-8 rounded-md border border-zenshi-border-strong bg-zenshi-bg px-2.5 font-display text-base font-medium text-zenshi-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zenshi-primary/40"
-                        />
-                        <button
-                          type="submit"
-                          className="inline-flex h-8 items-center rounded-md bg-zenshi-primary px-2.5 text-xs font-medium text-zenshi-primary-fg"
-                        >
-                          {t("settings.save")}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setEditingProjectName(false)}
-                          className="inline-flex h-8 items-center rounded-md border border-zenshi-border px-2.5 text-xs text-zenshi-muted hover:text-zenshi-fg"
-                        >
-                          {t("common.cancel")}
-                        </button>
-                      </form>
-                    ) : (
-                      <>
-                        <h2 className="font-display text-xl font-medium tracking-tight text-zenshi-fg">
-                          {displayName}
-                        </h2>
-                        <button
-                          type="button"
-                          aria-label={isZhP ? "重命名项目" : "Rename project"}
-                          title={isZhP ? "重命名项目" : "Rename project"}
-                          onClick={() => {
-                            setProjectNameDraft(displayName);
-                            setEditingProjectName(true);
-                          }}
-                          className="inline-flex h-7 w-7 items-center justify-center rounded-md text-zenshi-muted transition-colors hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg"
-                        >
-                          <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
-                        </button>
-                      </>
-                    )}
-                  </div>
-                  <p className="mt-1 max-w-[65ch] text-xs text-zenshi-muted">
-                    {isZhP ? "管理项目文件夹和设置。" : "Manage project folders and settings."}
-                  </p>
-                </div>
-
-                {/* Folders & Trust Card */}
-                <div className="space-y-2">
-                  <div className="text-xs font-medium text-zenshi-fg">
-                    {isZhP ? "文件夹" : "Folders"}
-                  </div>
-                  <div className="overflow-hidden rounded-xl border border-zenshi-border bg-zenshi-card">
-                    <div className="divide-y divide-zenshi-border">
-                      {allFolders.map((folder) => (
-                        <div
-                          key={folder.path}
-                          className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 text-xs"
-                        >
-                          <div className="flex min-w-0 items-center gap-2">
-                            <Folder className="h-4 w-4 shrink-0 text-zenshi-muted" aria-hidden="true" />
-                            <span className="truncate font-medium text-zenshi-fg" title={folder.path}>
-                              {folder.label}
-                            </span>
-                          </div>
-                          <div className="flex shrink-0 items-center gap-2">
-                            {isTrusted ? (
-                              <span className="inline-flex items-center gap-1 text-zenshi-success">
-                                <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
-                                <span>{isZhP ? "受信任" : "Trusted"}</span>
-                              </span>
-                            ) : (
-                              <span className="inline-flex items-center gap-1 text-zenshi-warning">
-                                <ShieldAlert className="h-3.5 w-3.5" aria-hidden="true" />
-                                <span>{isZhP ? "不受信任" : "Untrusted"}</span>
-                              </span>
-                            )}
-                            <button
-                              type="button"
-                              data-testid="project-trust-toggle-btn"
-                              onClick={() => saveProjOverridePatch({ trusted: !isTrusted })}
-                              className="inline-flex h-7 items-center rounded-md px-2 text-xs font-medium text-zenshi-fg-secondary transition-colors hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg"
-                            >
-                              {isTrusted
-                                ? isZhP
-                                  ? "取消信任"
-                                  : "Revoke"
-                                : isZhP
-                                  ? "信任"
-                                  : "Trust"}
-                            </button>
-                            {!folder.isPrimary ? (
-                              <button
-                                type="button"
-                                aria-label={isZhP ? "移除文件夹" : "Remove folder"}
-                                onClick={() =>
-                                  saveProjOverridePatch({
-                                    extraFolders: extraFolders.filter((p) => p !== folder.path),
-                                  })
-                                }
-                                className="inline-flex h-7 w-7 items-center justify-center rounded-md text-zenshi-muted hover:bg-[var(--zenshi-hover)] hover:text-zenshi-danger"
-                              >
-                                <X className="h-3.5 w-3.5" aria-hidden="true" />
-                              </button>
-                            ) : null}
-                          </div>
-                        </div>
-                      ))}
-                    </div>
-                    <button
-                      type="button"
-                      data-testid="project-add-folder-btn"
-                      onClick={() => {
-                        if (!client) return;
-                        void client
-                          .invoke("projects.pickDirectory", {})
-                          .then((res) => {
-                            if (
-                              res.path &&
-                              res.path !== activeProj.path &&
-                              !extraFolders.includes(res.path)
-                            ) {
-                              saveProjOverridePatch({
-                                extraFolders: [...extraFolders, res.path],
-                              });
-                            }
-                          })
-                          .catch(() => {});
-                      }}
-                      className="flex h-10 w-full items-center justify-center gap-1.5 border-t border-zenshi-border bg-[var(--zenshi-fill-subtle)] text-xs font-medium text-zenshi-fg-secondary transition-colors hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg"
-                    >
-                      <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-                      <span>{isZhP ? "添加文件夹" : "Add folder"}</span>
-                    </button>
-                  </div>
-                </div>
-
-                {/* Customizations Token Budget Card */}
-                <div className="space-y-2">
-                  <div className="text-xs font-medium text-zenshi-fg">
-                    {isZhP ? "插件与自定义项" : "Customizations"}
-                  </div>
-                  <div
-                    data-testid="project-token-budget-card"
-                    className="space-y-3 rounded-xl border border-zenshi-border bg-zenshi-card px-4 py-3.5"
-                  >
-                    <p className="max-w-[65ch] text-xs leading-relaxed text-zenshi-muted">
-                      {isZhP
-                        ? "下方明细显示了来自规则、技能和 MCP 等自定义项的 token 使用情况。如果超出预算，大型规则将自动降级为路径指针，大型自定义项将被自动排除。"
-                        : "Breakdown of context tokens used by rules, skills, and MCP tools. If the budget is exceeded, large rules are demoted to path pointers and oversized items are excluded."}
-                    </p>
-
-                    <div className="space-y-1.5">
-                      <div className="flex items-center justify-between text-xs">
-                        <span className="font-medium text-zenshi-fg">
-                          {isZhP ? "自定义项" : "Customizations"}
-                        </span>
-                        <span className="font-mono tabular-nums text-zenshi-muted">
-                          {totalTokens.toLocaleString()} / {BUDGET_LIMIT.toLocaleString()}{" "}
-                          {isZhP ? "个 token" : "tokens"} ({totalPct.toFixed(1)}%)
-                        </span>
-                      </div>
-                      <div className="flex h-2 w-full overflow-hidden rounded-full bg-[var(--zenshi-fill-muted)]">
-                        {skillTokens > 0 ? (
-                          <div
-                            className="h-full bg-zenshi-primary transition-all duration-300"
-                            style={{ width: `${Math.min(100, skillPct)}%` }}
-                            title={`Skills: ${skillTokens.toLocaleString()}`}
-                          />
-                        ) : null}
-                        {mcpTokens > 0 ? (
-                          <div
-                            className="h-full bg-zenshi-success transition-all duration-300"
-                            style={{ width: `${Math.min(100 - Math.min(100, skillPct), mcpPct)}%` }}
-                            title={`MCP Tools: ${mcpTokens.toLocaleString()}`}
-                          />
-                        ) : null}
-                      </div>
-                    </div>
-
-                    <div className="space-y-1.5 pt-1 text-xs">
-                      <div>
-                        <div className="flex items-center justify-between gap-2">
-                          <div className="flex items-center gap-2">
-                            <span className="h-2 w-2 shrink-0 rounded-full bg-zenshi-primary" aria-hidden="true" />
-                            <span className="text-zenshi-fg">Skills</span>
-                            <span className="font-mono tabular-nums text-zenshi-muted">
-                              ({skillTokens.toLocaleString()} {isZhP ? "个 token" : "tokens"}){" "}
-                              {skillPct.toFixed(1)}%
-                            </span>
-                          </div>
-                          {skillItems.length > 0 ? (
-                            <button
-                              type="button"
-                              onClick={() => toggleBudgetGroup("skills")}
-                              className="text-xs font-medium text-zenshi-primary hover:underline"
-                            >
-                              {expandedBudgetGroups.has("skills")
-                                ? isZhP
-                                  ? "收起明细"
-                                  : "Hide details"
-                                : isZhP
-                                  ? `显示 ${skillItems.length} 项明细`
-                                  : `Show ${skillItems.length} details`}
-                            </button>
-                          ) : null}
-                        </div>
-                        {expandedBudgetGroups.has("skills") ? (
-                          <div className="mt-1.5 ml-4 max-h-40 space-y-1 overflow-y-auto border-l border-zenshi-border pl-3 text-[11px]">
-                            {skillItems.map((it) => (
-                              <div key={it.id} className="flex items-center justify-between gap-2">
-                                <span className="truncate font-mono text-zenshi-fg-secondary">{it.name}</span>
-                                <span className="shrink-0 font-mono tabular-nums text-zenshi-muted">
-                                  {it.tokens.toLocaleString()} tok
-                                </span>
-                              </div>
-                            ))}
-                          </div>
-                        ) : null}
-                      </div>
-
-                      <div>
-                        <div className="flex items-center justify-between gap-2">
-                          <div className="flex items-center gap-2">
-                            <span className="h-2 w-2 shrink-0 rounded-full bg-zenshi-success" aria-hidden="true" />
-                            <span className="text-zenshi-fg">MCP Tools</span>
-                            <span className="font-mono tabular-nums text-zenshi-muted">
-                              ({mcpTokens.toLocaleString()} {isZhP ? "个 token" : "tokens"}){" "}
-                              {mcpPct.toFixed(1)}%
-                            </span>
-                          </div>
-                          {mcpItems.length > 0 ? (
-                            <button
-                              type="button"
-                              onClick={() => toggleBudgetGroup("mcp")}
-                              className="text-xs font-medium text-zenshi-primary hover:underline"
-                            >
-                              {expandedBudgetGroups.has("mcp")
-                                ? isZhP
-                                  ? "收起明细"
-                                  : "Hide details"
-                                : isZhP
-                                  ? `显示 ${mcpItems.length} 项明细`
-                                  : `Show ${mcpItems.length} details`}
-                            </button>
-                          ) : null}
-                        </div>
-                        {expandedBudgetGroups.has("mcp") ? (
-                          <div className="mt-1.5 ml-4 max-h-40 space-y-1 overflow-y-auto border-l border-zenshi-border pl-3 text-[11px]">
-                            {mcpItems.map((it) => (
-                              <div key={it.id} className="flex items-center justify-between gap-2">
-                                <span className="truncate font-mono text-zenshi-fg-secondary">{it.name}</span>
-                                <span className="shrink-0 font-mono tabular-nums text-zenshi-muted">
-                                  {it.tokens.toLocaleString()} tok
-                                </span>
-                              </div>
-                            ))}
-                          </div>
-                        ) : null}
-                      </div>
-                    </div>
-                  </div>
-                </div>
-
-                {/* Collapsible Skills List */}
-                <div className="space-y-2">
-                  <button
-                    type="button"
-                    onClick={() => setProjectSkillsOpen((v) => !v)}
-                    className="inline-flex items-center gap-1.5 text-xs font-medium text-zenshi-fg hover:text-zenshi-primary"
-                  >
-                    <span>Skill</span>
-                    <span className="rounded-md bg-[var(--zenshi-fill-subtle)] px-1.5 py-0.5 font-mono text-[11px] tabular-nums text-zenshi-muted">
-                      {skillItems.length}
-                    </span>
-                    <ChevronDown
-                      className={`h-3.5 w-3.5 text-zenshi-muted transition-transform duration-150 ${
-                        projectSkillsOpen ? "rotate-0" : "-rotate-90"
-                      }`}
-                      aria-hidden="true"
-                    />
-                  </button>
-
-                  {projectSkillsOpen ? (
-                    skillItems.length === 0 ? (
-                      <div className="rounded-xl border border-zenshi-border bg-zenshi-card px-4 py-4 text-xs text-zenshi-muted">
-                        {isZhP ? "当前未安装任何 Skill。" : "No installed skills yet."}
-                      </div>
-                    ) : (
-                      <div className="divide-y divide-zenshi-border rounded-xl border border-zenshi-border bg-zenshi-card">
-                        {skillItems.map((sk) => (
-                          <div
-                            key={sk.id}
-                            className="flex items-start justify-between gap-3 px-4 py-3"
-                          >
-                            <div className="min-w-0 flex-1 space-y-1">
-                              <div className="flex flex-wrap items-center gap-1.5">
-                                <span className="font-mono text-xs font-medium text-zenshi-fg">
-                                  {sk.name}
-                                </span>
-                                <span className="rounded-md bg-[var(--zenshi-accent-soft)] px-1.5 py-0.5 text-[11px] font-medium text-zenshi-primary">
-                                  {sk.source === "local"
-                                    ? isZhP
-                                      ? "本地"
-                                      : "Local"
-                                    : isZhP
-                                      ? "全局"
-                                      : "Global"}
-                                </span>
-                                {sk.author && sk.author !== "local" ? (
-                                  <span className="rounded-md bg-[var(--zenshi-fill-subtle)] px-1.5 py-0.5 text-[11px] text-zenshi-muted">
-                                    {isZhP ? `插件: ${sk.author}` : `Plugin: ${sk.author}`}
-                                  </span>
-                                ) : null}
-                              </div>
-                              <p className="line-clamp-2 max-w-[65ch] text-xs leading-relaxed text-zenshi-muted">
-                                {sk.desc}
-                              </p>
-                            </div>
-                            <button
-                              type="button"
-                              title={isZhP ? "复制 Skill 名称" : "Copy skill name"}
-                              aria-label={isZhP ? `复制 ${sk.name}` : `Copy ${sk.name}`}
-                              onClick={() => {
-                                if (typeof navigator !== "undefined" && navigator.clipboard) {
-                                  void navigator.clipboard.writeText(sk.name);
-                                }
-                                setCopiedProjectSkillId(sk.id);
-                                setTimeout(() => setCopiedProjectSkillId(null), 1200);
-                              }}
-                              className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-zenshi-muted transition-colors hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg"
-                            >
-                              {copiedProjectSkillId === sk.id ? (
-                                <Check className="h-3.5 w-3.5 text-zenshi-success" aria-hidden="true" />
-                              ) : (
-                                <Copy className="h-3.5 w-3.5" aria-hidden="true" />
-                              )}
-                            </button>
-                          </div>
-                        ))}
-                      </div>
-                    )
-                  ) : null}
-                </div>
-
-                {/* Quick Link to Project Execution Permissions */}
-                <div className="flex items-center justify-between rounded-xl border border-zenshi-border bg-zenshi-card px-4 py-3 text-xs">
-                  <div className="min-w-0">
-                    <div className="font-medium text-zenshi-fg">
-                      {isZhP ? "项目级权限与沙箱覆盖" : "Project Permissions & Sandbox Overrides"}
-                    </div>
-                    <div className="text-zenshi-muted">
-                      {isZhP
-                        ? "为此项目单独配置命令审批、文件边界与默认路由组。"
-                        : "Configure per-project command approvals, file policies, and routing overrides."}
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setScope(activeProj.id);
-                      setPermSubview("main");
-                      setTab("execution-permissions");
-                    }}
-                    className="inline-flex h-8 shrink-0 items-center gap-1 rounded-md border border-zenshi-border-strong bg-zenshi-bg px-3 text-xs font-medium text-zenshi-fg hover:bg-[var(--zenshi-hover)]"
-                  >
-                    <Shield className="h-3.5 w-3.5 text-zenshi-muted" aria-hidden="true" />
-                    <span>{isZhP ? "配置权限" : "Permissions"}</span>
-                  </button>
-                </div>
-              </div>
-            );
-          })() : null}
-
-          {/* 12. ABOUT ZENSHI (`关于我们 / 关于 Zenshi`) */}
-          {currentTab === "about-app" ? (() => {
-            const isZhA = locale.startsWith("zh");
-            const activeIcon =
-              APP_ICON_CATALOG.find((i) => i.id === (settings.appearance.appIcon ?? "portrait-light")) ??
-              APP_ICON_CATALOG[0]!;
-            const openExternal = (url: string) => {
-              if (client) {
-                void client.invoke("shell.openExternal", { url }).catch(() => {});
-              } else if (typeof window !== "undefined") {
-                window.open(url, "_blank", "noopener,noreferrer");
-              }
-            };
-            return (
-              <div className="space-y-6" data-testid="settings-about-app-view">
-                <div>
-                  <h2 className="font-display text-xl font-medium tracking-tight text-zenshi-fg">
-                    {isZhA ? "关于 Zenshi" : "About Zenshi"}
-                  </h2>
-                  <p className="mt-1 max-w-[65ch] text-xs text-zenshi-muted">
-                    {isZhA
-                      ? "开源、轻量、低开销的桌面端与终端多智能体工作台。"
-                      : "Open-source, lightweight desktop and terminal coding agent workbench."}
-                  </p>
-                </div>
-
-                {/* Brand & Version Card */}
-                <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-zenshi-border bg-zenshi-card px-5 py-4">
-                  <div className="flex items-center gap-3.5">
-                    <img
-                      src={activeIcon.dataUrl}
-                      alt=""
-                      aria-hidden="true"
-                      className="h-12 w-12 rounded-xl border border-zenshi-border object-contain p-1"
-                    />
-                    <div>
-                      <div className="flex items-center gap-2">
-                        <span className="font-display text-base font-semibold text-zenshi-fg">
-                          Zenshi Desktop
-                        </span>
-                        <span className="rounded-md bg-[var(--zenshi-fill-subtle)] px-1.5 py-0.5 font-mono text-[11px] tabular-nums text-zenshi-fg-secondary">
-                          v{updaterState.currentVersion}
-                        </span>
-                        <span className="rounded-md bg-[var(--zenshi-accent-soft)] px-1.5 py-0.5 font-mono text-[11px] text-zenshi-primary">
-                          Apache-2.0
-                        </span>
-                      </div>
-                      <div className="mt-0.5 text-xs text-zenshi-muted">
-                        {isZhA
-                          ? "Electron + React 19 + TypeScript + Rust 2024 原生核心"
-                          : "Electron + React 19 + TypeScript + Rust 2024 native core"}
-                      </div>
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    disabled={updaterBusy}
-                    onClick={() => {
-                      if (!client) return;
-                      setUpdaterBusy(true);
-                      void client
-                        .invoke("updater.check", { channel: updaterState.channel })
-                        .then((next) => {
-                          setUpdaterState(next);
-                          setUpdaterNotice(
-                            next.status === "available" && next.availableRelease
-                              ? isZhA
-                                ? `发现新版本 v${next.availableRelease.version}`
-                                : `v${next.availableRelease.version} available`
-                              : isZhA
-                                ? `当前已是最新版本 v${next.currentVersion}`
-                                : `Up to date (v${next.currentVersion})`,
-                          );
-                        })
-                        .catch((err: unknown) =>
-                          setUpdaterNotice(
-                            err instanceof Error ? err.message : "Unable to reach update feed.",
-                          ),
-                        )
-                        .finally(() => setUpdaterBusy(false));
-                    }}
-                    className="inline-flex h-8 items-center gap-1.5 rounded-md border border-zenshi-border-strong bg-zenshi-bg px-3 text-xs font-medium text-zenshi-fg transition-colors hover:bg-[var(--zenshi-hover)]"
-                  >
-                    <RefreshCw
-                      className={`h-3.5 w-3.5 ${updaterBusy ? "animate-spin" : ""}`}
-                      aria-hidden="true"
-                    />
-                    <span>{t("settings.checkUpdates")}</span>
-                  </button>
-                </div>
-
-                {updaterNotice ? (
-                  <div className="rounded-md border border-zenshi-border bg-zenshi-bg px-3 py-2 font-mono text-xs text-zenshi-muted">
-                    {updaterNotice}
-                  </div>
-                ) : null}
-
-                {/* GitHub Open-Source Card with Prominent Star CTA */}
-                <button
-                  type="button"
-                  data-testid="about-github-star-card"
-                  onClick={() => openExternal("https://github.com/koko2376/zenshi")}
-                  className="group flex w-full flex-wrap items-center justify-between gap-4 rounded-xl border border-zenshi-border bg-zenshi-card px-5 py-4 text-left transition-colors duration-150 hover:border-zenshi-border-strong hover:bg-[var(--zenshi-hover)] motion-reduce:transition-none"
-                >
-                  <div className="min-w-0 flex-1 space-y-1">
-                    <div className="flex items-center gap-2">
-                      <Globe className="h-4 w-4 shrink-0 text-zenshi-fg" aria-hidden="true" />
-                      <span className="font-mono text-sm font-semibold text-zenshi-fg">
-                        github.com/koko2376/zenshi
-                      </span>
-                      <ExternalLink
-                        className="h-3.5 w-3.5 text-zenshi-muted transition-transform duration-150 group-hover:translate-x-0.5"
-                        aria-hidden="true"
-                      />
-                    </div>
-                    <p className="max-w-[65ch] text-xs text-zenshi-muted">
-                      {isZhA
-                        ? "如果 Zenshi 对你的日常开发有帮助，欢迎前往 GitHub 仓库点一颗 Star 支持开源发展！"
-                        : "If Zenshi helps your daily workflow, star the repository on GitHub to support open-source development."}
-                    </p>
-                  </div>
-
-                  <span className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-md border border-zenshi-border-strong bg-[var(--zenshi-fill-subtle)] px-3 text-xs font-medium text-zenshi-fg transition-colors group-hover:border-zenshi-warning group-hover:bg-[var(--zenshi-warning-soft)]">
-                    <Star
-                      className="h-3.5 w-3.5 fill-zenshi-warning text-zenshi-warning"
-                      aria-hidden="true"
-                    />
-                    <span>{isZhA ? "点个 Star" : "Star on GitHub"}</span>
-                  </span>
-                </button>
-
-                {/* Community Ecosystem Links */}
-                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-                  <button
-                    type="button"
-                    onClick={() => openExternal("https://github.com/koko2376/zenshi-plugins")}
-                    className="flex items-center justify-between gap-2 rounded-xl border border-zenshi-border bg-zenshi-card px-4 py-3 text-left text-xs transition-colors hover:bg-[var(--zenshi-hover)]"
-                  >
-                    <div className="min-w-0">
-                      <div className="font-medium text-zenshi-fg">
-                        {isZhA ? "社区插件索引仓库" : "Community Plugin Registry"}
-                      </div>
-                      <div className="truncate font-mono text-[11px] text-zenshi-muted">
-                        koko2376/zenshi-plugins
-                      </div>
-                    </div>
-                    <ExternalLink className="h-3.5 w-3.5 shrink-0 text-zenshi-muted" aria-hidden="true" />
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => openExternal("https://github.com/koko2376/zenshi/issues")}
-                    className="flex items-center justify-between gap-2 rounded-xl border border-zenshi-border bg-zenshi-card px-4 py-3 text-left text-xs transition-colors hover:bg-[var(--zenshi-hover)]"
-                  >
-                    <div className="min-w-0">
-                      <div className="font-medium text-zenshi-fg">
-                        {isZhA ? "反馈与功能建议" : "Issues & Feature Requests"}
-                      </div>
-                      <div className="truncate font-mono text-[11px] text-zenshi-muted">
-                        koko2376/zenshi/issues
-                      </div>
-                    </div>
-                    <ExternalLink className="h-3.5 w-3.5 shrink-0 text-zenshi-muted" aria-hidden="true" />
-                  </button>
-                </div>
-              </div>
-            );
-          })() : null}
+          {/* 12. ABOUT ZENSHI */}
+          {currentTab === "about-app" ? (
+            <AboutAppTab
+              settings={settings}
+              {...(client ? { client } : {})}
+              updaterState={updaterState}
+              updaterBusy={updaterBusy}
+              updaterNotice={updaterNotice}
+              onSetUpdaterState={setUpdaterState}
+              onSetUpdaterBusy={setUpdaterBusy}
+              onSetUpdaterNotice={setUpdaterNotice}
+            />
+          ) : null}
         </div>
       </div>
     </div>

@@ -438,19 +438,6 @@ export function App({ client: injectedClient }: AppProps = {}) {
     );
   }, [settings, windowInfo.resolvedTheme]);
 
-  // Pre-warm lazy secondary chunks during idle time after first paint so modals/tabs open in 0ms
-  useEffect(() => {
-    if (!bootLoaded || typeof window === "undefined") return;
-    const timer = setTimeout(() => {
-      void import("./components/settings/SettingsView.js");
-      void import("./components/command-palette/CommandPalette.js");
-      void import("./components/aux-pane/AuxPane.js");
-      void import("./components/sidebar/PluginsView.js");
-      void import("./components/sidebar/AutomationsView.js");
-    }, 180);
-    return () => clearTimeout(timer);
-  }, [bootLoaded]);
-
   // Initial bootstrap + single-bus event stream subscriptions
   useEffect(() => {
     let cancelled = false;

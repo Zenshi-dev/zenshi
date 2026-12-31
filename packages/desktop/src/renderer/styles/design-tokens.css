@@ -73,6 +73,8 @@
   --zenshi-link: #1D57C4;
   --zenshi-success: #236B3B;
   --zenshi-warning: #8A5A00;
+  --zenshi-star-gold: #F59E0B;
+  --zenshi-star-gold-stroke: #D97706;
   --zenshi-danger: #B82828;
   --zenshi-error: #B82828;
 
@@ -268,6 +270,8 @@
   --zenshi-link: #6CA4FA;
   --zenshi-success: #5CB874;
   --zenshi-warning: #DFB342;
+  --zenshi-star-gold: #FBBF24;
+  --zenshi-star-gold-stroke: #F59E0B;
   --zenshi-danger: #EF6B6B;
   --zenshi-error: #EF6B6B;
 

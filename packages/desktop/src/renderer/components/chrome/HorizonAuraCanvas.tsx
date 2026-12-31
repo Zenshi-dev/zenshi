@@ -531,7 +531,8 @@ export const HorizonAuraCanvas = memo(function HorizonAuraCanvas({
 
     const resize = () => {
       const rect = host.getBoundingClientRect();
-      const dpr = Math.min(1.25, (window.devicePixelRatio || 1) * 0.85);
+      // Cap ambient horizon DPR at 1.0 to save ~36% GPU framebuffer VRAM with identical soft glow.
+      const dpr = Math.min(1.0, (window.devicePixelRatio || 1) * 0.75);
       const w = Math.max(1, Math.round(rect.width * dpr));
       const h = Math.max(1, Math.round(rect.height * dpr));
       if (canvas.width !== w || canvas.height !== h) {
@@ -578,31 +579,54 @@ export const HorizonAuraCanvas = memo(function HorizonAuraCanvas({
       }
     };
 
+    const isPaused = () => {
+      if (stateRef.current.reducedMotion) return true;
+      if (typeof document !== "undefined" && document.hidden) return true;
+      if (
+        typeof document !== "undefined" &&
+        typeof document.hasFocus === "function" &&
+        !document.hasFocus() &&
+        stateRef.current.effectivePhase === "idle"
+      ) {
+        return true;
+      }
+      return false;
+    };
+
+    const scheduleNext = () => {
+      if (disposed || rafId || isPaused()) return;
+      rafId = window.requestAnimationFrame(tick);
+    };
+
     const tick = (nowMs: number) => {
+      rafId = 0;
       if (disposed) return;
+      if (isPaused()) return;
       const st = stateRef.current;
-      const hidden = typeof document !== "undefined" && document.hidden;
-      const blurred = typeof document !== "undefined" && typeof document.hasFocus === "function" && !document.hasFocus();
-      const gapMs =
-        st.reducedMotion || hidden || blurred
-          ? 2000
-          : st.effectivePhase !== "idle"
-            ? 24
-            : 56;
+      const gapMs = st.effectivePhase !== "idle" ? 28 : 66;
       if (nowMs - lastDrawMs >= gapMs || lastDrawMs === 0) {
         lastDrawMs = nowMs;
         const dpr = resize();
         drawFrame(nowMs, dpr);
       }
-      if (!st.reducedMotion) {
-        rafId = window.requestAnimationFrame(tick);
+      scheduleNext();
+    };
+
+    const handleWake = () => {
+      if (disposed) return;
+      if (!isPaused()) {
+        lastNowMs = performance.now();
+        scheduleNext();
       }
     };
 
     const dpr0 = resize();
     drawFrame(performance.now(), dpr0);
-    if (!stateRef.current.reducedMotion) {
-      rafId = window.requestAnimationFrame(tick);
+    scheduleNext();
+
+    if (typeof window !== "undefined") {
+      window.addEventListener("focus", handleWake);
+      document.addEventListener("visibilitychange", handleWake);
     }
 
     const ro =
@@ -619,9 +643,14 @@ export const HorizonAuraCanvas = memo(function HorizonAuraCanvas({
     return () => {
       disposed = true;
       if (rafId) window.cancelAnimationFrame(rafId);
+      if (typeof window !== "undefined") {
+        window.removeEventListener("focus", handleWake);
+        document.removeEventListener("visibilitychange", handleWake);
+      }
       ro?.disconnect();
-      if (gl && prog) {
-        gl.deleteProgram(prog);
+      if (gl) {
+        if (prog) gl.deleteProgram(prog);
+        gl.getExtension("WEBGL_lose_context")?.loseContext();
       }
     };
   }, [reducedMotion]);

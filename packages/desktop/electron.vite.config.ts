@@ -53,9 +53,6 @@ export default defineConfig({
             if (id.includes("node_modules/lucide-react")) {
               return "vendor-icons";
             }
-            if (id.includes("locales-30")) {
-              return "locales-extra";
-            }
             if (id.includes("components/chat/ChatCanvas")) {
               return "chat-canvas";
             }

@@ -15,22 +15,69 @@ import {
 
 export { SUPPORTED_LOCALES, type SupportedLocaleDescriptor };
 
-type ExtraLocaleMap = Readonly<
-  Record<Exclude<ResolvedLocale, "en-US" | "zh-CN">, Readonly<Record<string, string>>>
->;
+type ExtraLocaleCode = Exclude<ResolvedLocale, "en-US" | "zh-CN">;
+type LocaleDict = Readonly<Record<string, string>>;
 
-let extraLocalesCache: ExtraLocaleMap | null = null;
-let extraLocalesPromise: Promise<ExtraLocaleMap> | null = null;
+const LOCALE_LOADERS: Readonly<
+  Record<ExtraLocaleCode, () => Promise<{ readonly default: LocaleDict }>>
+> = {
+  "zh-TW": () => import("./locales/zh-tw.js"),
+  ja: () => import("./locales/ja.js"),
+  ko: () => import("./locales/ko.js"),
+  de: () => import("./locales/de.js"),
+  fr: () => import("./locales/fr.js"),
+  es: () => import("./locales/es.js"),
+  "es-419": () => import("./locales/es-419.js"),
+  "pt-BR": () => import("./locales/pt-br.js"),
+  ru: () => import("./locales/ru.js"),
+  it: () => import("./locales/it.js"),
+  nl: () => import("./locales/nl.js"),
+  pl: () => import("./locales/pl.js"),
+  tr: () => import("./locales/tr.js"),
+  vi: () => import("./locales/vi.js"),
+  th: () => import("./locales/th.js"),
+  id: () => import("./locales/id.js"),
+  ms: () => import("./locales/ms.js"),
+  fil: () => import("./locales/fil.js"),
+  hi: () => import("./locales/hi.js"),
+  bn: () => import("./locales/bn.js"),
+  cs: () => import("./locales/cs.js"),
+  fi: () => import("./locales/fi.js"),
+  kk: () => import("./locales/kk.js"),
+  ro: () => import("./locales/ro.js"),
+  si: () => import("./locales/si.js"),
+  sv: () => import("./locales/sv.js"),
+  uk: () => import("./locales/uk.js"),
+  uz: () => import("./locales/uz.js"),
+};
 
-export function preloadExtraLocales(): Promise<ExtraLocaleMap> {
-  if (extraLocalesCache) return Promise.resolve(extraLocalesCache);
-  if (!extraLocalesPromise) {
-    extraLocalesPromise = import("./locales-30.js").then((mod) => {
-      extraLocalesCache = mod.EXTRA_LOCALE_MESSAGES;
-      return extraLocalesCache;
-    });
+const loadedLocaleCache: Partial<Record<ExtraLocaleCode, LocaleDict>> = {};
+const inFlightLocaleLoads: Partial<Record<ExtraLocaleCode, Promise<LocaleDict>>> = {};
+
+export function loadLocaleBundle(locale: ExtraLocaleCode): Promise<LocaleDict> {
+  const cached = loadedLocaleCache[locale];
+  if (cached) return Promise.resolve(cached);
+  const existing = inFlightLocaleLoads[locale];
+  if (existing) return existing;
+  const promise = LOCALE_LOADERS[locale]().then((mod) => {
+    loadedLocaleCache[locale] = mod.default;
+    return mod.default;
+  });
+  inFlightLocaleLoads[locale] = promise;
+  return promise;
+}
+
+export async function preloadExtraLocales(
+  locale?: ExtraLocaleCode,
+): Promise<Readonly<Partial<Record<ExtraLocaleCode, LocaleDict>>>> {
+  if (locale) {
+    await loadLocaleBundle(locale);
+    return loadedLocaleCache;
   }
-  return extraLocalesPromise;
+  await Promise.all(
+    (Object.keys(LOCALE_LOADERS) as ExtraLocaleCode[]).map((code) => loadLocaleBundle(code)),
+  );
+  return loadedLocaleCache;
 }
 
 /**
@@ -1876,7 +1923,7 @@ export function translateMessage(
   } else if (locale === "en-US") {
     raw = EN_US_MESSAGES[key] ?? key;
   } else {
-    const extraTable = extraLocalesCache?.[locale];
+    const extraTable = loadedLocaleCache[locale];
     raw = extraTable?.[key] ?? EN_US_MESSAGES[key] ?? key;
   }
   if (!vars) return raw;
@@ -1913,9 +1960,9 @@ export function I18nProvider({
   const [extraPackRev, setExtraPackRev] = useState(0);
 
   useEffect(() => {
-    if (locale === "en-US" || locale === "zh-CN" || extraLocalesCache) return;
+    if (locale === "en-US" || locale === "zh-CN" || loadedLocaleCache[locale]) return;
     let active = true;
-    void preloadExtraLocales().then(() => {
+    void loadLocaleBundle(locale).then(() => {
       if (active) setExtraPackRev((v) => v + 1);
     });
     return () => {

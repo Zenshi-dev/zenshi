@@ -3399,6 +3399,13 @@ const ChatMessageRow = memo(function ChatMessageRow({
   const [workSummaryExpanded, setWorkSummaryExpanded] = useState<boolean>(() =>
     Boolean(workSummaryExpandOverrides.get(workSummaryKey)),
   );
+  const [liveWorkNowMs, setLiveWorkNowMs] = useState<number>(() => Date.now());
+  useEffect(() => {
+    if (!isActiveStreaming || isUser) return;
+    setLiveWorkNowMs(Date.now());
+    const id = setInterval(() => setLiveWorkNowMs(Date.now()), 1000);
+    return () => clearInterval(id);
+  }, [isActiveStreaming, isUser]);
   const userTextRef = useRef<HTMLParagraphElement | null>(null);
   const streamProseRef = useRef<HTMLDivElement | null>(null);
   const prevStreamLenRef = useRef<number>(msg.content.length);
@@ -3833,13 +3840,28 @@ const ChatMessageRow = memo(function ChatMessageRow({
               ) : null;
             };
 
-            // Collapse completed multi-step intermediate work into one summary row.
-            const hasTrailingText =
+            // Collapse intermediate multi-step work BOTH while streaming AND after completion
+            // (so completed thoughts/tool calls stay neatly folded under `已工作 Xs >` during runs).
+            const tailIsStreamingText =
               resolvedSegments.length > 0 &&
               resolvedSegments[resolvedSegments.length - 1]?.kind === "text";
-            const splitIdx = hasTrailingText ? resolvedSegments.length - 1 : resolvedSegments.length;
+            const tailIsLiveThinking =
+              isActiveStreaming &&
+              tailSeg?.kind === "thinking" &&
+              tailSeg.durationMs === undefined;
+            const tailIsRunningTools =
+              isActiveStreaming &&
+              tailSeg?.kind === "tools" &&
+              tailSeg.toolCallIds.some((id) => toolById.get(id)?.status === "running");
+            const keepTailOutsideFold =
+              tailIsStreamingText || tailIsLiveThinking || tailIsRunningTools;
+            const splitIdx = keepTailOutsideFold
+              ? resolvedSegments.length - 1
+              : resolvedSegments.length;
             const workSegments = resolvedSegments.slice(0, splitIdx);
-            const trailingTextSeg = hasTrailingText ? resolvedSegments[resolvedSegments.length - 1] : null;
+            const trailingLiveSeg = keepTailOutsideFold
+              ? resolvedSegments[resolvedSegments.length - 1]
+              : null;
             const workToolCalls = (msg.toolCalls ?? []).filter((tc) => !isStepOrFocusToolName(tc.name));
             const workStepCount = workSegments.reduce((acc, s) => {
               if (s.kind === "tools") return acc + (Array.isArray(s.toolCallIds) ? s.toolCallIds.length : 0);
@@ -3847,16 +3869,20 @@ const ChatMessageRow = memo(function ChatMessageRow({
               return acc;
             }, 0);
             const workErrorCount = workToolCalls.filter((tc) => tc.status === "error").length;
-            const shouldGroupWork =
-              !isActiveStreaming &&
-              workSegments.length >= 2 &&
-              workStepCount >= 2;
+            const shouldGroupWork = isActiveStreaming
+              ? workSegments.length >= 1 && workStepCount >= 1
+              : workSegments.length >= 2 && workStepCount >= 2;
+            const effectiveDurationMs = isActiveStreaming
+              ? Math.max(totalTurnDurationMs, Math.max(1000, liveWorkNowMs - msg.createdAt))
+              : totalTurnDurationMs;
             const workDurationLabel =
-              totalTurnDurationMs >= 60_000
-                ? `${Math.floor(totalTurnDurationMs / 60_000)}m ${Math.round((totalTurnDurationMs % 60_000) / 1000)}s`
-                : totalTurnDurationMs >= 1000
-                  ? `${(totalTurnDurationMs / 1000).toFixed(1)}s`
-                  : `${totalTurnDurationMs}ms`;
+              effectiveDurationMs >= 60_000
+                ? `${Math.floor(effectiveDurationMs / 60_000)}m ${Math.round((effectiveDurationMs % 60_000) / 1000)}s`
+                : effectiveDurationMs >= 1000
+                  ? isActiveStreaming
+                    ? `${Math.round(effectiveDurationMs / 1000)}s`
+                    : `${(effectiveDurationMs / 1000).toFixed(1)}s`
+                  : `${effectiveDurationMs}ms`;
 
             const workSummaryButton = shouldGroupWork ? (
               <button
@@ -3899,7 +3925,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
                     <ConsolidatedStepsHeaderAndCard
                       plan={consolidatedPlan}
                       isRunning={isActiveStreaming}
-                      durationMs={totalTurnDurationMs}
+                      durationMs={effectiveDurationMs}
                       leadingControl={workSummaryButton}
                     />
                     {workSummaryExpanded ? (
@@ -3914,7 +3940,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
                       <ConsolidatedStepsHeaderAndCard
                         plan={consolidatedPlan}
                         isRunning={isActiveStreaming}
-                        durationMs={totalTurnDurationMs}
+                        durationMs={effectiveDurationMs}
                       />
                     ) : null}
 
@@ -3942,7 +3968,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
                   </>
                 )}
 
-                {trailingTextSeg ? renderSegment(trailingTextSeg, resolvedSegments.length - 1) : null}
+                {trailingLiveSeg ? renderSegment(trailingLiveSeg, resolvedSegments.length - 1) : null}
 
                 {waitingPostToolThinking ? (
                   <ThinkingDisclosure

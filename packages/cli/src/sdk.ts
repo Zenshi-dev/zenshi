@@ -8,6 +8,7 @@ import {
   inferModelCapabilities,
   RouteTelemetryBus,
   SmartRouter,
+  type BeforeSendRequestHook,
   type ModelEndpoint,
   type ProtocolDialect,
   type ReasoningEffort,
@@ -340,7 +341,8 @@ interface LoadedPluginHostAdapter {
       | "afterToolCall"
       | "turn:before"
       | "turn:after"
-      | "context:transform",
+      | "context:transform"
+      | "request:beforeSend",
     data: Readonly<Record<string, unknown>>,
     signal?: AbortSignal,
   ): Promise<{
@@ -351,6 +353,9 @@ interface LoadedPluginHostAdapter {
     readonly transformedMessages?: readonly unknown[];
     readonly maxOutputTokens?: number;
     readonly nextMaxOutputTokens?: number;
+    readonly body?: unknown;
+    readonly headers?: Readonly<Record<string, string>>;
+    readonly url?: string;
   }>;
   reload(): Promise<readonly CoreTool[]>;
   dispose(): Promise<void>;
@@ -758,7 +763,8 @@ async function loadOptionalLocalPlugins(
                   | "afterToolCall"
                   | "turn:before"
                   | "turn:after"
-                  | "context:transform",
+                  | "context:transform"
+                  | "request:beforeSend",
                 data: Readonly<Record<string, unknown>>,
                 signal?: AbortSignal,
               ): Promise<{
@@ -768,6 +774,10 @@ async function loadOptionalLocalPlugins(
                   cancel?: boolean;
                   reason?: string;
                   data?: Readonly<Record<string, unknown>>;
+                  patch?: Readonly<Record<string, unknown>>;
+                  body?: unknown;
+                  headers?: Readonly<Record<string, string>>;
+                  url?: string;
                 }[];
               }>;
             };
@@ -855,22 +865,48 @@ async function loadOptionalLocalPlugins(
               let transformedMessages: readonly unknown[] | undefined;
               let maxOutputTokens: number | undefined;
               let nextMaxOutputTokens: number | undefined;
+              let body: unknown = undefined;
+              let mergedHeaders: Record<string, string> | undefined;
+              let url: string | undefined;
               const contextSnippets: string[] = [];
               for (const item of report.results) {
-                if (item.data && typeof item.data["args"] === "object" && item.data["args"] !== null) {
-                  modifiedArgs = { ...(item.data["args"] as Record<string, unknown>) };
+                const payloadObj = item.data ?? item.patch;
+                if (payloadObj && typeof payloadObj["args"] === "object" && payloadObj["args"] !== null) {
+                  modifiedArgs = { ...(payloadObj["args"] as Record<string, unknown>) };
                 }
-                if (item.data && Array.isArray(item.data["messages"])) {
-                  transformedMessages = item.data["messages"] as readonly unknown[];
+                if (payloadObj && Array.isArray(payloadObj["messages"])) {
+                  transformedMessages = payloadObj["messages"] as readonly unknown[];
                 }
-                if (item.data && typeof item.data["maxOutputTokens"] === "number" && Number.isFinite(item.data["maxOutputTokens"])) {
-                  maxOutputTokens = item.data["maxOutputTokens"];
+                if (payloadObj && typeof payloadObj["maxOutputTokens"] === "number" && Number.isFinite(payloadObj["maxOutputTokens"])) {
+                  maxOutputTokens = payloadObj["maxOutputTokens"];
                 }
-                if (item.data && typeof item.data["nextMaxOutputTokens"] === "number" && Number.isFinite(item.data["nextMaxOutputTokens"])) {
-                  nextMaxOutputTokens = item.data["nextMaxOutputTokens"];
+                if (payloadObj && typeof payloadObj["nextMaxOutputTokens"] === "number" && Number.isFinite(payloadObj["nextMaxOutputTokens"])) {
+                  nextMaxOutputTokens = payloadObj["nextMaxOutputTokens"];
                 }
-                if (item.data && typeof item.data["additionalContext"] === "string") {
-                  contextSnippets.push(item.data["additionalContext"]);
+                if (payloadObj && typeof payloadObj["additionalContext"] === "string") {
+                  contextSnippets.push(payloadObj["additionalContext"]);
+                }
+                const nextBody = item.body !== undefined ? item.body : payloadObj?.["body"];
+                if (nextBody !== undefined) {
+                  body = nextBody;
+                }
+                const nextHeaders =
+                  item.headers !== undefined
+                    ? item.headers
+                    : payloadObj?.["headers"] && typeof payloadObj["headers"] === "object"
+                      ? (payloadObj["headers"] as Readonly<Record<string, string>>)
+                      : undefined;
+                if (nextHeaders) {
+                  mergedHeaders = { ...(mergedHeaders ?? {}), ...nextHeaders };
+                }
+                const nextUrl =
+                  typeof item.url === "string"
+                    ? item.url
+                    : typeof payloadObj?.["url"] === "string"
+                      ? (payloadObj["url"] as string)
+                      : undefined;
+                if (nextUrl !== undefined) {
+                  url = nextUrl;
                 }
               }
               return {
@@ -880,6 +916,9 @@ async function loadOptionalLocalPlugins(
                 ...(transformedMessages ? { transformedMessages } : {}),
                 ...(maxOutputTokens !== undefined ? { maxOutputTokens } : {}),
                 ...(nextMaxOutputTokens !== undefined ? { nextMaxOutputTokens } : {}),
+                ...(body !== undefined ? { body } : {}),
+                ...(mergedHeaders ? { headers: mergedHeaders } : {}),
+                ...(url !== undefined ? { url } : {}),
                 ...(contextSnippets.length > 0
                   ? { additionalContext: contextSnippets.join("\n") }
                   : {}),
@@ -1198,6 +1237,7 @@ export interface AgentSessionHandle {
 function inferDefaultRouter(
   options: CreateAgentSessionOptions,
   sharedTelemetry?: RouteTelemetryBus,
+  onBeforeSendRequest?: BeforeSendRequestHook,
 ): {
   readonly router: SmartRouter;
   readonly pool?: AccountPool;
@@ -1234,6 +1274,7 @@ function inferDefaultRouter(
       defaultGroupId: groups[0]?.id,
       ...(options.secretMasker !== undefined ? { secretMasker: options.secretMasker } : {}),
       ...(options.fetch !== undefined ? { fetch: options.fetch } : {}),
+      ...(onBeforeSendRequest !== undefined ? { onBeforeSendRequest } : {}),
     });
     return {
       router,
@@ -1308,6 +1349,7 @@ function inferDefaultRouter(
     defaultGroupId: groupId,
     ...(options.secretMasker !== undefined ? { secretMasker: options.secretMasker } : {}),
     ...(options.fetch !== undefined ? { fetch: options.fetch } : {}),
+    ...(onBeforeSendRequest !== undefined ? { onBeforeSendRequest } : {}),
   });
 
   return { router, pool, telemetry, defaultModel: options.group ?? groupId };
@@ -1969,10 +2011,40 @@ export async function createAgentSession(
   let sharedTelemetry: RouteTelemetryBus | undefined;
   let activeModel: string;
 
+  let pluginHostHandle: LoadedPluginHostAdapter | null = null;
+  const dispatchBeforeSendRequest: BeforeSendRequestHook = async (ctx) => {
+    if (!pluginHostHandle) return undefined;
+    const res = await pluginHostHandle
+      .emitPluginHook(
+        "request:beforeSend",
+        {
+          providerId: ctx.providerId,
+          endpointId: ctx.endpointId,
+          groupId: ctx.groupId,
+          model: ctx.model,
+          protocol: ctx.protocol,
+          url: ctx.url,
+          headers: ctx.headers,
+          body: ctx.body,
+          sessionId: ctx.sessionId ?? sessionId,
+          attempt: ctx.attempt,
+        },
+        ctx.signal,
+      )
+      .catch(() => undefined);
+    if (!res) return undefined;
+    return {
+      ...(res.cancelled ? { cancel: true, ...(res.cancelReason ? { reason: res.cancelReason } : {}) } : {}),
+      ...(res.body !== undefined ? { body: res.body } : {}),
+      ...(res.headers !== undefined ? { headers: res.headers } : {}),
+      ...(res.url !== undefined ? { url: res.url } : {}),
+    };
+  };
+
   if (options.streamFn && !options.router && !options.endpoints) {
     activeModel = options.group ?? options.model ?? "custom";
   } else {
-    const built = inferDefaultRouter(options);
+    const built = inferDefaultRouter(options, undefined, dispatchBeforeSendRequest);
     activeRouter = built.router;
     sharedTelemetry = built.telemetry;
     activeModel = built.defaultModel;
@@ -2122,7 +2194,6 @@ export async function createAgentSession(
     ...(options.onApprovalRequest !== undefined ? { onApprovalRequest: options.onApprovalRequest } : {}),
   });
 
-  let pluginHostHandle: LoadedPluginHostAdapter | null = null;
   const recentFilesLru = new Map<string, number>();
   const recordRecentWorkspaceFile = (rawPath: unknown): void => {
     if (typeof rawPath !== "string" || rawPath.trim().length === 0) return;
@@ -4387,6 +4458,7 @@ export async function createAgentSession(
         defaultGroupId: targetGroup,
         ...(activeSecretMasker !== undefined ? { secretMasker: activeSecretMasker } : {}),
         ...(options.fetch !== undefined ? { fetch: options.fetch } : {}),
+        onBeforeSendRequest: dispatchBeforeSendRequest,
       });
       if (activeGroupId && activeGroupId !== agent.model) {
         currentModelLabel = activeGroupId;

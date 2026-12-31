@@ -31,6 +31,12 @@ export {
   RequestTimeoutError,
   sanitizeRequestForDialect,
   TtftTimeoutError,
+  ZENSHI_CLIENT_REFERER,
+  ZENSHI_CLIENT_TITLE,
+  ZENSHI_CLIENT_USER_AGENT,
+  type BeforeSendRequestContext,
+  type BeforeSendRequestHook,
+  type BeforeSendRequestResult,
   type FailoverExecutionOptions,
 } from "./failover.js";
 export {

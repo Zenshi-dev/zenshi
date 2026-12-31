@@ -181,4 +181,84 @@ describe("Conversation Revert UX & Modal", () => {
     expect(convOnlyHtml).toContain("仅会还原对话；您的文件将保持不变。");
     expect(convOnlyHtml).toContain("opacity-40 grayscale");
   });
+
+  it("folds completed intermediate thinking and tool steps into worked-summary-group even while streaming", () => {
+    const workingSession: SessionDetail = {
+      ...makeSampleSession(),
+      summary: {
+        ...makeSampleSession().summary,
+        status: "working",
+      },
+      messages: [
+        {
+          id: "msg-u1",
+          parentId: null,
+          role: "user",
+          content: "检查插件系统接口",
+          createdAt: 1700000001000,
+        },
+        {
+          id: "msg-a1",
+          parentId: "msg-u1",
+          role: "assistant",
+          content: "",
+          createdAt: 1700000002000,
+          toolCalls: [
+            {
+              id: "tc-1",
+              name: "bash",
+              argsSummary: "rg -n request:beforeSend",
+              argsJson: '{"command":"rg -n request:beforeSend"}',
+              status: "done",
+              durationMs: 120,
+              output: "matched",
+            },
+          ],
+          segments: [
+            {
+              id: "seg-think-1",
+              kind: "thinking",
+              thinking: "先搜索现有 hook 列表",
+              startedAt: 1700000002000,
+              durationMs: 800,
+            },
+            {
+              id: "seg-tools-1",
+              kind: "tools",
+              toolCallIds: ["tc-1"],
+            },
+            {
+              id: "seg-think-live",
+              kind: "thinking",
+              thinking: "正在整理最终方案",
+              startedAt: 1700000003000,
+            },
+          ],
+        },
+      ],
+    };
+
+    const html = renderToStaticMarkup(
+      <I18nProvider mode="zh-CN">
+        <ChatCanvas
+          session={workingSession}
+          userName="Tester"
+          conversationWidth="medium"
+          savedScrollTop={0}
+          onScrollPositionChange={() => {}}
+          onForkMessage={() => {}}
+          onRevertMessage={() => {}}
+          onOpenArtifact={() => {}}
+          onCancelQueued={() => {}}
+          onReorderQueued={() => {}}
+          onQuickPrompt={() => {}}
+        />
+      </I18nProvider>,
+    );
+
+    expect(html).toContain('data-testid="worked-summary-group"');
+    expect(html).toContain("已工作");
+    // Prior completed tool details should be collapsed by default (not expanded raw in the stream)
+    expect(html).not.toContain("rg -n request:beforeSend");
+  });
 });

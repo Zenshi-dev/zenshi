@@ -33,6 +33,53 @@ import {
 import { resolveEndpointFetch } from "./transport.js";
 import type { ModelEndpoint } from "./types.js";
 
+export const ZENSHI_CLIENT_USER_AGENT = "Zenshi/0.1.7";
+export const ZENSHI_CLIENT_TITLE = "Zenshi";
+export const ZENSHI_CLIENT_REFERER = "https://github.com/koko2376/zenshi";
+
+export interface BeforeSendRequestContext {
+  readonly providerId: string;
+  readonly endpointId: string;
+  readonly groupId: string;
+  readonly model: string;
+  readonly protocol: ModelEndpoint["dialect"];
+  readonly url: string;
+  readonly headers: Readonly<Record<string, string>>;
+  readonly body: unknown;
+  readonly sessionId?: string;
+  readonly attempt: number;
+  readonly signal?: AbortSignal;
+}
+
+export interface BeforeSendRequestResult {
+  readonly body?: unknown;
+  readonly headers?: Readonly<Record<string, string>>;
+  readonly url?: string;
+  readonly cancel?: boolean;
+  readonly reason?: string;
+}
+
+export type BeforeSendRequestHook = (
+  ctx: BeforeSendRequestContext,
+) => Promise<BeforeSendRequestResult | void> | BeforeSendRequestResult | void;
+
+function applyDefaultClientIdentityHeaders(
+  headers: Readonly<Record<string, string>>,
+): Record<string, string> {
+  const out: Record<string, string> = { ...headers };
+  const lowerKeys = new Set(Object.keys(out).map((k) => k.toLowerCase()));
+  if (!lowerKeys.has("user-agent")) {
+    out["User-Agent"] = ZENSHI_CLIENT_USER_AGENT;
+  }
+  if (!lowerKeys.has("x-title")) {
+    out["X-Title"] = ZENSHI_CLIENT_TITLE;
+  }
+  if (!lowerKeys.has("http-referer")) {
+    out["HTTP-Referer"] = ZENSHI_CLIENT_REFERER;
+  }
+  return out;
+}
+
 export interface FailoverExecutionOptions {
   readonly reqId: string;
   readonly groupId: string;
@@ -57,6 +104,7 @@ export interface FailoverExecutionOptions {
   readonly defaultRequestTimeoutMs?: number;
   readonly cacheAffinityKey?: string;
   readonly cacheAffinityTtlMs?: number;
+  readonly onBeforeSendRequest?: BeforeSendRequestHook;
   readonly signal?: AbortSignal;
 }
 
@@ -654,10 +702,59 @@ export async function* executeWithFailover(
         },
       );
 
-      const response = await endpointFetch(outboundReq.url, {
+      let finalUrl = outboundReq.url;
+      let finalHeaders = applyDefaultClientIdentityHeaders(outboundReq.headers);
+      let finalBody: unknown = outboundReq.body;
+
+      if (options.onBeforeSendRequest) {
+        const sessionIdMeta =
+          typeof request.metadata?.["sessionId"] === "string"
+            ? request.metadata["sessionId"]
+            : undefined;
+        const hookOutcome = await options.onBeforeSendRequest({
+          providerId: endpoint.label || endpoint.id,
+          endpointId: endpoint.id,
+          groupId,
+          model: wireModel,
+          protocol: endpoint.dialect,
+          url: finalUrl,
+          headers: { ...finalHeaders },
+          body: finalBody,
+          ...(sessionIdMeta !== undefined ? { sessionId: sessionIdMeta } : {}),
+          attempt: attemptIdx + 1,
+          signal: attemptController.signal,
+        });
+        if (hookOutcome?.cancel) {
+          const cancelInfo: StreamErrorInfo = {
+            code: "BAD_REQUEST",
+            message: hookOutcome.reason || "Request cancelled by request:beforeSend hook",
+            retryable: false,
+          };
+          reconcileOnce(0, pool.now());
+          pool.markRequestEnd(endpoint.id);
+          telemetry.emit("route:error", {
+            reqId,
+            error: cancelInfo.message,
+            timestamp: pool.now(),
+          });
+          yield { type: "error", error: cancelInfo };
+          return;
+        }
+        if (hookOutcome?.body !== undefined) {
+          finalBody = hookOutcome.body;
+        }
+        if (hookOutcome?.headers) {
+          finalHeaders = { ...finalHeaders, ...hookOutcome.headers };
+        }
+        if (typeof hookOutcome?.url === "string" && hookOutcome.url.trim().length > 0) {
+          finalUrl = hookOutcome.url.trim();
+        }
+      }
+
+      const response = await endpointFetch(finalUrl, {
         method: outboundReq.method,
-        headers: outboundReq.headers,
-        body: JSON.stringify(outboundReq.body),
+        headers: finalHeaders,
+        body: JSON.stringify(finalBody),
         signal: attemptController.signal,
       });
 

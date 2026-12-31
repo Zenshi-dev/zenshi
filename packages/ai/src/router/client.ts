@@ -13,7 +13,10 @@ import {
 } from "../ir.js";
 import { restoreStreamEvents, type SecretMasker } from "../privacy/secret-masker.js";
 import { RouteTelemetryBus } from "../telemetry.js";
-import { executeWithFailover } from "./failover.js";
+import {
+  executeWithFailover,
+  type BeforeSendRequestHook,
+} from "./failover.js";
 import { AccountPool } from "./pool.js";
 import { StrategyPlanner } from "./strategies.js";
 import { createLocalAwareFetch } from "./transport.js";
@@ -34,6 +37,8 @@ export interface SmartRouterOptions {
   readonly secretMasker?: SecretMasker;
   /** Injectable `fetch` implementation (defaults to global Node 24 native `fetch`). */
   readonly fetch?: typeof globalThis.fetch;
+  /** Optional unified pre-send hook fired after provider selection & protocol encoding on every attempt. */
+  readonly onBeforeSendRequest?: BeforeSendRequestHook;
 }
 
 export interface RouterStreamOptions {
@@ -63,6 +68,7 @@ export class SmartRouter {
   private readonly secretMasker?: SecretMasker;
   private readonly fetchImpl: typeof globalThis.fetch;
   private readonly hasCustomFetch: boolean;
+  private readonly onBeforeSendRequest?: BeforeSendRequestHook;
 
   constructor(options: SmartRouterOptions) {
     this.pool = options.pool;
@@ -75,6 +81,7 @@ export class SmartRouter {
     this.secretMasker = options.secretMasker;
     this.hasCustomFetch = options.fetch !== undefined;
     this.fetchImpl = options.fetch ?? createLocalAwareFetch();
+    this.onBeforeSendRequest = options.onBeforeSendRequest;
   }
 
   /** List all configured routing groups. */
@@ -134,6 +141,9 @@ export class SmartRouter {
         : {}),
       ...(this.defaultRequestTimeoutMs !== undefined
         ? { defaultRequestTimeoutMs: this.defaultRequestTimeoutMs }
+        : {}),
+      ...(this.onBeforeSendRequest !== undefined
+        ? { onBeforeSendRequest: this.onBeforeSendRequest }
         : {}),
       ...(options?.signal !== undefined ? { signal: options.signal } : {}),
     });

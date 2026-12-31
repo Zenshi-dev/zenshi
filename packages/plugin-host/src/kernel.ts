@@ -792,11 +792,14 @@ export class MicroSeamKernel {
     let cancelled = false;
     let cancelReason: string | undefined;
 
+    let currentData: Record<string, unknown> = { ...data };
+
     for (const reg of registrations) {
+      const snapshotData: Readonly<Record<string, unknown>> = { ...currentData };
       const guarded = await executeGuarded(
         reg.pluginId,
         `hook:${event}`,
-        (innerSignal) => reg.handler({ event, data, signal: innerSignal }),
+        (innerSignal) => reg.handler({ event, data: snapshotData, signal: innerSignal }),
         {
           timeoutMs: reg.timeoutMs,
           failurePolicy: reg.failurePolicy,
@@ -816,11 +819,44 @@ export class MicroSeamKernel {
 
       if (guarded.value) {
         results.push(guarded.value);
+        // Pipeline sequential modifications (e.g. multiple `request:beforeSend` plugins)
+        const patchObj =
+          guarded.value.patch && typeof guarded.value.patch === "object"
+            ? guarded.value.patch
+            : undefined;
+        const nextBody =
+          guarded.value.body !== undefined ? guarded.value.body : patchObj?.["body"];
+        if (nextBody !== undefined) {
+          currentData = { ...currentData, body: nextBody };
+        }
+        const nextHeaders =
+          guarded.value.headers !== undefined
+            ? guarded.value.headers
+            : patchObj?.["headers"] && typeof patchObj["headers"] === "object"
+              ? (patchObj["headers"] as Readonly<Record<string, string>>)
+              : undefined;
+        if (nextHeaders !== undefined) {
+          const prevHeaders =
+            currentData["headers"] && typeof currentData["headers"] === "object"
+              ? (currentData["headers"] as Record<string, string>)
+              : {};
+          currentData = { ...currentData, headers: { ...prevHeaders, ...nextHeaders } };
+        }
+        const nextUrl =
+          typeof guarded.value.url === "string"
+            ? guarded.value.url
+            : typeof patchObj?.["url"] === "string"
+              ? (patchObj["url"] as string)
+              : undefined;
+        if (nextUrl !== undefined) {
+          currentData = { ...currentData, url: nextUrl };
+        }
         if (guarded.value.cancel) {
           cancelled = true;
           if (guarded.value.reason && !cancelReason) {
             cancelReason = guarded.value.reason;
           }
+          break;
         }
       }
     }

@@ -350,6 +350,7 @@ interface MainSessionRecord {
   }[];
   remoteSessionId?: string;
   activeAssistantMsgId?: string;
+  activeRunToken?: string;
   abortedAssistantMsgIds?: Set<string>;
   needsParagraphBreak?: boolean;
   remoteLeafByMsgId?: Map<string, string | null>;
@@ -1767,6 +1768,72 @@ class DesktopMainRuntime {
         return;
       }
 
+      const commitMidTurnUserAndStartNextAssistant = (
+        userText: string,
+        prefix: "steer" | "followup",
+      ): void => {
+        const now = Date.now();
+        // 1. Freeze the previous assistant message cleanly so its turn settles above the user bubble
+        const prevFrozen: ChatMessageItem = {
+          ...activeMsg,
+          ...(activeMsg.thinking && activeMsg.thinkingDurationMs === undefined
+            ? { thinkingDurationMs: Math.max(1000, now - activeMsg.createdAt) }
+            : {}),
+          ...(activeMsg.segments
+            ? { segments: freezeTrailingThinkingSegment(activeMsg.segments, now) }
+            : {}),
+        };
+        mappedSession.messages[msgIdx] = prevFrozen;
+        this.emitEvent({
+          type: "session:message",
+          payload: { sessionId, message: prevFrozen },
+        });
+
+        // 2. Append the user's queued/steering message bubble so it is never swallowed
+        const userMsg: ChatMessageItem = {
+          id: `msg-${prefix}-${crypto.randomUUID().slice(0, 8)}`,
+          parentId: prevFrozen.id,
+          role: "user",
+          content: userText,
+          createdAt: now,
+        };
+        mappedSession.messages.push(userMsg);
+        this.emitEvent({
+          type: "session:message",
+          payload: { sessionId, message: userMsg },
+        });
+
+        // 3. Open a fresh assistant message slot for the upcoming reply so new steps land BELOW the user bubble
+        const nextAssistant: ChatMessageItem = {
+          id: `msg-asst-${crypto.randomUUID().slice(0, 8)}`,
+          parentId: userMsg.id,
+          role: "assistant",
+          content: "",
+          segments: [],
+          toolCalls: [],
+          createdAt: now + 1,
+        };
+        mappedSession.messages.push(nextAssistant);
+        mappedSession.activeAssistantMsgId = nextAssistant.id;
+        mappedSession.needsParagraphBreak = false;
+        mappedSession.summary = {
+          ...mappedSession.summary,
+          leafId: nextAssistant.id,
+          messageCount: mappedSession.messages.length,
+          updatedAt: now + 1,
+          lastPromptAt: now,
+        };
+        this.emitEvent({
+          type: "session:message",
+          payload: { sessionId, message: nextAssistant },
+        });
+        this.emitEvent({
+          type: "session:updated",
+          payload: { session: mappedSession.summary },
+        });
+        this.schedulePersistSessions();
+      };
+
       if (evType === "steering_injected") {
         const rawTexts = Array.isArray(ev["texts"])
           ? ev["texts"].filter((x): x is string => typeof x === "string" && x.trim().length > 0)
@@ -1787,28 +1854,8 @@ class DesktopMainRuntime {
             type: "session:queue",
             payload: { sessionId, queuedTurns: [...mappedSession.queuedTurns] },
           });
-          // Echo injected steering instruction as a user message in the transcript so
-          // users see immediately that mid-turn guidance was delivered.
           const echoedText = singleText || consumedList.join("\n\n");
-          const echoedMsg: ChatMessageItem = {
-            id: `msg-steer-${crypto.randomUUID().slice(0, 8)}`,
-            parentId: mappedSession.summary.leafId ?? null,
-            role: "user",
-            content: echoedText,
-            createdAt: Date.now(),
-          };
-          mappedSession.messages.push(echoedMsg);
-          mappedSession.summary = {
-            ...mappedSession.summary,
-            messageCount: mappedSession.messages.length,
-            updatedAt: echoedMsg.createdAt,
-            lastPromptAt: echoedMsg.createdAt,
-          };
-          this.emitEvent({
-            type: "session:message",
-            payload: { sessionId, message: echoedMsg },
-          });
-          this.schedulePersistSessions();
+          commitMidTurnUserAndStartNextAssistant(echoedText, "steer");
         }
         return;
       }
@@ -1820,16 +1867,20 @@ class DesktopMainRuntime {
             : typeof ev["prompt"] === "string"
               ? ev["prompt"]
               : "";
-        if (promptText) {
-          const qIdx = mappedSession.queuedTurns.findIndex(
+        if (promptText.trim().length > 0) {
+          let qIdx = mappedSession.queuedTurns.findIndex(
             (q) => q.mode === "followUp" && q.text.trim() === promptText.trim(),
           );
+          if (qIdx < 0) {
+            qIdx = mappedSession.queuedTurns.findIndex((q) => q.mode === "followUp");
+          }
           if (qIdx >= 0) {
-            mappedSession.queuedTurns.splice(qIdx, 1);
+            const dequeued = mappedSession.queuedTurns.splice(qIdx, 1)[0]!;
             this.emitEvent({
               type: "session:queue",
               payload: { sessionId, queuedTurns: [...mappedSession.queuedTurns] },
             });
+            commitMidTurnUserAndStartNextAssistant(dequeued.text || promptText, "followup");
           }
         }
         return;
@@ -3364,6 +3415,7 @@ class DesktopMainRuntime {
         };
         rec.messages.push(assistantMsg);
         rec.activeAssistantMsgId = assistantId;
+        rec.activeRunToken = assistantId;
         this.emitEvent({ type: "session:message", payload: { sessionId, message: assistantMsg } });
 
         const routerState = buildEngineRouterPayload(this.workspace.getSettings().routing);
@@ -3393,12 +3445,19 @@ class DesktopMainRuntime {
               ...(images.length > 0 ? { images } : {}),
             })
             .then((runSummary) => {
+              const isCurrentRun = rec.activeRunToken === assistantId;
+              const finalAssistantId =
+                isCurrentRun && rec.activeAssistantMsgId ? rec.activeAssistantMsgId : assistantId;
               const wasAborted =
-                Boolean(rec.abortedAssistantMsgIds?.has(assistantId)) ||
-                runSummary?.stopReason === "cancelled";
+                Boolean(
+                  rec.abortedAssistantMsgIds?.has(assistantId) ||
+                    rec.abortedAssistantMsgIds?.has(finalAssistantId),
+                ) || runSummary?.stopReason === "cancelled";
               rec.abortedAssistantMsgIds?.delete(assistantId);
-              if (rec.activeAssistantMsgId === assistantId) {
+              rec.abortedAssistantMsgIds?.delete(finalAssistantId);
+              if (isCurrentRun || rec.activeAssistantMsgId === assistantId) {
                 delete rec.activeAssistantMsgId;
+                if (isCurrentRun) delete rec.activeRunToken;
               }
               rec.needsParagraphBreak = false;
               const u = runSummary?.usage ?? {};
@@ -3416,7 +3475,7 @@ class DesktopMainRuntime {
                 estimatedCostUsd: costUsd,
               };
 
-              const mIdx = rec.messages.findIndex((m) => m.id === assistantId);
+              const mIdx = rec.messages.findIndex((m) => m.id === finalAssistantId);
               if (mIdx !== -1) {
                 const curAssistant = rec.messages[mIdx]!;
                 const fallbackText =
@@ -3428,7 +3487,7 @@ class DesktopMainRuntime {
                     : null;
                 const nextSegs =
                   fallbackText !== null
-                    ? appendSegmentTextDelta(curAssistant.segments, assistantId, fallbackText)
+                    ? appendSegmentTextDelta(curAssistant.segments, finalAssistantId, fallbackText)
                     : freezeTrailingThinkingSegment(curAssistant.segments);
                 rec.messages[mIdx] = {
                   ...curAssistant,
@@ -3441,7 +3500,7 @@ class DesktopMainRuntime {
                     type: "session:delta",
                     payload: {
                       sessionId,
-                      messageId: assistantId,
+                      messageId: finalAssistantId,
                       delta: fallbackText,
                     },
                   });
@@ -3463,11 +3522,11 @@ class DesktopMainRuntime {
                 rec.remoteLeafByMsgId = new Map();
               }
               if (typeof runSummary?.leafId === "string" && runSummary.leafId) {
-                rec.remoteLeafByMsgId.set(assistantId, runSummary.leafId);
+                rec.remoteLeafByMsgId.set(finalAssistantId, runSummary.leafId);
               }
               const isBackgroundSession = this.activeSessionId !== sessionId;
               const newerTurnRunning =
-                Boolean(rec.activeAssistantMsgId) && rec.activeAssistantMsgId !== assistantId;
+                Boolean(rec.activeAssistantMsgId) && !isCurrentRun;
               const endStopReason =
                 typeof runSummary?.stopReason === "string" ? runSummary.stopReason : "end_turn";
               const endedWithFailure =
@@ -3504,11 +3563,11 @@ class DesktopMainRuntime {
                 rec.messages[mIdx] = {
                   ...curA,
                   content: `${curA.content}${truncNote}`,
-                  segments: appendSegmentTextDelta(curA.segments, assistantId, truncNote),
+                  segments: appendSegmentTextDelta(curA.segments, finalAssistantId, truncNote),
                 };
                 this.emitEvent({
                   type: "session:delta",
-                  payload: { sessionId, messageId: assistantId, delta: truncNote },
+                  payload: { sessionId, messageId: finalAssistantId, delta: truncNote },
                 });
               }
               rec.summary = {
@@ -3556,15 +3615,23 @@ class DesktopMainRuntime {
                 .catch(() => undefined);
             })
             .catch((err) => {
-              const wasAborted = Boolean(rec.abortedAssistantMsgIds?.has(assistantId));
+              const isCurrentRunErr = rec.activeRunToken === assistantId;
+              const errAssistantId =
+                isCurrentRunErr && rec.activeAssistantMsgId ? rec.activeAssistantMsgId : assistantId;
+              const wasAborted = Boolean(
+                rec.abortedAssistantMsgIds?.has(assistantId) ||
+                  rec.abortedAssistantMsgIds?.has(errAssistantId),
+              );
               rec.abortedAssistantMsgIds?.delete(assistantId);
-              if (rec.activeAssistantMsgId === assistantId) {
+              rec.abortedAssistantMsgIds?.delete(errAssistantId);
+              if (isCurrentRunErr || rec.activeAssistantMsgId === assistantId) {
                 delete rec.activeAssistantMsgId;
+                if (isCurrentRunErr) delete rec.activeRunToken;
               }
               rec.needsParagraphBreak = false;
               if (wasAborted) {
                 const newerTurnRunning =
-                  Boolean(rec.activeAssistantMsgId) && rec.activeAssistantMsgId !== assistantId;
+                  Boolean(rec.activeAssistantMsgId) && !isCurrentRunErr;
                 if (!newerTurnRunning) {
                   for (let mi = 0; mi < rec.messages.length; mi++) {
                     const msg = rec.messages[mi]!;

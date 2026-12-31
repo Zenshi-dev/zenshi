@@ -79,8 +79,22 @@ export type PluginHookEvent =
   | "tool:before"
   | "tool:after"
   | "context:transform"
+  | "request:beforeSend"
   | "plugin:reload"
   | (string & {});
+
+export interface RequestBeforeSendHookData {
+  readonly providerId: string;
+  readonly endpointId: string;
+  readonly groupId: string;
+  readonly model: string;
+  readonly protocol: string;
+  readonly url: string;
+  readonly headers: Readonly<Record<string, string>>;
+  readonly body: unknown;
+  readonly sessionId?: string;
+  readonly attempt: number;
+}
 
 export interface PluginHookPayload {
   readonly event: string;
@@ -92,6 +106,12 @@ export interface PluginHookResult {
   readonly cancel?: boolean;
   readonly reason?: string;
   readonly patch?: Readonly<Record<string, unknown>>;
+  /** Optional modified request body returned directly by `request:beforeSend` hooks. */
+  readonly body?: unknown;
+  /** Optional header overrides returned directly by `request:beforeSend` hooks. */
+  readonly headers?: Readonly<Record<string, string>>;
+  /** Optional target URL override returned directly by `request:beforeSend` hooks. */
+  readonly url?: string;
 }
 
 export type PluginHookHandler = (

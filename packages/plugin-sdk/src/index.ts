@@ -74,6 +74,7 @@ export {
   type PluginToolDefinition,
   type PluginToolExecutionContext,
   type PluginToolResult,
+  type RequestBeforeSendHookData,
   type SeamConsumerHandler,
 } from "./context.js";
 

@@ -46,6 +46,56 @@ function maskTokenPrefix(token: string): string {
   return `${prefix}••••••••`;
 }
 
+export interface StreamerSegment {
+  readonly kind: "text" | "blur";
+  readonly value: string;
+}
+
+/**
+ * Matches local-machine paths & identifiers for lightweight visual blur masking
+ * during live streaming/screen sharing:
+ *  - Relative or absolute Windows backslash paths (e.g. `03-示例文档\...\`, `\app-v2\`, `D:\...\`)
+ *  - Tilde/system POSIX paths (`~/...`, `/var/...`, `/opt/...`, `/mnt/...`, `/Volumes/...`)
+ *  - `user@host` shell prompts/identifiers
+ *  - Already-redacted `•••` placeholders
+ * Carefully skips lone JS/JSON escape tokens (`\n`, `\t`, `\r`, `\\`) and version numbers (`nsis-3.0.4.1.7z`).
+ */
+const LOCAL_MACHINE_BLUR_RE =
+  /(?:[A-Za-z]:\\[^\s"'`<>|*?,;，。；：、（）【】]+|(?<![\\A-Za-z0-9])\\[^\s\\"'`<>|*?,;，。；：、（）【】ntr]{2,}[^\s"'`<>|*?,;，。；：、（）【】]*|[^\s"'`<>|*?\\,;，。；：、（）【】]{2,}\\[^\s"'`<>|*?,;，。；：、（）【】]+|~\/[^\s"'`<>|*?,;，。；：、（）【】]+|\/(?:var|opt|mnt|Volumes|Users|home)\/[^\s"'`<>|*?,;，。；：、（）【】]+|[A-Za-z0-9._-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*|\b(?:DESKTOP|DOCUMENTS|DOWNLOADS|桌面|文档|下载)\\[^\s"'`<>|*?,;，。；：、（）【】]+)/gi;
+
+/**
+ * Split text into plain and blurred local-machine segments without allocating
+ * extra nodes when `enabled` is `false` or nothing matches.
+ */
+export function splitLocalBlurSegments(
+  input: string,
+  enabled = true,
+): readonly StreamerSegment[] {
+  if (!enabled || !input) {
+    return [{ kind: "text", value: input }];
+  }
+  const re = new RegExp(LOCAL_MACHINE_BLUR_RE.source, "gi");
+  const out: StreamerSegment[] = [];
+  let last = 0;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(input)) !== null) {
+    const seg = match[0];
+    if (match.index > last) {
+      out.push({ kind: "text", value: input.slice(last, match.index) });
+    }
+    out.push({ kind: "blur", value: seg });
+    last = match.index + seg.length;
+    if (seg.length === 0) break;
+  }
+  if (out.length === 0) {
+    return [{ kind: "text", value: input }];
+  }
+  if (last < input.length) {
+    out.push({ kind: "text", value: input.slice(last) });
+  }
+  return out;
+}
+
 /**
  * Redact sensitive patterns inline inside arbitrary display text.
  * Returns the original string untouched when `enabled` is `false`.

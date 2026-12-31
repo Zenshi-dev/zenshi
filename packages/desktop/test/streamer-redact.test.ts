@@ -1,5 +1,8 @@
 import { describe, expect, it } from "vitest";
-import { redactForStreamerMode } from "../src/renderer/lib/streamer-redact.js";
+import {
+  redactForStreamerMode,
+  splitLocalBlurSegments,
+} from "../src/renderer/lib/streamer-redact.js";
 
 describe("streamer-redact privacy masking", () => {
   it("masks secrets, emails, IPs, phones, user homes, desktop alias folders, and drive root folders while keeping loopback and filenames readable", () => {
@@ -32,5 +35,19 @@ describe("streamer-redact privacy masking", () => {
     const input = "C:\\Users\\demoUser\\file.txt alice@example.com";
     expect(redactForStreamerMode(input, false)).toBe(input);
     expect(redactForStreamerMode("nsis-3.0.4.1.7z v1.2.3.4", true)).toBe("nsis-3.0.4.1.7z v1.2.3.4");
+  });
+
+  it("splits relative backslash paths, tilde homes, and user@host into lightweight blur segments", () => {
+    const line =
+      "检查 03-示例文档\\demo-v2\\ 与 \\app-v2\\ 和 ~/notes，保留 nsis-3.0.4.1.7z";
+    const segs = splitLocalBlurSegments(line, true);
+    const blurred = segs.filter((s) => s.kind === "blur").map((s) => s.value);
+    expect(blurred.some((b) => b.includes("03-示例文档\\demo-v2\\"))).toBe(true);
+    expect(blurred.some((b) => b.includes("\\app-v2\\"))).toBe(true);
+    expect(blurred).toContain("~/notes");
+    expect(blurred.join(" ")).not.toContain("nsis-3.0.4.1.7z");
+    expect(splitLocalBlurSegments("普通文本无本机信息", true)).toEqual([
+      { kind: "text", value: "普通文本无本机信息" },
+    ]);
   });
 });

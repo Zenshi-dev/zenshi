@@ -1693,6 +1693,24 @@ body.zenshi-liquid-emerging main {
   background-color: var(--zenshi-bee-queen-tile);
   background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='20.8' viewBox='0 0 28 24.25'%3E%3Cpath d='M14 0l12.12 7v14l-12.12 7L1.88 21V7z' fill='none' stroke='rgba(255,255,255,0.09)' stroke-width='1.2'/%3E%3C/svg%3E");
 }
+
+/* Lightweight Streamer Mode local-machine mosaic blur (zero JS, hover reveals) */
+.zenshi-streamer-blur {
+  display: inline;
+  border-radius: 2px;
+  filter: blur(4.5px);
+  user-select: none;
+  transition: filter 120ms ease;
+}
+.zenshi-streamer-blur:hover {
+  filter: none;
+  user-select: text;
+}
+@media (prefers-reduced-motion: reduce) {
+  .zenshi-streamer-blur {
+    transition: none;
+  }
+}
 .zenshi-heatmap-cell:hover,
 .zenshi-heatmap-cell:focus-visible {
   outline: 1px solid color-mix(in srgb, var(--zenshi-fg) 38%, transparent);

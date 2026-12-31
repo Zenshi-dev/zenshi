@@ -9,7 +9,6 @@ import {
   ChevronDown,
   ChevronRight,
   Columns2,
-  Command,
   Copy,
   GitFork,
   Globe,
@@ -346,11 +345,15 @@ export function TitleBar({
   const mascotBodyColor =
     mascotStyle === "cobalt"
       ? "var(--zenshi-spirit-cobalt-body, #3B82F6)"
-      : "var(--zenshi-spirit-body, #181B22)";
+      : resolvedTheme === "dark"
+        ? "#3B4254"
+        : "var(--zenshi-spirit-body, #181B22)";
   const mascotHighlightColor =
     mascotStyle === "cobalt"
       ? "var(--zenshi-spirit-cobalt-highlight, #60A5FA)"
-      : "var(--zenshi-spirit-highlight, #2D3340)";
+      : resolvedTheme === "dark"
+        ? "#64748B"
+        : "var(--zenshi-spirit-highlight, #2D3340)";
   const mascotEyeColor =
     mascotStyle === "cobalt"
       ? "var(--zenshi-spirit-cobalt-eye, #FFFFFF)"
@@ -1133,10 +1136,10 @@ export function TitleBar({
                 </div>
               </div>
 
-              {/* Row 2: 3 Core Quick Themes (Light / Sakura / Dark); extra presets live in Settings -> Appearance */}
+              {/* Row 2: Compact 3-Color Dots (Light / Sakura / Dark) + Single-Row Studio Strip */}
               {onSelectSurfacePalette ? (
-                <div className="mt-2.5 flex items-center justify-between border-t border-zenshi-border pt-2.5">
-                  <span className="text-[11px] font-medium text-zenshi-muted">
+                <div className="mt-2 flex items-center justify-between border-t border-zenshi-border pt-2">
+                  <span className="text-[11px] text-zenshi-muted">
                     {isZh ? "快捷主题" : "Theme"}
                   </span>
                   <div className="flex items-center gap-1.5">
@@ -1178,50 +1181,38 @@ export function TitleBar({
                           aria-label={item.label}
                           title={item.label}
                           data-testid={`quick-palette-${item.id}`}
-                          className={`inline-flex h-6 items-center gap-1.5 rounded-full border px-2 text-[11px] transition-colors duration-150 motion-reduce:transition-none ${
+                          className={`h-5 w-5 rounded-full border transition-transform duration-150 hover:scale-110 motion-reduce:transition-none ${item.swatch} ${
                             active
-                              ? "border-zenshi-fg bg-[var(--zenshi-fill-muted)] font-medium text-zenshi-fg"
-                              : "border-zenshi-border text-zenshi-fg-secondary hover:border-zenshi-border-strong hover:bg-[var(--zenshi-hover)]"
+                              ? "border-zenshi-fg ring-1 ring-zenshi-fg ring-offset-1 ring-offset-zenshi-card"
+                              : "border-zenshi-border-strong"
                           }`}
-                        >
-                          <span
-                            aria-hidden="true"
-                            className={`h-3 w-3 shrink-0 rounded-full border border-zenshi-border-strong ${item.swatch}`}
-                          />
-                          <span>{item.label}</span>
-                        </button>
+                        />
                       );
                     })}
                   </div>
                 </div>
               ) : null}
 
-              {/* Row 3: Quick Studio Actions (Liquid Refraction / Streamer Mode / Settings) */}
-              {onToggleStreamerMode ? (
-                <button
-                  type="button"
-                  data-testid="quick-streamer-mode-btn"
-                  aria-pressed={streamerMode}
-                  onClick={() => {
-                    onToggleStreamerMode();
-                    setMoreMenuOpen(false);
-                  }}
-                  className={`mt-2.5 flex w-full items-center justify-between rounded-md border px-2.5 py-1.5 text-xs transition-colors duration-150 motion-reduce:transition-none ${
-                    streamerMode
-                      ? "border-zenshi-primary bg-[var(--zenshi-accent-soft)] font-medium text-zenshi-primary"
-                      : "border-zenshi-border bg-zenshi-surface text-zenshi-fg-secondary hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg"
-                  }`}
-                >
-                  <span>{isZh ? "主播模式（自动打码）" : "Streamer Mode"}</span>
-                  <span className="inline-flex items-center gap-1.5 font-mono text-[11px]">
-                    <span className="text-zenshi-muted">
-                      {platform === "darwin" ? "⌘⇧H" : "Ctrl+Shift+H"}
-                    </span>
-                    <span>{streamerMode ? (isZh ? "开" : "ON") : isZh ? "关" : "OFF"}</span>
-                  </span>
-                </button>
-              ) : null}
-              <div className="mt-2.5 grid grid-cols-3 gap-1.5 border-t border-zenshi-border pt-2.5">
+              <div className="mt-2 flex items-center gap-1 border-t border-zenshi-border pt-2">
+                {onToggleStreamerMode ? (
+                  <button
+                    type="button"
+                    data-testid="quick-streamer-mode-btn"
+                    aria-pressed={streamerMode}
+                    title={platform === "darwin" ? "⌘⇧H" : "Ctrl+Shift+H"}
+                    onClick={() => {
+                      onToggleStreamerMode();
+                      setMoreMenuOpen(false);
+                    }}
+                    className={`inline-flex h-7 flex-1 items-center justify-center rounded-md border px-2 text-[11px] font-medium transition-colors duration-150 motion-reduce:transition-none ${
+                      streamerMode
+                        ? "border-zenshi-primary bg-[var(--zenshi-accent-soft)] text-zenshi-primary"
+                        : "border-zenshi-border text-zenshi-fg-secondary hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg"
+                    }`}
+                  >
+                    {isZh ? (streamerMode ? "主播·开" : "主播模式") : streamerMode ? "Mask ON" : "Streamer"}
+                  </button>
+                ) : null}
                 {onTriggerLiquidWave ? (
                   <button
                     type="button"
@@ -1232,25 +1223,12 @@ export function TitleBar({
                         clientY: ev.clientY,
                       });
                     }}
-                    className="flex flex-col items-center justify-center gap-1 rounded-lg border border-zenshi-border bg-[var(--zenshi-fill-subtle)] px-2 py-2 text-[11px] font-medium text-zenshi-fg-secondary transition-colors duration-150 hover:border-zenshi-border-strong hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg motion-reduce:transition-none"
+                    className="inline-flex h-7 flex-1 items-center justify-center gap-1 rounded-md border border-zenshi-border px-2 text-[11px] font-medium text-zenshi-fg-secondary transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg motion-reduce:transition-none"
                   >
-                    <Sparkles className="h-3.5 w-3.5 text-zenshi-fg-secondary" aria-hidden="true" />
-                    <span className="truncate">{isZh ? "液态光幕" : "Liquid Pulse"}</span>
+                    <Sparkles className="h-3 w-3 shrink-0" aria-hidden="true" />
+                    <span className="truncate">{isZh ? "光幕" : "Pulse"}</span>
                   </button>
                 ) : null}
-
-                <button
-                  type="button"
-                  onClick={() => {
-                    setMoreMenuOpen(false);
-                    onOpenCommandPalette();
-                  }}
-                  className="flex flex-col items-center justify-center gap-1 rounded-lg border border-zenshi-border bg-[var(--zenshi-fill-subtle)] px-2 py-2 text-[11px] font-medium text-zenshi-fg-secondary transition-colors duration-150 hover:border-zenshi-border-strong hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg motion-reduce:transition-none"
-                >
-                  <Command className="h-3.5 w-3.5 text-zenshi-muted" aria-hidden="true" />
-                  <span className="truncate">{isZh ? "命令面板" : "Commands"}</span>
-                </button>
-
                 {onOpenSettings ? (
                   <button
                     type="button"
@@ -1258,28 +1236,28 @@ export function TitleBar({
                       setMoreMenuOpen(false);
                       onOpenSettings();
                     }}
-                    className="flex flex-col items-center justify-center gap-1 rounded-lg border border-zenshi-border bg-[var(--zenshi-fill-subtle)] px-2 py-2 text-[11px] font-medium text-zenshi-fg-secondary transition-colors duration-150 hover:border-zenshi-border-strong hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg motion-reduce:transition-none"
+                    className="inline-flex h-7 flex-1 items-center justify-center gap-1 rounded-md border border-zenshi-border px-2 text-[11px] font-medium text-zenshi-fg-secondary transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg motion-reduce:transition-none"
                   >
-                    <Settings className="h-3.5 w-3.5 text-zenshi-muted" aria-hidden="true" />
+                    <Settings className="h-3 w-3 shrink-0" aria-hidden="true" />
                     <span className="truncate">{t("sidebar.settings")}</span>
                   </button>
                 ) : null}
               </div>
 
-              {/* Row 4: Compact Quick Language Pills + On-Demand 30-Locale Drawer */}
+              {/* Row 3: Compact Language Footer (expanded on demand) */}
               {onSelectLanguage ? (
-                <div className="mt-2.5 border-t border-zenshi-border pt-2.5">
-                  <div className="mb-1.5 flex items-center justify-between">
-                    <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-zenshi-muted">
+                <div className="mt-2 border-t border-zenshi-border pt-2">
+                  <button
+                    type="button"
+                    onClick={() => setAllLocalesOpen((v) => !v)}
+                    aria-expanded={allLocalesOpen}
+                    className="flex w-full items-center justify-between rounded-md px-1.5 py-1 text-[11px] text-zenshi-muted transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg motion-reduce:transition-none"
+                  >
+                    <span className="inline-flex items-center gap-1.5">
                       <Globe className="h-3 w-3" aria-hidden="true" />
                       <span>{activeDesc.nativeName}</span>
                     </span>
-                    <button
-                      type="button"
-                      onClick={() => setAllLocalesOpen((v) => !v)}
-                      aria-expanded={allLocalesOpen}
-                      className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-mono text-[11px] text-zenshi-muted transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg motion-reduce:transition-none"
-                    >
+                    <span className="inline-flex items-center gap-1 font-mono text-[11px]">
                       <span>{SUPPORTED_LOCALES.length}</span>
                       <ChevronDown
                         className={`h-3 w-3 transition-transform duration-150 motion-reduce:transition-none ${
@@ -1287,43 +1265,45 @@ export function TitleBar({
                         }`}
                         aria-hidden="true"
                       />
-                    </button>
-                  </div>
+                    </span>
+                  </button>
 
-                  <div className="flex flex-wrap items-center gap-1">
-                    {(
-                      [
-                        { code: "system" as LocaleMode, label: t("settings.language.system") },
-                        { code: "zh-CN" as LocaleMode, label: "简中" },
-                        { code: "en-US" as LocaleMode, label: "EN" },
-                        { code: "zh-TW" as LocaleMode, label: "繁中" },
-                        { code: "ja" as LocaleMode, label: "日本語" },
-                        { code: "ko" as LocaleMode, label: "한국어" },
-                      ] as const
-                    ).map((quick) => {
-                      const active =
-                        quick.code === "system"
-                          ? mode === "system"
-                          : mode === quick.code || (mode !== "system" && locale === quick.code);
-                      return (
-                        <button
-                          key={quick.code}
-                          type="button"
-                          onClick={() => {
-                            onSelectLanguage(quick.code);
-                            setMoreMenuOpen(false);
-                          }}
-                          className={`inline-flex h-6 items-center rounded px-2 text-[11px] transition-colors duration-150 motion-reduce:transition-none ${
-                            active
-                              ? "bg-[var(--zenshi-fill-muted)] font-medium text-zenshi-fg"
-                              : "bg-[var(--zenshi-fill-subtle)] text-zenshi-fg-secondary hover:text-zenshi-fg"
-                          }`}
-                        >
-                          {quick.label}
-                        </button>
-                      );
-                    })}
-                  </div>
+                  {allLocalesOpen ? (
+                    <div className="mt-1.5 flex flex-wrap items-center gap-1">
+                      {(
+                        [
+                          { code: "system" as LocaleMode, label: t("settings.language.system") },
+                          { code: "zh-CN" as LocaleMode, label: "简中" },
+                          { code: "en-US" as LocaleMode, label: "EN" },
+                          { code: "zh-TW" as LocaleMode, label: "繁中" },
+                          { code: "ja" as LocaleMode, label: "日本語" },
+                          { code: "ko" as LocaleMode, label: "한국어" },
+                        ] as const
+                      ).map((quick) => {
+                        const active =
+                          quick.code === "system"
+                            ? mode === "system"
+                            : mode === quick.code || (mode !== "system" && locale === quick.code);
+                        return (
+                          <button
+                            key={quick.code}
+                            type="button"
+                            onClick={() => {
+                              onSelectLanguage(quick.code);
+                              setMoreMenuOpen(false);
+                            }}
+                            className={`inline-flex h-6 items-center rounded px-2 text-[11px] transition-colors duration-150 motion-reduce:transition-none ${
+                              active
+                                ? "bg-[var(--zenshi-fill-muted)] font-medium text-zenshi-fg"
+                                : "bg-[var(--zenshi-fill-subtle)] text-zenshi-fg-secondary hover:text-zenshi-fg"
+                            }`}
+                          >
+                            {quick.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  ) : null}
 
                   {allLocalesOpen ? (
                     <div className="mt-2 border-t border-zenshi-border pt-2">

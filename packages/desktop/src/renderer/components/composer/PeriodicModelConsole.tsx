@@ -26,28 +26,6 @@ import { ModelBrandIcon } from "../common/ModelBrandIcon.js";
 
 export type ModelPickerViewMode = "list";
 
-const MAX_EFFORT_WAVE_SESSION_KEY = "zenshi.maxEffortWavePlayed.v1";
-let maxEffortWavePlayedMem = false;
-
-function consumeMaxEffortFirstTimeWave(): boolean {
-  if (maxEffortWavePlayedMem) return false;
-  try {
-    if (
-      typeof window !== "undefined" &&
-      window.sessionStorage?.getItem(MAX_EFFORT_WAVE_SESSION_KEY) === "1"
-    ) {
-      maxEffortWavePlayedMem = true;
-      return false;
-    }
-    maxEffortWavePlayedMem = true;
-    window.sessionStorage?.setItem(MAX_EFFORT_WAVE_SESSION_KEY, "1");
-    return true;
-  } catch {
-    maxEffortWavePlayedMem = true;
-    return true;
-  }
-}
-
 const EFFORT_STEPS: readonly ReasoningEffort[] = [
   "none",
   "low",
@@ -264,7 +242,7 @@ export function PeriodicModelConsole({
     readonly clientX: number;
     readonly clientY: number;
   }) => {
-    if (typeof window === "undefined" || !consumeMaxEffortFirstTimeWave()) return;
+    if (typeof window === "undefined") return;
     const rect = sliderTrackRef.current?.getBoundingClientRect();
     const ox =
       origin?.clientX ?? (rect ? rect.left + rect.width - 14 : window.innerWidth * 0.5);

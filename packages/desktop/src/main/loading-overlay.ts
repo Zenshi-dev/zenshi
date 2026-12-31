@@ -106,68 +106,18 @@ function buildLoadingOverlayHtml(
     align-items: center;
     justify-content: center;
   }
-  /* Command-scale 208x208 pond that shrinks to 0.56 and rises on handoff */
+  /* Clean centered emblem mark without circular spinner ring */
   .pond {
     position: relative;
-    width: 208px;
-    height: 208px;
+    width: 140px;
+    height: 140px;
     display: flex;
     align-items: center;
     justify-content: center;
     transition: transform 340ms var(--spring-shape);
   }
   body.fade-out .pond {
-    transform: translateY(-48px) scale(0.56);
-  }
-  .ring {
-    position: absolute;
-    inset: 0;
-    width: 208px;
-    height: 208px;
-    overflow: visible;
-  }
-  .ring path, .ring circle {
-    fill: none;
-    stroke-width: 2.2;
-    stroke-linecap: round;
-  }
-  .arc-base {
-    stroke: color-mix(in srgb, var(--ink) 10%, transparent);
-    stroke-dasharray: 100 200;
-    stroke-dashoffset: 0;
-    animation: ring-draw 420ms cubic-bezier(0.3, 0.7, 0.4, 1) backwards;
-  }
-  .arc-fill {
-    stroke: color-mix(in srgb, var(--accent) 82%, var(--ink));
-    stroke-dasharray: 100 200;
-    stroke-dashoffset: 101;
-  }
-  .arc-1 .arc-fill {
-    animation: arc-complete 300ms cubic-bezier(0.3, 0.7, 0.4, 1) 60ms forwards;
-  }
-  .arc-2 .arc-fill {
-    animation: arc-complete 320ms cubic-bezier(0.3, 0.7, 0.4, 1) 220ms forwards;
-  }
-  .arc-3 .arc-fill {
-    animation: arc-complete 340ms cubic-bezier(0.3, 0.7, 0.4, 1) 380ms forwards;
-  }
-  .arc-glow {
-    stroke: color-mix(in srgb, var(--accent) 90%, #ffffff);
-    stroke-width: 2.6;
-    stroke-dasharray: 24 200;
-    stroke-dashoffset: 24;
-    animation: arc-runner 1.35s cubic-bezier(0.4, 0, 0.2, 1) infinite;
-  }
-  .ring-full {
-    stroke: color-mix(in srgb, var(--accent) 86%, var(--ink));
-    stroke-dasharray: 100 200;
-    stroke-dashoffset: 101;
-    opacity: 0;
-    transition: stroke-dashoffset 220ms ease-out, opacity 220ms ease-out;
-  }
-  body.fade-out .ring-full {
-    stroke-dashoffset: 0;
-    opacity: 0.9;
+    transform: translateY(-36px) scale(0.68);
   }
   .mark-carrier {
     width: 112px;
@@ -199,16 +149,6 @@ function buildLoadingOverlayHtml(
     color: var(--ink);
     opacity: 0.86;
   }
-  @keyframes ring-draw {
-    from { stroke-dashoffset: 101; }
-  }
-  @keyframes arc-complete {
-    to { stroke-dashoffset: 0; }
-  }
-  @keyframes arc-runner {
-    from { stroke-dashoffset: 24; }
-    to { stroke-dashoffset: -101; }
-  }
   @keyframes mark-veil {
     from {
       opacity: 0;
@@ -221,14 +161,12 @@ function buildLoadingOverlayHtml(
     }
   }
   @media (prefers-reduced-motion: reduce) {
-    .pond, .arc-base, .arc-fill, .arc-glow, .ring-full, .mark-carrier {
+    .pond, .mark-carrier {
       animation: none !important;
       transition: none !important;
       filter: none !important;
       transform: none !important;
     }
-    .arc-fill { stroke-dashoffset: 0; }
-    .arc-glow { display: none; }
   }
   .win-controls {
     position: fixed;
@@ -265,22 +203,6 @@ function buildLoadingOverlayHtml(
   ${controlsMarkup}
   <div class="stage">
     <div class="pond">
-      <svg class="ring" viewBox="0 0 220 220" aria-hidden="true">
-        <g class="arc arc-1">
-          <path class="arc-base" d="M119.24 4.40A106 106 0 0 1 206.07 154.80" pathLength="100"/>
-          <path class="arc-fill" d="M119.24 4.40A106 106 0 0 1 206.07 154.80" pathLength="100"/>
-        </g>
-        <g class="arc arc-2">
-          <path class="arc-base" d="M196.83 170.80A106 106 0 0 1 23.17 170.80" pathLength="100"/>
-          <path class="arc-fill" d="M196.83 170.80A106 106 0 0 1 23.17 170.80" pathLength="100"/>
-          <path class="arc-glow" d="M196.83 170.80A106 106 0 0 1 23.17 170.80" pathLength="100"/>
-        </g>
-        <g class="arc arc-3">
-          <path class="arc-base" d="M13.93 154.80A106 106 0 0 1 100.76 4.40" pathLength="100"/>
-          <path class="arc-fill" d="M13.93 154.80A106 106 0 0 1 100.76 4.40" pathLength="100"/>
-        </g>
-        <circle class="ring-full" cx="110" cy="110" r="106" pathLength="100" transform="rotate(-90 110 110)"/>
-      </svg>
       <div class="mark-carrier">
         ${emblemMarkup}
       </div>
@@ -292,8 +214,7 @@ function buildLoadingOverlayHtml(
 
 /**
  * Attach a smooth, zero-flash `WebContentsView` startup stage that renders a
- * 208px 3-arc progress ring around a 112px Zenshi emblem, then closes the ring
- * and scales down (`1 -> 0.56`) while rising cleanly into the workbench.
+ * clean 112px Zenshi emblem rising smoothly, then fades cleanly into the workbench.
  */
 export function attachStartupLoadingOverlay(
   win: BrowserWindow,

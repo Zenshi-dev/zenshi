@@ -1490,41 +1490,39 @@ body.zenshi-liquid-emerging main {
   transform: translateX(42px);
 }
 
-/* Circular white pillow/thumb housing our pixel mascot Zen / Shi */
+/* Borderless pixel mascot thumb (Zen / Shi) resting directly on the track — no white sticker backing */
 .zenshi-celestial-switch .z-bed-knob {
   position: absolute;
   top: 2px;
-  left: 2px;
+  left: 3px;
   width: 24px;
   height: 24px;
   border-radius: var(--zenshi-radius-full);
-  background: #FFFFFF;
-  box-shadow: 0 1px 4px rgb(0 0 0 / 0.16), inset 0 1px 0 rgb(255 255 255 / 0.9);
+  background: transparent;
+  box-shadow: none;
   display: flex;
   align-items: center;
   justify-content: center;
   transform: translateX(0) rotate(0deg);
-  transition: transform 380ms cubic-bezier(0.22, 1, 0.36, 1),
-    background-color 320ms ease,
-    box-shadow 320ms ease;
+  transition: transform 380ms cubic-bezier(0.22, 1, 0.36, 1);
   z-index: 2;
   pointer-events: none;
 }
 
 .zenshi-celestial-switch.is-pink .z-bed-knob {
-  background: #FFF9FC;
+  background: transparent;
   transform: translateX(19px) rotate(12deg);
 }
 
 .zenshi-celestial-switch.is-night .z-bed-knob {
-  background: #E9EEF6;
+  background: transparent;
   transform: translateX(38px) rotate(90deg);
   animation: zenshi-bed-breathe 3.6s ease-in-out 500ms infinite;
 }
 
 .zenshi-celestial-switch .z-bed-mascot {
-  width: 20px;
-  height: 20px;
+  width: 22px;
+  height: 22px;
   image-rendering: pixelated;
   display: block;
 }

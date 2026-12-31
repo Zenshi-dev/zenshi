@@ -468,6 +468,96 @@ describe("v0.1.6 batch fixes (#1–#11)", () => {
     expect(html).toContain('data-testid="streamer-blur-block"');
   });
 
+  it("merges worked summary and step plan chip onto one single row without duplicate worked-duration text", () => {
+    const html = renderToStaticMarkup(
+      createElement(
+        I18nProvider,
+        { mode: "zh-CN" },
+        createElement(ChatCanvas, {
+          conversationWidth: "regular",
+          savedScrollTop: 0,
+          resolvedTheme: "light",
+          session: {
+            summary: {
+              id: "s-merged-work",
+              projectId: "p-1",
+              title: "Merged Work Summary",
+              model: "test-model",
+              status: "idle",
+              createdAt: Date.now(),
+              updatedAt: Date.now(),
+              messageCount: 1,
+              tokenCount: 100,
+              branchCount: 1,
+            },
+            branches: [],
+            pendingApprovals: [],
+            pendingQuestions: [],
+            queuedTurns: [],
+            messages: [
+              {
+                id: "a-merged-1",
+                role: "assistant",
+                content: "Done!",
+                createdAt: Date.now(),
+                toolCalls: [
+                  {
+                    id: "tc-steps",
+                    name: "update_steps",
+                    argsJson: JSON.stringify({
+                      steps: [
+                        { title: "Step A", status: "done" },
+                        { title: "Step B", status: "pending" },
+                      ],
+                    }),
+                    argsSummary: "update_steps",
+                    status: "done",
+                    startedAt: Date.now() - 5000,
+                    durationMs: 100,
+                  },
+                  {
+                    id: "tc-read",
+                    name: "read_file",
+                    argsJson: JSON.stringify({ path: "README.md" }),
+                    argsSummary: "README.md",
+                    status: "done",
+                    startedAt: Date.now() - 4000,
+                    durationMs: 1200,
+                  },
+                  {
+                    id: "tc-cmd",
+                    name: "run_command",
+                    argsJson: JSON.stringify({ command: "echo ok" }),
+                    argsSummary: "echo ok",
+                    status: "done",
+                    startedAt: Date.now() - 2000,
+                    durationMs: 1800,
+                  },
+                ],
+                segments: [
+                  { id: "s0", kind: "thinking", thinking: "Inspecting workspace and running command", durationMs: 800 },
+                  { id: "s1", kind: "tools", toolCallIds: ["tc-steps", "tc-read", "tc-cmd"] },
+                  { id: "s2", kind: "text", content: "Done!" },
+                ],
+              },
+            ],
+          },
+          onScrollPositionChange: () => {},
+          onForkMessage: () => {},
+          onOpenArtifact: () => {},
+          onCancelQueued: () => {},
+          onReorderQueued: () => {},
+          onQuickPrompt: () => {},
+        }),
+      ),
+    );
+    const workedMatches = html.match(/已工作 /g) ?? [];
+    expect(workedMatches).toHaveLength(1);
+    expect(html).toContain('data-testid="worked-summary-group"');
+    expect(html).toContain('data-testid="step-plan-chip"');
+    expect(html).toContain("1/2 steps");
+  });
+
   it("horizon aura: mounts always-on WebGL2/2D canvas host in idle, running, and long-task-complete phases", () => {
     const idleHtml = renderToStaticMarkup(
       createElement(HorizonAuraCanvas, {

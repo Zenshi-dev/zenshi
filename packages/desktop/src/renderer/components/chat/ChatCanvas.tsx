@@ -2212,10 +2212,12 @@ const ConsolidatedStepsHeaderAndCard = memo(function ConsolidatedStepsHeaderAndC
   plan,
   isRunning,
   durationMs,
+  leadingControl,
 }: {
   readonly plan: ConsolidatedTurnPlan;
   readonly isRunning: boolean;
   readonly durationMs: number;
+  readonly leadingControl?: React.ReactNode;
 }) {
   const { locale } = useI18n();
   const isZh = locale.startsWith("zh");
@@ -2238,8 +2240,10 @@ const ConsolidatedStepsHeaderAndCard = memo(function ConsolidatedStepsHeaderAndC
 
   return (
     <div className="my-1.5" data-testid="step-plan-wrapper">
-      <div className="flex min-w-0 items-center gap-2 text-xs text-zenshi-muted">
-        {isRunning && plan.focus ? (
+      <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-xs text-zenshi-muted">
+        {leadingControl ? (
+          leadingControl
+        ) : isRunning && plan.focus ? (
           <span className="zenshi-shimmer-text truncate">
             <span className="shimmer-text-mask">
               <span className="shimmer-text-track">{plan.focus}</span>
@@ -3814,58 +3818,50 @@ const ChatMessageRow = memo(function ChatMessageRow({
                   ? `${(totalTurnDurationMs / 1000).toFixed(1)}s`
                   : `${totalTurnDurationMs}ms`;
 
+            const workSummaryButton = shouldGroupWork ? (
+              <button
+                type="button"
+                onClick={() =>
+                  setWorkSummaryExpanded((prev) => {
+                    const next = !prev;
+                    workSummaryExpandOverrides.set(workSummaryKey, next);
+                    return next;
+                  })
+                }
+                aria-expanded={workSummaryExpanded}
+                className="inline-flex h-7 items-center gap-1.5 rounded-md px-2 text-xs text-zenshi-muted transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg motion-reduce:transition-none"
+              >
+                {workErrorCount > 0 ? (
+                  <span aria-hidden="true" className="h-2 w-2 shrink-0 rounded-full bg-zenshi-danger" />
+                ) : null}
+                <span className="tabular-nums font-medium text-zenshi-fg-secondary">
+                  {isZh
+                    ? `已工作 ${workDurationLabel} · ${workStepCount} 步`
+                    : `Worked for ${workDurationLabel} · ${workStepCount} steps`}
+                </span>
+                {workErrorCount > 0 ? (
+                  <span className="text-[11px] text-zenshi-danger tabular-nums">
+                    {isZh ? `${workErrorCount} 异常` : `${workErrorCount} error${workErrorCount > 1 ? "s" : ""}`}
+                  </span>
+                ) : null}
+                {workSummaryExpanded ? (
+                  <ChevronDown className="h-3.5 w-3.5 shrink-0 opacity-75" aria-hidden="true" />
+                ) : (
+                  <ChevronRight className="h-3.5 w-3.5 shrink-0 opacity-75" aria-hidden="true" />
+                )}
+              </button>
+            ) : null;
+
             return (
               <>
-                {consolidatedPlan ? (
-                  <ConsolidatedStepsHeaderAndCard
-                    plan={consolidatedPlan}
-                    isRunning={isActiveStreaming}
-                    durationMs={totalTurnDurationMs}
-                  />
-                ) : null}
-
-                {waitingInitialTTFT ? (
-                  <ThinkingDisclosure
-                    thinking=""
-                    isLive={true}
-                    startedAt={msg.createdAt}
-                    phaseHint="initial"
-                  />
-                ) : null}
-
-                {shouldGroupWork ? (
+                {consolidatedPlan && shouldGroupWork ? (
                   <div className="my-1" data-testid="worked-summary-group">
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setWorkSummaryExpanded((prev) => {
-                          const next = !prev;
-                          workSummaryExpandOverrides.set(workSummaryKey, next);
-                          return next;
-                        })
-                      }
-                      aria-expanded={workSummaryExpanded}
-                      className="inline-flex h-7 items-center gap-1.5 rounded-md px-2 text-xs text-zenshi-muted transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg motion-reduce:transition-none"
-                    >
-                      {workErrorCount > 0 ? (
-                        <span aria-hidden="true" className="h-2 w-2 shrink-0 rounded-full bg-zenshi-danger" />
-                      ) : null}
-                      <span className="tabular-nums font-medium text-zenshi-fg-secondary">
-                        {isZh
-                          ? `已工作 ${workDurationLabel} · ${workStepCount} 步`
-                          : `Worked for ${workDurationLabel} · ${workStepCount} steps`}
-                      </span>
-                      {workErrorCount > 0 ? (
-                        <span className="text-[11px] text-zenshi-danger tabular-nums">
-                          {isZh ? `${workErrorCount} 异常` : `${workErrorCount} error${workErrorCount > 1 ? "s" : ""}`}
-                        </span>
-                      ) : null}
-                      {workSummaryExpanded ? (
-                        <ChevronDown className="h-3.5 w-3.5 shrink-0 opacity-75" aria-hidden="true" />
-                      ) : (
-                        <ChevronRight className="h-3.5 w-3.5 shrink-0 opacity-75" aria-hidden="true" />
-                      )}
-                    </button>
+                    <ConsolidatedStepsHeaderAndCard
+                      plan={consolidatedPlan}
+                      isRunning={isActiveStreaming}
+                      durationMs={totalTurnDurationMs}
+                      leadingControl={workSummaryButton}
+                    />
                     {workSummaryExpanded ? (
                       <div className="ml-2 mt-1 space-y-1.5 border-l border-zenshi-border pl-3">
                         {workSegments.map((seg, i) => renderSegment(seg, i))}
@@ -3873,7 +3869,37 @@ const ChatMessageRow = memo(function ChatMessageRow({
                     ) : null}
                   </div>
                 ) : (
-                  workSegments.map((seg, i) => renderSegment(seg, i))
+                  <>
+                    {consolidatedPlan ? (
+                      <ConsolidatedStepsHeaderAndCard
+                        plan={consolidatedPlan}
+                        isRunning={isActiveStreaming}
+                        durationMs={totalTurnDurationMs}
+                      />
+                    ) : null}
+
+                    {waitingInitialTTFT ? (
+                      <ThinkingDisclosure
+                        thinking=""
+                        isLive={true}
+                        startedAt={msg.createdAt}
+                        phaseHint="initial"
+                      />
+                    ) : null}
+
+                    {shouldGroupWork ? (
+                      <div className="my-1" data-testid="worked-summary-group">
+                        {workSummaryButton}
+                        {workSummaryExpanded ? (
+                          <div className="ml-2 mt-1 space-y-1.5 border-l border-zenshi-border pl-3">
+                            {workSegments.map((seg, i) => renderSegment(seg, i))}
+                          </div>
+                        ) : null}
+                      </div>
+                    ) : (
+                      workSegments.map((seg, i) => renderSegment(seg, i))
+                    )}
+                  </>
                 )}
 
                 {trailingTextSeg ? renderSegment(trailingTextSeg, resolvedSegments.length - 1) : null}

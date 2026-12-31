@@ -831,6 +831,15 @@ export function SettingsView({
   const [heatmapMetric, setHeatmapMetric] = useState<"tokens" | "requests" | "cost">("tokens");
   const [heatmapMonthOffset, setHeatmapMonthOffset] = useState<number>(0);
   const [selectedHeatmapDay, setSelectedHeatmapDay] = useState<string | null>(null);
+  const [hoveredHeatmapTip, setHoveredHeatmapTip] = useState<{
+    readonly key: string;
+    readonly tokens: number;
+    readonly requests: number;
+    readonly costUsd: number;
+    readonly leftPx: number;
+    readonly topPx: number;
+  } | null>(null);
+  const heatmapGridWrapRef = useRef<HTMLDivElement | null>(null);
   const [browserSessionNotice, setBrowserSessionNotice] = useState<string | null>(null);
   const [webSearchKeysOpen, setWebSearchKeysOpen] = useState(false);
   const [webKeyDrafts, setWebKeyDrafts] = useState<Record<string, string>>({});
@@ -1867,17 +1876,17 @@ export function SettingsView({
       }
     }
 
-    // 53-week GitHub-style matrix (Sunday..Saturday rows, 53 week columns ending at current week)
-    const endSaturday = new Date(
+    // 26-week rolling contribution matrix (~182 days, crisp cell proportions)
+    const startSunday = new Date(
       today.getFullYear(),
       today.getMonth(),
-      today.getDate() + (6 - today.getDay()),
+      today.getDate() - 181,
     );
-    const startSunday = new Date(
-      endSaturday.getFullYear(),
-      endSaturday.getMonth(),
-      endSaturday.getDate() - 52 * 7 - 6,
-    );
+    startSunday.setDate(startSunday.getDate() - startSunday.getDay());
+    const totalDays = Math.floor(
+      (today.getTime() - startSunday.getTime()) / (24 * 60 * 60 * 1000),
+    ) + 1;
+    const weekCount = Math.max(1, Math.ceil(totalDays / 7));
 
     const weeks: Array<{
       readonly weekIndex: number;
@@ -1895,7 +1904,7 @@ export function SettingsView({
 
     let lastLabeledMonth = -1;
     let lastLabeledWeek = -10;
-    for (let w = 0; w < 53; w += 1) {
+    for (let w = 0; w < weekCount; w += 1) {
       const days: Array<{
         readonly key: string;
         readonly inFuture: boolean;
@@ -7072,21 +7081,40 @@ export function SettingsView({
                   ? ["日", "一", "二", "三", "四", "五", "六"]
                   : ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 
-                const inspectedKey =
-                  selectedHeatmapDay ??
-                  (usageHeatmapModel.peakDayKey || usageHeatmapModel.todayKey);
-                const inspectedData = usageHeatmapModel.byDay.get(inspectedKey) ?? {
-                  tokens: 0,
-                  requests: 0,
-                  costUsd: 0,
+                const showFloatingHeatTip = (
+                  el: HTMLButtonElement | null,
+                  cell: {
+                    readonly key: string;
+                    readonly tokens: number;
+                    readonly requests: number;
+                    readonly costUsd: number;
+                  },
+                ) => {
+                  const wrap = heatmapGridWrapRef.current;
+                  if (!el || !wrap) return;
+                  const wrapRect = wrap.getBoundingClientRect();
+                  const cellRect = el.getBoundingClientRect();
+                  const rawCenter = cellRect.left - wrapRect.left + cellRect.width * 0.5;
+                  const clampedLeft = Math.min(
+                    Math.max(rawCenter, 92),
+                    Math.max(92, wrapRect.width - 92),
+                  );
+                  setHoveredHeatmapTip({
+                    key: cell.key,
+                    tokens: cell.tokens,
+                    requests: cell.requests,
+                    costUsd: cell.costUsd,
+                    leftPx: clampedLeft,
+                    topPx: Math.max(0, cellRect.top - wrapRect.top - 6),
+                  });
                 };
 
                 return (
                   <div
                     data-testid="usage-activity-heatmap-card"
-                    className="space-y-3.5 rounded-2xl border border-zenshi-border bg-zenshi-card p-2.5"
+                    className="space-y-3 rounded-2xl border border-zenshi-border bg-zenshi-card p-2.5"
                   >
-                    {/* Header: View Mode (Year / Month) + Metric Switcher */}
+                    {/* Header: View Mode (Grid / Month) + Metric Switcher */}
                     <div className="flex flex-wrap items-center justify-between gap-2.5">
                       <div className="flex flex-wrap items-center gap-2">
                         <SegmentedPill<"year" | "month">
@@ -7095,7 +7123,7 @@ export function SettingsView({
                           options={[
                             {
                               id: "year",
-                              label: isZhUsage ? "年度热力图" : "Yearly Grid",
+                              label: isZhUsage ? "热力图" : "Activity Grid",
                             },
                             {
                               id: "month",
@@ -7187,70 +7215,79 @@ export function SettingsView({
                       ) : null}
                     </div>
 
-                    {/* Body: Yearly 53x7 Contribution Grid OR Monthly Precision Calendar */}
+                    {/* Body: 26-week Contribution Grid OR Monthly Precision Calendar */}
                     {heatmapViewMode === "year" ? (
                       <div
+                        ref={heatmapGridWrapRef}
                         data-testid="usage-heatmap-yearly-grid"
-                        className="w-full pb-1"
+                        onMouseLeave={() => setHoveredHeatmapTip(null)}
+                        className="relative w-full pt-1"
                       >
-                        <div className="flex w-full flex-col gap-1">
-                          {/* Month Axis */}
-                          <div className="flex items-center gap-2">
-                            <div className="w-4 shrink-0" />
-                            <div className="grid min-w-0 flex-1 grid-cols-[repeat(53,minmax(0,1fr))] gap-0.5 text-[11px] leading-4 text-zenshi-muted">
-                              {usageHeatmapModel.weeks.map((wk) => (
-                                <div
-                                  key={`mo-${wk.weekIndex}`}
-                                  className="overflow-visible whitespace-nowrap"
-                                >
-                                  {wk.monthLabel !== null ? monthShortNames[wk.monthLabel] : ""}
-                                </div>
+                        {hoveredHeatmapTip ? (
+                          <div
+                            role="tooltip"
+                            aria-hidden="true"
+                            style={{
+                              left: `${hoveredHeatmapTip.leftPx}px`,
+                              top: `${hoveredHeatmapTip.topPx}px`,
+                              transform: "translate(-50%, -100%)",
+                            }}
+                            className="zenshi-heatmap-tooltip pointer-events-none absolute z-10 inline-flex items-center gap-1.5 px-2.5 py-0.5 opacity-100"
+                          >
+                            <span>{hoveredHeatmapTip.key}</span>
+                            <span className="opacity-50">·</span>
+                            <span>{hoveredHeatmapTip.tokens.toLocaleString()} tok</span>
+                            <span className="opacity-50">·</span>
+                            <span>
+                              {hoveredHeatmapTip.requests} {t("settings.requestsShort")}
+                            </span>
+                            <span className="opacity-50">·</span>
+                            <span>${hoveredHeatmapTip.costUsd.toFixed(4)}</span>
+                          </div>
+                        ) : null}
+
+                        <div
+                          style={{
+                            gridTemplateColumns: `repeat(${usageHeatmapModel.weeks.length}, minmax(0, 1fr))`,
+                          }}
+                          className="grid w-full gap-1"
+                        >
+                          {usageHeatmapModel.weeks.map((wk) => (
+                            <div
+                              key={`wk-${wk.weekIndex}`}
+                              className="flex flex-col gap-1"
+                            >
+                              {wk.days.map((cell) => (
+                                <button
+                                  key={cell.key}
+                                  type="button"
+                                  disabled={cell.inFuture}
+                                  data-level={cell.level}
+                                  onMouseEnter={(e) => {
+                                    setSelectedHeatmapDay(cell.key);
+                                    showFloatingHeatTip(e.currentTarget, cell);
+                                  }}
+                                  onFocus={(e) => {
+                                    setSelectedHeatmapDay(cell.key);
+                                    showFloatingHeatTip(e.currentTarget, cell);
+                                  }}
+                                  onBlur={() => setHoveredHeatmapTip(null)}
+                                  onClick={(e) => {
+                                    setSelectedHeatmapDay(cell.key);
+                                    showFloatingHeatTip(e.currentTarget, cell);
+                                  }}
+                                  aria-label={`${cell.key}: ${cell.tokens.toLocaleString()} tokens, ${cell.requests} requests`}
+                                  className={`zenshi-heatmap-cell aspect-square w-full ${
+                                    cell.inFuture ? "pointer-events-none opacity-20" : ""
+                                  } ${
+                                    cell.isToday
+                                      ? "ring-1 ring-zenshi-fg/55"
+                                      : ""
+                                  }`}
+                                />
                               ))}
                             </div>
-                          </div>
-
-                          {/* 7 Weekday Rows x 53 Week Columns (Fluid Zero-Scroll Fit) */}
-                          <div className="flex items-stretch gap-2">
-                            <div className="grid w-4 shrink-0 grid-rows-7 gap-0.5 text-[11px] leading-none text-zenshi-muted">
-                              <span />
-                              <span className="flex items-center">{weekdayShort[1]}</span>
-                              <span />
-                              <span className="flex items-center">{weekdayShort[3]}</span>
-                              <span />
-                              <span className="flex items-center">{weekdayShort[5]}</span>
-                              <span />
-                            </div>
-
-                            <div className="grid min-w-0 flex-1 grid-cols-[repeat(53,minmax(0,1fr))] gap-0.5">
-                              {usageHeatmapModel.weeks.map((wk) => (
-                                <div
-                                  key={`wk-${wk.weekIndex}`}
-                                  className="flex flex-col gap-0.5"
-                                >
-                                  {wk.days.map((cell) => (
-                                    <button
-                                      key={cell.key}
-                                      type="button"
-                                      disabled={cell.inFuture}
-                                      data-level={cell.level}
-                                      onMouseEnter={() => setSelectedHeatmapDay(cell.key)}
-                                      onFocus={() => setSelectedHeatmapDay(cell.key)}
-                                      onClick={() => setSelectedHeatmapDay(cell.key)}
-                                      aria-label={`${cell.key}: ${cell.tokens.toLocaleString()} tokens, ${cell.requests} requests`}
-                                      title={`${cell.key} · ${cell.tokens.toLocaleString()} tok · ${cell.requests} req · $${cell.costUsd.toFixed(4)}`}
-                                      className={`zenshi-heatmap-cell aspect-square w-full ${
-                                        cell.inFuture ? "pointer-events-none opacity-25" : ""
-                                      } ${
-                                        cell.isToday
-                                          ? "ring-1 ring-zenshi-fg/60"
-                                          : ""
-                                      }`}
-                                    />
-                                  ))}
-                                </div>
-                              ))}
-                            </div>
-                          </div>
+                          ))}
                         </div>
                       </div>
                     ) : (
@@ -7317,33 +7354,25 @@ export function SettingsView({
                       </div>
                     )}
 
-                    {/* Footer: Selected Day Detail + 5-Step Legend */}
-                    <div className="flex flex-wrap items-center justify-between gap-2 border-t border-zenshi-border pt-2.5 text-[11px] text-zenshi-muted">
-                      <div className="zenshi-heatmap-tooltip inline-flex items-center gap-1.5 px-2.5 py-0.5">
-                        <span>{inspectedKey}</span>
-                        <span className="opacity-50">·</span>
-                        <span>{inspectedData.tokens.toLocaleString()} Tokens</span>
-                        <span className="opacity-50">·</span>
+                    {/* Subtle inline note matching clean card footer (no static pill or Less/More clutter) */}
+                    {heatmapViewMode === "month" && selectedHeatmapDay ? (
+                      <div className="flex items-center justify-end border-t border-zenshi-border pt-2 text-[11px] font-mono tabular-nums text-zenshi-muted">
+                        <span>{selectedHeatmapDay}</span>
+                        <span className="mx-1.5 opacity-50">·</span>
                         <span>
-                          {inspectedData.requests} {t("settings.requestsShort")}
+                          {(usageHeatmapModel.byDay.get(selectedHeatmapDay)?.tokens ?? 0).toLocaleString()} tok
                         </span>
-                        <span className="opacity-50">·</span>
-                        <span>${inspectedData.costUsd.toFixed(4)}</span>
+                        <span className="mx-1.5 opacity-50">·</span>
+                        <span>
+                          {usageHeatmapModel.byDay.get(selectedHeatmapDay)?.requests ?? 0}{" "}
+                          {t("settings.requestsShort")}
+                        </span>
+                        <span className="mx-1.5 opacity-50">·</span>
+                        <span>
+                          ${(usageHeatmapModel.byDay.get(selectedHeatmapDay)?.costUsd ?? 0).toFixed(4)}
+                        </span>
                       </div>
-
-                      <div className="flex items-center gap-1.5">
-                        <span>{isZhUsage ? "少" : "Less"}</span>
-                        {([0, 1, 2, 3, 4, 5] as const).map((lvl) => (
-                          <span
-                            key={lvl}
-                            data-level={lvl}
-                            aria-hidden="true"
-                            className="zenshi-heatmap-cell inline-block h-3 w-3"
-                          />
-                        ))}
-                        <span>{isZhUsage ? "多" : "More"}</span>
-                      </div>
-                    </div>
+                    ) : null}
                   </div>
                 );
               })()}

@@ -1288,8 +1288,10 @@ button:disabled,
 
 .zenshi-conv-aura-host {
   position: absolute;
-  inset: 0;
-  border-radius: inherit;
+  inset: auto 0 0;
+  height: 32%;
+  border-bottom-left-radius: inherit;
+  border-bottom-right-radius: inherit;
   overflow: hidden;
   pointer-events: none;
   z-index: 0;
@@ -1306,7 +1308,7 @@ button:disabled,
 
 .zenshi-conv-aura-host[data-aura-phase="idle"] {
   background: radial-gradient(
-    80% 24% at 50% 102%,
+    80% 74% at 50% 106%,
     color-mix(in srgb, var(--zenshi-primary) 4.5%, transparent) 0%,
     transparent 74%
   );
@@ -1315,7 +1317,7 @@ button:disabled,
 .zenshi-conv-aura-host[data-aura-phase="running"],
 .zenshi-conv-aura-host[data-aura-phase="start"] {
   background: radial-gradient(
-    88% 30% at 50% 102%,
+    88% 92% at 50% 106%,
     color-mix(in srgb, var(--zenshi-primary) 11%, transparent) 0%,
     color-mix(in srgb, #0EA5E9 5%, transparent) 46%,
     transparent 82%
@@ -1324,7 +1326,7 @@ button:disabled,
 
 .zenshi-conv-aura-host[data-aura-phase="awaiting-decision"] {
   background: radial-gradient(
-    88% 28% at 50% 102%,
+    88% 86% at 50% 106%,
     color-mix(in srgb, #F59E0B 12%, transparent) 0%,
     transparent 80%
   );
@@ -1332,7 +1334,7 @@ button:disabled,
 
 .zenshi-conv-aura-host[data-aura-phase="error-halted"] {
   background: radial-gradient(
-    86% 28% at 50% 102%,
+    86% 86% at 50% 106%,
     color-mix(in srgb, var(--zenshi-danger) 13%, transparent) 0%,
     transparent 78%
   );
@@ -1341,7 +1343,7 @@ button:disabled,
 .zenshi-conv-aura-host[data-aura-phase="complete"],
 .zenshi-conv-aura-host[data-aura-phase="long-task-complete"] {
   background: radial-gradient(
-    86% 28% at 50% 102%,
+    86% 86% at 50% 106%,
     color-mix(in srgb, var(--zenshi-success) 11%, transparent) 0%,
     transparent 78%
   );
@@ -1701,7 +1703,8 @@ body.zenshi-liquid-emerging main {
   line-height: 16px;
   white-space: nowrap;
   font-variant-numeric: tabular-nums;
-  box-shadow: 0 4px 14px color-mix(in srgb, var(--zenshi-fg) 24%, transparent);
+  box-shadow: 0 4px 12px rgb(0 0 0 / 0.28);
+  transition: opacity 100ms ease, transform 100ms ease;
 }
 
 /* Palette Swatch Dots */

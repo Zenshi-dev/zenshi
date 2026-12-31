@@ -120,7 +120,7 @@ describe("Frontier Studio UI & Zero-Lag Topology Upgrades", () => {
       </I18nProvider>,
     );
     expect(usageHtml).toContain('data-testid="usage-activity-heatmap-card"');
-    expect(usageHtml).toContain("年度热力图");
+    expect(usageHtml).toContain("热力图");
     expect(usageHtml).toContain("月度日历");
     expect(usageHtml).toContain("本月");
     expect(usageHtml).toContain("近 7 天");

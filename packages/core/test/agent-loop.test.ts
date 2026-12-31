@@ -555,4 +555,83 @@ describe("ZenshiAgent core loop invariants", () => {
     expect(ctx.activeCompaction?.summary).not.toContain("Private scratchpad thoughts");
     expect(ctx.activeCompaction?.summary).toContain("## 1. Primary Request and Intent");
   });
+
+  it("allows interactive sessions to exceed 40 turns by default while still honoring explicit maxTurns", async () => {
+    const cwd = makeWorkDir();
+    fs.writeFileSync(path.join(cwd, "note.txt"), "ok\n", "utf8");
+
+    let step = 0;
+    const streamFn: StreamGeneratorFn = async function* () {
+      step += 1;
+      if (step <= 42) {
+        yield { type: "tool_call_start", id: `tc_${step}`, name: "read" };
+        yield {
+          type: "tool_call_end",
+          id: `tc_${step}`,
+          name: "read",
+          argumentsJson: JSON.stringify({ path: "note.txt" }),
+          arguments: { path: "note.txt" },
+        };
+        yield { type: "done", stopReason: "tool_use", usage: createTokenUsage({ input: 20, output: 10 }) };
+        return;
+      }
+      yield { type: "text_delta", text: "Finished after 42 tool turns." };
+      yield { type: "done", stopReason: "end_turn", usage: createTokenUsage({ input: 20, output: 10 }) };
+    };
+
+    const agent = new ZenshiAgent({ cwd, model: "mock/model", streamFn });
+    const summary = await agent.prompt("Run a 42-step read sequence");
+    expect(summary.turns).toBe(43);
+    expect(summary.stopReason).toBe("end_turn");
+    expect(summary.finalText).toBe("Finished after 42 tool turns.");
+
+    // Explicit maxTurns (e.g. scheduled task cap) still enforces hard stop with MAX_TURNS_EXCEEDED
+    const cappedAgent = new ZenshiAgent({
+      cwd,
+      model: "mock/model",
+      maxTurns: 2,
+      streamFn: async function* () {
+        const tcId = `cap_${Math.random().toString(36).slice(2)}`;
+        yield { type: "tool_call_start", id: tcId, name: "read" };
+        yield {
+          type: "tool_call_end",
+          id: tcId,
+          name: "read",
+          argumentsJson: JSON.stringify({ path: "note.txt" }),
+          arguments: { path: "note.txt" },
+        };
+        yield { type: "done", stopReason: "tool_use", usage: createTokenUsage({ input: 10, output: 5 }) };
+      },
+    });
+    const capEvents: AgentEvent[] = [];
+    cappedAgent.subscribe((e) => {
+      capEvents.push(e);
+    });
+    const cappedSummary = await cappedAgent.prompt("Capped run");
+    expect(cappedSummary.turns).toBe(2);
+    expect(cappedSummary.stopReason).toBe("error");
+    expect(
+      capEvents.some((e) => e.type === "error" && e.error.code === "MAX_TURNS_EXCEEDED"),
+    ).toBe(true);
+  });
+
+  it("seamlessly auto-continues text replies truncated by max_tokens", async () => {
+    const cwd = makeWorkDir();
+    const { streamFn, requests } = createScriptedStream([
+      () => [
+        { type: "text_delta", text: "Part 1 of the long answer. " },
+        { type: "done", stopReason: "max_tokens", usage: createTokenUsage({ input: 40, output: 100 }) },
+      ],
+      () => [
+        { type: "text_delta", text: "Part 2 completing the answer." },
+        { type: "done", stopReason: "end_turn", usage: createTokenUsage({ input: 60, output: 40 }) },
+      ],
+    ]);
+
+    const agent = new ZenshiAgent({ cwd, model: "mock/model", streamFn });
+    const summary = await agent.prompt("Write a detailed answer");
+    expect(requests).toHaveLength(2);
+    expect(summary.stopReason).toBe("end_turn");
+    expect(summary.finalText).toBe("Part 2 completing the answer.");
+  });
 });

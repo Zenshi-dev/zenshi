@@ -194,6 +194,7 @@ export interface AgentLoopConfig {
   readonly outputBudget?: OutputBudgetOptions;
   readonly maxTurns?: number;
   readonly maxParallelToolConcurrency?: number;
+  readonly maxTokenContinuations?: number;
   readonly maxOutputTokens?: number;
   readonly temperature?: number;
   readonly reasoningEffort?: ReasoningEffort;
@@ -332,7 +333,8 @@ export interface AgentLoopConfig {
     | undefined;
 }
 
-const DEFAULT_MAX_TURNS = 40;
+const DEFAULT_MAX_PARALLEL_TOOL_CONCURRENCY = 10;
+const DEFAULT_MAX_TOKEN_CONTINUATIONS = 3;
 const MAX_RETAINED_OUTBOUND_TOOL_IMAGES = 3;
 
 const CONTEXT_OVERFLOW_ERROR_RE =
@@ -666,7 +668,18 @@ export async function* runAgentLoop(
   config: AgentLoopConfig,
 ): AsyncGenerator<AgentEvent, AgentRunSummary, void> {
   const { session, cwd, model, streamFn } = config;
-  const maxTurns = Math.max(1, config.maxTurns ?? DEFAULT_MAX_TURNS);
+  // Interactive sessions run without an artificial turn ceiling unless `maxTurns` is explicitly supplied
+  // (e.g. scheduled automations pass `maxTurns: 100`, CLI/SDK callers can pass custom caps).
+  const maxTurns =
+    typeof config.maxTurns === "number" && Number.isFinite(config.maxTurns) && config.maxTurns > 0
+      ? Math.max(1, Math.floor(config.maxTurns))
+      : Number.POSITIVE_INFINITY;
+  const maxTokenContinuations =
+    typeof config.maxTokenContinuations === "number" &&
+    Number.isFinite(config.maxTokenContinuations) &&
+    config.maxTokenContinuations >= 0
+      ? Math.floor(config.maxTokenContinuations)
+      : DEFAULT_MAX_TOKEN_CONTINUATIONS;
   const coreToolRegistry = createToolRegistry(config.extraTools);
   const coreToolSchemas = Array.from(coreToolRegistry.values()).map((t) => t.schema);
   const deferredList = (config.deferredTools ?? []).filter(
@@ -754,6 +767,7 @@ export async function* runAgentLoop(
   const unverifiedMutatedPaths = new Set<string>();
   let verifiedSinceLastMutation = true;
   let overflowCompactionRetried = false;
+  let tokenContinuationCount = 0;
   let lastObservedInputTokens = 0;
   let consecutiveAutoCompactFailures = 0;
   const MAX_CONSECUTIVE_AUTOCOMPACT_FAILURES = 3;
@@ -1445,7 +1459,10 @@ export async function* runAgentLoop(
       // Phase 2: Bounded concurrent execution across the prepared batch (caps parallel bursts)
       const maxParallelConcurrency = Math.max(
         1,
-        Math.min(64, Math.floor(config.maxParallelToolConcurrency ?? 4)),
+        Math.min(
+          64,
+          Math.floor(config.maxParallelToolConcurrency ?? DEFAULT_MAX_PARALLEL_TOOL_CONCURRENCY),
+        ),
       );
       const outcomes = new Array<{
         readonly slot: PreparedToolSlot;
@@ -1606,7 +1623,31 @@ export async function* runAgentLoop(
 
     // If tools executed this turn, continue inner loop so model sees tool results
     if (pendingToolCalls.length > 0) {
+      tokenContinuationCount = 0;
       continue outerLoop;
+    }
+
+    // Seamless automatic continuation when an assistant text reply hits `max_tokens` mid-stream
+    if (
+      turnStopReason === "max_tokens" &&
+      !config.signal?.aborted &&
+      tokenContinuationCount < maxTokenContinuations &&
+      totalTurns < maxTurns
+    ) {
+      tokenContinuationCount += 1;
+      await session.appendMessage({
+        role: "user",
+        content: [
+          {
+            type: "text",
+            text: "Continue directly from where your previous response was cut off without repeating earlier text.",
+          },
+        ],
+      });
+      continue outerLoop;
+    }
+    if (turnStopReason !== "max_tokens") {
+      tokenContinuationCount = 0;
     }
 
     // Current turn settled with no tool calls — check follow-up queue

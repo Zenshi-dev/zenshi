@@ -86,6 +86,14 @@ import {
   type WindowControlResponse,
   type WindowInfo,
 } from "../shared/contracts.js";
+import { classifyTurnError } from "../shared/turn-error.js";
+
+const CANCELLED_TOOL_OUTPUT_RE =
+  /^(?:Tool execution cancelled by abort signal\.|\[aborted after \d+ms\]|Aborted\.|Interrupted before tool completion\.|\[Request interrupted by user[^\]]*\]|Skipped due to (?:abort|cancel|steering))/i;
+
+function isCancelledToolOutput(output: string): boolean {
+  return CANCELLED_TOOL_OUTPUT_RE.test(output.trim());
+}
 import {
   captureDesktopScreenPreviews,
   IsolatedBrowserController,
@@ -2042,11 +2050,12 @@ class DesktopMainRuntime {
         const name = typeof ev["name"] === "string" ? ev["name"] : "tool";
         const existing = (activeMsg.toolCalls ?? []).find((c) => c.id === tcId);
         const resObj = (ev["result"] as Record<string, unknown> | undefined) ?? {};
-        const isError = evType === "tool_skipped" || resObj["isError"] === true;
         const output =
           evType === "tool_skipped"
             ? (typeof ev["reason"] === "string" ? ev["reason"] : "Skipped")
             : (typeof resObj["content"] === "string" ? resObj["content"] : "");
+        const isCancelled = isCancelledToolOutput(output);
+        const isError = !isCancelled && (evType === "tool_skipped" || resObj["isError"] === true);
         const meta = (resObj["metadata"] as Record<string, unknown> | undefined) ?? {};
         const diff =
           typeof meta["diff"] === "string"
@@ -2060,7 +2069,7 @@ class DesktopMainRuntime {
           name,
           argsSummary: existing?.argsSummary ?? "",
           argsJson: existing?.argsJson ?? "{}",
-          status: isError ? "error" : "done",
+          status: isCancelled ? "cancelled" : isError ? "error" : "done",
           output,
           ...(diff ? { diff } : {}),
           ...(typeof ev["durationMs"] === "number" ? { durationMs: ev["durationMs"] } : {}),
@@ -2104,15 +2113,22 @@ class DesktopMainRuntime {
         const errObj = (ev["error"] as Record<string, unknown> | undefined) ?? {};
         const errMsg =
           typeof errObj["message"] === "string" ? errObj["message"] : "Upstream model error";
-        const errLine = `\n\n> [!WARNING] ${errMsg}`;
-        mappedSession.messages[msgIdx] = {
+        const errCode = typeof errObj["code"] === "string" ? errObj["code"] : undefined;
+        const errRetryable =
+          typeof errObj["retryable"] === "boolean" ? errObj["retryable"] : undefined;
+        const turnError = classifyTurnError({
+          message: errMsg,
+          ...(errCode ? { code: errCode } : {}),
+          ...(errRetryable !== undefined ? { retryable: errRetryable } : {}),
+        });
+        const updatedMsg: ChatMessageItem = {
           ...activeMsg,
-          content: `${activeMsg.content}${errLine}`,
-          segments: appendSegmentTextDelta(activeMsg.segments, activeMsg.id, errLine),
+          turnError,
         };
+        mappedSession.messages[msgIdx] = updatedMsg;
         this.emitEvent({
-          type: "session:delta",
-          payload: { sessionId, messageId: activeMsg.id, delta: errLine },
+          type: "session:message",
+          payload: { sessionId, message: updatedMsg },
         });
       }
     }
@@ -3578,7 +3594,7 @@ class DesktopMainRuntime {
                     if (tc.status !== "running") return tc;
                     const fixed: ToolCallBlock = {
                       ...tc,
-                      status: wasAborted || endedWithFailure ? "error" : "done",
+                      status: wasAborted ? "cancelled" : endedWithFailure ? "error" : "done",
                       output: tc.output || (wasAborted ? "Aborted." : "Interrupted before tool completion."),
                       durationMs:
                         tc.durationMs ??
@@ -3595,15 +3611,18 @@ class DesktopMainRuntime {
               }
               if (endedTruncated && mIdx !== -1) {
                 const curA = rec.messages[mIdx]!;
-                const truncNote = "\n\n> [!WARNING] Output reached max_tokens limit and was truncated.";
-                rec.messages[mIdx] = {
+                const updatedTrunc: ChatMessageItem = {
                   ...curA,
-                  content: `${curA.content}${truncNote}`,
-                  segments: appendSegmentTextDelta(curA.segments, finalAssistantId, truncNote),
+                  turnError: classifyTurnError({
+                    code: "MAX_TOKENS_TRUNCATED",
+                    message: "Output reached max_tokens limit and was truncated.",
+                    retryable: false,
+                  }),
                 };
+                rec.messages[mIdx] = updatedTrunc;
                 this.emitEvent({
-                  type: "session:delta",
-                  payload: { sessionId, messageId: finalAssistantId, delta: truncNote },
+                  type: "session:message",
+                  payload: { sessionId, message: updatedTrunc },
                 });
               }
               rec.summary = {
@@ -3676,7 +3695,7 @@ class DesktopMainRuntime {
                       if (tc.status !== "running") return tc;
                       const fixed: ToolCallBlock = {
                         ...tc,
-                        status: "error",
+                        status: "cancelled",
                         output: tc.output || "Aborted.",
                         durationMs:
                           tc.durationMs ??
@@ -3698,18 +3717,12 @@ class DesktopMainRuntime {
                 return;
               }
               const errText = err instanceof Error ? err.message : String(err);
-              const errLine = `\n\n> [!WARNING] ${errText}`;
               const errIdx = rec.messages.findIndex((m) => m.id === assistantId);
               if (errIdx !== -1) {
                 const cur = rec.messages[errIdx]!;
-                rec.messages[errIdx] = {
+                const updatedErrMsg: ChatMessageItem = {
                   ...cur,
-                  content: cur.content ? `${cur.content}${errLine}` : errLine.trim(),
-                  segments: appendSegmentTextDelta(
-                    cur.segments,
-                    assistantId,
-                    cur.content ? errLine : errLine.trim(),
-                  ),
+                  turnError: cur.turnError ?? classifyTurnError({ message: errText }),
                   toolCalls: cur.toolCalls?.map((tc) =>
                     tc.status === "running"
                       ? {
@@ -3723,11 +3736,12 @@ class DesktopMainRuntime {
                       : tc,
                   ),
                 };
+                rec.messages[errIdx] = updatedErrMsg;
+                this.emitEvent({
+                  type: "session:message",
+                  payload: { sessionId, message: updatedErrMsg },
+                });
               }
-              this.emitEvent({
-                type: "session:delta",
-                payload: { sessionId, messageId: assistantId, delta: errLine },
-              });
               rec.summary = {
                 ...rec.summary,
                 status: "error",
@@ -5761,6 +5775,7 @@ class DesktopMainRuntime {
           autoMemory: this.workspace.getSettings().appearance.autoMemory !== false,
           autoCompact: this.workspace.getSettings().appearance.autoCompact !== false,
           enableOrchestrationTools: true,
+          maxTurns: 100,
         },
       );
       tempRemoteSessionId = created.sessionId;

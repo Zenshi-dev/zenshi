@@ -332,6 +332,12 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
           params["maxParallelWorkers"] >= 1
             ? Math.min(100, Math.floor(params["maxParallelWorkers"]))
             : undefined;
+        const maxTurns =
+          typeof params["maxTurns"] === "number" &&
+          Number.isFinite(params["maxTurns"]) &&
+          params["maxTurns"] >= 1
+            ? Math.floor(params["maxTurns"])
+            : undefined;
         const paramEndpoints = Array.isArray(params["endpoints"])
           ? (params["endpoints"] as readonly ModelEndpoint[])
           : sharedEndpoints;
@@ -452,6 +458,7 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
           ...(swarmModel !== undefined ? { swarmModel } : {}),
           ...(subagentReasoningEffort !== undefined ? { subagentReasoningEffort } : {}),
           ...(maxParallelWorkers !== undefined ? { maxParallelWorkers } : {}),
+          ...(maxTurns !== undefined ? { maxTurns } : {}),
           ...(disabledCapabilities !== undefined ? { disabledCapabilities } : {}),
           ...(localPluginDirs !== undefined ? { localPluginDirs } : {}),
           ...(webOptionsParam !== undefined ? { webOptions: webOptionsParam } : {}),

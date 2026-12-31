@@ -3,6 +3,16 @@
 All notable changes to Zenshi are documented in this file.
 Full release downloads and platform installers are published on [GitHub Releases](https://github.com/koko2376/zenshi/releases).
 
+## [0.1.16] - 2026-12-31
+
+### Added
+- **Two-Tier Structured Error Presentation:** Replaced legacy inline `> [!WARNING]` error text injection with structured `TurnErrorNotice` cards — calm neutral hairline card with natural-language headline, actionable hint, collapsible `View details` + Copy, and inline `Continue` / `Try again` / `Switch model` actions on the active turn, automatically collapsing to a borderless single-line notice row once superseded.
+- **Seamless `max_tokens` Auto-Continuation:** Interactive turns that stop at `max_tokens` mid-response automatically continue up to 3 times without breaking flow.
+
+### Changed
+- **Interactive Turn Limit & Parallel Tool Concurrency:** Removed the artificial 40-turn cap on interactive sessions (scheduled automations explicitly default to `100` turns) and raised default parallel read-only tool concurrency from `4` to `10`.
+- **Calm Cancelled / Interrupted Tool Calls:** Added dedicated `cancelled` tool state so user-aborted or steering-cancelled tool calls render cleanly as muted `Stopped` rows (never red error dots, never `error` counts, never auto-expanded). Also cleaned up Bash headings so raw `command=... cwd=...` prefixes no longer leak into tool rows.
+
 ## [0.1.15] - 2026-12-31
 
 ### Changed

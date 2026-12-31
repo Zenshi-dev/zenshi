@@ -44,6 +44,7 @@ import type {
   SessionDetail,
   ToolCallBlock,
 } from "../../../shared/contracts.js";
+import { TurnErrorNoticeCard } from "./TurnErrorNoticeCard.js";
 import { formatLocalizedRelativeTime, useI18n } from "../../lib/i18n.js";
 import { formatShortcut } from "../../lib/shortcuts.js";
 import {
@@ -96,6 +97,7 @@ export interface ChatCanvasProps {
   readonly onForkMessage: (messageId: string) => void;
   readonly onRevertMessage?: (messageId: string) => void;
   readonly onRetryMessage?: (messageId: string) => void;
+  readonly onContinueTurn?: () => void;
   readonly onEditMessage?: (messageId: string, newContent: string) => void;
   readonly onOpenArtifact: (artifact: ArtifactSummary) => void;
   readonly onOpenChangesPane?: () => void;
@@ -1034,41 +1036,23 @@ const MarkdownBody = memo(function MarkdownBody({
             const isTip = block.alertKind === "TIP";
             const isImportant = block.alertKind === "IMPORTANT";
             const AlertIcon = isDanger ? ShieldAlert : isWarn ? AlertTriangle : Info;
-            const toneStyle = isDanger
-              ? {
-                  backgroundColor: "var(--zenshi-danger-soft)",
-                  borderColor: "var(--zenshi-danger)",
-                }
+            const iconColorClass = isDanger
+              ? "text-zenshi-danger"
               : isWarn
-                ? {
-                    backgroundColor: "var(--zenshi-warning-soft)",
-                    borderColor: "var(--zenshi-warning)",
-                  }
+                ? "text-zenshi-warning"
                 : isTip
-                  ? {
-                      backgroundColor: "var(--zenshi-success-soft)",
-                      borderColor: "var(--zenshi-success)",
-                    }
+                  ? "text-zenshi-success"
                   : isImportant
-                    ? {
-                        backgroundColor: "var(--zenshi-accent-soft)",
-                        borderColor: "var(--zenshi-primary)",
-                      }
-                    : {
-                        backgroundColor: "var(--zenshi-fill-subtle)",
-                        borderColor: "var(--zenshi-border-strong)",
-                      };
+                    ? "text-zenshi-primary"
+                    : "text-zenshi-muted";
             return (
               <div
                 key={idx}
-                className="rounded-md border-l-2 px-3 py-2 text-xs text-zenshi-fg"
-                style={toneStyle}
+                className="flex items-start gap-2 rounded-xl border border-zenshi-border-strong bg-zenshi-card px-3.5 py-2.5 text-xs text-zenshi-fg"
+                style={{ boxShadow: "var(--zenshi-shadow-sm)" }}
               >
-                <div className="mb-1 flex items-center gap-1 font-mono text-[11px] font-semibold uppercase">
-                  <AlertIcon className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                  <span>{block.alertKind}</span>
-                </div>
-                <div className="max-w-[68ch] text-zenshi-fg-secondary">
+                <AlertIcon className={`mt-0.5 h-3.5 w-3.5 shrink-0 ${iconColorClass}`} aria-hidden="true" />
+                <div className="min-w-0 flex-1 max-w-[68ch] text-zenshi-fg-secondary">
                   {renderInlineMarkdown(block.text, linkHandlers)}
                 </div>
               </div>
@@ -1537,6 +1521,21 @@ function ThinkingDisclosure({
   );
 }
 
+const CANCELLED_TOOL_OUTPUT_RE =
+  /^(?:Tool execution cancelled by abort signal\.|\[aborted after \d+ms\]|Aborted\.|Interrupted before tool completion\.|\[Request interrupted by user[^\]]*\]|Skipped due to (?:abort|cancel|steering))/i;
+
+function isCancelledToolCall(toolCall: ToolCallBlock): boolean {
+  if (toolCall.status === "cancelled") return true;
+  if (toolCall.status === "error" && toolCall.output) {
+    return CANCELLED_TOOL_OUTPUT_RE.test(toolCall.output.trim());
+  }
+  return false;
+}
+
+function isRealToolError(toolCall: ToolCallBlock): boolean {
+  return toolCall.status === "error" && !isCancelledToolCall(toolCall);
+}
+
 export function formatToolCallHeading(toolCall: ToolCallBlock): {
   readonly verb: string;
   readonly target: string;
@@ -1566,10 +1565,7 @@ export function formatToolCallHeading(toolCall: ToolCallBlock): {
                         ? "Swarm"
                         : rawName;
 
-  if (toolCall.argsSummary && toolCall.argsSummary.trim().length > 0) {
-    return { verb, target: toolCall.argsSummary.trim() };
-  }
-
+  // Prefer clean structured primary argument from argsJson so commands/paths never show raw `command=... cwd=...`
   try {
     const parsed = JSON.parse(toolCall.argsJson) as Record<string, unknown>;
     for (const k of [
@@ -1577,6 +1573,7 @@ export function formatToolCallHeading(toolCall: ToolCallBlock): {
       "CommandLine",
       "path",
       "filePath",
+      "file_path",
       "Path",
       "pattern",
       "query",
@@ -1589,12 +1586,24 @@ export function formatToolCallHeading(toolCall: ToolCallBlock): {
         const clean = val.trim().replace(/\s+/g, " ");
         return {
           verb,
-          target: k === "command" || k === "CommandLine" ? `$ ${clean}` : clean,
+          target: k === "command" || k === "CommandLine" ? clean : clean,
         };
       }
     }
   } catch {
-    // Keep empty target when argsJson is still streaming
+    // Fall back to argsSummary when argsJson is partial or unavailable
+  }
+
+  if (toolCall.argsSummary && toolCall.argsSummary.trim().length > 0) {
+    const trimmed = toolCall.argsSummary.trim();
+    if (verb === "Bash") {
+      const cleaned = trimmed
+        .replace(/^command=/i, "")
+        .replace(/\s+cwd=\S+.*$/i, "")
+        .trim();
+      return { verb, target: cleaned || trimmed };
+    }
+    return { verb, target: trimmed };
   }
   return { verb, target: "" };
 }
@@ -1677,12 +1686,13 @@ const StudioFileDiffCard = memo(function StudioFileDiffCard({
   const { t, locale } = useI18n();
   const isZh = locale.startsWith("zh");
   const overrideKey = `diff:${toolCall.id}`;
+  const isRealErrorCall = isRealToolError(toolCall);
   const [expanded, setExpanded] = useState<boolean>(() =>
     toolExpandOverrides.has(overrideKey)
       ? Boolean(toolExpandOverrides.get(overrideKey))
-      : toolCall.status === "error",
+      : isRealErrorCall,
   );
-  const prevStatusRef = useRef(toolCall.status);
+  const prevRealErrorRef = useRef(isRealErrorCall);
   const [copiedPatch, setCopiedPatch] = useState(false);
   const copyPatchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const { verb, target } = useMemo(() => formatToolCallHeading(toolCall), [toolCall]);
@@ -1697,16 +1707,16 @@ const StudioFileDiffCard = memo(function StudioFileDiffCard({
   }, []);
 
   useEffect(() => {
-    const prev = prevStatusRef.current;
-    prevStatusRef.current = toolCall.status;
+    const prev = prevRealErrorRef.current;
+    prevRealErrorRef.current = isRealErrorCall;
     if (
-      prev !== "error" &&
-      toolCall.status === "error" &&
+      !prev &&
+      isRealErrorCall &&
       !toolExpandOverrides.has(overrideKey)
     ) {
       setExpanded(true);
     }
-  }, [toolCall.status, overrideKey]);
+  }, [isRealErrorCall, overrideKey]);
 
   return (
     <div
@@ -1730,7 +1740,7 @@ const StudioFileDiffCard = memo(function StudioFileDiffCard({
         <div className="flex min-w-0 items-center gap-2">
           {toolCall.status === "running" ? (
             <AgentPulseMatrix className="text-zenshi-fg-secondary" />
-          ) : toolCall.status === "error" ? (
+          ) : isRealErrorCall ? (
             <span className="h-2 w-2 shrink-0 rounded-full bg-zenshi-danger" />
           ) : (
             <FileCode2 className="h-3.5 w-3.5 shrink-0 text-zenshi-muted" aria-hidden="true" />
@@ -1855,7 +1865,8 @@ function ExplorationGroupBar({
 }) {
   const { locale } = useI18n();
   const isZh = locale.startsWith("zh");
-  const hasError = calls.some((c) => c.status === "error");
+  const hasError = calls.some(isRealToolError);
+  const allCancelled = calls.length > 0 && calls.every(isCancelledToolCall);
   const running = calls.find((c) => c.status === "running");
   const groupOverrideKey = `exp:${calls[0]?.id ?? "group"}`;
   const [open, setOpen] = useState<boolean>(() =>
@@ -1916,7 +1927,10 @@ function ExplorationGroupBar({
               </span>
             </span>
           ) : (
-            <span>{label}</span>
+            <span>
+              {label}
+              {allCancelled ? (isZh ? " · 已停止" : " · Stopped") : ""}
+            </span>
           )}
           {open ? (
             <ChevronDown className="h-3.5 w-3.5 shrink-0 opacity-75" aria-hidden="true" />
@@ -2663,13 +2677,16 @@ const ToolCallCard = memo(function ToolCallCard({
   const { locale } = useI18n();
   const isZh = locale.startsWith("zh");
   const overrideKey = `tool:${toolCall.id}`;
-  // Default collapsed during and after execution; honor user's collapse choice across session switches.
+  const isCancelledCall = isCancelledToolCall(toolCall);
+  const isRealErrorCall = isRealToolError(toolCall);
+  // Default collapsed during and after execution (cancelled/aborted calls stay collapsed calmly);
+  // honor user's collapse choice across session switches.
   const [expanded, setExpanded] = useState<boolean>(() =>
     toolExpandOverrides.has(overrideKey)
       ? Boolean(toolExpandOverrides.get(overrideKey))
-      : toolCall.status === "error",
+      : isRealErrorCall,
   );
-  const prevStatusRef = useRef(toolCall.status);
+  const prevRealErrorRef = useRef(isRealErrorCall);
   const [showFullOutput, setShowFullOutput] = useState(false);
   const [showAllParams, setShowAllParams] = useState(false);
   const outputPreRef = useRef<HTMLPreElement | null>(null);
@@ -2703,16 +2720,16 @@ const ToolCallCard = memo(function ToolCallCard({
   }, [lowerToolName, toolCall.argsJson]);
 
   useEffect(() => {
-    const prev = prevStatusRef.current;
-    prevStatusRef.current = toolCall.status;
+    const prev = prevRealErrorRef.current;
+    prevRealErrorRef.current = isRealErrorCall;
     if (
-      prev !== "error" &&
-      toolCall.status === "error" &&
+      !prev &&
+      isRealErrorCall &&
       !toolExpandOverrides.has(overrideKey)
     ) {
       setExpanded(true);
     }
-  }, [toolCall.status, overrideKey]);
+  }, [isRealErrorCall, overrideKey]);
 
   useEffect(() => {
     if (toolCall.status !== "running" || !sessionWorking) return;
@@ -2832,25 +2849,17 @@ const ToolCallCard = memo(function ToolCallCard({
   }
 
   const isRunning = toolCall.status === "running" && sessionWorking;
-  const isInterrupted = toolCall.status === "running" && !sessionWorking;
-  const humanVerb = isInterrupted
-    ? isZh
-      ? "已中断"
-      : "Interrupted"
-    : formatHumanToolVerb(verb, isRunning, isZh);
+  const isInterrupted = isCancelledCall || (toolCall.status === "running" && !sessionWorking);
+  const humanVerb = formatHumanToolVerb(verb, isRunning, isZh);
 
   const durationLabel =
-    !isRunning && toolCall.durationMs !== undefined
+    !isRunning && toolCall.durationMs !== undefined && toolCall.durationMs > 0
       ? toolCall.durationMs >= 1000
         ? `${(toolCall.durationMs / 1000).toFixed(1)}s`
         : `${toolCall.durationMs}ms`
       : isRunning && liveMs >= 2000
         ? `${Math.round(liveMs / 1000)}s`
-        : isInterrupted
-          ? isZh
-            ? "已停止"
-            : "stopped"
-          : null;
+        : null;
 
   const outputLines = useMemo(
     () => (toolCall.output ? toolCall.output.split(/\r?\n/) : []),
@@ -2882,7 +2891,7 @@ const ToolCallCard = memo(function ToolCallCard({
           aria-expanded={expanded}
           className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
         >
-          {toolCall.status === "error" || isInterrupted ? (
+          {isRealErrorCall ? (
             <span aria-hidden="true" className="h-2 w-2 shrink-0 rounded-full bg-zenshi-danger" />
           ) : null}
 
@@ -2954,9 +2963,13 @@ const ToolCallCard = memo(function ToolCallCard({
             </span>
           ) : null}
           {durationLabel ? <span className="text-zenshi-muted">{durationLabel}</span> : null}
-          {toolCall.status === "error" ? (
+          {isRealErrorCall ? (
             <span className="font-sans font-medium text-zenshi-danger">
               {isZh ? "异常" : "error"}
+            </span>
+          ) : isInterrupted ? (
+            <span className="font-sans text-zenshi-muted">
+              {isZh ? "已停止" : "Stopped"}
             </span>
           ) : null}
         </span>
@@ -3427,6 +3440,8 @@ const ChatMessageRow = memo(function ChatMessageRow({
   onRevert,
   canRevert = true,
   onRetry,
+  onContinueTurn,
+  onConfigureEndpoints,
   onEdit,
   onOpenArtifact,
   onOpenChangesPane,
@@ -3451,6 +3466,8 @@ const ChatMessageRow = memo(function ChatMessageRow({
   readonly onRevert?: (messageId: string) => void;
   readonly canRevert?: boolean;
   readonly onRetry?: (messageId: string) => void;
+  readonly onContinueTurn?: () => void;
+  readonly onConfigureEndpoints?: () => void;
   readonly onEdit?: (messageId: string, newContent: string) => void;
   readonly onOpenArtifact: (artifact: ArtifactSummary) => void;
   readonly onOpenChangesPane?: () => void;
@@ -3947,7 +3964,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
               if (s.kind === "thinking" || s.kind === "compaction") return acc + 1;
               return acc;
             }, 0);
-            const workErrorCount = workToolCalls.filter((tc) => tc.status === "error").length;
+            const workErrorCount = workToolCalls.filter(isRealToolError).length;
             const shouldGroupWork = isActiveStreaming
               ? workSegments.length >= 1 && workStepCount >= 1
               : workSegments.length >= 2 && workStepCount >= 2;
@@ -4060,6 +4077,19 @@ const ChatMessageRow = memo(function ChatMessageRow({
               </>
             );
           })()}
+
+          {/* Structured turn error: full hairline card on latest turn, compact notice row on superseded turns */}
+          {!isUser && !isActiveStreaming && msg.turnError ? (
+            <TurnErrorNoticeCard
+              notice={msg.turnError}
+              isZh={isZh}
+              isActiveCard={isLatestMessage}
+              disabled={!canRevert}
+              {...(onRetry ? { onRetry: () => onRetry(msg.id) } : {})}
+              {...(onContinueTurn ? { onContinue: onContinueTurn } : {})}
+              {...(onConfigureEndpoints ? { onConfigureModels: onConfigureEndpoints } : {})}
+            />
+          ) : null}
 
           {/* Defer inline artifact cards until turn completes so in-flight work stays uncluttered */}
           {!isActiveStreaming && msg.artifacts && msg.artifacts.length > 0 ? (
@@ -4195,6 +4225,7 @@ export const ChatCanvas = memo(function ChatCanvas({
   onForkMessage,
   onRevertMessage,
   onRetryMessage,
+  onContinueTurn,
   onEditMessage,
   onOpenArtifact,
   onOpenChangesPane,
@@ -4685,6 +4716,8 @@ export const ChatCanvas = memo(function ChatCanvas({
                 {...(onRevertMessage ? { onRevert: onRevertMessage } : {})}
                 canRevert={session?.summary.status !== "working"}
                 {...(onRetryMessage ? { onRetry: onRetryMessage } : {})}
+                {...(onContinueTurn ? { onContinueTurn } : {})}
+                {...(onConfigureEndpoints ? { onConfigureEndpoints } : {})}
                 {...(onEditMessage ? { onEdit: onEditMessage } : {})}
                 onOpenArtifact={onOpenArtifact}
                 {...(onOpenChangesPane ? { onOpenChangesPane } : {})}

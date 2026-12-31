@@ -494,7 +494,7 @@ export interface ToolCallBlock {
   readonly name: string;
   readonly argsSummary: string;
   readonly argsJson: string;
-  readonly status: "running" | "done" | "error";
+  readonly status: "running" | "done" | "error" | "cancelled";
   readonly output?: string;
   readonly diff?: string;
   readonly durationMs?: number;
@@ -641,6 +641,31 @@ export function appendSegmentTextDelta(
   return frozen;
 }
 
+export type TurnErrorCategory =
+  | "max_turns"
+  | "max_tokens"
+  | "rate_limit"
+  | "overloaded"
+  | "server_error"
+  | "auth"
+  | "forbidden"
+  | "context_length"
+  | "network"
+  | "model_not_found"
+  | "content_filter"
+  | "execution";
+
+export interface TurnErrorNotice {
+  readonly category: TurnErrorCategory;
+  readonly code?: string;
+  readonly httpStatus?: number;
+  readonly rawMessage: string;
+  readonly retryable?: boolean;
+  readonly continuable?: boolean;
+  readonly modelSwitchHelps?: boolean;
+  readonly timestamp: number;
+}
+
 export interface ChatMessageItem {
   readonly id: string;
   readonly parentId: string | null;
@@ -650,6 +675,7 @@ export interface ChatMessageItem {
   readonly thinkingDurationMs?: number;
   readonly toolCalls?: readonly ToolCallBlock[];
   readonly segments?: readonly ChatTurnSegment[];
+  readonly turnError?: TurnErrorNotice;
   readonly compaction?: {
     readonly status: "running" | "done";
     readonly reason?: "manual" | "auto" | "overflow";

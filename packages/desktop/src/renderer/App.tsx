@@ -3304,6 +3304,12 @@ export function App({ client: injectedClient }: AppProps = {}) {
                 onForkMessage={handleForkMessage}
                 onRevertMessage={handleRequestRevertMessage}
                 onRetryMessage={handleRetryMessage}
+                onContinueTurn={() => {
+                  const continueText = resolveLocale(settings.appearance.locale).startsWith("zh")
+                    ? "继续"
+                    : "Continue";
+                  void executeSlashOrPrompt(continueText, []);
+                }}
                 onEditMessage={handleEditMessage}
                 onOpenArtifact={handleOpenArtifact}
                 onOpenChangesPane={() => handleOpenAuxTab("files")}

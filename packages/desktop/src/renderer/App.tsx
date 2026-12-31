@@ -174,6 +174,7 @@ export function App({ client: injectedClient }: AppProps = {}) {
   const [bootError, setBootError] = useState<string | null>(null);
   const [authStatus, setAuthStatus] = useState<LocalAuthStatus | null>(null);
   const [userName, setUserName] = useState<string>("");
+  const [osUserName, setOsUserName] = useState<string>("");
   const [projects, setProjects] = useState<readonly ProjectWorkspace[]>([]);
   const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
   const [sessions, setSessions] = useState<readonly SessionSummary[]>([]);
@@ -187,6 +188,15 @@ export function App({ client: injectedClient }: AppProps = {}) {
     (key: TranslationKey, vars?: Readonly<Record<string, string | number>>) =>
       translateMessage(activeLocale, key, vars),
     [activeLocale],
+  );
+  const streamerTerms = useMemo(
+    () => [
+      settings?.appearance.displayName ?? "",
+      userName,
+      authStatus?.currentUser?.username ?? "",
+      osUserName,
+    ],
+    [settings?.appearance.displayName, userName, authStatus?.currentUser?.username, osUserName],
   );
   const [plugins, setPlugins] = useState<readonly PluginCatalogItem[]>([]);
   const [slashCommands, setSlashCommands] = useState<readonly SlashCommandItem[]>(
@@ -446,6 +456,9 @@ export function App({ client: injectedClient }: AppProps = {}) {
           boot.userName ??
           "",
       );
+      if (boot.osUserName) {
+        setOsUserName(boot.osUserName);
+      }
       setProjects(boot.projects);
       const savedProjectId = boot.activeSession?.summary.projectId || null;
       const validSavedProject =
@@ -3021,6 +3034,7 @@ export function App({ client: injectedClient }: AppProps = {}) {
                 reducedMotion={settings.appearance.reducedMotion}
                 mascotActive={(settings.appearance.mascotStyle ?? "obsidian") !== "off"}
                 streamerMode={settings.appearance.streamerMode === true}
+                streamerTerms={streamerTerms}
                 reconnectingNotice={
                   activeSessionId ? (reconnectingBySession[activeSessionId] ?? null) : null
                 }

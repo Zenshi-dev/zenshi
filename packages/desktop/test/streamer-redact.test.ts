@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   redactForStreamerMode,
+  shouldBlurInlineCode,
   splitLocalBlurSegments,
 } from "../src/renderer/lib/streamer-redact.js";
 
@@ -37,17 +38,47 @@ describe("streamer-redact privacy masking", () => {
     expect(redactForStreamerMode("nsis-3.0.4.1.7z v1.2.3.4", true)).toBe("nsis-3.0.4.1.7z v1.2.3.4");
   });
 
-  it("splits relative backslash paths, tilde homes, and user@host into lightweight blur segments", () => {
+  it("blurs relative/trailing backslash dirs, bare filenames, tilde homes, and dynamic usernames while skipping escapes, versions, and bare extensions", () => {
     const line =
-      "检查 03-示例文档\\demo-v2\\ 与 \\app-v2\\ 和 ~/notes，保留 nsis-3.0.4.1.7z";
-    const segs = splitLocalBlurSegments(line, true);
+      "检查 03-示例文档\\demo-v2\\、示例目录\\、通用模板\\、\\notes\\、\\app-v2\\、~/notes、示例报表_测试数据_01.xlsx、示例清单(2)(1).xlsx、installer_x64_1.2.3.4.exe，保留 v1.2.3.4、.rar、.exe 与 \\n 转义，以及 Alex 内存工具和 Agent x alex";
+    const segs = splitLocalBlurSegments(line, true, ["alex", "user", "admin"]);
     const blurred = segs.filter((s) => s.kind === "blur").map((s) => s.value);
-    expect(blurred.some((b) => b.includes("03-示例文档\\demo-v2\\"))).toBe(true);
-    expect(blurred.some((b) => b.includes("\\app-v2\\"))).toBe(true);
+    expect(blurred).toContain("03-示例文档\\demo-v2\\");
+    expect(blurred).toContain("示例目录\\");
+    expect(blurred).toContain("通用模板\\");
+    expect(blurred).toContain("\\notes\\");
+    expect(blurred).toContain("\\app-v2\\");
     expect(blurred).toContain("~/notes");
-    expect(blurred.join(" ")).not.toContain("nsis-3.0.4.1.7z");
-    expect(splitLocalBlurSegments("普通文本无本机信息", true)).toEqual([
+    expect(blurred).toContain("示例报表_测试数据_01.xlsx");
+    expect(blurred).toContain("示例清单(2)(1).xlsx");
+    expect(blurred).toContain("installer_x64_1.2.3.4.exe");
+    expect(blurred).toContain("Alex");
+    expect(blurred).toContain("alex");
+    expect(blurred).not.toContain("v1.2.3.4");
+    expect(blurred).not.toContain(".rar");
+    expect(blurred).not.toContain(".exe");
+    expect(blurred).not.toContain("\\n");
+    expect(splitLocalBlurSegments("普通文本无本机信息", true, ["alex"])).toEqual([
       { kind: "text", value: "普通文本无本机信息" },
     ]);
+  });
+
+  it("detects spaced filenames, multi-extension names, and trailing-slash dirs in inline code while leaving bare extensions readable", () => {
+    expect(shouldBlurInlineCode("DemoApp 配置笔记.txt")).toBe(true);
+    expect(shouldBlurInlineCode("Portal Demo 入口说明.txt")).toBe(true);
+    expect(shouldBlurInlineCode("示例模板.pdf/.xls/.xlsx")).toBe(true);
+    expect(shouldBlurInlineCode("Demo-编号 模板.pdf/.xls/.xlsx")).toBe(true);
+    expect(shouldBlurInlineCode("示例报表_测试数据_01.xlsx")).toBe(true);
+    expect(shouldBlurInlineCode("示例清单(2)(1).xlsx")).toBe(true);
+    expect(shouldBlurInlineCode("installer_x64_1.2.3.4.exe")).toBe(true);
+    expect(shouldBlurInlineCode("示例目录\\")).toBe(true);
+    expect(shouldBlurInlineCode("通用模板\\")).toBe(true);
+    expect(shouldBlurInlineCode("alex_notes", ["alex"])).toBe(true);
+    expect(shouldBlurInlineCode("alexander", ["alex"])).toBe(false);
+    expect(shouldBlurInlineCode("alex", ["alex"])).toBe(true);
+    expect(shouldBlurInlineCode(".rar")).toBe(false);
+    expect(shouldBlurInlineCode(".exe")).toBe(false);
+    expect(shouldBlurInlineCode(".doc/.xlsx")).toBe(false);
+    expect(shouldBlurInlineCode("(1)")).toBe(false);
   });
 });

@@ -45,12 +45,17 @@ import type {
 import { formatLocalizedRelativeTime, useI18n } from "../../lib/i18n.js";
 import {
   redactForStreamerMode,
+  shouldBlurInlineCode,
   splitLocalBlurSegments,
 } from "../../lib/streamer-redact.js";
 
-function renderStreamerBlurText(text: string, streamerMode: boolean): React.ReactNode {
+function renderStreamerBlurText(
+  text: string,
+  streamerMode: boolean,
+  streamerTerms?: readonly string[],
+): React.ReactNode {
   if (!streamerMode || !text) return text;
-  const segments = splitLocalBlurSegments(text, true);
+  const segments = splitLocalBlurSegments(text, true, streamerTerms);
   if (segments.length === 1 && segments[0]?.kind === "text") return text;
   return segments.map((seg, idx) =>
     seg.kind === "blur" ? (
@@ -102,6 +107,7 @@ export interface ChatCanvasProps {
   readonly reducedMotion?: boolean;
   readonly mascotActive?: boolean;
   readonly streamerMode?: boolean;
+  readonly streamerTerms?: readonly string[];
   readonly reconnectingNotice?: {
     readonly attempt: number;
     readonly maxAttempts: number;
@@ -121,10 +127,14 @@ const CodeBlockView = memo(function CodeBlockView({
   code,
   language,
   showStreamingCaret = false,
+  streamerMode = false,
+  streamerTerms,
 }: {
   readonly code: string;
   readonly language?: string;
   readonly showStreamingCaret?: boolean;
+  readonly streamerMode?: boolean;
+  readonly streamerTerms?: readonly string[];
 }) {
   const { t, locale } = useI18n();
   const [copied, setCopied] = useState(false);
@@ -198,13 +208,38 @@ const CodeBlockView = memo(function CodeBlockView({
         <code>
           {visibleLines.map((line, idx) => {
             const isTailLine = showStreamingCaret && idx === visibleLines.length - 1;
+            const blurSegments = streamerMode
+              ? splitLocalBlurSegments(line, true, streamerTerms)
+              : null;
+            const hasBlur =
+              blurSegments !== null && blurSegments.some((s) => s.kind === "blur");
             return (
               <div key={idx} className="whitespace-pre">
-                {tokenizeCodeLine(line).map((tok, tIdx) => (
-                  <span key={tIdx} style={{ color: tok.colorVar }}>
-                    {tok.text}
-                  </span>
-                ))}
+                {hasBlur && blurSegments
+                  ? blurSegments.map((seg, sIdx) =>
+                      seg.kind === "blur" ? (
+                        <span
+                          key={sIdx}
+                          className="zenshi-streamer-blur"
+                          data-testid="streamer-blur-span"
+                        >
+                          {seg.value}
+                        </span>
+                      ) : (
+                        <Fragment key={sIdx}>
+                          {tokenizeCodeLine(seg.value).map((tok, tIdx) => (
+                            <span key={tIdx} style={{ color: tok.colorVar }}>
+                              {tok.text}
+                            </span>
+                          ))}
+                        </Fragment>
+                      ),
+                    )
+                  : tokenizeCodeLine(line).map((tok, tIdx) => (
+                      <span key={tIdx} style={{ color: tok.colorVar }}>
+                        {tok.text}
+                      </span>
+                    ))}
                 {isTailLine ? (
                   <span
                     aria-hidden="true"
@@ -276,6 +311,7 @@ interface InlineLinkHandlers {
   readonly onOpenWorkspaceFile?: (filePath: string, line?: number) => void;
   readonly onOpenExternalUrl?: (url: string) => void;
   readonly streamerMode?: boolean;
+  readonly streamerTerms?: readonly string[];
 }
 
 function renderInlineMarkdown(
@@ -290,8 +326,9 @@ function renderInlineMarkdown(
   let key = 0;
 
   if (handlers?.streamerMode) {
+    const terms = handlers.streamerTerms;
     const pushText = (raw: string) => {
-      nodes.push(<Fragment key={key++}>{renderStreamerBlurText(raw, true)}</Fragment>);
+      nodes.push(<Fragment key={key++}>{renderStreamerBlurText(raw, true, terms)}</Fragment>);
     };
     while ((match = pattern.exec(text)) !== null) {
       if (match.index > lastIndex) {
@@ -300,25 +337,32 @@ function renderInlineMarkdown(
       const token = match[0];
       if (token.startsWith("`") && token.endsWith("`")) {
         const inner = token.slice(1, -1);
+        const blurWhole = shouldBlurInlineCode(inner, terms);
         nodes.push(
           <code
             key={key++}
             className="rounded-md bg-[var(--zenshi-fill-subtle)] px-1 py-0.5 font-mono text-[0.9em]"
             style={{ color: "var(--zenshi-code-fg)" }}
           >
-            {renderStreamerBlurText(inner, true)}
+            {blurWhole ? (
+              <span className="zenshi-streamer-blur" data-testid="streamer-blur-span">
+                {inner}
+              </span>
+            ) : (
+              renderStreamerBlurText(inner, true, terms)
+            )}
           </code>,
         );
       } else if (token.startsWith("**") && token.endsWith("**")) {
         nodes.push(
           <strong key={key++} className="font-semibold text-zenshi-fg">
-            {renderStreamerBlurText(token.slice(2, -2), true)}
+            {renderStreamerBlurText(token.slice(2, -2), true, terms)}
           </strong>,
         );
       } else if (token.startsWith("*") && token.endsWith("*")) {
         nodes.push(
           <em key={key++} className="italic">
-            {renderStreamerBlurText(token.slice(1, -1), true)}
+            {renderStreamerBlurText(token.slice(1, -1), true, terms)}
           </em>,
         );
       } else {
@@ -334,7 +378,7 @@ function renderInlineMarkdown(
               handlers.onOpenExternalUrl?.(href);
             }}
           >
-            {renderStreamerBlurText(label, true)}
+            {renderStreamerBlurText(label, true, terms)}
           </a>,
         );
       }
@@ -772,6 +816,7 @@ const MarkdownBody = memo(function MarkdownBody({
   resolvedTheme,
   showStreamingCaret = false,
   streamerMode = false,
+  streamerTerms,
   onOpenArtifact,
   onOpenWorkspaceFile,
   onOpenExternalUrl,
@@ -782,6 +827,7 @@ const MarkdownBody = memo(function MarkdownBody({
   readonly resolvedTheme: ResolvedTheme;
   readonly showStreamingCaret?: boolean;
   readonly streamerMode?: boolean;
+  readonly streamerTerms?: readonly string[];
   readonly onOpenArtifact: (artifact: ArtifactSummary) => void;
   readonly onOpenWorkspaceFile?: (filePath: string, line?: number) => void;
   readonly onOpenExternalUrl?: (url: string) => void;
@@ -797,8 +843,9 @@ const MarkdownBody = memo(function MarkdownBody({
       ...(onOpenWorkspaceFile ? { onOpenWorkspaceFile } : {}),
       ...(onOpenExternalUrl ? { onOpenExternalUrl } : {}),
       ...(streamerMode ? { streamerMode: true } : {}),
+      ...(streamerMode && streamerTerms ? { streamerTerms } : {}),
     }),
-    [onOpenWorkspaceFile, onOpenExternalUrl, streamerMode],
+    [onOpenWorkspaceFile, onOpenExternalUrl, streamerMode, streamerTerms],
   );
   const inlineCaret = (isLast: boolean) =>
     showStreamingCaret && isLast ? (
@@ -821,6 +868,8 @@ const MarkdownBody = memo(function MarkdownBody({
                 code={block.code}
                 language={block.language}
                 showStreamingCaret={showStreamingCaret && isLastBlock}
+                streamerMode={streamerMode}
+                {...(streamerTerms ? { streamerTerms } : {})}
               />
             );
           case "mermaid":
@@ -1200,20 +1249,31 @@ const THINKING_PHASE_VERBS_POST_TOOL_ZH = ["正在分析执行结果", "正在�
 const THINKING_PHASE_VERBS_INITIAL_EN = ["Synthesizing", "Analyzing request", "Inspecting context"] as const;
 const THINKING_PHASE_VERBS_POST_TOOL_EN = ["Analyzing tool output", "Planning next step", "Verifying state"] as const;
 
-function renderThoughtBodyWithInlineCode(raw: string): React.ReactNode[] {
+function renderThoughtBodyWithInlineCode(
+  raw: string,
+  streamerMode = false,
+  streamerTerms?: readonly string[],
+): React.ReactNode[] {
   const parts = raw.split(/(`[^`\n]+`)/g);
   return parts.map((part, idx) => {
     if (part.startsWith("`") && part.endsWith("`") && part.length >= 3) {
+      const inner = part.slice(1, -1);
       return (
         <code
           key={idx}
           className="rounded-md bg-[var(--zenshi-fill-subtle)] px-1 py-0.5 font-mono text-[11px] text-zenshi-fg-secondary"
         >
-          {part.slice(1, -1)}
+          {streamerMode && shouldBlurInlineCode(inner, streamerTerms) ? (
+            <span className="zenshi-streamer-blur" data-testid="streamer-blur-span">
+              {inner}
+            </span>
+          ) : (
+            renderStreamerBlurText(inner, streamerMode, streamerTerms)
+          )}
         </code>
       );
     }
-    return <Fragment key={idx}>{part}</Fragment>;
+    return <Fragment key={idx}>{renderStreamerBlurText(part, streamerMode, streamerTerms)}</Fragment>;
   });
 }
 
@@ -1256,6 +1316,7 @@ function ThinkingDisclosure({
   thinkingDurationMs,
   phaseHint = "initial",
   streamerMode = false,
+  streamerTerms,
 }: {
   readonly thinking: string;
   readonly isLive: boolean;
@@ -1263,6 +1324,7 @@ function ThinkingDisclosure({
   readonly thinkingDurationMs?: number;
   readonly phaseHint?: "initial" | "post-tool";
   readonly streamerMode?: boolean;
+  readonly streamerTerms?: readonly string[];
 }) {
   const { t, locale } = useI18n();
   const isZh = locale.startsWith("zh");
@@ -1361,7 +1423,7 @@ function ThinkingDisclosure({
               data-testid="thinking-collapsible-content"
               className="ml-1 border-l border-zenshi-border py-1 pl-3 whitespace-pre-wrap text-xs leading-relaxed text-zenshi-muted"
             >
-              {renderThoughtBodyWithInlineCode(safeThinking)}
+              {renderThoughtBodyWithInlineCode(safeThinking, streamerMode, streamerTerms)}
             </div>
           </div>
         </div>
@@ -1798,12 +1860,14 @@ function ToolCallsSection({
   toolCalls,
   sessionWorking = false,
   streamerMode = false,
+  streamerTerms,
   onOpenWorkspaceFile,
   onOpenAuxTab,
 }: {
   readonly toolCalls: readonly ToolCallBlock[];
   readonly sessionWorking?: boolean;
   readonly streamerMode?: boolean;
+  readonly streamerTerms?: readonly string[];
   readonly onOpenWorkspaceFile?: (filePath: string, line?: number) => void;
   readonly onOpenAuxTab?: (tab: "subagents" | "swarm") => void;
 }) {
@@ -1860,6 +1924,7 @@ function ToolCallsSection({
             toolCall={run.call}
             sessionWorking={sessionWorking}
             streamerMode={streamerMode}
+            {...(streamerTerms ? { streamerTerms } : {})}
             {...(onOpenWorkspaceFile ? { onOpenWorkspaceFile } : {})}
             {...(onOpenAuxTab ? { onOpenAuxTab } : {})}
           />
@@ -2469,12 +2534,14 @@ const ToolCallCard = memo(function ToolCallCard({
   toolCall,
   sessionWorking = false,
   streamerMode = false,
+  streamerTerms,
   onOpenWorkspaceFile,
   onOpenAuxTab,
 }: {
   readonly toolCall: ToolCallBlock;
   readonly sessionWorking?: boolean;
   readonly streamerMode?: boolean;
+  readonly streamerTerms?: readonly string[];
   readonly onOpenWorkspaceFile?: (filePath: string, line?: number) => void;
   readonly onOpenAuxTab?: (tab: "subagents" | "swarm") => void;
 }) {
@@ -2623,6 +2690,7 @@ const ToolCallCard = memo(function ToolCallCard({
                 {renderStreamerBlurText(
                   redactForStreamerMode(subagentMeta.prompt, streamerMode),
                   streamerMode,
+                  streamerTerms,
                 )}
               </div>
             ) : null}
@@ -2631,6 +2699,7 @@ const ToolCallCard = memo(function ToolCallCard({
                 {renderStreamerBlurText(
                   redactForStreamerMode(toolCall.output, streamerMode),
                   streamerMode,
+                  streamerTerms,
                 )}
               </pre>
             ) : null}
@@ -2708,7 +2777,9 @@ const ToolCallCard = memo(function ToolCallCard({
             <>
               <span className="shrink-0 text-zenshi-muted">{humanVerb}</span>
               {redactedTarget ? (
-                <span className="truncate font-mono text-zenshi-fg-secondary">{redactedTarget}</span>
+                <span className="truncate font-mono text-zenshi-fg-secondary">
+                  {renderStreamerBlurText(redactedTarget, streamerMode, streamerTerms)}
+                </span>
               ) : null}
             </>
           )}
@@ -2811,6 +2882,7 @@ const ToolCallCard = memo(function ToolCallCard({
                           {renderStreamerBlurText(
                             redactForStreamerMode(p.value, streamerMode),
                             streamerMode,
+                            streamerTerms,
                           )}
                         </dd>
                       </Fragment>
@@ -2835,7 +2907,7 @@ const ToolCallCard = memo(function ToolCallCard({
                   ref={outputPreRef}
                   className="max-h-56 overflow-auto rounded-md bg-zenshi-surface px-2.5 py-2 font-mono text-[11px] text-zenshi-fg-secondary"
                 >
-                  {redactedOutput}
+                  {renderStreamerBlurText(redactedOutput, streamerMode, streamerTerms)}
                 </pre>
               ) : null}
             </>
@@ -3235,6 +3307,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
   streamChoreography = true,
   reducedMotion = false,
   streamerMode = false,
+  streamerTerms,
 }: {
   readonly msg: ChatMessageItem;
   readonly isActiveStreaming: boolean;
@@ -3255,6 +3328,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
   readonly streamChoreography?: boolean;
   readonly reducedMotion?: boolean;
   readonly streamerMode?: boolean;
+  readonly streamerTerms?: readonly string[];
 }) {
   const { t, locale } = useI18n();
   const isZh = locale.startsWith("zh");
@@ -3483,6 +3557,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
                   {renderStreamerBlurText(
                     redactForStreamerMode(msg.content, streamerMode),
                     streamerMode,
+                    streamerTerms,
                   )}
                 </p>
                 {userPromptNeedsClamp ? (
@@ -3624,6 +3699,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
                     startedAt={seg.startedAt ?? msg.createdAt}
                     phaseHint={segIdx > 0 ? "post-tool" : "initial"}
                     streamerMode={streamerMode}
+                    {...(streamerTerms ? { streamerTerms } : {})}
                     {...(seg.durationMs !== undefined ? { thinkingDurationMs: seg.durationMs } : {})}
                   />
                 );
@@ -3642,6 +3718,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
                     toolCalls={calls}
                     sessionWorking={isActiveStreaming}
                     streamerMode={streamerMode}
+                    {...(streamerTerms ? { streamerTerms } : {})}
                     {...(onOpenWorkspaceFile ? { onOpenWorkspaceFile } : {})}
                     {...(onOpenAuxTab ? { onOpenAuxTab } : {})}
                   />
@@ -3654,6 +3731,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
                   messageId={`${msg.id}-${segIdx}`}
                   resolvedTheme={resolvedTheme}
                   streamerMode={streamerMode}
+                  {...(streamerTerms ? { streamerTerms } : {})}
                   showStreamingCaret={isActiveStreaming && isTailSeg && !reducedMotion}
                   onOpenArtifact={onOpenArtifact}
                   {...(onOpenWorkspaceFile ? { onOpenWorkspaceFile } : {})}
@@ -3912,6 +3990,7 @@ export function ChatCanvas({
   reducedMotion = false,
   mascotActive = true,
   streamerMode = false,
+  streamerTerms,
   reconnectingNotice = null,
   onQuoteSelection,
   onAskBtwSelection,
@@ -4379,6 +4458,7 @@ export function ChatCanvas({
                 streamChoreography={streamChoreography}
                 reducedMotion={reducedMotion}
                 streamerMode={streamerMode}
+                {...(streamerTerms ? { streamerTerms } : {})}
               />
             ))}
           </div>

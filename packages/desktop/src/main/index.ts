@@ -2746,10 +2746,17 @@ class DesktopMainRuntime {
           settings.appearance.displayName ??
           ""
         ).trim();
+        let osUserName = "";
+        try {
+          osUserName = os.userInfo().username || path.basename(os.homedir());
+        } catch {
+          osUserName = path.basename(os.homedir());
+        }
 
         return {
           auth,
           ...(configuredName ? { userName: configuredName } : {}),
+          ...(osUserName ? { osUserName } : {}),
           projects,
           sessions: [...this.sessions.values()].map((s) => s.summary),
           activeSession: activeRec ? this.toSessionDetail(activeRec) : null,

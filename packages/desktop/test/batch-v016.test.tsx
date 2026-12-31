@@ -403,7 +403,9 @@ describe("v0.1.6 batch fixes (#1–#11)", () => {
     expect(html).toContain("Connected to •••.•••.•••.••• with token sk-••••••••");
     expect(html).toContain("http://127.0.0.1:8080 with sk-••••••••");
     expect(html).toContain("Error connecting to •••.•••.•••.••• for b•••@•••");
-    expect(html).toContain("Reading /home/•••/.env for api_key=••••••••");
+    expect(html).toContain(
+      'Reading <span class="zenshi-streamer-blur" data-testid="streamer-blur-span">/home/•••/.env</span> for api_key=••••••••',
+    );
   });
 
   it("horizon aura: mounts always-on WebGL2/2D canvas host in idle, running, and long-task-complete phases", () => {

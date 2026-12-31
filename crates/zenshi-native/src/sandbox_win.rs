@@ -197,14 +197,14 @@ fn extract_logon_sid(token: HANDLE) -> Result<Option<Vec<u8>>, String> {
 }
 
 unsafe fn sid_bytes_equal(sid_ptr: *mut c_void, expected: &[u8]) -> bool {
-    if sid_ptr.is_null() || IsValidSid(sid_ptr) == FALSE {
+    if sid_ptr.is_null() || unsafe { IsValidSid(sid_ptr) } == FALSE {
         return false;
     }
-    let len = GetLengthSid(sid_ptr) as usize;
+    let len = unsafe { GetLengthSid(sid_ptr) } as usize;
     if len != expected.len() {
         return false;
     }
-    let raw = slice::from_raw_parts(sid_ptr as *const u8, len);
+    let raw = unsafe { slice::from_raw_parts(sid_ptr as *const u8, len) };
     raw == expected
 }
 

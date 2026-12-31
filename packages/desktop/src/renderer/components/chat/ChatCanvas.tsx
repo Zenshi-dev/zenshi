@@ -43,6 +43,7 @@ import type {
   ToolCallBlock,
 } from "../../../shared/contracts.js";
 import { formatLocalizedRelativeTime, useI18n } from "../../lib/i18n.js";
+import { redactForStreamerMode } from "../../lib/streamer-redact.js";
 import { tokenizeCodeLine } from "../../lib/syntax-highlight.js";
 import { InlineAgentEmbed, MermaidDiagramPreview } from "../aux-pane/ArtifactsTab.js";
 import { AgentPulseMatrix, ZenshiInkMark } from "../chrome/TitleBar.js";
@@ -82,6 +83,7 @@ export interface ChatCanvasProps {
   readonly streamChoreography?: boolean;
   readonly reducedMotion?: boolean;
   readonly mascotActive?: boolean;
+  readonly streamerMode?: boolean;
   readonly reconnectingNotice?: {
     readonly attempt: number;
     readonly maxAttempts: number;
@@ -1174,16 +1176,18 @@ function ThinkingDisclosure({
   startedAt,
   thinkingDurationMs,
   phaseHint = "initial",
+  streamerMode = false,
 }: {
   readonly thinking: string;
   readonly isLive: boolean;
   readonly startedAt: number;
   readonly thinkingDurationMs?: number;
   readonly phaseHint?: "initial" | "post-tool";
+  readonly streamerMode?: boolean;
 }) {
   const { t, locale } = useI18n();
   const isZh = locale.startsWith("zh");
-  const safeThinking = thinking ?? "";
+  const safeThinking = redactForStreamerMode(thinking ?? "", streamerMode);
   const [userExpanded, setUserExpanded] = useState<boolean | null>(null);
   const liveOriginRef = useRef<number>(
     isLive ? Math.max(startedAt, Date.now() - 120_000) : startedAt,
@@ -1714,11 +1718,13 @@ function ExplorationGroupBar({
 function ToolCallsSection({
   toolCalls,
   sessionWorking = false,
+  streamerMode = false,
   onOpenWorkspaceFile,
   onOpenAuxTab,
 }: {
   readonly toolCalls: readonly ToolCallBlock[];
   readonly sessionWorking?: boolean;
+  readonly streamerMode?: boolean;
   readonly onOpenWorkspaceFile?: (filePath: string, line?: number) => void;
   readonly onOpenAuxTab?: (tab: "subagents" | "swarm") => void;
 }) {
@@ -1774,6 +1780,7 @@ function ToolCallsSection({
             key={run.call.id}
             toolCall={run.call}
             sessionWorking={sessionWorking}
+            streamerMode={streamerMode}
             {...(onOpenWorkspaceFile ? { onOpenWorkspaceFile } : {})}
             {...(onOpenAuxTab ? { onOpenAuxTab } : {})}
           />
@@ -2382,11 +2389,13 @@ const CompactionStepRow = memo(function CompactionStepRow({
 const ToolCallCard = memo(function ToolCallCard({
   toolCall,
   sessionWorking = false,
+  streamerMode = false,
   onOpenWorkspaceFile,
   onOpenAuxTab,
 }: {
   readonly toolCall: ToolCallBlock;
   readonly sessionWorking?: boolean;
+  readonly streamerMode?: boolean;
   readonly onOpenWorkspaceFile?: (filePath: string, line?: number) => void;
   readonly onOpenAuxTab?: (tab: "subagents" | "swarm") => void;
 }) {
@@ -2531,11 +2540,13 @@ const ToolCallCard = memo(function ToolCallCard({
         {expanded ? (
           <div className="mt-2 space-y-1.5 border-t border-zenshi-border pt-2 text-[11px] text-zenshi-fg-secondary">
             {subagentMeta.prompt ? (
-              <div className="line-clamp-3 whitespace-pre-wrap">{subagentMeta.prompt}</div>
+              <div className="line-clamp-3 whitespace-pre-wrap">
+                {redactForStreamerMode(subagentMeta.prompt, streamerMode)}
+              </div>
             ) : null}
             {toolCall.output ? (
               <pre className="max-h-40 overflow-auto rounded-md bg-zenshi-bg px-2.5 py-1.5 font-mono text-[11px] text-zenshi-fg-secondary">
-                {toolCall.output}
+                {redactForStreamerMode(toolCall.output, streamerMode)}
               </pre>
             ) : null}
           </div>
@@ -2573,6 +2584,10 @@ const ToolCallCard = memo(function ToolCallCard({
   const displayedOutput = canFoldOutput
     ? [...outputLines.slice(0, 8), `… (${outputLines.length - 16} lines omitted) …`, ...outputLines.slice(-8)].join("\n")
     : toolCall.output;
+  const redactedTarget = target ? redactForStreamerMode(target, streamerMode) : target;
+  const redactedOutput = displayedOutput
+    ? redactForStreamerMode(displayedOutput, streamerMode)
+    : displayedOutput;
 
   const visibleParams = showAllParams ? parsedParamRows : parsedParamRows.slice(0, 4);
 
@@ -2600,15 +2615,15 @@ const ToolCallCard = memo(function ToolCallCard({
               <span className="shimmer-text-mask">
                 <span className="shimmer-text-track">
                   {humanVerb}
-                  {target ? ` ${target}` : "…"}
+                  {redactedTarget ? ` ${redactedTarget}` : "…"}
                 </span>
               </span>
             </span>
           ) : (
             <>
               <span className="shrink-0 text-zenshi-muted">{humanVerb}</span>
-              {target ? (
-                <span className="truncate font-mono text-zenshi-fg-secondary">{target}</span>
+              {redactedTarget ? (
+                <span className="truncate font-mono text-zenshi-fg-secondary">{redactedTarget}</span>
               ) : null}
             </>
           )}
@@ -2671,18 +2686,20 @@ const ToolCallCard = memo(function ToolCallCard({
 
       {expanded ? (
         <div className="mt-1 ml-1 space-y-1.5 border-l border-zenshi-border pl-3 pb-1 text-xs">
-          {verb === "Bash" && target ? (
+          {verb === "Bash" && redactedTarget ? (
             <div className="rounded-md border border-zenshi-border bg-zenshi-surface">
               <div className="flex items-center justify-between border-b border-zenshi-border px-2.5 py-1 font-mono text-[11px] text-zenshi-fg-secondary">
-                <span className="truncate">{target.startsWith("$") ? target : `$ ${target}`}</span>
+                <span className="truncate">
+                  {redactedTarget.startsWith("$") ? redactedTarget : `$ ${redactedTarget}`}
+                </span>
                 {durationLabel ? <span className="shrink-0 text-zenshi-muted">{durationLabel}</span> : null}
               </div>
-              {displayedOutput ? (
+              {redactedOutput ? (
                 <pre
                   ref={outputPreRef}
                   className="max-h-56 overflow-auto px-2.5 py-2 font-mono text-[11px] text-zenshi-fg-secondary"
                 >
-                  {displayedOutput}
+                  {redactedOutput}
                 </pre>
               ) : null}
               {canFoldOutput ? (
@@ -2705,7 +2722,9 @@ const ToolCallCard = memo(function ToolCallCard({
                     {visibleParams.map((p) => (
                       <Fragment key={p.key}>
                         <dt className="text-zenshi-muted">{p.label}</dt>
-                        <dd data-privacy="sensitive" className="truncate font-mono text-zenshi-fg-secondary">{p.value}</dd>
+                        <dd className="truncate font-mono text-zenshi-fg-secondary">
+                          {redactForStreamerMode(p.value, streamerMode)}
+                        </dd>
                       </Fragment>
                     ))}
                   </dl>
@@ -2723,13 +2742,12 @@ const ToolCallCard = memo(function ToolCallCard({
                 </div>
               ) : null}
               {toolCall.diff ? <InlineDiffView diff={toolCall.diff} /> : null}
-              {displayedOutput ? (
+              {redactedOutput ? (
                 <pre
                   ref={outputPreRef}
-                  data-privacy="sensitive"
                   className="max-h-56 overflow-auto rounded-md bg-zenshi-surface px-2.5 py-2 font-mono text-[11px] text-zenshi-fg-secondary"
                 >
-                  {displayedOutput}
+                  {redactedOutput}
                 </pre>
               ) : null}
             </>
@@ -3128,6 +3146,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
   onInspectAttachment,
   streamChoreography = true,
   reducedMotion = false,
+  streamerMode = false,
 }: {
   readonly msg: ChatMessageItem;
   readonly isActiveStreaming: boolean;
@@ -3147,6 +3166,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
   readonly onInspectAttachment?: (att: ConversationAttachment) => void;
   readonly streamChoreography?: boolean;
   readonly reducedMotion?: boolean;
+  readonly streamerMode?: boolean;
 }) {
   const { t, locale } = useI18n();
   const isZh = locale.startsWith("zh");
@@ -3372,7 +3392,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
                       : ""
                   }`}
                 >
-                  {msg.content}
+                  {redactForStreamerMode(msg.content, streamerMode)}
                 </p>
                 {userPromptNeedsClamp ? (
                   <button
@@ -3512,6 +3532,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
                     isLive={segIsLive}
                     startedAt={seg.startedAt ?? msg.createdAt}
                     phaseHint={segIdx > 0 ? "post-tool" : "initial"}
+                    streamerMode={streamerMode}
                     {...(seg.durationMs !== undefined ? { thinkingDurationMs: seg.durationMs } : {})}
                   />
                 );
@@ -3529,6 +3550,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
                     key={seg.id}
                     toolCalls={calls}
                     sessionWorking={isActiveStreaming}
+                    streamerMode={streamerMode}
                     {...(onOpenWorkspaceFile ? { onOpenWorkspaceFile } : {})}
                     {...(onOpenAuxTab ? { onOpenAuxTab } : {})}
                   />
@@ -3537,7 +3559,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
               return seg.content ? (
                 <MarkdownBody
                   key={seg.id}
-                  content={seg.content}
+                  content={redactForStreamerMode(seg.content, streamerMode)}
                   messageId={`${msg.id}-${segIdx}`}
                   resolvedTheme={resolvedTheme}
                   showStreamingCaret={isActiveStreaming && isTailSeg && !reducedMotion}
@@ -3797,6 +3819,7 @@ export function ChatCanvas({
   streamChoreography = true,
   reducedMotion = false,
   mascotActive = true,
+  streamerMode = false,
   reconnectingNotice = null,
   onQuoteSelection,
   onAskBtwSelection,
@@ -4263,6 +4286,7 @@ export function ChatCanvas({
                 onInspectAttachment={setInspectedAttachment}
                 streamChoreography={streamChoreography}
                 reducedMotion={reducedMotion}
+                streamerMode={streamerMode}
               />
             ))}
           </div>

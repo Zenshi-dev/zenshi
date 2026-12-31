@@ -889,8 +889,11 @@ export function TitleBar({
                   }`}
                 >
                   <span>{isZh ? "主播模式（自动打码）" : "Streamer Mode"}</span>
-                  <span className="font-mono text-[11px]">
-                    {streamerMode ? (isZh ? "开" : "ON") : isZh ? "关" : "OFF"}
+                  <span className="inline-flex items-center gap-1.5 font-mono text-[11px]">
+                    <span className="text-zenshi-muted">
+                      {platform === "darwin" ? "⌘⇧H" : "Ctrl+Shift+H"}
+                    </span>
+                    <span>{streamerMode ? (isZh ? "开" : "ON") : isZh ? "关" : "OFF"}</span>
                   </span>
                 </button>
               ) : null}

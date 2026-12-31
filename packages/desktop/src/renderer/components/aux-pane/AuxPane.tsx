@@ -73,6 +73,7 @@ export interface AuxPaneProps {
   readonly swarm: SwarmOverviewSnapshot;
   readonly subagents: readonly SubagentItem[];
   readonly endpoints?: readonly ModelEndpointConfig[];
+  readonly streamerMode?: boolean;
   readonly activeSubagentModel?: string;
   readonly activeSwarmModel?: string;
   readonly activeSubagentEffort?: ReasoningEffort;
@@ -219,6 +220,7 @@ export function AuxPane(props: AuxPaneProps) {
     swarm,
     subagents,
     endpoints = [],
+    streamerMode = false,
     activeSubagentModel,
     activeSwarmModel,
     activeSubagentEffort,
@@ -1316,6 +1318,7 @@ export function AuxPane(props: AuxPaneProps) {
                 <SubagentsTab
                   subagents={subagents}
                   endpoints={endpoints}
+                  streamerMode={streamerMode}
                   activeSubagentModel={activeSubagentModel}
                   activeSubagentEffort={activeSubagentEffort}
                   onUpdateAgentModels={onUpdateAgentModels}

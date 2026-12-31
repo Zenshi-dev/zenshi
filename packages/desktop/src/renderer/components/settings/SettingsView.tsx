@@ -5107,6 +5107,7 @@ export function SettingsView({
                                                       </span>
                                                       <input
                                                         type="text"
+                                                        data-privacy="sensitive"
                                                         defaultValue={sampleEp.proxyUrl ?? ""}
                                                         onBlur={(e) =>
                                                           updateGrpField({
@@ -5178,7 +5179,10 @@ export function SettingsView({
                                                           {hk}
                                                         </span>
                                                         <span className="text-zenshi-muted">:</span>
-                                                        <span className="min-w-0 flex-1 truncate text-zenshi-muted">
+                                                        <span
+                                                          data-privacy="sensitive"
+                                                          className="min-w-0 flex-1 truncate text-zenshi-muted"
+                                                        >
                                                           {hv}
                                                         </span>
                                                         <button
@@ -5868,7 +5872,12 @@ export function SettingsView({
                                           {sub.title}
                                         </div>
                                         <div className="truncate text-xs text-zenshi-muted">
-                                          {sub.accountHint ?? sub.subtitle}
+                                          <div
+                                            data-privacy="sensitive"
+                                            className="truncate text-[11px] text-zenshi-muted"
+                                          >
+                                            {sub.accountHint ?? sub.subtitle}
+                                          </div>
                                         </div>
                                       </div>
                                     </div>

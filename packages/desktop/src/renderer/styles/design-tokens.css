@@ -198,10 +198,10 @@
   --zenshi-syntax-regex: #A63616;
   --zenshi-syntax-important: #B82828;
 
-  /* Precision Native Variable + CJK Typography Roles */
-  --zenshi-font-display: "Segoe UI Variable Display", "Segoe UI", -apple-system, BlinkMacSystemFont, "PingFang SC", "HarmonyOS Sans SC", "Microsoft YaHei UI", system-ui, sans-serif;
-  --zenshi-font-sans: "Segoe UI Variable Text", "Segoe UI", -apple-system, BlinkMacSystemFont, "PingFang SC", "HarmonyOS Sans SC", "Microsoft YaHei UI", system-ui, sans-serif;
-  --zenshi-font-mono: "JetBrains Mono", "Cascadia Mono", "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  /* Bundled SIL OFL Variable Fonts + Native CJK Typography Roles */
+  --zenshi-font-display: "Inter Variable", "Inter", "Segoe UI Variable Display", "Segoe UI", -apple-system, BlinkMacSystemFont, "PingFang SC", "HarmonyOS Sans SC", "Microsoft YaHei UI", system-ui, sans-serif;
+  --zenshi-font-sans: "Inter Variable", "Inter", "Segoe UI Variable Text", "Segoe UI", -apple-system, BlinkMacSystemFont, "PingFang SC", "HarmonyOS Sans SC", "Microsoft YaHei UI", system-ui, sans-serif;
+  --zenshi-font-mono: "JetBrains Mono Variable", "JetBrains Mono", "Cascadia Mono", "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 
   /* Type Scale (>= 11px floor) */
   --zenshi-text-2xs: 11px;

@@ -13,12 +13,14 @@ import type {
   SubagentItem,
 } from "../../../shared/contracts.js";
 import { useI18n } from "../../lib/i18n.js";
+import { redactForStreamerMode } from "../../lib/streamer-redact.js";
 import { formatModelDisplayName } from "../../lib/model-display.js";
 import { StatusRing } from "../chrome/TitleBar.js";
 
 export interface SubagentsTabProps {
   readonly subagents: readonly SubagentItem[];
   readonly endpoints?: readonly ModelEndpointConfig[];
+  readonly streamerMode?: boolean;
   readonly activeSubagentModel?: string;
   readonly activeSubagentEffort?: ReasoningEffort;
   readonly onUpdateAgentModels?: (next: {
@@ -63,6 +65,7 @@ function getStatusColor(status: SubagentItem["status"]): string {
 export function SubagentsTab({
   subagents,
   endpoints = [],
+  streamerMode = false,
   activeSubagentModel,
   activeSubagentEffort,
   onUpdateAgentModels,
@@ -315,7 +318,7 @@ export function SubagentsTab({
 
                             {sub.summary && (
                               <p className="mt-1.5 max-w-[68ch] text-xs text-zenshi-fg-secondary">
-                                {sub.summary}
+                                {redactForStreamerMode(sub.summary, streamerMode)}
                               </p>
                             )}
 
@@ -351,7 +354,9 @@ export function SubagentsTab({
                                     data-privacy="sensitive"
                                     className="truncate font-mono text-[11px] text-zenshi-muted"
                                   >
-                                    {t("subagents.path", { path: sub.transcriptPath })}
+                                    {t("subagents.path", {
+                                      path: redactForStreamerMode(sub.transcriptPath, streamerMode),
+                                    })}
                                   </div>
                                 )}
                                 {sub.transcript && sub.transcript.length > 0 ? (

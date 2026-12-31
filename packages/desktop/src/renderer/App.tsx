@@ -1120,11 +1120,35 @@ export function App({ client: injectedClient }: AppProps = {}) {
       } else if (key === "x" && event.shiftKey && !event.altKey) {
         event.preventDefault();
         setActiveSection("plugins");
+      } else if (key === "h" && event.shiftKey && !event.altKey) {
+        event.preventDefault();
+        const curApp = settingsRef.current?.appearance;
+        if (!curApp) return;
+        const nextStreamer = !(curApp.streamerMode === true);
+        setSettings((prev) =>
+          prev
+            ? {
+                ...prev,
+                appearance: { ...prev.appearance, streamerMode: nextStreamer },
+              }
+            : prev,
+        );
+        void client
+          .invoke("settings.update", {
+            patch: {
+              appearance: {
+                ...curApp,
+                streamerMode: nextStreamer,
+              },
+            },
+          })
+          .then((updated) => setSettings(updated))
+          .catch(() => {});
       }
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, []);
+  }, [client]);
 
   useEffect(() => {
     if (!findBarOpen) return;
@@ -2946,6 +2970,7 @@ export function App({ client: injectedClient }: AppProps = {}) {
                 streamChoreography={settings.appearance.streamChoreography ?? true}
                 reducedMotion={settings.appearance.reducedMotion}
                 mascotActive={(settings.appearance.mascotStyle ?? "obsidian") !== "off"}
+                streamerMode={settings.appearance.streamerMode === true}
                 reconnectingNotice={
                   activeSessionId ? (reconnectingBySession[activeSessionId] ?? null) : null
                 }
@@ -3456,6 +3481,7 @@ export function App({ client: injectedClient }: AppProps = {}) {
             swarm={visibleSwarm}
             subagents={visibleSubagents}
             endpoints={settings?.routing.endpoints ?? []}
+            streamerMode={settings.appearance.streamerMode === true}
             activeSubagentModel={activeSession?.summary.subagentModel}
             activeSwarmModel={activeSession?.summary.swarmModel}
             activeSubagentEffort={activeSession?.summary.subagentReasoningEffort}

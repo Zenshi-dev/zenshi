@@ -1,23 +1,17 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
-  Compass,
   Cpu,
-  FastForward,
   Layers,
-  Pause,
+  PictureInPicture2,
   Pin,
-  Play,
   Radio,
   RotateCcw,
   ShieldCheck,
-  Sparkles,
 } from "lucide-react";
 import {
-  inferDesktopModelContextWindow,
   type ModelEndpointConfig,
   type RouteTraceRecord,
-  type RoutingConditionRule,
   type RoutingGroupConfig,
   type RoutingPoolConfig,
   type SessionSummary,
@@ -25,7 +19,6 @@ import {
 import type { ZenshiDesktopClient } from "../../lib/client.js";
 import { useI18n } from "../../lib/i18n.js";
 import {
-  buildReplayTimeline,
   createDefaultStageLayout,
   FAR_WING_OPACITY,
   MAX_ALOFT,
@@ -53,6 +46,9 @@ export interface RouteGraphCanvasProps {
   readonly initialTraces?: readonly RouteTraceRecord[];
   readonly reducedMotion?: boolean;
   readonly maskSecrets?: boolean;
+  readonly compact?: boolean;
+  readonly isFloatingHudOpen?: boolean;
+  readonly onToggleFloatingHud?: () => void;
   readonly onSelectEndpoint?: (endpointId: string) => void;
 }
 
@@ -248,254 +244,6 @@ function drawRoundedPill(
   ctx.closePath();
 }
 
-type DryRunIntentId = "chat" | "code-refactor" | "vision" | "long-context" | "high-reasoning";
-
-function computeDryRunRoutePreview(
-  routing: RoutingPoolConfig,
-  activeGroup: RoutingGroupConfig,
-  groupEndpoints: readonly ModelEndpointConfig[],
-  intent: DryRunIntentId,
-): {
-  readonly ranked: readonly ModelEndpointConfig[];
-  readonly reason: string;
-} {
-  const healthy = groupEndpoints.filter(
-    (ep) => ep.enabled && ep.health !== "disabled" && ep.health !== "cooldown",
-  );
-  const cooling = groupEndpoints.filter((ep) => ep.enabled && ep.health === "cooldown");
-  const primaryPool = healthy.length > 0 ? healthy : cooling;
-  if (primaryPool.length === 0) {
-    return { ranked: [], reason: "empty-pool" };
-  }
-
-  const billingRank = (ep: ModelEndpointConfig): number =>
-    ep.billing === "local" || ep.billing === "free"
-      ? 0
-      : ep.billing === "subscription"
-        ? 1
-        : 2;
-
-  const estCost = (ep: ModelEndpointConfig): number => {
-    if (ep.billing === "local" || ep.billing === "free") return 0;
-    if (ep.billing === "subscription") return 0.01;
-    const m = ep.model.toLowerCase();
-    if (/mini|nano|flash|haiku|instant|lite/.test(m)) return 0.45;
-    if (/opus|pro|max|gpt-6|mythos|fable/.test(m)) return 8.5;
-    return 2.8;
-  };
-
-  const tierOrder =
-    intent === "chat"
-      ? (["fast", "balanced", "flagship"] as const)
-      : intent === "high-reasoning" || intent === "code-refactor"
-        ? (["flagship", "balanced", "fast"] as const)
-        : (["balanced", "flagship", "fast"] as const);
-
-  let ordered = [...primaryPool];
-  let reason = `${activeGroup.strategy}`;
-
-  const normalizeTier = (t: ModelEndpointConfig["tier"]): "fast" | "balanced" | "flagship" =>
-    t === "fast" ? "fast" : t === "flagship" || t === "reasoning" ? "flagship" : "balanced";
-
-  switch (activeGroup.strategy) {
-    case "smart": {
-      ordered.sort((a, b) => {
-        const ta = tierOrder.indexOf(normalizeTier(a.tier));
-        const tb = tierOrder.indexOf(normalizeTier(b.tier));
-        if (ta !== tb) return ta - tb;
-        return a.priority - b.priority;
-      });
-      reason = `smart:${intent === "chat" ? "simple" : intent === "vision" ? "moderate" : "complex"}`;
-      break;
-    }
-    case "fastest": {
-      const scoreOf = (ep: ModelEndpointConfig): number =>
-        ep.avgTtftMs ??
-        (normalizeTier(ep.tier) === "fast"
-          ? 240
-          : normalizeTier(ep.tier) === "flagship"
-            ? 1100
-            : 540);
-      ordered.sort((a, b) => scoreOf(a) - scoreOf(b) || a.priority - b.priority);
-      reason = `fastest (~${scoreOf(ordered[0]!)}ms)`;
-      break;
-    }
-    case "cheapest": {
-      ordered.sort((a, b) => estCost(a) - estCost(b) || a.priority - b.priority);
-      reason = `cheapest ($${estCost(ordered[0]!).toFixed(2)}/1M)`;
-      break;
-    }
-    case "context-fit": {
-      const needed = intent === "long-context" ? 180_000 : 12_000;
-      const winOf = (ep: ModelEndpointConfig): number =>
-        ep.contextWindow ?? inferDesktopModelContextWindow(ep.model, ep.baseUrl);
-      ordered.sort((a, b) => {
-        const fa = winOf(a) >= needed ? 0 : 1;
-        const fb = winOf(b) >= needed ? 0 : 1;
-        if (fa !== fb) return fa - fb;
-        if (needed >= 96_000 && winOf(a) !== winOf(b)) return winOf(b) - winOf(a);
-        return a.priority - b.priority || winOf(a) - winOf(b);
-      });
-      reason = `context-fit (${Math.round(winOf(ordered[0]!) / 1000)}K win)`;
-      break;
-    }
-    case "drain": {
-      const nowMs = Date.now();
-      ordered.sort((a, b) => {
-        const exhaustedA = (a.quotaUsedPct ?? 0) >= 99 ? 1 : 0;
-        const exhaustedB = (b.quotaUsedPct ?? 0) >= 99 ? 1 : 0;
-        if (exhaustedA !== exhaustedB) return exhaustedA - exhaustedB;
-        const billDiff = billingRank(a) - billingRank(b);
-        if (billDiff !== 0) return billDiff;
-        const ra = a.quotaResetAt && a.quotaResetAt > nowMs ? a.quotaResetAt : Number.POSITIVE_INFINITY;
-        const rb = b.quotaResetAt && b.quotaResetAt > nowMs ? b.quotaResetAt : Number.POSITIVE_INFINITY;
-        if (ra !== rb) return ra - rb;
-        return a.priority - b.priority;
-      });
-      reason = `drain (${ordered[0]!.billing})`;
-      break;
-    }
-    case "pace": {
-      const nowMs = Date.now();
-      const paceOf = (ep: ModelEndpointConfig): number => {
-        const rem = Math.max(0, 100 - (ep.quotaUsedPct ?? 0));
-        const hrs =
-          ep.quotaResetAt && ep.quotaResetAt > nowMs
-            ? Math.max(0.25, (ep.quotaResetAt - nowMs) / 3_600_000)
-            : 5.0;
-        return rem / hrs;
-      };
-      ordered.sort(
-        (a, b) =>
-          billingRank(a) - billingRank(b) ||
-          paceOf(b) - paceOf(a) ||
-          a.priority - b.priority,
-      );
-      reason = `pace (${paceOf(ordered[0]!).toFixed(1)}%/h)`;
-      break;
-    }
-    case "pace-drain": {
-      const nowMs = Date.now();
-      const paceOf = (ep: ModelEndpointConfig): number => {
-        const rem = Math.max(0, 100 - (ep.quotaUsedPct ?? 0));
-        const hrs =
-          ep.quotaResetAt && ep.quotaResetAt > nowMs
-            ? Math.max(0.25, (ep.quotaResetAt - nowMs) / 3_600_000)
-            : 5.0;
-        return rem / hrs;
-      };
-      ordered.sort(
-        (a, b) =>
-          billingRank(a) - billingRank(b) ||
-          paceOf(b) - paceOf(a) ||
-          a.priority - b.priority,
-      );
-      reason = `pace-drain (${ordered[0]!.billing})`;
-      break;
-    }
-    case "free-first": {
-      ordered.sort((a, b) => billingRank(a) - billingRank(b) || a.priority - b.priority);
-      reason = `free-first (${ordered[0]!.billing})`;
-      break;
-    }
-    case "orchestrator": {
-      const planner =
-        (activeGroup.orchestratorEndpointId
-          ? ordered.find((e) => e.id === activeGroup.orchestratorEndpointId)
-          : undefined) ??
-        [...ordered].sort((a, b) => {
-          const r = (t: string) => (t === "flagship" || t === "reasoning" ? 0 : t === "standard" ? 1 : 2);
-          return r(a.tier) - r(b.tier) || a.priority - b.priority;
-        })[0]!;
-      const executor =
-        (activeGroup.executorEndpointId
-          ? ordered.find((e) => e.id === activeGroup.executorEndpointId)
-          : undefined) ??
-        ordered.find((e) => e.id !== planner.id && (e.tier === "fast" || e.tier === "standard")) ??
-        ordered.find((e) => e.id !== planner.id) ??
-        planner;
-      const preferExec = intent === "chat";
-      const lead = preferExec ? executor : planner;
-      const backup = preferExec ? planner : executor;
-      const rest = ordered.filter((e) => e.id !== lead.id && e.id !== backup.id);
-      ordered.splice(
-        0,
-        ordered.length,
-        ...(lead.id === backup.id ? [lead, ...rest] : [lead, backup, ...rest]),
-      );
-      reason = preferExec
-        ? `orchestrator:executor (${lead.label || lead.model})`
-        : `orchestrator:planner (${lead.label || lead.model})`;
-      break;
-    }
-    case "free-cheap": {
-      ordered.sort(
-        (a, b) =>
-          billingRank(a) - billingRank(b) ||
-          estCost(a) - estCost(b) ||
-          a.priority - b.priority,
-      );
-      reason = `free-cheap ($${estCost(ordered[0]!).toFixed(2)}/1M)`;
-      break;
-    }
-    case "manual": {
-      if (activeGroup.pinnedEndpointId) {
-        ordered.sort((a, b) => {
-          if (a.id === activeGroup.pinnedEndpointId) return -1;
-          if (b.id === activeGroup.pinnedEndpointId) return 1;
-          return a.priority - b.priority;
-        });
-        reason = `manual (pin: ${ordered[0]!.label || ordered[0]!.model})`;
-      } else {
-        ordered.sort((a, b) => a.priority - b.priority);
-        reason = "manual";
-      }
-      break;
-    }
-    case "weighted": {
-      ordered.sort((a, b) => b.weight - a.weight || a.priority - b.priority);
-      reason = `weighted (W${ordered[0]!.weight})`;
-      break;
-    }
-    case "least-used":
-    case "round-robin":
-    case "sequential": {
-      ordered.sort((a, b) => a.priority - b.priority);
-      reason = `${activeGroup.strategy}`;
-      break;
-    }
-  }
-
-  const matchingCond: RoutingConditionRule["condition"] =
-    intent === "vision"
-      ? "vision"
-      : intent === "long-context"
-        ? "long-context"
-        : intent === "high-reasoning"
-          ? "high-reasoning"
-          : intent === "code-refactor"
-            ? "code-refactor"
-            : "fast-aux";
-
-  for (const rule of routing.rules ?? []) {
-    if (!rule.enabled || rule.condition !== matchingCond) continue;
-    const hit =
-      ordered.find((e) => e.id === rule.targetEndpointId) ??
-      groupEndpoints.find((e) => e.enabled && e.id === rule.targetEndpointId);
-    if (hit) {
-      ordered = [hit, ...ordered.filter((e) => e.id !== hit.id)];
-      reason = `rule:${rule.condition} -> ${hit.label || hit.model}`;
-      break;
-    }
-  }
-
-  if (routing.cacheAffinityEnabled !== false && !reason.startsWith("rule:")) {
-    reason = `${reason} · KV affinity (${routing.cacheAffinityTtlSec ?? 300}s)`;
-  }
-
-  return { ranked: ordered, reason };
-}
-
 interface HudTelemetrySummary {
   readonly activeAloftCount: number;
   readonly rafActive: boolean;
@@ -520,8 +268,12 @@ export const RouteGraphCanvas = React.memo(function RouteGraphCanvas({
   initialTraces = [],
   reducedMotion = false,
   maskSecrets = false,
+  compact = false,
+  isFloatingHudOpen = false,
+  onToggleFloatingHud,
   onSelectEndpoint,
 }: RouteGraphCanvasProps): React.ReactElement {
+  void routing;
   const { t, locale } = useI18n();
   const isZh = locale.startsWith("zh");
 
@@ -536,11 +288,9 @@ export const RouteGraphCanvas = React.memo(function RouteGraphCanvas({
   const sourceNodeRefs = useRef(new Map<string, HTMLDivElement>());
   const endpointNodeRefs = useRef(new Map<string, HTMLButtonElement>());
   const endpointBadgeRefs = useRef(new Map<string, HTMLSpanElement>());
-  const replayTimersRef = useRef<ReturnType<typeof setTimeout>[]>([]);
   const paletteRef = useRef<ResolvedRoutePalette>(readRoutePaletteFromDom());
   const layoutRef = useRef<RouteStageLayout | null>(null);
 
-  const [dryRunIntent, setDryRunIntent] = useState<DryRunIntentId>("code-refactor");
   const [systemReducedMotion, setSystemReducedMotion] = useState<boolean>(() => {
     if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
       return false;
@@ -593,10 +343,7 @@ export const RouteGraphCanvas = React.memo(function RouteGraphCanvas({
 
   const [traces, setTraces] = useState<readonly RouteTraceRecord[]>(initialTraces);
   const [pinnedReqId, setPinnedReqId] = useState<string | null>(null);
-  const [replayMode, setReplayMode] = useState<"live" | "replay">("live");
-  const [replaySpeed, setReplaySpeed] = useState<1 | 2 | 4 | 8>(2);
-  const [isReplaying, setIsReplaying] = useState(false);
-  const [showTraceDrawer, setShowTraceDrawer] = useState(true);
+  const [showTraceDrawer, setShowTraceDrawer] = useState(!compact);
 
   const engineRef = useRef<RouteFlightEngine | null>(null);
   if (!engineRef.current) {
@@ -1181,9 +928,7 @@ export const RouteGraphCanvas = React.memo(function RouteGraphCanvas({
     const engine = engineRef.current!;
 
     const unsubDispatch = client.on("route:dispatch", (payload) => {
-      if (replayMode === "live") {
-        engine.onDispatch(payload);
-      }
+      engine.onDispatch(payload);
       setTraces((prev) => {
         const entry: RouteTraceRecord = {
           reqId: payload.reqId,
@@ -1199,9 +944,7 @@ export const RouteGraphCanvas = React.memo(function RouteGraphCanvas({
     });
 
     const unsubHop = client.on("route:hop", (payload) => {
-      if (replayMode === "live") {
-        engine.onHop(payload);
-      }
+      engine.onHop(payload);
       setTraces((prev) =>
         prev.map((tr) =>
           tr.reqId === payload.reqId
@@ -1212,9 +955,7 @@ export const RouteGraphCanvas = React.memo(function RouteGraphCanvas({
     });
 
     const unsubFailover = client.on("route:failover", (payload) => {
-      if (replayMode === "live") {
-        engine.onFailover(payload);
-      }
+      engine.onFailover(payload);
       setTraces((prev) =>
         prev.map((tr) =>
           tr.reqId === payload.reqId
@@ -1230,9 +971,7 @@ export const RouteGraphCanvas = React.memo(function RouteGraphCanvas({
     });
 
     const unsubComplete = client.on("route:complete", (payload) => {
-      if (replayMode === "live") {
-        engine.onComplete(payload);
-      }
+      engine.onComplete(payload);
       setTraces((prev) =>
         prev.map((tr) =>
           tr.reqId === payload.reqId
@@ -1251,9 +990,7 @@ export const RouteGraphCanvas = React.memo(function RouteGraphCanvas({
     });
 
     const unsubError = client.on("route:error", (payload) => {
-      if (replayMode === "live") {
-        engine.onError(payload);
-      }
+      engine.onError(payload);
       setTraces((prev) =>
         prev.map((tr) =>
           tr.reqId === payload.reqId
@@ -1270,140 +1007,7 @@ export const RouteGraphCanvas = React.memo(function RouteGraphCanvas({
       unsubComplete();
       unsubError();
     };
-  }, [client, replayMode]);
-
-  useEffect(() => {
-    return () => {
-      for (const timer of replayTimersRef.current) {
-        clearTimeout(timer);
-      }
-      replayTimersRef.current = [];
-    };
-  }, []);
-
-  const dryRunPreview = useMemo(
-    () => computeDryRunRoutePreview(routing, activeGroup, groupEndpoints, dryRunIntent),
-    [routing, activeGroup, groupEndpoints, dryRunIntent],
-  );
-
-  const stopReplay = useCallback(() => {
-    for (const timer of replayTimersRef.current) {
-      clearTimeout(timer);
-    }
-    replayTimersRef.current = [];
-    setIsReplaying(false);
-  }, []);
-
-  const triggerPreviewGlide = useCallback(() => {
-    const targetEp = dryRunPreview.ranked[0] ?? groupEndpoints[0];
-    if (!targetEp) return;
-    const srcId = sourceNodes[0]?.id ?? "sess-preview-1";
-    const engine = engineRef.current!;
-    const reqId = `preview-${Date.now()}`;
-
-    engine.onDispatch({
-      reqId,
-      sourceId: srcId,
-      groupId: activeGroup.id,
-      strategy: activeGroup.strategy,
-      timestamp: Date.now(),
-    });
-    const tHop = setTimeout(() => {
-      engine.onHop({
-        reqId,
-        fromNode: "hub",
-        toNode: targetEp.id,
-        reason: dryRunPreview.reason,
-        timestamp: Date.now(),
-      });
-    }, 240);
-    const tDone = setTimeout(() => {
-      engine.onComplete({
-        reqId,
-        targetNode: targetEp.id,
-        ttftMs: targetEp.avgTtftMs ?? 210,
-        durationMs: 820,
-        usage: {
-          inputTokens: 1200,
-          outputTokens: 240,
-          cacheReadTokens: 960,
-          cacheWriteTokens: 0,
-          totalTokens: 1440,
-        },
-        timestamp: Date.now(),
-      });
-    }, 980);
-    replayTimersRef.current.push(tHop, tDone);
-  }, [dryRunPreview, groupEndpoints, sourceNodes, activeGroup.id, activeGroup.strategy]);
-
-  const startReplay = useCallback(() => {
-    stopReplay();
-    const recent = traces.slice(0, 12);
-    if (recent.length === 0) return;
-
-    setReplayMode("replay");
-    setIsReplaying(true);
-    const engine = engineRef.current!;
-    const steps = buildReplayTimeline(recent, replaySpeed);
-    const fallbackEp = groupEndpoints[0]?.id ?? "ep-1";
-
-    for (let i = 0; i < steps.length; i += 1) {
-      const step = steps[i]!;
-      const tr = step.trace;
-      const target = tr.targetNode ?? fallbackEp;
-
-      const tDispatch = setTimeout(() => {
-        engine.onDispatch({
-          reqId: `replay-${tr.reqId}`,
-          sourceId: tr.sourceId,
-          groupId: tr.groupId,
-          strategy: tr.strategy,
-          timestamp: Date.now(),
-        });
-      }, step.offsetMs);
-
-      const tHop = setTimeout(() => {
-        engine.onHop({
-          reqId: `replay-${tr.reqId}`,
-          fromNode: "hub",
-          toNode: target,
-          reason: tr.reason ?? `${tr.strategy} replay`,
-          timestamp: Date.now(),
-        });
-      }, step.offsetMs + Math.round(280 / replaySpeed));
-
-      const tEnd = setTimeout(() => {
-        if (tr.status === "error") {
-          engine.onError({
-            reqId: `replay-${tr.reqId}`,
-            error: tr.error ?? "Upstream error",
-            timestamp: Date.now(),
-          });
-        } else {
-          engine.onComplete({
-            reqId: `replay-${tr.reqId}`,
-            targetNode: target,
-            ttftMs: tr.ttftMs ?? 280,
-            durationMs: tr.durationMs ?? 1200,
-            savedUsd: tr.savedUsd,
-            usage: tr.usage ?? {
-              inputTokens: 900,
-              outputTokens: 260,
-              cacheReadTokens: 640,
-              cacheWriteTokens: 0,
-              totalTokens: 1160,
-            },
-            timestamp: Date.now(),
-          });
-        }
-        if (i === steps.length - 1) {
-          setIsReplaying(false);
-        }
-      }, step.offsetMs + Math.round(980 / replaySpeed));
-
-      replayTimersRef.current.push(tDispatch, tHop, tEnd);
-    }
-  }, [traces, replaySpeed, groupEndpoints, stopReplay]);
+  }, [client]);
 
   const pinnedTrace = useMemo(
     () => traces.find((tr) => tr.reqId === pinnedReqId) ?? null,
@@ -1417,197 +1021,61 @@ export const RouteGraphCanvas = React.memo(function RouteGraphCanvas({
 
   return (
     <div
-      className={`zenshi-route-graph flex flex-col gap-3 rounded-lg border border-[var(--zenshi-border)] bg-[var(--zenshi-surface)] px-4 py-4 ${effectiveReducedMotion ? "zenshi-calm" : ""}`}
+      className={`zenshi-route-graph flex flex-col ${
+        compact
+          ? "gap-2"
+          : "gap-3 rounded-xl border border-[var(--zenshi-border)] bg-[var(--zenshi-surface)] px-4 py-4"
+      } ${effectiveReducedMotion ? "zenshi-calm" : ""}`}
       data-reduced-motion={effectiveReducedMotion ? "true" : "false"}
       data-settling={hud.settling ? "true" : "false"}
+      data-testid="route-graph-live"
     >
-      {/* Top Canvas Toolbar */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--zenshi-border)] pb-3">
-        <div className="flex items-center gap-2">
-          <Radio className="h-4 w-4 text-[var(--zenshi-fg-secondary)]" aria-hidden="true" />
-          <span className="text-[13px] font-medium text-[var(--zenshi-fg)]">
-            {t("route.topologyTitle")}
-          </span>
-          <span className="rounded-md bg-[var(--zenshi-fill-subtle)] px-2 py-0.5 font-mono text-[11px] text-[var(--zenshi-muted)] zenshi-tabular">
-            {`${hud.activeAloftCount}/${MAX_ALOFT}`}
-          </span>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            data-testid="route-preview-glide-btn"
-            onClick={triggerPreviewGlide}
-            disabled={dryRunPreview.ranked.length === 0}
-            className="inline-flex h-7 items-center gap-1 rounded-md border border-[var(--zenshi-border)] bg-[var(--zenshi-card)] px-2.5 text-[11px] font-medium text-[var(--zenshi-fg-secondary)] transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-[var(--zenshi-fg)] disabled:opacity-45 motion-reduce:transition-none"
-          >
-            <Sparkles className="h-3 w-3" aria-hidden="true" />
-            <span>{isZh ? "预演飞行" : "Test Glide"}</span>
-          </button>
-
-          <div
-            role="group"
-            aria-label="Route playback mode"
-            className="inline-flex items-center gap-0.5 rounded-lg border border-[var(--zenshi-border)] bg-[var(--zenshi-fill-subtle)] p-0.5"
-          >
-            <button
-              type="button"
-              onClick={() => {
-                stopReplay();
-                setReplayMode("live");
-              }}
-              className={`rounded-md px-2 py-1 text-[11px] transition-colors duration-150 motion-reduce:transition-none ${
-                replayMode === "live"
-                  ? "bg-[var(--zenshi-card)] font-medium text-[var(--zenshi-fg)]"
-                  : "text-[var(--zenshi-muted)] hover:text-[var(--zenshi-fg)]"
-              }`}
-            >
-              {t("route.live")}
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                if (isReplaying) {
-                  stopReplay();
-                } else {
-                  startReplay();
-                }
-              }}
-              disabled={traces.length === 0}
-              className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] transition-colors duration-150 disabled:opacity-45 motion-reduce:transition-none ${
-                replayMode === "replay"
-                  ? "bg-[var(--zenshi-card)] font-medium text-[var(--zenshi-fg)]"
-                  : "text-[var(--zenshi-muted)] hover:text-[var(--zenshi-fg)]"
-              }`}
-            >
-              {isReplaying ? (
-                <Pause className="h-3 w-3" aria-hidden="true" />
-              ) : (
-                <Play className="h-3 w-3" aria-hidden="true" />
-              )}
-              <span>{t("route.replay")}</span>
-            </button>
+      {!compact ? (
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--zenshi-border)] pb-3">
+          <div className="flex items-center gap-2">
+            <Radio className="h-4 w-4 text-[var(--zenshi-fg-secondary)]" aria-hidden="true" />
+            <span className="text-[13px] font-medium text-[var(--zenshi-fg)]">
+              {t("route.topologyTitle")}
+            </span>
+            <span className="rounded-md bg-[var(--zenshi-fill-subtle)] px-2 py-0.5 font-mono text-[11px] text-[var(--zenshi-muted)] zenshi-tabular">
+              {`${hud.activeAloftCount}/${MAX_ALOFT}`}
+            </span>
           </div>
 
-          {replayMode === "replay" ? (
+          {onToggleFloatingHud ? (
             <button
               type="button"
-              onClick={() => {
-                const order: readonly (1 | 2 | 4 | 8)[] = [1, 2, 4, 8];
-                const next = order[(order.indexOf(replaySpeed) + 1) % order.length] ?? 2;
-                setReplaySpeed(next);
-              }}
-              className="inline-flex items-center gap-1 rounded-md border border-[var(--zenshi-border)] bg-[var(--zenshi-card)] px-2 py-1 font-mono text-[11px] text-[var(--zenshi-fg-secondary)] zenshi-tabular hover:bg-[var(--zenshi-hover)]"
-              title="Cycle time-compressed replay speed"
+              data-testid="route-float-to-chat-btn"
+              onClick={onToggleFloatingHud}
+              className={`inline-flex h-7 items-center gap-1.5 rounded-md border px-2.5 text-[11px] font-medium transition-colors duration-150 motion-reduce:transition-none ${
+                isFloatingHudOpen
+                  ? "border-[var(--zenshi-border-strong)] bg-[var(--zenshi-fill-muted)] text-[var(--zenshi-fg)]"
+                  : "border-[var(--zenshi-border)] bg-[var(--zenshi-card)] text-[var(--zenshi-fg-secondary)] hover:bg-[var(--zenshi-hover)] hover:text-[var(--zenshi-fg)]"
+              }`}
             >
-              <FastForward className="h-3 w-3" aria-hidden="true" />
-              <span>{`${replaySpeed}×`}</span>
+              <PictureInPicture2 className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>
+                {isFloatingHudOpen
+                  ? isZh
+                    ? "关闭会话浮窗"
+                    : "Close Float"
+                  : isZh
+                    ? "悬浮到会话"
+                    : "Float to Chat"}
+              </span>
             </button>
           ) : null}
         </div>
-      </div>
-
-      {/* Zero-Side-Effect Next-Hop Route Preview Bar */}
-      <div
-        data-testid="route-dry-run-preview"
-        className="flex flex-col gap-2 border-b border-[var(--zenshi-border)] pb-3 text-xs"
-      >
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="inline-flex items-center gap-1.5 font-medium text-[var(--zenshi-fg)]">
-            <Compass className="h-3.5 w-3.5 text-[var(--zenshi-muted)]" aria-hidden="true" />
-            <span>{isZh ? "路由预演" : "Route Preview"}</span>
-          </div>
-          <div className="inline-flex flex-wrap items-center gap-0.5 rounded-lg border border-[var(--zenshi-border)] bg-[var(--zenshi-fill-subtle)] p-0.5">
-            {(
-              [
-                {
-                  id: "chat",
-                  zh: "日常问答",
-                  en: "Quick Q&A",
-                  tipZh: "模拟轻量对话：smart 优先 fast → balanced 档位；orchestrator 分配至执行模型，命中 fast-aux 条件规则。",
-                  tipEn: "Simulates lightweight Q&A: smart prefers fast → balanced tiers; orchestrator routes to executor and matches fast-aux rule.",
-                },
-                {
-                  id: "code-refactor",
-                  zh: "代码重构",
-                  en: "Refactor",
-                  tipZh: "模拟复杂编码重构：smart 优先 flagship → balanced 档位；orchestrator 分配至规划模型，命中 code-refactor 规则。",
-                  tipEn: "Simulates complex refactoring: smart prefers flagship → balanced tiers; orchestrator routes to planner and matches code-refactor rule.",
-                },
-                {
-                  id: "vision",
-                  zh: "视觉",
-                  en: "Vision",
-                  tipZh: "模拟多模态图片输入：smart 优先 balanced → flagship；命中 vision 条件规则（hasImages=true）。",
-                  tipEn: "Simulates image inputs: smart prefers balanced → flagship and matches vision rule (hasImages=true).",
-                },
-                {
-                  id: "long-context",
-                  zh: "长上下文",
-                  en: "Long Context",
-                  tipZh: "模拟超长上下文：context-fit 要求 ≥180K 窗口（常规 12K），命中 long-context 条件规则。",
-                  tipEn: "Simulates long context: context-fit requires ≥180K window (vs 12K default) and matches long-context rule.",
-                },
-                {
-                  id: "high-reasoning",
-                  zh: "深度推理",
-                  en: "Reasoning",
-                  tipZh: "模拟高推理档位任务：smart 优先 flagship 旗舰节点；orchestrator 分配至规划模型，命中 high-reasoning 规则。",
-                  tipEn: "Simulates deep reasoning: smart prefers flagship tier; orchestrator routes to planner and matches high-reasoning rule.",
-                },
-              ] as const
-            ).map((item) => (
-              <button
-                key={item.id}
-                type="button"
-                title={isZh ? item.tipZh : item.tipEn}
-                data-tooltip={isZh ? item.tipZh : item.tipEn}
-                aria-label={`${isZh ? item.zh : item.en}: ${isZh ? item.tipZh : item.tipEn}`}
-                onClick={() => setDryRunIntent(item.id)}
-                className={`rounded-md px-2 py-0.5 text-[11px] transition-colors duration-150 motion-reduce:transition-none ${
-                  dryRunIntent === item.id
-                    ? "bg-[var(--zenshi-card)] font-medium text-[var(--zenshi-fg)]"
-                    : "text-[var(--zenshi-muted)] hover:text-[var(--zenshi-fg)]"
-                }`}
-              >
-                {isZh ? item.zh : item.en}
-              </button>
-            ))}
-          </div>
-        </div>
-
-        <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
-          <div className="flex flex-wrap items-center gap-1.5">
-            {dryRunPreview.ranked.length === 0 ? (
-              <span className="text-[var(--zenshi-muted)]">
-                {isZh ? "尚未启用可用节点" : "No enabled endpoints"}
-              </span>
-            ) : (
-              dryRunPreview.ranked.slice(0, 3).map((ep, idx) => (
-                <React.Fragment key={ep.id}>
-                  {idx > 0 ? <span className="text-[var(--zenshi-muted)]">→</span> : null}
-                  <span
-                    className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-mono ${
-                      idx === 0
-                        ? "border border-[var(--zenshi-border-strong)] bg-[var(--zenshi-card)] font-medium text-[var(--zenshi-fg)]"
-                        : "bg-[var(--zenshi-fill-subtle)] text-[var(--zenshi-muted)]"
-                    }`}
-                  >
-                    <span>{`#${idx + 1}`}</span>
-                    <span>{ep.label || ep.model}</span>
-                  </span>
-                </React.Fragment>
-              ))
-            )}
-          </div>
-          <span className="font-mono text-[var(--zenshi-muted)]">{dryRunPreview.reason}</span>
-        </div>
-      </div>
+      ) : null}
 
       {/* 3-Column Topology Stage + Hardware-Accelerated Dual-Canvas Overlay */}
       <div
         ref={stageRef}
-        className="zenshi-rt-stage relative grid min-h-[296px] grid-cols-[minmax(128px,18%)_minmax(148px,24%)_minmax(0,1fr)] items-center gap-6 overflow-hidden rounded-md border border-[var(--zenshi-border)] bg-[var(--zenshi-bg)] px-4 py-6"
+        className={`zenshi-rt-stage relative grid items-center overflow-hidden rounded-md border border-[var(--zenshi-border)] bg-[var(--zenshi-bg)] ${
+          compact
+            ? "min-h-[188px] grid-cols-[minmax(92px,22%)_minmax(108px,26%)_minmax(0,1fr)] gap-3 px-2.5 py-3"
+            : "min-h-[268px] grid-cols-[minmax(128px,18%)_minmax(148px,24%)_minmax(0,1fr)] gap-6 px-4 py-5"
+        }`}
       >
         {/* LAYER 1: Static Wires HiDPI Canvas (repainted ONLY on layout/theme change) */}
         <canvas
@@ -1830,6 +1298,7 @@ export const RouteGraphCanvas = React.memo(function RouteGraphCanvas({
       </div>
 
       {/* Guard Status Strip */}
+      {!compact ? (
       <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--zenshi-muted)]">
         <div className="flex flex-wrap items-center gap-3 font-mono zenshi-tabular">
           <span className="inline-flex items-center gap-1">
@@ -1852,8 +1321,10 @@ export const RouteGraphCanvas = React.memo(function RouteGraphCanvas({
         </button>
       </div>
 
+      ) : null}
+
       {/* Collapsible Interactive Trace Log with Pin Inspection */}
-      {showTraceDrawer ? (
+      {!compact && showTraceDrawer ? (
         <div className="flex flex-col gap-2 border-t border-[var(--zenshi-border)] pt-3">
           {pinnedTrace ? (
             <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-[var(--zenshi-border-strong)] bg-[var(--zenshi-fill-subtle)] px-3 py-2 text-[12px]">
@@ -1886,8 +1357,8 @@ export const RouteGraphCanvas = React.memo(function RouteGraphCanvas({
           {traces.length === 0 ? (
             <div className="py-2 text-[12px] text-[var(--zenshi-muted)]">
               {isZh
-                ? "暂无真实请求轨迹。发起一次真实对话或点击上方「预演飞行」后，此处将实时观测路由跳点与故障转移。"
-                : "No live routing traces yet. Send a conversation message or click Test Glide above to observe hops."}
+                ? "暂无实时请求轨迹。发起对话后，此处将实时显示路由跳点、延迟与自动容灾记录。"
+                : "No live routing traces yet. Send a conversation message to observe real-time hops and failover."}
             </div>
           ) : (
             <div className="max-h-[144px] divide-y divide-[var(--zenshi-border)] overflow-y-auto rounded-md border border-[var(--zenshi-border)] bg-[var(--zenshi-card)]">

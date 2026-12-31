@@ -27,6 +27,7 @@ import {
   RouteFlightEngine,
 } from "../src/renderer/components/route-graph/flight-engine.js";
 import { RouteGraphCanvas } from "../src/renderer/components/route-graph/RouteGraphCanvas.js";
+import { FloatingRouteHud } from "../src/renderer/components/route-graph/FloatingRouteHud.js";
 import { SettingsView } from "../src/renderer/components/settings/SettingsView.js";
 import { PluginsView } from "../src/renderer/components/sidebar/PluginsView.js";
 import { I18nProvider, preloadExtraLocales, translateMessage } from "../src/renderer/lib/i18n.js";
@@ -73,37 +74,58 @@ describe("Frontier Studio UI & Zero-Lag Topology Upgrades", () => {
     engine.dispose();
   });
 
-  it("renders Dry-Run Next-Hop preview in RouteGraphCanvas without fake Simulate buttons", () => {
+  it("renders live-only RouteGraphCanvas with float-to-chat toggle and FloatingRouteHud without fake replay or dry-run controls", () => {
     const settings = createDefaultSettings();
+    const endpoints = [
+      {
+        id: "ep-1",
+        label: "Claude Sonnet 5.5",
+        dialect: "anthropic-messages" as const,
+        baseUrl: "https://api.anthropic.com",
+        model: "claude-sonnet-5-5",
+        billing: "subscription" as const,
+        tier: "flagship" as const,
+        priority: 1,
+        weight: 100,
+        enabled: true,
+        hasApiKey: true,
+        health: "healthy" as const,
+      },
+    ];
     const html = renderToStaticMarkup(
       <I18nProvider mode="zh-CN">
         <RouteGraphCanvas
           routing={settings.routing}
           activeGroup={settings.routing.groups[0]!}
-          endpoints={[
-            {
-              id: "ep-1",
-              label: "Claude Sonnet 5.5",
-              dialect: "anthropic-messages",
-              baseUrl: "https://api.anthropic.com",
-              model: "claude-sonnet-5-5",
-              billing: "subscription",
-              tier: "flagship",
-              priority: 1,
-              weight: 100,
-              enabled: true,
-              hasApiKey: true,
-              health: "healthy",
-            },
-          ]}
+          endpoints={endpoints}
+          onToggleFloatingHud={() => {}}
         />
       </I18nProvider>,
     );
 
-    expect(html).toContain('data-testid="route-dry-run-preview"');
-    expect(html).toContain("路由预演");
+    expect(html).toContain('data-testid="route-graph-live"');
+    expect(html).toContain('data-testid="route-float-to-chat-btn"');
+    expect(html).toContain("悬浮到会话");
+    expect(html).not.toContain('data-testid="route-dry-run-preview"');
+    expect(html).not.toContain("路由预演");
+    expect(html).not.toContain("预演飞行");
     expect(html).not.toContain("模拟 429");
     expect(html).not.toContain("Simulate 429");
+
+    const hudHtml = renderToStaticMarkup(
+      <I18nProvider mode="zh-CN">
+        <FloatingRouteHud
+          open={true}
+          routing={settings.routing}
+          activeGroup={settings.routing.groups[0]!}
+          endpoints={endpoints}
+          onClose={() => {}}
+        />
+      </I18nProvider>,
+    );
+    expect(hudHtml).toContain('data-testid="floating-route-hud"');
+    expect(hudHtml).toContain('data-testid="floating-route-hud-handle"');
+    expect(hudHtml).toContain('data-testid="floating-route-hud-close"');
   });
 
   it("renders Usage Yearly/Monthly Heatmap, Auto-Memory Governance, and Dev-Link Marketplace tabs", () => {

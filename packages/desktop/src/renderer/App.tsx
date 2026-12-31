@@ -117,6 +117,10 @@ const LazyPluginsPanel = lazy(async () => {
   const m = await import("./components/sidebar/PluginsView.js");
   return { default: m.PluginsView };
 });
+const LazyFloatingRouteHud = lazy(async () => {
+  const m = await import("./components/route-graph/FloatingRouteHud.js");
+  return { default: m.FloatingRouteHud };
+});
 
 const SIDEBAR_MIN_WIDTH = 200;
 const SIDEBAR_MAX_WIDTH = 420;
@@ -292,6 +296,7 @@ export function App({ client: injectedClient }: AppProps = {}) {
   const [selectedPluginId, setSelectedPluginId] = useState<string | null>(null);
   const [settingsModalOpen, setSettingsModalOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<SettingsTabId>("general");
+  const [floatingRouteHudOpen, setFloatingRouteHudOpen] = useState(false);
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
   const [commandPaletteCategory, setCommandPaletteCategory] = useState<
     "all" | CommandPaletteCategory
@@ -3752,8 +3757,45 @@ export function App({ client: injectedClient }: AppProps = {}) {
             handleDraftChange(slashPrompt);
           }
         }}
+        floatingRouteHudOpen={floatingRouteHudOpen}
+        onToggleFloatingRouteHud={() => {
+          setFloatingRouteHudOpen((was) => {
+            const next = !was;
+            if (next) {
+              setSettingsModalOpen(false);
+              setActiveSection("chat");
+            }
+            return next;
+          });
+        }}
         onClose={() => setSettingsModalOpen(false)}
       />
+        </Suspense>
+      ) : null}
+
+      {/* Draggable Floating Live Routing HUD over Chat Workspace */}
+      {floatingRouteHudOpen && settings ? (
+        <Suspense fallback={null}>
+          <LazyFloatingRouteHud
+            open={floatingRouteHudOpen}
+            client={client}
+            routing={settings.routing}
+            activeGroup={
+              settings.routing.groups.find((g) => g.id === settings.routing.activeGroupId) ??
+              settings.routing.groups[0] ?? {
+                id: "group/smart-default",
+                label: "Smart Auto-Router",
+                strategy: "smart",
+                endpointIds: settings.routing.endpoints.map((e) => e.id),
+              }
+            }
+            endpoints={settings.routing.endpoints}
+            sessions={sessions}
+            initialTraces={routeTraces}
+            reducedMotion={settings.appearance.reducedMotion}
+            maskSecrets={settings.routing.secretMaskingEnabled}
+            onClose={() => setFloatingRouteHudOpen(false)}
+          />
         </Suspense>
       ) : null}
 

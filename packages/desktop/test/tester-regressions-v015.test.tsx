@@ -186,7 +186,7 @@ describe("v0.1.5 tester regressions (#2–#19)", () => {
     expect(html).toContain("border-l-[var(--zenshi-warning)]");
   });
 
-  it("#19: RouteGraphCanvas attaches hover tooltips to all 5 dry-run intent chips", () => {
+  it("#19: RouteGraphCanvas stays live-only without dry-run/replay clutter and offers float-to-chat toggle", () => {
     const group = {
       id: "group/smart",
       label: "Smart",
@@ -221,14 +221,15 @@ describe("v0.1.5 tester regressions (#2–#19)", () => {
           },
           activeGroup: group,
           endpoints,
+          onToggleFloatingHud: () => {},
         }),
       ),
     );
-    expect(html).toContain("模拟轻量对话");
-    expect(html).toContain("模拟复杂编码重构");
-    expect(html).toContain("模拟多模态图片输入");
-    expect(html).toContain("模拟超长上下文");
-    expect(html).toContain("模拟高推理档位任务");
+    expect(html).toContain('data-testid="route-graph-live"');
+    expect(html).toContain('data-testid="route-float-to-chat-btn"');
+    expect(html).not.toContain("预演飞行");
+    expect(html).not.toContain("路由预演");
+    expect(html).not.toContain("模拟轻量对话");
   });
 
   it("#3: ChatCanvas queue bar renders Sending… / Queued / Send now / Remove states cleanly", () => {

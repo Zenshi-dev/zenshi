@@ -4151,16 +4151,30 @@ export function ChatCanvas({
         ? { maxWidth: "920px" }
         : { maxWidth: "var(--zenshi-col-max)" };
 
-  // Restore saved scrollTop when switching threads
+  // Jump immediately to the latest message whenever switching sessions
   useLayoutEffect(() => {
     const el = scrollRef.current;
     const currentId = session?.summary.id ?? null;
     if (!el || currentId === lastSessionIdRef.current) return;
     lastSessionIdRef.current = currentId;
-    el.scrollTop = savedScrollTop;
-    const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-    stickToBottomRef.current = distFromBottom < 72 || savedScrollTop === 0;
-  }, [session?.summary.id, savedScrollTop]);
+    stickToBottomRef.current = true;
+    setShowScrollBottomBtn(false);
+    el.scrollTop = el.scrollHeight;
+    let rafId = 0;
+    if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
+      rafId = window.requestAnimationFrame(() => {
+        if (scrollRef.current && stickToBottomRef.current) {
+          scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+        }
+      });
+    }
+    return () => {
+      if (rafId && typeof window !== "undefined") {
+        window.cancelAnimationFrame(rafId);
+      }
+    };
+  }, [session?.summary.id]);
+  void savedScrollTop;
 
   // Auto-follow streaming output when user is near the bottom
   const lastMessage = session?.messages[session.messages.length - 1];
@@ -4174,6 +4188,7 @@ export function ChatCanvas({
     if (!el || !stickToBottomRef.current) return;
     el.scrollTop = el.scrollHeight;
   }, [
+    session?.summary.id,
     messageCount,
     lastContentLen,
     lastThinkingLen,

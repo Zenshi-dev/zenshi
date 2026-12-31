@@ -2909,6 +2909,15 @@ export interface DesktopEventMap {
   };
   readonly "auth:updated": LocalAuthStatus;
   readonly "updater:state": AppUpdaterState;
+  readonly "app:menuAction": {
+    readonly action:
+      | "open-settings"
+      | "open-about"
+      | "new-conversation"
+      | "toggle-sidebar"
+      | "toggle-aux"
+      | "command-palette";
+  };
 }
 
 export type DesktopEventType = keyof DesktopEventMap;

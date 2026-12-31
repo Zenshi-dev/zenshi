@@ -45,6 +45,7 @@ import type {
   ToolCallBlock,
 } from "../../../shared/contracts.js";
 import { formatLocalizedRelativeTime, useI18n } from "../../lib/i18n.js";
+import { formatShortcut } from "../../lib/shortcuts.js";
 import {
   redactForStreamerMode,
   shouldBlurInlineCode,
@@ -3665,7 +3666,9 @@ const ChatMessageRow = memo(function ChatMessageRow({
                 />
                 <div className="flex items-center justify-between gap-2 border-t border-zenshi-border pt-2 text-xs">
                   <span className="text-[11px] text-zenshi-muted">
-                    {isZh ? "Esc 取消 · Ctrl+Enter 重发" : "Esc cancel · Ctrl+Enter resend"}
+                    {isZh
+                      ? `Esc 取消 · ${formatShortcut("Mod+Enter")} 重发`
+                      : `Esc cancel · ${formatShortcut("Mod+Enter")} resend`}
                   </span>
                   <div className="flex items-center gap-1.5">
                     <button

@@ -35,6 +35,7 @@ import type {
   SidebarSectionId,
 } from "../../../shared/contracts.js";
 import { useI18n } from "../../lib/i18n.js";
+import { formatShortcut } from "../../lib/shortcuts.js";
 import { AgentPulseMatrix } from "../chrome/TitleBar.js";
 import {
   AutomationsView,
@@ -1065,12 +1066,12 @@ export const Sidebar = memo(function Sidebar({
       style={{ width: `${widthPx}px` }}
       data-testid="workbench-sidebar"
     >
-      {/* Top Primary Block */}
-      <div className="space-y-1 px-2.5 pt-1.5 pb-2">
+      {/* Top Primary Block — top edge aligned flush with main inset sheet */}
+      <div className="space-y-1 px-2.5 pt-0 pb-2">
         <button
           type="button"
           onClick={() => onNewConversation(activeProjectId ?? undefined)}
-          title={`${t("sidebar.newConversation")} (Ctrl+N)`}
+          title={`${t("sidebar.newConversation")} (${formatShortcut("Mod+N")})`}
           className="zenshi-sidebar-raised group/nav flex h-9 w-full items-center gap-2 rounded-lg px-2.5 text-sm font-normal text-zenshi-fg motion-reduce:transition-none"
         >
           <Plus className="h-4 w-4 shrink-0 text-zenshi-fg-secondary" aria-hidden="true" />
@@ -1079,7 +1080,7 @@ export const Sidebar = memo(function Sidebar({
             aria-hidden="true"
             className="zenshi-keycap ml-auto -mr-0.5 hidden group-focus-visible/nav:inline-flex group-hover/nav:inline-flex"
           >
-            Ctrl+N
+            {formatShortcut("Mod+N")}
           </kbd>
         </button>
 
@@ -1088,7 +1089,7 @@ export const Sidebar = memo(function Sidebar({
             type="button"
             onClick={() => onSelectSection("scheduled")}
             aria-current={activeSection === "scheduled" ? "page" : undefined}
-            title={`${t("sidebar.scheduled")} (Ctrl+Shift+A)`}
+            title={`${t("sidebar.scheduled")} (${formatShortcut("Mod+Shift+A")})`}
             className={`group/nav flex min-h-9 w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-sm font-normal transition-colors duration-150 ease-out motion-reduce:transition-none ${
               activeSection === "scheduled"
                 ? "bg-[var(--zenshi-fill-muted)] font-medium text-zenshi-fg"
@@ -1103,7 +1104,7 @@ export const Sidebar = memo(function Sidebar({
               aria-hidden="true"
               className="zenshi-keycap -mr-0.5 hidden group-focus-visible/nav:inline-flex group-hover/nav:inline-flex"
             >
-              Ctrl+Shift+A
+              {formatShortcut("Mod+Shift+A")}
             </kbd>
           </button>
 
@@ -1111,7 +1112,7 @@ export const Sidebar = memo(function Sidebar({
             type="button"
             onClick={() => onSelectSection("plugins")}
             aria-current={activeSection === "plugins" ? "page" : undefined}
-            title={`${t("sidebar.plugins")} (Ctrl+Shift+X)`}
+            title={`${t("sidebar.plugins")} (${formatShortcut("Mod+Shift+X")})`}
             className={`group/nav flex min-h-9 w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-sm font-normal transition-colors duration-150 ease-out motion-reduce:transition-none ${
               activeSection === "plugins"
                 ? "bg-[var(--zenshi-fill-muted)] font-medium text-zenshi-fg"
@@ -1126,7 +1127,7 @@ export const Sidebar = memo(function Sidebar({
               aria-hidden="true"
               className="zenshi-keycap -mr-0.5 hidden group-focus-visible/nav:inline-flex group-hover/nav:inline-flex"
             >
-              Ctrl+Shift+X
+              {formatShortcut("Mod+Shift+X")}
             </kbd>
           </button>
         </nav>
@@ -1865,7 +1866,7 @@ export const Sidebar = memo(function Sidebar({
           type="button"
           onClick={() => onSelectSection("settings")}
           aria-current={activeSection === "settings" ? "page" : undefined}
-          title={`${t("sidebar.settings")} (Ctrl+,)`}
+          title={`${t("sidebar.settings")} (${formatShortcut("Mod+,")})`}
           className={`group/nav flex min-h-9 w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-sm font-normal transition-colors duration-150 ease-out motion-reduce:transition-none ${
             activeSection === "settings"
               ? "bg-[var(--zenshi-fill-muted)] font-medium text-zenshi-fg"
@@ -1880,7 +1881,7 @@ export const Sidebar = memo(function Sidebar({
             aria-hidden="true"
             className="zenshi-keycap -mr-0.5 hidden group-focus-visible/nav:inline-flex group-hover/nav:inline-flex"
           >
-            Ctrl+,
+            {formatShortcut("Mod+,")}
           </kbd>
         </button>
       </div>

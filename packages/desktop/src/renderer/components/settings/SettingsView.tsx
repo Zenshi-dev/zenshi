@@ -96,6 +96,7 @@ import {
 import { APP_ICON_CATALOG } from "../../lib/app-icons.js";
 import type { ZenshiDesktopClient } from "../../lib/client.js";
 import { SUPPORTED_LOCALES, useI18n } from "../../lib/i18n.js";
+import { formatShortcut, formatShortcutDisplay, isMacPlatform } from "../../lib/shortcuts.js";
 import { detectCurrentLiquidVariant, sweepThemeWithLiquid } from "../../lib/liquid-fx.js";
 import { applyStudioThemeToRoot } from "../../../shared/theme-presets.js";
 import { tokenizeCodeLine } from "../../lib/syntax-highlight.js";
@@ -2705,7 +2706,7 @@ export function SettingsView({
                       value={sendKey}
                       options={[
                         { id: "enter", label: "Enter" },
-                        { id: "ctrl-enter", label: "Ctrl+Enter" },
+                        { id: "ctrl-enter", label: isMacPlatform() ? "⌘⏎ (Cmd+Enter)" : "Ctrl+Enter" },
                       ]}
                       onChange={(next) => {
                         void updateAppearance({ sendKey: next });
@@ -3552,14 +3553,25 @@ export function SettingsView({
               </div>
               <div className="divide-y divide-zenshi-border rounded-xl border border-zenshi-border bg-zenshi-card">
                 {[
-                  { label: t("settings.shortcutPalette"), keys: "Ctrl + K" },
-                  { label: t("settings.shortcutQuickOpen"), keys: "Ctrl + P" },
-                  { label: t("settings.shortcutSidebar"), keys: "Ctrl + B" },
-                  { label: t("settings.shortcutAux"), keys: "Ctrl + J" },
-                  { label: t("settings.shortcutCyclePolicy"), keys: "Shift + Tab" },
-                  { label: t("settings.shortcutCycleEffort"), keys: "Alt + T" },
-                  { label: t("settings.shortcutEditorFindSave"), keys: "Ctrl + F / Ctrl + S" },
-                  { label: t("settings.general.sendKeyTitle"), keys: sendKey === "ctrl-enter" ? "Ctrl + Enter" : "Enter" },
+                  { label: t("settings.shortcutPalette"), keys: formatShortcutDisplay("Mod+K") },
+                  { label: t("settings.shortcutQuickOpen"), keys: formatShortcutDisplay("Mod+P") },
+                  { label: t("settings.shortcutSidebar"), keys: formatShortcutDisplay("Mod+B") },
+                  { label: t("settings.shortcutAux"), keys: formatShortcutDisplay("Mod+J") },
+                  { label: t("sidebar.newConversation"), keys: formatShortcutDisplay("Mod+N") },
+                  { label: t("sidebar.settings"), keys: formatShortcutDisplay("Mod+,") },
+                  { label: t("settings.shortcutCyclePolicy"), keys: formatShortcutDisplay("Shift+Tab") },
+                  { label: t("settings.shortcutCycleEffort"), keys: formatShortcutDisplay("Alt+T") },
+                  {
+                    label: t("settings.shortcutEditorFindSave"),
+                    keys: `${formatShortcutDisplay("Mod+F")} / ${formatShortcutDisplay("Mod+S")}`,
+                  },
+                  {
+                    label: t("settings.general.sendKeyTitle"),
+                    keys:
+                      sendKey === "ctrl-enter"
+                        ? formatShortcutDisplay("Mod+Enter")
+                        : formatShortcut("Enter"),
+                  },
                   { label: t("composer.voiceInput"), keys: "Mic / Esc" },
                 ].map((row) => (
                   <div key={row.label} className="flex items-center justify-between px-4 py-3 text-[13px]">

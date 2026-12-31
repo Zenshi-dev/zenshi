@@ -17,7 +17,7 @@ const SHOW_DELAY_MS = 320;
 const WARM_DELAY_MS = 35;
 const WARM_COOLDOWN_MS = 420;
 const KEYBINDING_TAIL =
-  /\s*[（(]((?:Ctrl|Cmd|Alt|Shift)(?:\+[A-Za-z0-9,./]+)+|[A-Z])[)）]\s*$/;
+  /\s*[（(]((?:Ctrl|Cmd|Alt|Shift)(?:\+[A-Za-z0-9,./=+-]+)+|[⌘⇧⌥⌃]+[A-Za-z0-9,./=+-⏎]+|[A-Z])[)）]\s*$/;
 
 function splitKeybinding(raw: string): { readonly text: string; readonly keys: string | null } {
   const match = KEYBINDING_TAIL.exec(raw);

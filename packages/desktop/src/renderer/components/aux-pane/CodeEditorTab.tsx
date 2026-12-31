@@ -31,6 +31,7 @@ import type {
 } from "../../../shared/contracts.js";
 import { getDesktopClient, type ZenshiDesktopClient } from "../../lib/client.js";
 import { useI18n } from "../../lib/i18n.js";
+import { adaptShortcutCopy, formatShortcut } from "../../lib/shortcuts.js";
 import { inferLanguageFromPath, tokenizeCodeLine } from "../../lib/syntax-highlight.js";
 
 export interface CodeEditorTabProps {
@@ -795,7 +796,7 @@ export function CodeEditorTab(props: CodeEditorTabProps) {
                     });
                   }}
                   aria-label="Find in file"
-                  title="Ctrl+F"
+                  title={formatShortcut("Mod+F")}
                   className={`inline-flex h-7 w-7 items-center justify-center rounded-md transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none ${
                     findOpen
                       ? "bg-[var(--zenshi-fill-muted)] text-zenshi-fg"
@@ -1116,7 +1117,7 @@ export function CodeEditorTab(props: CodeEditorTabProps) {
           {!activeBuffer ? (
             <div className="flex flex-1 flex-col items-center justify-center gap-2 px-6 text-center">
               <FileText className="h-5 w-5 text-zenshi-muted" aria-hidden="true" />
-              <p className="text-xs text-zenshi-muted">{t("editor.empty")}</p>
+              <p className="text-xs text-zenshi-muted">{adaptShortcutCopy(t("editor.empty"))}</p>
             </div>
           ) : activeBuffer.imageDataUrl && activeBuffer.isBinary ? (
             <div className="flex min-h-0 flex-1 flex-col">

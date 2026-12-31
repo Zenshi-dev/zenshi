@@ -557,6 +557,24 @@ export function App({ client: injectedClient }: AppProps = {}) {
       client.on("updater:state", (nextUpdater) => {
         setUpdaterState(nextUpdater);
       }),
+      client.on("app:menuAction", ({ action }) => {
+        if (action === "open-settings") {
+          setSettingsTab("general");
+          setSettingsModalOpen(true);
+        } else if (action === "open-about") {
+          setSettingsTab("about");
+          setSettingsModalOpen(true);
+        } else if (action === "new-conversation") {
+          window.dispatchEvent(new CustomEvent("zenshi:new-conversation"));
+        } else if (action === "toggle-sidebar") {
+          setSidebarOpen((v) => !v);
+        } else if (action === "toggle-aux") {
+          setAuxPaneOpen((v) => !v);
+        } else if (action === "command-palette") {
+          setCommandPaletteCategory("all");
+          setCommandPaletteOpen(true);
+        }
+      }),
       client.on("settings:updated", (nextSettings) => {
         setSettings(nextSettings);
         if (nextSettings.appearance.midTurnDefault) {

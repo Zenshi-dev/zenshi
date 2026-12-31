@@ -45,6 +45,7 @@ import {
   getAppIconDescriptor,
 } from "../../lib/app-icons.js";
 import { getLocaleDescriptor, SUPPORTED_LOCALES, useI18n } from "../../lib/i18n.js";
+import { formatShortcut } from "../../lib/shortcuts.js";
 
 export type CelestialSkyVariant = "light" | "sakura" | "dark";
 
@@ -589,7 +590,7 @@ export function TitleBar({
                       className="flex h-8 w-full items-center justify-between rounded-md px-2.5 text-left text-zenshi-fg transition-colors duration-150 hover:bg-[var(--zenshi-hover)] motion-reduce:transition-none"
                     >
                       <span>{isZh ? "放大" : "Zoom In"}</span>
-                      <span className="font-mono text-[11px] text-zenshi-muted">Ctrl+=</span>
+                      <span className="font-mono text-[11px] text-zenshi-muted">{formatShortcut("Mod+=", isMac)}</span>
                     </button>
                     <button
                       type="button"
@@ -601,7 +602,7 @@ export function TitleBar({
                       className="flex h-8 w-full items-center justify-between rounded-md px-2.5 text-left text-zenshi-fg transition-colors duration-150 hover:bg-[var(--zenshi-hover)] motion-reduce:transition-none"
                     >
                       <span>{isZh ? "缩小" : "Zoom Out"}</span>
-                      <span className="font-mono text-[11px] text-zenshi-muted">Ctrl+-</span>
+                      <span className="font-mono text-[11px] text-zenshi-muted">{formatShortcut("Mod+-", isMac)}</span>
                     </button>
                     <button
                       type="button"
@@ -613,7 +614,7 @@ export function TitleBar({
                       className="flex h-8 w-full items-center justify-between rounded-md px-2.5 text-left text-zenshi-fg transition-colors duration-150 hover:bg-[var(--zenshi-hover)] motion-reduce:transition-none"
                     >
                       <span>{isZh ? "实际大小" : "Actual Size"}</span>
-                      <span className="font-mono text-[11px] text-zenshi-muted">Ctrl+0</span>
+                      <span className="font-mono text-[11px] text-zenshi-muted">{formatShortcut("Mod+0", isMac)}</span>
                     </button>
                   </div>
                 ) : null}
@@ -669,7 +670,7 @@ export function TitleBar({
           onClick={onToggleSidebar}
           aria-label={sidebarOpen ? t("titlebar.collapseSidebar") : t("titlebar.expandSidebar")}
           aria-pressed={sidebarOpen}
-          title={`${sidebarOpen ? t("titlebar.collapseSidebar") : t("titlebar.expandSidebar")} (Ctrl+B)`}
+          title={`${sidebarOpen ? t("titlebar.collapseSidebar") : t("titlebar.expandSidebar")} (${formatShortcut("Mod+B", isMac)})`}
           className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-zenshi-fg-secondary transition-colors duration-150 ease-out hover:bg-[var(--zenshi-fill-subtle)] hover:text-zenshi-fg motion-reduce:transition-none"
         >
           <PanelLeft className="h-4 w-4" aria-hidden="true" />
@@ -701,7 +702,7 @@ export function TitleBar({
           type="button"
           onClick={onOpenCommandPalette}
           aria-label={t("titlebar.searchCommands")}
-          title={`${t("titlebar.searchCommands")} (${isMac ? "Cmd+K" : "Ctrl+K"})`}
+          title={`${t("titlebar.searchCommands")} (${formatShortcut("Mod+K", isMac)})`}
           className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-zenshi-fg-secondary transition-colors duration-150 ease-out hover:bg-[var(--zenshi-fill-subtle)] hover:text-zenshi-fg motion-reduce:transition-none"
         >
           <Search className="h-4 w-4" aria-hidden="true" />
@@ -1473,7 +1474,7 @@ export function TitleBar({
             onClick={onToggleAuxPane}
             aria-label={auxPaneOpen ? t("titlebar.hideAuxPane") : t("titlebar.showAuxPane")}
             aria-pressed={auxPaneOpen}
-            title={`${auxPaneOpen ? t("titlebar.hideAuxPane") : t("titlebar.showAuxPane")} (Ctrl+J)`}
+            title={`${auxPaneOpen ? t("titlebar.hideAuxPane") : t("titlebar.showAuxPane")} (${formatShortcut("Mod+J", isMac)})`}
             className={
               auxPaneOpen
                 ? "inline-flex h-7 w-7 items-center justify-center rounded-full bg-[var(--zenshi-fill-muted)] text-zenshi-fg transition-colors duration-150 ease-out hover:bg-[var(--zenshi-press)] motion-reduce:transition-none"

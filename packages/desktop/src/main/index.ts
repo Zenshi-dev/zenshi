@@ -5300,6 +5300,135 @@ class DesktopMainRuntime {
     }
   }
 
+  private focusMainWindow(): void {
+    if (!this.mainWindow || this.mainWindow.isDestroyed()) {
+      this.createMainWindow();
+    }
+    this.mainWindow?.show();
+    this.mainWindow?.focus();
+  }
+
+  private installMacApplicationMenu(): void {
+    if (process.platform !== "darwin") return;
+    try {
+      const dispatchMenuAction = (
+        action:
+          | "open-settings"
+          | "open-about"
+          | "new-conversation"
+          | "toggle-sidebar"
+          | "toggle-aux"
+          | "command-palette",
+      ) => {
+        this.focusMainWindow();
+        this.emitEvent({ type: "app:menuAction", payload: { action } });
+      };
+
+      const template: Electron.MenuItemConstructorOptions[] = [
+        {
+          label: app.name || "Zenshi",
+          submenu: [
+            {
+              label: "About Zenshi",
+              click: () => dispatchMenuAction("open-about"),
+            },
+            {
+              label: "Check for Updates…",
+              click: () => {
+                this.focusMainWindow();
+                void this.updater.checkForUpdates().catch(() => undefined);
+                this.emitEvent({ type: "app:menuAction", payload: { action: "open-about" } });
+              },
+            },
+            { type: "separator" },
+            {
+              label: "Settings…",
+              accelerator: "CommandOrControl+,",
+              click: () => dispatchMenuAction("open-settings"),
+            },
+            { type: "separator" },
+            { role: "services" },
+            { type: "separator" },
+            { role: "hide" },
+            { role: "hideOthers" },
+            { role: "unhide" },
+            { type: "separator" },
+            { role: "quit" },
+          ],
+        },
+        {
+          label: "File",
+          submenu: [
+            {
+              label: "New Conversation",
+              accelerator: "CommandOrControl+N",
+              click: () => dispatchMenuAction("new-conversation"),
+            },
+            { type: "separator" },
+            { role: "close" },
+          ],
+        },
+        {
+          label: "Edit",
+          submenu: [
+            { role: "undo" },
+            { role: "redo" },
+            { type: "separator" },
+            { role: "cut" },
+            { role: "copy" },
+            { role: "paste" },
+            { role: "pasteAndMatchStyle" },
+            { role: "delete" },
+            { role: "selectAll" },
+          ],
+        },
+        {
+          label: "View",
+          submenu: [
+            {
+              label: "Command Palette…",
+              accelerator: "CommandOrControl+K",
+              click: () => dispatchMenuAction("command-palette"),
+            },
+            {
+              label: "Toggle Sidebar",
+              accelerator: "CommandOrControl+B",
+              click: () => dispatchMenuAction("toggle-sidebar"),
+            },
+            {
+              label: "Toggle Side Panel",
+              accelerator: "CommandOrControl+J",
+              click: () => dispatchMenuAction("toggle-aux"),
+            },
+            { type: "separator" },
+            { role: "reload" },
+            { role: "forceReload" },
+            { role: "toggleDevTools" },
+            { type: "separator" },
+            { role: "resetZoom" },
+            { role: "zoomIn" },
+            { role: "zoomOut" },
+            { type: "separator" },
+            { role: "togglefullscreen" },
+          ],
+        },
+        {
+          label: "Window",
+          submenu: [
+            { role: "minimize" },
+            { role: "zoom" },
+            { type: "separator" },
+            { role: "front" },
+          ],
+        },
+      ];
+
+      Menu.setApplicationMenu(Menu.buildFromTemplate(template));
+    } catch {
+      // Ignore menu setup failure in headless test environments
+    }
+  }
+
   private ensureSystemTray(): void {
     if (this.tray) return;
     const activeIcon = this.workspace.getSettings().appearance.appIcon ?? "portrait-light";
@@ -5788,6 +5917,7 @@ class DesktopMainRuntime {
     this.syncPowerSaveBlocker();
     this.startScheduleSupervisor();
     this.createMainWindow();
+    this.installMacApplicationMenu();
     this.ensureSystemTray();
     this.applyAppIcon();
     this.registerQuickEntryShortcut();

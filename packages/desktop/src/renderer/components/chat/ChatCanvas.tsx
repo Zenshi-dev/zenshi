@@ -1690,9 +1690,8 @@ const StudioFileDiffCard = memo(function StudioFileDiffCard({
   const [expanded, setExpanded] = useState<boolean>(() =>
     toolExpandOverrides.has(overrideKey)
       ? Boolean(toolExpandOverrides.get(overrideKey))
-      : isRealErrorCall,
+      : false,
   );
-  const prevRealErrorRef = useRef(isRealErrorCall);
   const [copiedPatch, setCopiedPatch] = useState(false);
   const copyPatchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const { verb, target } = useMemo(() => formatToolCallHeading(toolCall), [toolCall]);
@@ -1705,18 +1704,6 @@ const StudioFileDiffCard = memo(function StudioFileDiffCard({
       if (copyPatchTimerRef.current) clearTimeout(copyPatchTimerRef.current);
     };
   }, []);
-
-  useEffect(() => {
-    const prev = prevRealErrorRef.current;
-    prevRealErrorRef.current = isRealErrorCall;
-    if (
-      !prev &&
-      isRealErrorCall &&
-      !toolExpandOverrides.has(overrideKey)
-    ) {
-      setExpanded(true);
-    }
-  }, [isRealErrorCall, overrideKey]);
 
   return (
     <div
@@ -2679,14 +2666,13 @@ const ToolCallCard = memo(function ToolCallCard({
   const overrideKey = `tool:${toolCall.id}`;
   const isCancelledCall = isCancelledToolCall(toolCall);
   const isRealErrorCall = isRealToolError(toolCall);
-  // Default collapsed during and after execution (cancelled/aborted calls stay collapsed calmly);
-  // honor user's collapse choice across session switches.
+  // Default collapsed for all settled tools (including error and cancelled calls);
+  // users click to inspect details and their choice is preserved across session switches.
   const [expanded, setExpanded] = useState<boolean>(() =>
     toolExpandOverrides.has(overrideKey)
       ? Boolean(toolExpandOverrides.get(overrideKey))
-      : isRealErrorCall,
+      : false,
   );
-  const prevRealErrorRef = useRef(isRealErrorCall);
   const [showFullOutput, setShowFullOutput] = useState(false);
   const [showAllParams, setShowAllParams] = useState(false);
   const outputPreRef = useRef<HTMLPreElement | null>(null);
@@ -2718,18 +2704,6 @@ const ToolCallCard = memo(function ToolCallCard({
       return { role: "Subagent", typeName: "", prompt: "" };
     }
   }, [lowerToolName, toolCall.argsJson]);
-
-  useEffect(() => {
-    const prev = prevRealErrorRef.current;
-    prevRealErrorRef.current = isRealErrorCall;
-    if (
-      !prev &&
-      isRealErrorCall &&
-      !toolExpandOverrides.has(overrideKey)
-    ) {
-      setExpanded(true);
-    }
-  }, [isRealErrorCall, overrideKey]);
 
   useEffect(() => {
     if (toolCall.status !== "running" || !sessionWorking) return;
@@ -4249,6 +4223,7 @@ export const ChatCanvas = memo(function ChatCanvas({
 }: ChatCanvasProps) {
   const { t, locale } = useI18n();
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const contentRef = useRef<HTMLDivElement | null>(null);
   const lastSessionIdRef = useRef<string | null>(null);
   const stickToBottomRef = useRef(true);
   const [showScrollBottomBtn, setShowScrollBottomBtn] = useState(false);
@@ -4374,14 +4349,34 @@ export const ChatCanvas = memo(function ChatCanvas({
     pendingQuestions.length,
   ]);
 
-  const handleScroll = () => {
-    if (selectionPill) setSelectionPill(null);
+  const syncScrollBottomIndicator = useCallback(() => {
     const el = scrollRef.current;
     if (!el || !session) return;
     const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
     const nearBottom = distFromBottom < 72;
     stickToBottomRef.current = nearBottom;
     setShowScrollBottomBtn(!nearBottom && (session.messages.length ?? 0) > 0);
+  }, [session]);
+
+  // Recompute scroll-to-bottom visibility whenever inner transcript height changes
+  // (e.g. collapsing work steps or tool cards shrinks scrollHeight without firing onScroll).
+  useEffect(() => {
+    const scroller = scrollRef.current;
+    const inner = contentRef.current;
+    if (!scroller || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(() => {
+      syncScrollBottomIndicator();
+    });
+    ro.observe(scroller);
+    if (inner) ro.observe(inner);
+    return () => ro.disconnect();
+  }, [syncScrollBottomIndicator, messageCount]);
+
+  const handleScroll = () => {
+    if (selectionPill) setSelectionPill(null);
+    const el = scrollRef.current;
+    if (!el || !session) return;
+    syncScrollBottomIndicator();
     onScrollPositionChange(session.summary.id, el.scrollTop);
   };
 
@@ -4682,7 +4677,7 @@ export const ChatCanvas = memo(function ChatCanvas({
           ) : null}
         </div>
       ) : (
-        <div className="mx-auto w-full px-4 pt-5 pb-4" style={columnMaxStyle}>
+        <div ref={contentRef} className="mx-auto w-full px-4 pt-5 pb-4" style={columnMaxStyle}>
           {/* Branch Context Bar when session has multiple branches */}
           {session && session.branches.length > 1 ? (
             <div className="mb-4 flex items-center justify-between rounded-md border border-zenshi-border bg-zenshi-surface px-3 py-2 text-xs text-zenshi-muted">

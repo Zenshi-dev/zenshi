@@ -1155,15 +1155,51 @@ export const Sidebar = memo(function Sidebar({
               <div key={grp.id} className="space-y-0.5">
                 <div className="group/sec flex h-8 items-center justify-between px-2 text-xs font-normal text-zenshi-muted">
                   <span className="truncate">{grp.label}</span>
-                  {idx === 0 ? renderFilterToggle() : null}
+                  {idx === 0 ? (
+                    <div className="flex items-center gap-0.5">
+                      {onCreateProject ? (
+                        <button
+                          type="button"
+                          data-testid="sidebar-create-project-btn"
+                          aria-label={isZh ? "新建工作区" : "New workspace"}
+                          title={isZh ? "新建工作区" : "New workspace"}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onCreateProject();
+                          }}
+                          className="inline-flex h-6 w-6 items-center justify-center rounded-full text-zenshi-muted transition-colors duration-150 hover:bg-[var(--zenshi-fill-subtle)] hover:text-zenshi-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zenshi-primary/40 motion-reduce:transition-none"
+                        >
+                          <FolderPlus className="h-3.5 w-3.5" aria-hidden="true" />
+                        </button>
+                      ) : null}
+                      {renderFilterToggle()}
+                    </div>
+                  ) : null}
                 </div>
                 {grp.items.filter((s) => !s.archived).map(renderSessionRow)}
               </div>
             ))
           ) : (
             <div className="flex h-8 items-center justify-between px-2 text-xs text-zenshi-muted">
-              <span>{isZh ? "会话" : "Conversations"}</span>
-              {renderFilterToggle()}
+              <span>{isZh ? "工作区" : "Workspaces"}</span>
+              <div className="flex items-center gap-0.5">
+                {onCreateProject ? (
+                  <button
+                    type="button"
+                    data-testid="sidebar-create-project-btn"
+                    aria-label={isZh ? "新建工作区" : "New workspace"}
+                    title={isZh ? "新建工作区" : "New workspace"}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onCreateProject();
+                    }}
+                    className="inline-flex h-6 w-6 items-center justify-center rounded-full text-zenshi-muted transition-colors duration-150 hover:bg-[var(--zenshi-fill-subtle)] hover:text-zenshi-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zenshi-primary/40 motion-reduce:transition-none"
+                  >
+                    <FolderPlus className="h-3.5 w-3.5" aria-hidden="true" />
+                  </button>
+                ) : null}
+                {renderFilterToggle()}
+              </div>
             </div>
           )
         ) : viewPrefs.groupBy === "none" ? (
@@ -1279,21 +1315,6 @@ export const Sidebar = memo(function Sidebar({
                 )}
               </button>
               <div className="flex items-center gap-0.5">
-                {onCreateProject ? (
-                  <button
-                    type="button"
-                    data-testid="sidebar-create-project-btn"
-                    aria-label={isZh ? "创建新项目" : "Create new project"}
-                    title={isZh ? "创建新项目" : "Create new project"}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onCreateProject();
-                    }}
-                    className="inline-flex h-6 w-6 items-center justify-center rounded-full text-zenshi-muted opacity-0 transition-all duration-150 hover:bg-[var(--zenshi-fill-subtle)] hover:text-zenshi-fg group-hover/sec:opacity-100 focus-visible:opacity-100 motion-reduce:transition-none"
-                  >
-                    <FolderPlus className="h-3.5 w-3.5" aria-hidden="true" />
-                  </button>
-                ) : null}
                 {firstVisibleBucket === "idle" ? renderFilterToggle() : null}
               </div>
             </div>

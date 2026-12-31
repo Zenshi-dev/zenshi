@@ -3,6 +3,13 @@
 All notable changes to Zenshi are documented in this file.
 Full release downloads and platform installers are published on [GitHub Releases](https://github.com/koko2376/zenshi/releases).
 
+## [0.1.17] - 2026-12-31
+
+### Fixed
+- **Scroll-to-Bottom Arrow on Step Collapse (#10):** Added `ResizeObserver` tracking on the chat transcript container so collapsing expanded work steps immediately hides the scroll-to-bottom button when content fits or settles near the bottom.
+- **Project Grouping New Workspace Action (#9):** Moved the `New Workspace` (`FolderPlus`) action from the Status (`Idle`) group header into the Project grouping header so workspace creation lives where workspaces are grouped.
+- **Default-Collapsed Settled Tools:** Settled tool calls (including failed or cancelled ones) now remain collapsed by default until clicked, preventing long error walls from expanding automatically.
+
 ## [0.1.16] - 2026-12-31
 
 ### Added

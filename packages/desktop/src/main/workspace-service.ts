@@ -29,6 +29,8 @@ import {
   MemoryRuleTargetId,
   ModelEndpointConfig,
   PluginCatalogItem,
+  PluginCategory,
+  PluginMarketplaceShelf,
   ProjectSettingsOverride,
   ProjectWorkspace,
   ProjectWorktreeInfo,
@@ -269,7 +271,7 @@ export function createDefaultSettings(): DesktopSettings {
     },
     pluginsRegistry: {
       localPluginDirs: ["./bundles", "./skills"],
-      registryUrl: "",
+      registryUrl: "https://raw.githubusercontent.com/koko2376/zenshi-plugins/main/index.json",
       requireEd25519Signature: true,
       quarantineEnabled: true,
       autoRollbackOnCrash: true,
@@ -754,7 +756,10 @@ export class WorkspaceService {
   private readonly projectsFile: string;
   private readonly pluginsStateFile: string;
   private readonly customPluginsFile: string;
+  private readonly marketplaceCacheFile: string;
   private readonly extensionsDir: string;
+  private marketplacePlugins: PluginCatalogItem[] = [];
+  private marketplaceUpdatedAt = "";
   private readonly emitEvent?: (event: DesktopEvent) => void;
   private readonly secretVault: SecretVaultAdapter;
   private readonly fallbackAesVault: SecretVaultAdapter;
@@ -789,6 +794,7 @@ export class WorkspaceService {
     this.projectsFile = path.join(this.dataDir, "projects.json");
     this.pluginsStateFile = path.join(this.dataDir, "plugins-state.json");
     this.customPluginsFile = path.join(this.dataDir, "custom-plugins.json");
+    this.marketplaceCacheFile = path.join(this.dataDir, "marketplace-cache.json");
     this.extensionsDir = path.join(this.dataDir, "extensions");
     this.emitEvent = options.emitEvent;
     this.fallbackAesVault = createLocalAesVault(this.dataDir);
@@ -799,6 +805,15 @@ export class WorkspaceService {
     this.scheduledTasks = this.loadScheduledTasks();
     this.pluginEnabledMap = readJsonSafe<Record<string, boolean>>(this.pluginsStateFile) ?? {};
     this.customLocalPlugins = readJsonSafe<PluginCatalogItem[]>(this.customPluginsFile) ?? [];
+    const cachedMarketplace = readJsonSafe<{
+      readonly updatedAt?: string;
+      readonly plugins?: PluginCatalogItem[];
+    }>(this.marketplaceCacheFile);
+    this.marketplacePlugins = Array.isArray(cachedMarketplace?.plugins)
+      ? cachedMarketplace.plugins
+      : [];
+    this.marketplaceUpdatedAt =
+      typeof cachedMarketplace?.updatedAt === "string" ? cachedMarketplace.updatedAt : "";
     this.projects = this.loadProjects(options.defaultWorkspacePath);
     this.syncManagedExtensions();
   }
@@ -3950,9 +3965,37 @@ export class WorkspaceService {
       },
     ];
 
+    const remoteById = new Map<string, PluginCatalogItem>();
+    for (const remoteItem of this.marketplacePlugins) {
+      remoteById.set(remoteItem.id, remoteItem);
+    }
+
+    const hydratedBuiltins = builtins.map((b) => {
+      const remote = remoteById.get(b.id);
+      if (!remote || b.source !== "registry") return b;
+      return {
+        ...b,
+        ...remote,
+        installed: isRegistryInstalled(b.id),
+        enabled: this.pluginEnabledMap[b.id] ?? b.enabled,
+        source: "registry" as const,
+      };
+    });
+
     const discoveredOnDisk = this.discoverDiskExtensions();
-    const seenIds = new Set<string>(builtins.map((b) => b.id));
-    const merged: PluginCatalogItem[] = [...builtins];
+    const seenIds = new Set<string>(hydratedBuiltins.map((b) => b.id));
+    const merged: PluginCatalogItem[] = [...hydratedBuiltins];
+    for (const remoteItem of this.marketplacePlugins) {
+      if (!seenIds.has(remoteItem.id)) {
+        seenIds.add(remoteItem.id);
+        merged.push({
+          ...remoteItem,
+          installed: isRegistryInstalled(remoteItem.id),
+          enabled: this.pluginEnabledMap[remoteItem.id] ?? false,
+          source: "registry",
+        });
+      }
+    }
     for (const item of [...this.customLocalPlugins, ...discoveredOnDisk]) {
       if (!seenIds.has(item.id)) {
         seenIds.add(item.id);
@@ -3963,6 +4006,154 @@ export class WorkspaceService {
       }
     }
     return merged;
+  }
+
+  async syncMarketplaceRegistry(overrideUrl?: string): Promise<{
+    readonly syncedCount: number;
+    readonly updatedAt: string;
+    readonly registryUrl: string;
+    readonly fromCache: boolean;
+    readonly plugins: readonly PluginCatalogItem[];
+  }> {
+    const defaultUrl = "https://raw.githubusercontent.com/koko2376/zenshi-plugins/main/index.json";
+    const configured = (overrideUrl ?? this.settings.pluginsRegistry.registryUrl ?? "").trim();
+    const registryUrl = configured || defaultUrl;
+    if (!registryUrl.startsWith("https://")) {
+      throw new Error(`Registry URL must use HTTPS: ${registryUrl}`);
+    }
+
+    const allowedCategories = new Set<PluginCategory>(["plugin", "skill", "agent", "mcp"]);
+    const allowedShelves = new Set<PluginMarketplaceShelf>([
+      "featured",
+      "developer-tools",
+      "cloud-deploy",
+      "research-browser",
+      "productivity",
+    ]);
+
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 10_000);
+      let payload: unknown;
+      try {
+        const res = await fetch(registryUrl, {
+          signal: controller.signal,
+          headers: { accept: "application/json" },
+        });
+        if (!res.ok) {
+          throw new Error(`HTTP ${res.status} fetching ${registryUrl}`);
+        }
+        payload = await res.json();
+      } finally {
+        clearTimeout(timer);
+      }
+
+      if (!payload || typeof payload !== "object") {
+        throw new Error("Invalid marketplace index JSON object.");
+      }
+      const doc = payload as {
+        readonly schemaVersion?: number;
+        readonly updatedAt?: string;
+        readonly plugins?: unknown[];
+      };
+      if (doc.schemaVersion !== 1 || !Array.isArray(doc.plugins)) {
+        throw new Error("Unsupported marketplace index schema (expected schemaVersion: 1).");
+      }
+
+      const validItems: PluginCatalogItem[] = [];
+      const seen = new Set<string>();
+      for (const raw of doc.plugins) {
+        if (!raw || typeof raw !== "object") continue;
+        const r = raw as Record<string, unknown>;
+        const id = typeof r["id"] === "string" ? r["id"].trim() : "";
+        const name = typeof r["name"] === "string" ? r["name"].trim() : "";
+        const version = typeof r["version"] === "string" ? r["version"].trim() : "";
+        const description = typeof r["description"] === "string" ? r["description"].trim() : "";
+        const category =
+          typeof r["category"] === "string" && allowedCategories.has(r["category"] as PluginCategory)
+            ? (r["category"] as PluginCategory)
+            : null;
+        const author = typeof r["author"] === "string" ? r["author"].trim() : "";
+        if (!id || !name || !version || !description || !category || !author || seen.has(id)) {
+          continue;
+        }
+        seen.add(id);
+
+        const shelfRaw = typeof r["shelf"] === "string" ? (r["shelf"] as PluginMarketplaceShelf) : undefined;
+        const shelf = shelfRaw && allowedShelves.has(shelfRaw) ? shelfRaw : undefined;
+        const repository =
+          typeof r["repository"] === "string" && r["repository"].startsWith("https://")
+            ? r["repository"]
+            : undefined;
+        const homepage =
+          typeof r["homepage"] === "string" && r["homepage"].startsWith("https://")
+            ? r["homepage"]
+            : undefined;
+        const installSpecRaw = r["installSpec"];
+        let installSpec: { readonly sourceKind: "github" | "npm"; readonly spec: string } | undefined;
+        if (installSpecRaw && typeof installSpecRaw === "object") {
+          const isr = installSpecRaw as Record<string, unknown>;
+          const sk = isr["sourceKind"];
+          const sp = isr["spec"];
+          if ((sk === "github" || sk === "npm") && typeof sp === "string" && sp.trim()) {
+            installSpec = { sourceKind: sk, spec: sp.trim() };
+          }
+        }
+
+        validItems.push({
+          id,
+          name,
+          version,
+          description,
+          ...(typeof r["descriptionZh"] === "string" ? { descriptionZh: r["descriptionZh"] } : {}),
+          category,
+          ...(shelf ? { shelf } : {}),
+          ...(typeof r["hasAuxPanel"] === "boolean" ? { hasAuxPanel: r["hasAuxPanel"] } : {}),
+          author,
+          ...(repository ? { repository } : {}),
+          ...(homepage ? { homepage } : {}),
+          ...(Array.isArray(r["capabilities"])
+            ? { capabilities: r["capabilities"].filter((c): c is string => typeof c === "string") }
+            : {}),
+          ...(installSpec ? { installSpec } : {}),
+          installed: false,
+          enabled: false,
+          verifiedSignature: Boolean(r["verifiedSignature"]),
+          source: "registry",
+        });
+      }
+
+      const updatedAt =
+        typeof doc.updatedAt === "string" && doc.updatedAt.trim()
+          ? doc.updatedAt.trim()
+          : new Date().toISOString();
+      this.marketplacePlugins = validItems;
+      this.marketplaceUpdatedAt = updatedAt;
+      writeJsonAtomic(this.marketplaceCacheFile, {
+        registryUrl,
+        updatedAt,
+        plugins: validItems,
+      });
+
+      return {
+        syncedCount: validItems.length,
+        updatedAt,
+        registryUrl,
+        fromCache: false,
+        plugins: this.listPlugins(),
+      };
+    } catch (err) {
+      if (this.marketplacePlugins.length > 0) {
+        return {
+          syncedCount: this.marketplacePlugins.length,
+          updatedAt: this.marketplaceUpdatedAt,
+          registryUrl,
+          fromCache: true,
+          plugins: this.listPlugins(),
+        };
+      }
+      throw err;
+    }
   }
 
   private discoverDiskExtensions(): PluginCatalogItem[] {

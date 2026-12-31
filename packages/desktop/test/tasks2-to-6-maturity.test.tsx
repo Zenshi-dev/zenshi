@@ -359,7 +359,9 @@ describe("Tasks 2-6 end-to-end maturity verification", () => {
       defaultWorkspacePath: wsDir,
     });
 
-    expect(createDefaultSettings().pluginsRegistry.registryUrl).toBe("");
+    expect(createDefaultSettings().pluginsRegistry.registryUrl).toBe(
+      "https://raw.githubusercontent.com/koko2376/zenshi-plugins/main/index.json",
+    );
     for (const item of service.listPlugins()) {
       expect(item.userCount).toBeUndefined();
     }

@@ -55,6 +55,10 @@ export interface PluginsPanelProps {
     path: string,
     kind?: "plugin" | "skill" | "mcp",
   ) => Promise<void>;
+  readonly onSyncMarketplace?: () => Promise<{
+    readonly syncedCount: number;
+    readonly fromCache: boolean;
+  }>;
 }
 
 function CategoryGlyph({
@@ -94,6 +98,7 @@ export function PluginsView({
   onTogglePlugin,
   onUninstallPlugin,
   onInstallLocal,
+  onSyncMarketplace,
 }: PluginsPanelProps) {
   const { t, locale } = useI18n();
   const isZh = locale === "zh-CN" || locale === "zh-TW";
@@ -141,6 +146,8 @@ export function PluginsView({
   const [skillBody, setSkillBody] = useState("");
   const [studioSaving, setStudioSaving] = useState(false);
   const [studioError, setStudioError] = useState<string | null>(null);
+  const [marketplaceSyncing, setMarketplaceSyncing] = useState(false);
+  const [marketplaceStatus, setMarketplaceStatus] = useState<string | null>(null);
 
   // Visual MCP Server Configurator & Live Tester state
   const [mcpName, setMcpName] = useState("");
@@ -922,6 +929,19 @@ export function PluginsView({
               type="button"
               aria-label={`${t("plugins.install")} ${item.name}`}
               onClick={() => {
+                if (item.installSpec) {
+                  setStudioError(null);
+                  setTrustConfirmed(false);
+                  setStudioInputMode("path");
+                  setInstallSourceKind(item.installSpec.sourceKind);
+                  setRemoteSpec(item.installSpec.spec);
+                  setAddModalMode(
+                    item.category === "skill" || item.category === "mcp"
+                      ? item.category
+                      : "plugin",
+                  );
+                  return;
+                }
                 void onTogglePlugin(item.id, true);
               }}
               className="inline-flex h-7 items-center gap-1 rounded-md border border-zenshi-border-strong bg-zenshi-card px-2.5 text-xs font-medium text-zenshi-fg transition-colors duration-150 hover:bg-zenshi-primary hover:text-zenshi-primary-fg motion-reduce:transition-none"
@@ -1052,6 +1072,41 @@ export function PluginsView({
             </div>
 
             {topTab === "browse" ? (
+              <div className="flex items-center gap-1.5">
+                {onSyncMarketplace ? (
+                  <button
+                    type="button"
+                    data-testid="marketplace-sync-button"
+                    disabled={marketplaceSyncing}
+                    title={isZh ? "从 GitHub 插件市场同步最新索引" : "Sync latest registry index from GitHub"}
+                    aria-label={isZh ? "同步插件市场" : "Sync marketplace"}
+                    onClick={() => {
+                      if (marketplaceSyncing) return;
+                      setMarketplaceSyncing(true);
+                      setMarketplaceStatus(null);
+                      void onSyncMarketplace()
+                        .then((res) => {
+                          setMarketplaceStatus(
+                            isZh
+                              ? `${res.fromCache ? "离线缓存" : "已同步"} ${res.syncedCount} 个扩展`
+                              : `${res.fromCache ? "Cached" : "Synced"} ${res.syncedCount}`,
+                          );
+                        })
+                        .catch(() => {
+                          setMarketplaceStatus(isZh ? "同步失败" : "Sync failed");
+                        })
+                        .finally(() => setMarketplaceSyncing(false));
+                    }}
+                    className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-md border border-zenshi-border bg-[var(--zenshi-fill-subtle)] px-2.5 text-xs text-zenshi-fg-secondary transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg disabled:opacity-50 motion-reduce:transition-none"
+                  >
+                    <RefreshCw
+                      className={`h-3.5 w-3.5 ${marketplaceSyncing ? "animate-spin" : ""}`}
+                      aria-hidden="true"
+                    />
+                    <span>{marketplaceStatus ?? (isZh ? "同步" : "Sync")}</span>
+                  </button>
+                ) : null}
+
               <div ref={filterMenuRef} className="relative">
                 <button
                   type="button"
@@ -1112,6 +1167,7 @@ export function PluginsView({
                     ))}
                   </div>
                 ) : null}
+              </div>
               </div>
             ) : null}
 

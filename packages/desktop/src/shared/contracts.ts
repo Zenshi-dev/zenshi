@@ -1480,6 +1480,10 @@ export interface PluginCatalogItem {
   readonly source: "builtin" | "local" | "registry";
   readonly path?: string;
   readonly capabilities?: readonly string[];
+  readonly installSpec?: {
+    readonly sourceKind: "github" | "npm";
+    readonly spec: string;
+  };
   readonly quarantined?: boolean;
   readonly repository?: string;
   readonly homepage?: string;
@@ -2493,6 +2497,16 @@ export interface DesktopRpcMap {
   "plugins.list": {
     readonly params: Record<string, never>;
     readonly result: readonly PluginCatalogItem[];
+  };
+  "plugins.syncMarketplace": {
+    readonly params: { readonly registryUrl?: string };
+    readonly result: {
+      readonly syncedCount: number;
+      readonly updatedAt: string;
+      readonly registryUrl: string;
+      readonly fromCache: boolean;
+      readonly plugins: readonly PluginCatalogItem[];
+    };
   };
   "plugins.toggle": {
     readonly params: { readonly id: string; readonly enabled: boolean };

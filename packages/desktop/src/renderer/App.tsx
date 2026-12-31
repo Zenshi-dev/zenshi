@@ -3489,6 +3489,16 @@ export function App({ client: injectedClient }: AppProps = {}) {
                   setPlugins((prev) => prev.map((p) => (p.id === id ? updated : p)));
                 }
               }}
+              onSyncMarketplace={async () => {
+                const res = await client.invoke("plugins.syncMarketplace", {});
+                setPlugins(res.plugins);
+                showNotice(
+                  res.fromCache
+                    ? `离线缓存 · ${res.syncedCount} 个扩展`
+                    : `已同步插件市场 · ${res.syncedCount} 个扩展`,
+                );
+                return { syncedCount: res.syncedCount, fromCache: res.fromCache };
+              }}
               onInstallLocal={async (path, kind) => {
                 try {
                   const installed = await client.invoke("plugins.installLocal", {

@@ -98,6 +98,7 @@ export interface ZenshiAgentOptions {
   /** Output truncation budget overrides. */
   readonly outputBudget?: OutputBudgetOptions;
   readonly maxTurns?: number;
+  readonly maxParallelToolConcurrency?: number;
   readonly maxOutputTokens?: number;
   readonly temperature?: number;
   readonly reasoningEffort?: ReasoningEffort;
@@ -156,6 +157,7 @@ export class ZenshiAgent {
   readonly #toolGuard: ToolGuard;
   readonly #outputBudget?: OutputBudgetOptions;
   readonly #maxTurns?: number;
+  readonly #maxParallelToolConcurrency?: number;
   readonly #maxOutputTokens?: number;
   readonly #temperature?: number;
   #reasoningEffort?: ReasoningEffort;
@@ -205,6 +207,7 @@ export class ZenshiAgent {
     this.#toolGuard = options.toolGuard ?? createLocalTrustGuard();
     this.#outputBudget = options.outputBudget;
     this.#maxTurns = options.maxTurns;
+    this.#maxParallelToolConcurrency = options.maxParallelToolConcurrency;
     this.#maxOutputTokens = options.maxOutputTokens;
     this.#temperature = options.temperature;
     this.#reasoningEffort = options.reasoningEffort;
@@ -535,6 +538,9 @@ export class ZenshiAgent {
         toolGuard: this.#toolGuard,
         ...(this.#outputBudget !== undefined ? { outputBudget: this.#outputBudget } : {}),
         ...(this.#maxTurns !== undefined ? { maxTurns: this.#maxTurns } : {}),
+      ...(this.#maxParallelToolConcurrency !== undefined
+        ? { maxParallelToolConcurrency: this.#maxParallelToolConcurrency }
+        : {}),
         ...(this.#maxOutputTokens !== undefined ? { maxOutputTokens: this.#maxOutputTokens } : {}),
         ...(this.#temperature !== undefined ? { temperature: this.#temperature } : {}),
         ...(this.#reasoningEffort !== undefined ? { reasoningEffort: this.#reasoningEffort } : {}),

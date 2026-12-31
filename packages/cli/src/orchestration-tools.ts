@@ -145,6 +145,7 @@ export interface OrchestrationToolsetOptions {
   readonly getSwarmModel?: () => string | undefined;
   readonly getReasoningEffort?: () => ReasoningEffort | undefined;
   readonly getSubagentReasoningEffort?: () => ReasoningEffort | undefined;
+  readonly maxConcurrentWorkers?: number;
   readonly streamFn: StreamGeneratorFn;
   readonly searchTools: readonly CoreTool[];
   readonly baseGuard?: ToolGuard;
@@ -958,7 +959,10 @@ export function createOrchestrationToolset(
           stateDir,
           title: "Zenshi Swarm Colony",
           defaultModel: options.getSwarmModel?.() || options.getModel(),
-          maxConcurrentWorkers: 3,
+          maxConcurrentWorkers: Math.max(
+            1,
+            Math.min(100, Math.floor(options.maxConcurrentWorkers ?? 3)),
+          ),
           workerExecutor: async (wctx) => {
             options.onSwarmUpdate?.(resolvedDir);
             const workerSubId = `swarm_${wctx.name}_${Date.now().toString(36)}`;

@@ -10,7 +10,9 @@ import {
   userMessage,
   type SseEvent,
 } from "@zenshi/ai";
-import { I18nProvider } from "../src/renderer/lib/i18n.js";
+import { I18nProvider, translateMessage } from "../src/renderer/lib/i18n.js";
+import { SUPPORTED_LOCALES } from "../src/renderer/lib/locales-30.js";
+import { ChatCanvas } from "../src/renderer/components/chat/ChatCanvas.js";
 import { formatModelDisplayName } from "../src/renderer/lib/model-display.js";
 import { SwarmTab } from "../src/renderer/components/aux-pane/SwarmTab.js";
 import { RouteGraphCanvas } from "../src/renderer/components/route-graph/RouteGraphCanvas.js";
@@ -227,5 +229,72 @@ describe("v0.1.5 tester regressions (#2–#19)", () => {
     expect(html).toContain("模拟多模态图片输入");
     expect(html).toContain("模拟超长上下文");
     expect(html).toContain("模拟高推理档位任务");
+  });
+
+  it("#3: ChatCanvas queue bar renders Sending… / Queued / Send now / Remove states cleanly", () => {
+    const html = renderToStaticMarkup(
+      createElement(
+        I18nProvider,
+        { mode: "zh-CN" },
+        createElement(ChatCanvas, {
+          session: {
+            summary: {
+              id: "s1",
+              projectId: "",
+              title: "Test",
+              cwd: "D:/Zenshi",
+              model: "group/smart",
+              groupId: "group/smart",
+              reasoningEffort: "medium",
+              status: "working",
+              unreadCount: 0,
+              messageCount: 1,
+              leafId: "m1",
+              branchCount: 1,
+              updatedAt: 1000,
+              contextUsedTokens: 0,
+              contextWindowTokens: 128000,
+              cacheHitRatePct: 0,
+              estimatedCostUsd: 0,
+            },
+            messages: [
+              { id: "m1", parentId: null, role: "user", content: "hi", createdAt: 1000 },
+            ],
+            queuedTurns: [
+              { id: "q1", text: "立即调整方向", mode: "steer", createdAt: 1001 },
+              { id: "q2", text: "完成后补测试", mode: "followUp", createdAt: 1002 },
+            ],
+            branches: [],
+          },
+          conversationWidth: "760px",
+          savedScrollTop: 0,
+          onScrollPositionChange: () => {},
+          onForkMessage: () => {},
+          onOpenArtifact: () => {},
+          onCancelQueued: () => {},
+          onReorderQueued: () => {},
+          onPromoteQueued: () => {},
+          onQuickPrompt: () => {},
+        }),
+      ),
+    );
+    expect(html).toContain("正在注入…");
+    expect(html).toContain("排队中");
+    expect(html).toContain("立即发送");
+    expect(html).toContain("queued-send-now-q2");
+  });
+
+  it("i18n: all 30 supported locales resolve newly added keys without raw key fallback", () => {
+    expect(SUPPORTED_LOCALES.length).toBe(30);
+    for (const loc of SUPPORTED_LOCALES) {
+      expect(translateMessage(loc.code, "chat.sendNow")).not.toBe("chat.sendNow");
+      expect(translateMessage(loc.code, "chat.queueSending")).not.toBe("chat.queueSending");
+      expect(translateMessage(loc.code, "settings.models.maxConcurrency")).not.toBe(
+        "settings.models.maxConcurrency",
+      );
+      expect(translateMessage(loc.code, "settings.models.customHeaders")).not.toBe(
+        "settings.models.customHeaders",
+      );
+    }
   });
 });

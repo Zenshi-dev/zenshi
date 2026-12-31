@@ -193,6 +193,7 @@ export interface AgentLoopConfig {
   readonly toolGuard?: ToolGuard;
   readonly outputBudget?: OutputBudgetOptions;
   readonly maxTurns?: number;
+  readonly maxParallelToolConcurrency?: number;
   readonly maxOutputTokens?: number;
   readonly temperature?: number;
   readonly reasoningEffort?: ReasoningEffort;
@@ -1290,14 +1291,17 @@ export async function* runAgentLoop(
       }
 
       // Phase 2: Bounded concurrent execution across the prepared batch (caps parallel bursts)
-      const MAX_PARALLEL_TOOL_CONCURRENCY = 4;
+      const maxParallelConcurrency = Math.max(
+        1,
+        Math.min(64, Math.floor(config.maxParallelToolConcurrency ?? 4)),
+      );
       const outcomes = new Array<{
         readonly slot: PreparedToolSlot;
         readonly result: ToolResult;
         readonly durationMs: number;
       }>(preparedBatch.length);
       let nextSlotIdx = 0;
-      const workerCount = Math.min(MAX_PARALLEL_TOOL_CONCURRENCY, preparedBatch.length);
+      const workerCount = Math.min(maxParallelConcurrency, preparedBatch.length);
       await Promise.all(
         Array.from({ length: workerCount }, async () => {
           while (true) {

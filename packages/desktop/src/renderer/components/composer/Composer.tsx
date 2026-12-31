@@ -1134,7 +1134,7 @@ export function Composer({
       case "high":
         return t("composer.thinkHigh");
       case "xhigh":
-        return isZhLocale ? "极高" : "XHigh";
+        return t("composer.thinkXHigh");
       case "max":
         return t("composer.thinkMax");
     }

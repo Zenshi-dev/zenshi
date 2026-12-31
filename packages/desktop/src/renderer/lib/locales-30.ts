@@ -958,6 +958,60 @@ export const EXTRA_LOCALE_MESSAGES: Readonly<
     "settings.models.autoContext": "自動",
     "settings.models.keyModeRoundRobin": "輪詢均衡",
     "settings.models.keyModeStickyPrimary": "首選優先",
+
+    "chat.queueSending": "正在注入…",
+
+    "chat.queueQueued": "排隊中",
+
+    "chat.sendNow": "立即發送",
+
+    "chat.removeQueued": "移除",
+
+    "chat.reconnecting": "正在重新連線…（第 {attempt}/{maxAttempts} 次重試）",
+
+    "chat.reconnectingWithCode": "正在重新連線…（第 {attempt}/{maxAttempts} 次重試，HTTP {statusCode}）",
+
+    "settings.models.advancedConn": "進階連線、標頭與並行設定",
+
+    "settings.models.authMode": "驗證標頭",
+
+    "settings.models.proxyUrl": "代理位址",
+
+    "settings.models.proxyPlaceholder": "http://127.0.0.1:7890 或 direct",
+
+    "settings.models.customHeaders": "自訂標頭",
+
+    "settings.models.addHeader": "新增標頭",
+
+    "settings.models.headerKeyPlaceholder": "標頭名稱",
+
+    "settings.models.headerValuePlaceholder": "值",
+
+    "settings.models.maxConcurrency": "最大並行數",
+
+    "settings.models.rpmLimit": "每分鐘請求上限 (RPM)",
+
+    "settings.models.globalMaxWorkers": "並行子代理與工具上限",
+
+    "settings.models.unlimitedPlaceholder": "預設",
+
+    "settings.appearance.shareAgents": "跨對話共享蜂群與子代理檢視",
+
+    "settings.appearance.shareAgentsDesc": "預設關閉：切換對話時僅顯示目前對話關聯的蜂群與子代理。",
+
+    "composer.thinkXHigh": "極高",
+
+    "swarm.roleLead": "主控",
+
+    "swarm.roleWorker": "子代理",
+
+    "swarm.sessionModel": "目前工作階段蜂群模型",
+
+    "swarm.followMain": "跟隨主對話",
+
+    "subagents.modelFollowMain": "子代理模型：跟隨主對話",
+
+    "subagents.effortInherit": "檔位：跟隨主對話",
     "updater.available": "發現新版本 · v{version}",
     "updater.downloading": "正在下載更新… {pct}%",
     "updater.restartToUpdate": "重新啟動以更新至 v{version}"
@@ -1754,6 +1808,60 @@ export const EXTRA_LOCALE_MESSAGES: Readonly<
     "settings.models.autoContext": "Auto",
     "settings.models.keyModeRoundRobin": "Round-robin",
     "settings.models.keyModeStickyPrimary": "Primary first",
+
+    "chat.queueSending": "送信中…",
+
+    "chat.queueQueued": "待機中",
+
+    "chat.sendNow": "今すぐ送信",
+
+    "chat.removeQueued": "削除",
+
+    "chat.reconnecting": "再接続中…（{attempt}/{maxAttempts} 回目）",
+
+    "chat.reconnectingWithCode": "再接続中…（{attempt}/{maxAttempts} 回目、HTTP {statusCode}）",
+
+    "settings.models.advancedConn": "高度な接続・ヘッダー・並列数",
+
+    "settings.models.authMode": "認証ヘッダー",
+
+    "settings.models.proxyUrl": "プロキシ URL",
+
+    "settings.models.proxyPlaceholder": "http://127.0.0.1:7890 or direct",
+
+    "settings.models.customHeaders": "カスタムヘッダー",
+
+    "settings.models.addHeader": "ヘッダーを追加",
+
+    "settings.models.headerKeyPlaceholder": "Header name",
+
+    "settings.models.headerValuePlaceholder": "Value",
+
+    "settings.models.maxConcurrency": "最大並列数",
+
+    "settings.models.rpmLimit": "RPM 上限",
+
+    "settings.models.globalMaxWorkers": "並列サブエージェント・ツール上限",
+
+    "settings.models.unlimitedPlaceholder": "自動",
+
+    "settings.appearance.shareAgents": "会話間で Swarm とサブエージェントを共有",
+
+    "settings.appearance.shareAgentsDesc": "Off by default: switching conversations scopes Swarm and Subagents to the active chat.",
+
+    "composer.thinkXHigh": "極高",
+
+    "swarm.roleLead": "リード",
+
+    "swarm.roleWorker": "ワーカー",
+
+    "swarm.sessionModel": "会話の Swarm モデル",
+
+    "swarm.followMain": "メインに従う",
+
+    "subagents.modelFollowMain": "モデル：メインに従う",
+
+    "subagents.effortInherit": "思考レベル：継承",
     "updater.available": "Update available · v{version}",
     "updater.downloading": "Downloading update… {pct}%",
     "updater.restartToUpdate": "Restart to update to v{version}"
@@ -2550,6 +2658,60 @@ export const EXTRA_LOCALE_MESSAGES: Readonly<
     "settings.models.autoContext": "Auto",
     "settings.models.keyModeRoundRobin": "Round-robin",
     "settings.models.keyModeStickyPrimary": "Primary first",
+
+    "chat.queueSending": "전송 중…",
+
+    "chat.queueQueued": "대기 중",
+
+    "chat.sendNow": "지금 보내기",
+
+    "chat.removeQueued": "제거",
+
+    "chat.reconnecting": "다시 연결 중… ({attempt}/{maxAttempts})",
+
+    "chat.reconnectingWithCode": "다시 연결 중… ({attempt}/{maxAttempts}, HTTP {statusCode})",
+
+    "settings.models.advancedConn": "고급 연결, 헤더 및 동시성",
+
+    "settings.models.authMode": "인증 헤더",
+
+    "settings.models.proxyUrl": "프록시 URL",
+
+    "settings.models.proxyPlaceholder": "http://127.0.0.1:7890 or direct",
+
+    "settings.models.customHeaders": "사용자 지정 헤더",
+
+    "settings.models.addHeader": "헤더 추가",
+
+    "settings.models.headerKeyPlaceholder": "Header name",
+
+    "settings.models.headerValuePlaceholder": "Value",
+
+    "settings.models.maxConcurrency": "최대 동시 요청",
+
+    "settings.models.rpmLimit": "RPM 제한",
+
+    "settings.models.globalMaxWorkers": "병렬 서브에이전트·도구 상한",
+
+    "settings.models.unlimitedPlaceholder": "자동",
+
+    "settings.appearance.shareAgents": "대화 간 Swarm 및 서브에이전트 공유",
+
+    "settings.appearance.shareAgentsDesc": "Off by default: switching conversations scopes Swarm and Subagents to the active chat.",
+
+    "composer.thinkXHigh": "매우 높음",
+
+    "swarm.roleLead": "리드",
+
+    "swarm.roleWorker": "워커",
+
+    "swarm.sessionModel": "세션 Swarm 모델",
+
+    "swarm.followMain": "메인 따름",
+
+    "subagents.modelFollowMain": "모델: 메인 따름",
+
+    "subagents.effortInherit": "수준: 상속",
     "updater.available": "Update available · v{version}",
     "updater.downloading": "Downloading update… {pct}%",
     "updater.restartToUpdate": "Restart to update to v{version}"
@@ -3346,6 +3508,60 @@ export const EXTRA_LOCALE_MESSAGES: Readonly<
     "settings.models.autoContext": "Auto",
     "settings.models.keyModeRoundRobin": "Round-robin",
     "settings.models.keyModeStickyPrimary": "Primary first",
+
+    "chat.queueSending": "Sending…",
+
+    "chat.queueQueued": "Queued",
+
+    "chat.sendNow": "Send now",
+
+    "chat.removeQueued": "Remove",
+
+    "chat.reconnecting": "Reconnecting… (attempt {attempt}/{maxAttempts})",
+
+    "chat.reconnectingWithCode": "Reconnecting… (attempt {attempt}/{maxAttempts}, HTTP {statusCode})",
+
+    "settings.models.advancedConn": "Advanced connection, headers & concurrency",
+
+    "settings.models.authMode": "Auth header",
+
+    "settings.models.proxyUrl": "Proxy URL",
+
+    "settings.models.proxyPlaceholder": "http://127.0.0.1:7890 or direct",
+
+    "settings.models.customHeaders": "Custom headers",
+
+    "settings.models.addHeader": "Add header",
+
+    "settings.models.headerKeyPlaceholder": "Header name",
+
+    "settings.models.headerValuePlaceholder": "Value",
+
+    "settings.models.maxConcurrency": "Max concurrency",
+
+    "settings.models.rpmLimit": "RPM limit",
+
+    "settings.models.globalMaxWorkers": "Parallel subagent & tool cap",
+
+    "settings.models.unlimitedPlaceholder": "Auto",
+
+    "settings.appearance.shareAgents": "Share Swarm & Subagents across conversations",
+
+    "settings.appearance.shareAgentsDesc": "Off by default: switching conversations scopes Swarm and Subagents to the active chat.",
+
+    "composer.thinkXHigh": "XHigh",
+
+    "swarm.roleLead": "Lead",
+
+    "swarm.roleWorker": "Worker",
+
+    "swarm.sessionModel": "Session swarm model",
+
+    "swarm.followMain": "Follow main",
+
+    "subagents.modelFollowMain": "Model: Follow main",
+
+    "subagents.effortInherit": "Effort: Inherit",
     "updater.available": "Update available · v{version}",
     "updater.downloading": "Downloading update… {pct}%",
     "updater.restartToUpdate": "Restart to update to v{version}"
@@ -4142,6 +4358,60 @@ export const EXTRA_LOCALE_MESSAGES: Readonly<
     "settings.models.autoContext": "Auto",
     "settings.models.keyModeRoundRobin": "Round-robin",
     "settings.models.keyModeStickyPrimary": "Primary first",
+
+    "chat.queueSending": "Sending…",
+
+    "chat.queueQueued": "Queued",
+
+    "chat.sendNow": "Send now",
+
+    "chat.removeQueued": "Remove",
+
+    "chat.reconnecting": "Reconnecting… (attempt {attempt}/{maxAttempts})",
+
+    "chat.reconnectingWithCode": "Reconnecting… (attempt {attempt}/{maxAttempts}, HTTP {statusCode})",
+
+    "settings.models.advancedConn": "Advanced connection, headers & concurrency",
+
+    "settings.models.authMode": "Auth header",
+
+    "settings.models.proxyUrl": "Proxy URL",
+
+    "settings.models.proxyPlaceholder": "http://127.0.0.1:7890 or direct",
+
+    "settings.models.customHeaders": "Custom headers",
+
+    "settings.models.addHeader": "Add header",
+
+    "settings.models.headerKeyPlaceholder": "Header name",
+
+    "settings.models.headerValuePlaceholder": "Value",
+
+    "settings.models.maxConcurrency": "Max concurrency",
+
+    "settings.models.rpmLimit": "RPM limit",
+
+    "settings.models.globalMaxWorkers": "Parallel subagent & tool cap",
+
+    "settings.models.unlimitedPlaceholder": "Auto",
+
+    "settings.appearance.shareAgents": "Share Swarm & Subagents across conversations",
+
+    "settings.appearance.shareAgentsDesc": "Off by default: switching conversations scopes Swarm and Subagents to the active chat.",
+
+    "composer.thinkXHigh": "XHigh",
+
+    "swarm.roleLead": "Lead",
+
+    "swarm.roleWorker": "Worker",
+
+    "swarm.sessionModel": "Session swarm model",
+
+    "swarm.followMain": "Follow main",
+
+    "subagents.modelFollowMain": "Model: Follow main",
+
+    "subagents.effortInherit": "Effort: Inherit",
     "updater.available": "Update available · v{version}",
     "updater.downloading": "Downloading update… {pct}%",
     "updater.restartToUpdate": "Restart to update to v{version}"
@@ -4938,6 +5208,60 @@ export const EXTRA_LOCALE_MESSAGES: Readonly<
     "settings.models.autoContext": "Auto",
     "settings.models.keyModeRoundRobin": "Round-robin",
     "settings.models.keyModeStickyPrimary": "Primary first",
+
+    "chat.queueSending": "Sending…",
+
+    "chat.queueQueued": "Queued",
+
+    "chat.sendNow": "Send now",
+
+    "chat.removeQueued": "Remove",
+
+    "chat.reconnecting": "Reconnecting… (attempt {attempt}/{maxAttempts})",
+
+    "chat.reconnectingWithCode": "Reconnecting… (attempt {attempt}/{maxAttempts}, HTTP {statusCode})",
+
+    "settings.models.advancedConn": "Advanced connection, headers & concurrency",
+
+    "settings.models.authMode": "Auth header",
+
+    "settings.models.proxyUrl": "Proxy URL",
+
+    "settings.models.proxyPlaceholder": "http://127.0.0.1:7890 or direct",
+
+    "settings.models.customHeaders": "Custom headers",
+
+    "settings.models.addHeader": "Add header",
+
+    "settings.models.headerKeyPlaceholder": "Header name",
+
+    "settings.models.headerValuePlaceholder": "Value",
+
+    "settings.models.maxConcurrency": "Max concurrency",
+
+    "settings.models.rpmLimit": "RPM limit",
+
+    "settings.models.globalMaxWorkers": "Parallel subagent & tool cap",
+
+    "settings.models.unlimitedPlaceholder": "Auto",
+
+    "settings.appearance.shareAgents": "Share Swarm & Subagents across conversations",
+
+    "settings.appearance.shareAgentsDesc": "Off by default: switching conversations scopes Swarm and Subagents to the active chat.",
+
+    "composer.thinkXHigh": "XHigh",
+
+    "swarm.roleLead": "Lead",
+
+    "swarm.roleWorker": "Worker",
+
+    "swarm.sessionModel": "Session swarm model",
+
+    "swarm.followMain": "Follow main",
+
+    "subagents.modelFollowMain": "Model: Follow main",
+
+    "subagents.effortInherit": "Effort: Inherit",
     "updater.available": "Update available · v{version}",
     "updater.downloading": "Downloading update… {pct}%",
     "updater.restartToUpdate": "Restart to update to v{version}"
@@ -5734,6 +6058,60 @@ export const EXTRA_LOCALE_MESSAGES: Readonly<
     "settings.models.autoContext": "Auto",
     "settings.models.keyModeRoundRobin": "Round-robin",
     "settings.models.keyModeStickyPrimary": "Primary first",
+
+    "chat.queueSending": "Sending…",
+
+    "chat.queueQueued": "Queued",
+
+    "chat.sendNow": "Send now",
+
+    "chat.removeQueued": "Remove",
+
+    "chat.reconnecting": "Reconnecting… (attempt {attempt}/{maxAttempts})",
+
+    "chat.reconnectingWithCode": "Reconnecting… (attempt {attempt}/{maxAttempts}, HTTP {statusCode})",
+
+    "settings.models.advancedConn": "Advanced connection, headers & concurrency",
+
+    "settings.models.authMode": "Auth header",
+
+    "settings.models.proxyUrl": "Proxy URL",
+
+    "settings.models.proxyPlaceholder": "http://127.0.0.1:7890 or direct",
+
+    "settings.models.customHeaders": "Custom headers",
+
+    "settings.models.addHeader": "Add header",
+
+    "settings.models.headerKeyPlaceholder": "Header name",
+
+    "settings.models.headerValuePlaceholder": "Value",
+
+    "settings.models.maxConcurrency": "Max concurrency",
+
+    "settings.models.rpmLimit": "RPM limit",
+
+    "settings.models.globalMaxWorkers": "Parallel subagent & tool cap",
+
+    "settings.models.unlimitedPlaceholder": "Auto",
+
+    "settings.appearance.shareAgents": "Share Swarm & Subagents across conversations",
+
+    "settings.appearance.shareAgentsDesc": "Off by default: switching conversations scopes Swarm and Subagents to the active chat.",
+
+    "composer.thinkXHigh": "XHigh",
+
+    "swarm.roleLead": "Lead",
+
+    "swarm.roleWorker": "Worker",
+
+    "swarm.sessionModel": "Session swarm model",
+
+    "swarm.followMain": "Follow main",
+
+    "subagents.modelFollowMain": "Model: Follow main",
+
+    "subagents.effortInherit": "Effort: Inherit",
     "updater.available": "Update available · v{version}",
     "updater.downloading": "Downloading update… {pct}%",
     "updater.restartToUpdate": "Restart to update to v{version}"
@@ -6530,6 +6908,60 @@ export const EXTRA_LOCALE_MESSAGES: Readonly<
     "settings.models.autoContext": "Auto",
     "settings.models.keyModeRoundRobin": "Round-robin",
     "settings.models.keyModeStickyPrimary": "Primary first",
+
+    "chat.queueSending": "Sending…",
+
+    "chat.queueQueued": "Queued",
+
+    "chat.sendNow": "Send now",
+
+    "chat.removeQueued": "Remove",
+
+    "chat.reconnecting": "Reconnecting… (attempt {attempt}/{maxAttempts})",
+
+    "chat.reconnectingWithCode": "Reconnecting… (attempt {attempt}/{maxAttempts}, HTTP {statusCode})",
+
+    "settings.models.advancedConn": "Advanced connection, headers & concurrency",
+
+    "settings.models.authMode": "Auth header",
+
+    "settings.models.proxyUrl": "Proxy URL",
+
+    "settings.models.proxyPlaceholder": "http://127.0.0.1:7890 or direct",
+
+    "settings.models.customHeaders": "Custom headers",
+
+    "settings.models.addHeader": "Add header",
+
+    "settings.models.headerKeyPlaceholder": "Header name",
+
+    "settings.models.headerValuePlaceholder": "Value",
+
+    "settings.models.maxConcurrency": "Max concurrency",
+
+    "settings.models.rpmLimit": "RPM limit",
+
+    "settings.models.globalMaxWorkers": "Parallel subagent & tool cap",
+
+    "settings.models.unlimitedPlaceholder": "Auto",
+
+    "settings.appearance.shareAgents": "Share Swarm & Subagents across conversations",
+
+    "settings.appearance.shareAgentsDesc": "Off by default: switching conversations scopes Swarm and Subagents to the active chat.",
+
+    "composer.thinkXHigh": "XHigh",
+
+    "swarm.roleLead": "Lead",
+
+    "swarm.roleWorker": "Worker",
+
+    "swarm.sessionModel": "Session swarm model",
+
+    "swarm.followMain": "Follow main",
+
+    "subagents.modelFollowMain": "Model: Follow main",
+
+    "subagents.effortInherit": "Effort: Inherit",
     "updater.available": "Update available · v{version}",
     "updater.downloading": "Downloading update… {pct}%",
     "updater.restartToUpdate": "Restart to update to v{version}"
@@ -7326,6 +7758,60 @@ export const EXTRA_LOCALE_MESSAGES: Readonly<
     "settings.models.autoContext": "Auto",
     "settings.models.keyModeRoundRobin": "Round-robin",
     "settings.models.keyModeStickyPrimary": "Primary first",
+
+    "chat.queueSending": "Sending…",
+
+    "chat.queueQueued": "Queued",
+
+    "chat.sendNow": "Send now",
+
+    "chat.removeQueued": "Remove",
+
+    "chat.reconnecting": "Reconnecting… (attempt {attempt}/{maxAttempts})",
+
+    "chat.reconnectingWithCode": "Reconnecting… (attempt {attempt}/{maxAttempts}, HTTP {statusCode})",
+
+    "settings.models.advancedConn": "Advanced connection, headers & concurrency",
+
+    "settings.models.authMode": "Auth header",
+
+    "settings.models.proxyUrl": "Proxy URL",
+
+    "settings.models.proxyPlaceholder": "http://127.0.0.1:7890 or direct",
+
+    "settings.models.customHeaders": "Custom headers",
+
+    "settings.models.addHeader": "Add header",
+
+    "settings.models.headerKeyPlaceholder": "Header name",
+
+    "settings.models.headerValuePlaceholder": "Value",
+
+    "settings.models.maxConcurrency": "Max concurrency",
+
+    "settings.models.rpmLimit": "RPM limit",
+
+    "settings.models.globalMaxWorkers": "Parallel subagent & tool cap",
+
+    "settings.models.unlimitedPlaceholder": "Auto",
+
+    "settings.appearance.shareAgents": "Share Swarm & Subagents across conversations",
+
+    "settings.appearance.shareAgentsDesc": "Off by default: switching conversations scopes Swarm and Subagents to the active chat.",
+
+    "composer.thinkXHigh": "XHigh",
+
+    "swarm.roleLead": "Lead",
+
+    "swarm.roleWorker": "Worker",
+
+    "swarm.sessionModel": "Session swarm model",
+
+    "swarm.followMain": "Follow main",
+
+    "subagents.modelFollowMain": "Model: Follow main",
+
+    "subagents.effortInherit": "Effort: Inherit",
     "updater.available": "Update available · v{version}",
     "updater.downloading": "Downloading update… {pct}%",
     "updater.restartToUpdate": "Restart to update to v{version}"
@@ -8122,6 +8608,60 @@ export const EXTRA_LOCALE_MESSAGES: Readonly<
     "settings.models.autoContext": "Auto",
     "settings.models.keyModeRoundRobin": "Round-robin",
     "settings.models.keyModeStickyPrimary": "Primary first",
+
+    "chat.queueSending": "Sending…",
+
+    "chat.queueQueued": "Queued",
+
+    "chat.sendNow": "Send now",
+
+    "chat.removeQueued": "Remove",
+
+    "chat.reconnecting": "Reconnecting… (attempt {attempt}/{maxAttempts})",
+
+    "chat.reconnectingWithCode": "Reconnecting… (attempt {attempt}/{maxAttempts}, HTTP {statusCode})",
+
+    "settings.models.advancedConn": "Advanced connection, headers & concurrency",
+
+    "settings.models.authMode": "Auth header",
+
+    "settings.models.proxyUrl": "Proxy URL",
+
+    "settings.models.proxyPlaceholder": "http://127.0.0.1:7890 or direct",
+
+    "settings.models.customHeaders": "Custom headers",
+
+    "settings.models.addHeader": "Add header",
+
+    "settings.models.headerKeyPlaceholder": "Header name",
+
+    "settings.models.headerValuePlaceholder": "Value",
+
+    "settings.models.maxConcurrency": "Max concurrency",
+
+    "settings.models.rpmLimit": "RPM limit",
+
+    "settings.models.globalMaxWorkers": "Parallel subagent & tool cap",
+
+    "settings.models.unlimitedPlaceholder": "Auto",
+
+    "settings.appearance.shareAgents": "Share Swarm & Subagents across conversations",
+
+    "settings.appearance.shareAgentsDesc": "Off by default: switching conversations scopes Swarm and Subagents to the active chat.",
+
+    "composer.thinkXHigh": "XHigh",
+
+    "swarm.roleLead": "Lead",
+
+    "swarm.roleWorker": "Worker",
+
+    "swarm.sessionModel": "Session swarm model",
+
+    "swarm.followMain": "Follow main",
+
+    "subagents.modelFollowMain": "Model: Follow main",
+
+    "subagents.effortInherit": "Effort: Inherit",
     "updater.available": "Update available · v{version}",
     "updater.downloading": "Downloading update… {pct}%",
     "updater.restartToUpdate": "Restart to update to v{version}"
@@ -8918,6 +9458,60 @@ export const EXTRA_LOCALE_MESSAGES: Readonly<
     "settings.models.autoContext": "Auto",
     "settings.models.keyModeRoundRobin": "Round-robin",
     "settings.models.keyModeStickyPrimary": "Primary first",
+
+    "chat.queueSending": "Sending…",
+
+    "chat.queueQueued": "Queued",
+
+    "chat.sendNow": "Send now",
+
+    "chat.removeQueued": "Remove",
+
+    "chat.reconnecting": "Reconnecting… (attempt {attempt}/{maxAttempts})",
+
+    "chat.reconnectingWithCode": "Reconnecting… (attempt {attempt}/{maxAttempts}, HTTP {statusCode})",
+
+    "settings.models.advancedConn": "Advanced connection, headers & concurrency",
+
+    "settings.models.authMode": "Auth header",
+
+    "settings.models.proxyUrl": "Proxy URL",
+
+    "settings.models.proxyPlaceholder": "http://127.0.0.1:7890 or direct",
+
+    "settings.models.customHeaders": "Custom headers",
+
+    "settings.models.addHeader": "Add header",
+
+    "settings.models.headerKeyPlaceholder": "Header name",
+
+    "settings.models.headerValuePlaceholder": "Value",
+
+    "settings.models.maxConcurrency": "Max concurrency",
+
+    "settings.models.rpmLimit": "RPM limit",
+
+    "settings.models.globalMaxWorkers": "Parallel subagent & tool cap",
+
+    "settings.models.unlimitedPlaceholder": "Auto",
+
+    "settings.appearance.shareAgents": "Share Swarm & Subagents across conversations",
+
+    "settings.appearance.shareAgentsDesc": "Off by default: switching conversations scopes Swarm and Subagents to the active chat.",
+
+    "composer.thinkXHigh": "XHigh",
+
+    "swarm.roleLead": "Lead",
+
+    "swarm.roleWorker": "Worker",
+
+    "swarm.sessionModel": "Session swarm model",
+
+    "swarm.followMain": "Follow main",
+
+    "subagents.modelFollowMain": "Model: Follow main",
+
+    "subagents.effortInherit": "Effort: Inherit",
     "updater.available": "Update available · v{version}",
     "updater.downloading": "Downloading update… {pct}%",
     "updater.restartToUpdate": "Restart to update to v{version}"
@@ -9714,6 +10308,60 @@ export const EXTRA_LOCALE_MESSAGES: Readonly<
     "settings.models.autoContext": "Auto",
     "settings.models.keyModeRoundRobin": "Round-robin",
     "settings.models.keyModeStickyPrimary": "Primary first",
+
+    "chat.queueSending": "Sending…",
+
+    "chat.queueQueued": "Queued",
+
+    "chat.sendNow": "Send now",
+
+    "chat.removeQueued": "Remove",
+
+    "chat.reconnecting": "Reconnecting… (attempt {attempt}/{maxAttempts})",
+
+    "chat.reconnectingWithCode": "Reconnecting… (attempt {attempt}/{maxAttempts}, HTTP {statusCode})",
+
+    "settings.models.advancedConn": "Advanced connection, headers & concurrency",
+
+    "settings.models.authMode": "Auth header",
+
+    "settings.models.proxyUrl": "Proxy URL",
+
+    "settings.models.proxyPlaceholder": "http://127.0.0.1:7890 or direct",
+
+    "settings.models.customHeaders": "Custom headers",
+
+    "settings.models.addHeader": "Add header",
+
+    "settings.models.headerKeyPlaceholder": "Header name",
+
+    "settings.models.headerValuePlaceholder": "Value",
+
+    "settings.models.maxConcurrency": "Max concurrency",
+
+    "settings.models.rpmLimit": "RPM limit",
+
+    "settings.models.globalMaxWorkers": "Parallel subagent & tool cap",
+
+    "settings.models.unlimitedPlaceholder": "Auto",
+
+    "settings.appearance.shareAgents": "Share Swarm & Subagents across conversations",
+
+    "settings.appearance.shareAgentsDesc": "Off by default: switching conversations scopes Swarm and Subagents to the active chat.",
+
+    "composer.thinkXHigh": "XHigh",
+
+    "swarm.roleLead": "Lead",
+
+    "swarm.roleWorker": "Worker",
+
+    "swarm.sessionModel": "Session swarm model",
+
+    "swarm.followMain": "Follow main",
+
+    "subagents.modelFollowMain": "Model: Follow main",
+
+    "subagents.effortInherit": "Effort: Inherit",
     "updater.available": "Update available · v{version}",
     "updater.downloading": "Downloading update… {pct}%",
     "updater.restartToUpdate": "Restart to update to v{version}"
@@ -10510,6 +11158,60 @@ export const EXTRA_LOCALE_MESSAGES: Readonly<
     "settings.models.autoContext": "Auto",
     "settings.models.keyModeRoundRobin": "Round-robin",
     "settings.models.keyModeStickyPrimary": "Primary first",
+
+    "chat.queueSending": "Sending…",
+
+    "chat.queueQueued": "Queued",
+
+    "chat.sendNow": "Send now",
+
+    "chat.removeQueued": "Remove",
+
+    "chat.reconnecting": "Reconnecting… (attempt {attempt}/{maxAttempts})",
+
+    "chat.reconnectingWithCode": "Reconnecting… (attempt {attempt}/{maxAttempts}, HTTP {statusCode})",
+
+    "settings.models.advancedConn": "Advanced connection, headers & concurrency",
+
+    "settings.models.authMode": "Auth header",
+
+    "settings.models.proxyUrl": "Proxy URL",
+
+    "settings.models.proxyPlaceholder": "http://127.0.0.1:7890 or direct",
+
+    "settings.models.customHeaders": "Custom headers",
+
+    "settings.models.addHeader": "Add header",
+
+    "settings.models.headerKeyPlaceholder": "Header name",
+
+    "settings.models.headerValuePlaceholder": "Value",
+
+    "settings.models.maxConcurrency": "Max concurrency",
+
+    "settings.models.rpmLimit": "RPM limit",
+
+    "settings.models.globalMaxWorkers": "Parallel subagent & tool cap",
+
+    "settings.models.unlimitedPlaceholder": "Auto",
+
+    "settings.appearance.shareAgents": "Share Swarm & Subagents across conversations",
+
+    "settings.appearance.shareAgentsDesc": "Off by default: switching conversations scopes Swarm and Subagents to the active chat.",
+
+    "composer.thinkXHigh": "XHigh",
+
+    "swarm.roleLead": "Lead",
+
+    "swarm.roleWorker": "Worker",
+
+    "swarm.sessionModel": "Session swarm model",
+
+    "swarm.followMain": "Follow main",
+
+    "subagents.modelFollowMain": "Model: Follow main",
+
+    "subagents.effortInherit": "Effort: Inherit",
     "updater.available": "Update available · v{version}",
     "updater.downloading": "Downloading update… {pct}%",
     "updater.restartToUpdate": "Restart to update to v{version}"
@@ -11306,6 +12008,60 @@ export const EXTRA_LOCALE_MESSAGES: Readonly<
     "settings.models.autoContext": "Auto",
     "settings.models.keyModeRoundRobin": "Round-robin",
     "settings.models.keyModeStickyPrimary": "Primary first",
+
+    "chat.queueSending": "Sending…",
+
+    "chat.queueQueued": "Queued",
+
+    "chat.sendNow": "Send now",
+
+    "chat.removeQueued": "Remove",
+
+    "chat.reconnecting": "Reconnecting… (attempt {attempt}/{maxAttempts})",
+
+    "chat.reconnectingWithCode": "Reconnecting… (attempt {attempt}/{maxAttempts}, HTTP {statusCode})",
+
+    "settings.models.advancedConn": "Advanced connection, headers & concurrency",
+
+    "settings.models.authMode": "Auth header",
+
+    "settings.models.proxyUrl": "Proxy URL",
+
+    "settings.models.proxyPlaceholder": "http://127.0.0.1:7890 or direct",
+
+    "settings.models.customHeaders": "Custom headers",
+
+    "settings.models.addHeader": "Add header",
+
+    "settings.models.headerKeyPlaceholder": "Header name",
+
+    "settings.models.headerValuePlaceholder": "Value",
+
+    "settings.models.maxConcurrency": "Max concurrency",
+
+    "settings.models.rpmLimit": "RPM limit",
+
+    "settings.models.globalMaxWorkers": "Parallel subagent & tool cap",
+
+    "settings.models.unlimitedPlaceholder": "Auto",
+
+    "settings.appearance.shareAgents": "Share Swarm & Subagents across conversations",
+
+    "settings.appearance.shareAgentsDesc": "Off by default: switching conversations scopes Swarm and Subagents to the active chat.",
+
+    "composer.thinkXHigh": "XHigh",
+
+    "swarm.roleLead": "Lead",
+
+    "swarm.roleWorker": "Worker",
+
+    "swarm.sessionModel": "Session swarm model",
+
+    "swarm.followMain": "Follow main",
+
+    "subagents.modelFollowMain": "Model: Follow main",
+
+    "subagents.effortInherit": "Effort: Inherit",
     "updater.available": "Update available · v{version}",
     "updater.downloading": "Downloading update… {pct}%",
     "updater.restartToUpdate": "Restart to update to v{version}"
@@ -12102,6 +12858,60 @@ export const EXTRA_LOCALE_MESSAGES: Readonly<
     "settings.models.autoContext": "Auto",
     "settings.models.keyModeRoundRobin": "Round-robin",
     "settings.models.keyModeStickyPrimary": "Primary first",
+
+    "chat.queueSending": "Sending…",
+
+    "chat.queueQueued": "Queued",
+
+    "chat.sendNow": "Send now",
+
+    "chat.removeQueued": "Remove",
+
+    "chat.reconnecting": "Reconnecting… (attempt {attempt}/{maxAttempts})",
+
+    "chat.reconnectingWithCode": "Reconnecting… (attempt {attempt}/{maxAttempts}, HTTP {statusCode})",
+
+    "settings.models.advancedConn": "Advanced connection, headers & concurrency",
+
+    "settings.models.authMode": "Auth header",
+
+    "settings.models.proxyUrl": "Proxy URL",
+
+    "settings.models.proxyPlaceholder": "http://127.0.0.1:7890 or direct",
+
+    "settings.models.customHeaders": "Custom headers",
+
+    "settings.models.addHeader": "Add header",
+
+    "settings.models.headerKeyPlaceholder": "Header name",
+
+    "settings.models.headerValuePlaceholder": "Value",
+
+    "settings.models.maxConcurrency": "Max concurrency",
+
+    "settings.models.rpmLimit": "RPM limit",
+
+    "settings.models.globalMaxWorkers": "Parallel subagent & tool cap",
+
+    "settings.models.unlimitedPlaceholder": "Auto",
+
+    "settings.appearance.shareAgents": "Share Swarm & Subagents across conversations",
+
+    "settings.appearance.shareAgentsDesc": "Off by default: switching conversations scopes Swarm and Subagents to the active chat.",
+
+    "composer.thinkXHigh": "XHigh",
+
+    "swarm.roleLead": "Lead",
+
+    "swarm.roleWorker": "Worker",
+
+    "swarm.sessionModel": "Session swarm model",
+
+    "swarm.followMain": "Follow main",
+
+    "subagents.modelFollowMain": "Model: Follow main",
+
+    "subagents.effortInherit": "Effort: Inherit",
     "updater.available": "Update available · v{version}",
     "updater.downloading": "Downloading update… {pct}%",
     "updater.restartToUpdate": "Restart to update to v{version}"
@@ -12898,6 +13708,60 @@ export const EXTRA_LOCALE_MESSAGES: Readonly<
     "settings.models.autoContext": "Auto",
     "settings.models.keyModeRoundRobin": "Round-robin",
     "settings.models.keyModeStickyPrimary": "Primary first",
+
+    "chat.queueSending": "Sending…",
+
+    "chat.queueQueued": "Queued",
+
+    "chat.sendNow": "Send now",
+
+    "chat.removeQueued": "Remove",
+
+    "chat.reconnecting": "Reconnecting… (attempt {attempt}/{maxAttempts})",
+
+    "chat.reconnectingWithCode": "Reconnecting… (attempt {attempt}/{maxAttempts}, HTTP {statusCode})",
+
+    "settings.models.advancedConn": "Advanced connection, headers & concurrency",
+
+    "settings.models.authMode": "Auth header",
+
+    "settings.models.proxyUrl": "Proxy URL",
+
+    "settings.models.proxyPlaceholder": "http://127.0.0.1:7890 or direct",
+
+    "settings.models.customHeaders": "Custom headers",
+
+    "settings.models.addHeader": "Add header",
+
+    "settings.models.headerKeyPlaceholder": "Header name",
+
+    "settings.models.headerValuePlaceholder": "Value",
+
+    "settings.models.maxConcurrency": "Max concurrency",
+
+    "settings.models.rpmLimit": "RPM limit",
+
+    "settings.models.globalMaxWorkers": "Parallel subagent & tool cap",
+
+    "settings.models.unlimitedPlaceholder": "Auto",
+
+    "settings.appearance.shareAgents": "Share Swarm & Subagents across conversations",
+
+    "settings.appearance.shareAgentsDesc": "Off by default: switching conversations scopes Swarm and Subagents to the active chat.",
+
+    "composer.thinkXHigh": "XHigh",
+
+    "swarm.roleLead": "Lead",
+
+    "swarm.roleWorker": "Worker",
+
+    "swarm.sessionModel": "Session swarm model",
+
+    "swarm.followMain": "Follow main",
+
+    "subagents.modelFollowMain": "Model: Follow main",
+
+    "subagents.effortInherit": "Effort: Inherit",
     "updater.available": "Update available · v{version}",
     "updater.downloading": "Downloading update… {pct}%",
     "updater.restartToUpdate": "Restart to update to v{version}"
@@ -13694,6 +14558,60 @@ export const EXTRA_LOCALE_MESSAGES: Readonly<
     "settings.models.autoContext": "Auto",
     "settings.models.keyModeRoundRobin": "Round-robin",
     "settings.models.keyModeStickyPrimary": "Primary first",
+
+    "chat.queueSending": "Sending…",
+
+    "chat.queueQueued": "Queued",
+
+    "chat.sendNow": "Send now",
+
+    "chat.removeQueued": "Remove",
+
+    "chat.reconnecting": "Reconnecting… (attempt {attempt}/{maxAttempts})",
+
+    "chat.reconnectingWithCode": "Reconnecting… (attempt {attempt}/{maxAttempts}, HTTP {statusCode})",
+
+    "settings.models.advancedConn": "Advanced connection, headers & concurrency",
+
+    "settings.models.authMode": "Auth header",
+
+    "settings.models.proxyUrl": "Proxy URL",
+
+    "settings.models.proxyPlaceholder": "http://127.0.0.1:7890 or direct",
+
+    "settings.models.customHeaders": "Custom headers",
+
+    "settings.models.addHeader": "Add header",
+
+    "settings.models.headerKeyPlaceholder": "Header name",
+
+    "settings.models.headerValuePlaceholder": "Value",
+
+    "settings.models.maxConcurrency": "Max concurrency",
+
+    "settings.models.rpmLimit": "RPM limit",
+
+    "settings.models.globalMaxWorkers": "Parallel subagent & tool cap",
+
+    "settings.models.unlimitedPlaceholder": "Auto",
+
+    "settings.appearance.shareAgents": "Share Swarm & Subagents across conversations",
+
+    "settings.appearance.shareAgentsDesc": "Off by default: switching conversations scopes Swarm and Subagents to the active chat.",
+
+    "composer.thinkXHigh": "XHigh",
+
+    "swarm.roleLead": "Lead",
+
+    "swarm.roleWorker": "Worker",
+
+    "swarm.sessionModel": "Session swarm model",
+
+    "swarm.followMain": "Follow main",
+
+    "subagents.modelFollowMain": "Model: Follow main",
+
+    "subagents.effortInherit": "Effort: Inherit",
     "updater.available": "Update available · v{version}",
     "updater.downloading": "Downloading update… {pct}%",
     "updater.restartToUpdate": "Restart to update to v{version}"
@@ -14490,6 +15408,60 @@ export const EXTRA_LOCALE_MESSAGES: Readonly<
     "settings.models.autoContext": "Auto",
     "settings.models.keyModeRoundRobin": "Round-robin",
     "settings.models.keyModeStickyPrimary": "Primary first",
+
+    "chat.queueSending": "Sending…",
+
+    "chat.queueQueued": "Queued",
+
+    "chat.sendNow": "Send now",
+
+    "chat.removeQueued": "Remove",
+
+    "chat.reconnecting": "Reconnecting… (attempt {attempt}/{maxAttempts})",
+
+    "chat.reconnectingWithCode": "Reconnecting… (attempt {attempt}/{maxAttempts}, HTTP {statusCode})",
+
+    "settings.models.advancedConn": "Advanced connection, headers & concurrency",
+
+    "settings.models.authMode": "Auth header",
+
+    "settings.models.proxyUrl": "Proxy URL",
+
+    "settings.models.proxyPlaceholder": "http://127.0.0.1:7890 or direct",
+
+    "settings.models.customHeaders": "Custom headers",
+
+    "settings.models.addHeader": "Add header",
+
+    "settings.models.headerKeyPlaceholder": "Header name",
+
+    "settings.models.headerValuePlaceholder": "Value",
+
+    "settings.models.maxConcurrency": "Max concurrency",
+
+    "settings.models.rpmLimit": "RPM limit",
+
+    "settings.models.globalMaxWorkers": "Parallel subagent & tool cap",
+
+    "settings.models.unlimitedPlaceholder": "Auto",
+
+    "settings.appearance.shareAgents": "Share Swarm & Subagents across conversations",
+
+    "settings.appearance.shareAgentsDesc": "Off by default: switching conversations scopes Swarm and Subagents to the active chat.",
+
+    "composer.thinkXHigh": "XHigh",
+
+    "swarm.roleLead": "Lead",
+
+    "swarm.roleWorker": "Worker",
+
+    "swarm.sessionModel": "Session swarm model",
+
+    "swarm.followMain": "Follow main",
+
+    "subagents.modelFollowMain": "Model: Follow main",
+
+    "subagents.effortInherit": "Effort: Inherit",
     "updater.available": "Update available · v{version}",
     "updater.downloading": "Downloading update… {pct}%",
     "updater.restartToUpdate": "Restart to update to v{version}"
@@ -15286,6 +16258,60 @@ export const EXTRA_LOCALE_MESSAGES: Readonly<
     "settings.models.autoContext": "Auto",
     "settings.models.keyModeRoundRobin": "Round-robin",
     "settings.models.keyModeStickyPrimary": "Primary first",
+
+    "chat.queueSending": "Sending…",
+
+    "chat.queueQueued": "Queued",
+
+    "chat.sendNow": "Send now",
+
+    "chat.removeQueued": "Remove",
+
+    "chat.reconnecting": "Reconnecting… (attempt {attempt}/{maxAttempts})",
+
+    "chat.reconnectingWithCode": "Reconnecting… (attempt {attempt}/{maxAttempts}, HTTP {statusCode})",
+
+    "settings.models.advancedConn": "Advanced connection, headers & concurrency",
+
+    "settings.models.authMode": "Auth header",
+
+    "settings.models.proxyUrl": "Proxy URL",
+
+    "settings.models.proxyPlaceholder": "http://127.0.0.1:7890 or direct",
+
+    "settings.models.customHeaders": "Custom headers",
+
+    "settings.models.addHeader": "Add header",
+
+    "settings.models.headerKeyPlaceholder": "Header name",
+
+    "settings.models.headerValuePlaceholder": "Value",
+
+    "settings.models.maxConcurrency": "Max concurrency",
+
+    "settings.models.rpmLimit": "RPM limit",
+
+    "settings.models.globalMaxWorkers": "Parallel subagent & tool cap",
+
+    "settings.models.unlimitedPlaceholder": "Auto",
+
+    "settings.appearance.shareAgents": "Share Swarm & Subagents across conversations",
+
+    "settings.appearance.shareAgentsDesc": "Off by default: switching conversations scopes Swarm and Subagents to the active chat.",
+
+    "composer.thinkXHigh": "XHigh",
+
+    "swarm.roleLead": "Lead",
+
+    "swarm.roleWorker": "Worker",
+
+    "swarm.sessionModel": "Session swarm model",
+
+    "swarm.followMain": "Follow main",
+
+    "subagents.modelFollowMain": "Model: Follow main",
+
+    "subagents.effortInherit": "Effort: Inherit",
     "updater.available": "Update available · v{version}",
     "updater.downloading": "Downloading update… {pct}%",
     "updater.restartToUpdate": "Restart to update to v{version}"
@@ -16082,6 +17108,60 @@ export const EXTRA_LOCALE_MESSAGES: Readonly<
     "settings.models.autoContext": "Auto",
     "settings.models.keyModeRoundRobin": "Round-robin",
     "settings.models.keyModeStickyPrimary": "Primary first",
+
+    "chat.queueSending": "Sending…",
+
+    "chat.queueQueued": "Queued",
+
+    "chat.sendNow": "Send now",
+
+    "chat.removeQueued": "Remove",
+
+    "chat.reconnecting": "Reconnecting… (attempt {attempt}/{maxAttempts})",
+
+    "chat.reconnectingWithCode": "Reconnecting… (attempt {attempt}/{maxAttempts}, HTTP {statusCode})",
+
+    "settings.models.advancedConn": "Advanced connection, headers & concurrency",
+
+    "settings.models.authMode": "Auth header",
+
+    "settings.models.proxyUrl": "Proxy URL",
+
+    "settings.models.proxyPlaceholder": "http://127.0.0.1:7890 or direct",
+
+    "settings.models.customHeaders": "Custom headers",
+
+    "settings.models.addHeader": "Add header",
+
+    "settings.models.headerKeyPlaceholder": "Header name",
+
+    "settings.models.headerValuePlaceholder": "Value",
+
+    "settings.models.maxConcurrency": "Max concurrency",
+
+    "settings.models.rpmLimit": "RPM limit",
+
+    "settings.models.globalMaxWorkers": "Parallel subagent & tool cap",
+
+    "settings.models.unlimitedPlaceholder": "Auto",
+
+    "settings.appearance.shareAgents": "Share Swarm & Subagents across conversations",
+
+    "settings.appearance.shareAgentsDesc": "Off by default: switching conversations scopes Swarm and Subagents to the active chat.",
+
+    "composer.thinkXHigh": "XHigh",
+
+    "swarm.roleLead": "Lead",
+
+    "swarm.roleWorker": "Worker",
+
+    "swarm.sessionModel": "Session swarm model",
+
+    "swarm.followMain": "Follow main",
+
+    "subagents.modelFollowMain": "Model: Follow main",
+
+    "subagents.effortInherit": "Effort: Inherit",
     "updater.available": "Update available · v{version}",
     "updater.downloading": "Downloading update… {pct}%",
     "updater.restartToUpdate": "Restart to update to v{version}"
@@ -16878,6 +17958,60 @@ export const EXTRA_LOCALE_MESSAGES: Readonly<
     "settings.models.autoContext": "Auto",
     "settings.models.keyModeRoundRobin": "Round-robin",
     "settings.models.keyModeStickyPrimary": "Primary first",
+
+    "chat.queueSending": "Sending…",
+
+    "chat.queueQueued": "Queued",
+
+    "chat.sendNow": "Send now",
+
+    "chat.removeQueued": "Remove",
+
+    "chat.reconnecting": "Reconnecting… (attempt {attempt}/{maxAttempts})",
+
+    "chat.reconnectingWithCode": "Reconnecting… (attempt {attempt}/{maxAttempts}, HTTP {statusCode})",
+
+    "settings.models.advancedConn": "Advanced connection, headers & concurrency",
+
+    "settings.models.authMode": "Auth header",
+
+    "settings.models.proxyUrl": "Proxy URL",
+
+    "settings.models.proxyPlaceholder": "http://127.0.0.1:7890 or direct",
+
+    "settings.models.customHeaders": "Custom headers",
+
+    "settings.models.addHeader": "Add header",
+
+    "settings.models.headerKeyPlaceholder": "Header name",
+
+    "settings.models.headerValuePlaceholder": "Value",
+
+    "settings.models.maxConcurrency": "Max concurrency",
+
+    "settings.models.rpmLimit": "RPM limit",
+
+    "settings.models.globalMaxWorkers": "Parallel subagent & tool cap",
+
+    "settings.models.unlimitedPlaceholder": "Auto",
+
+    "settings.appearance.shareAgents": "Share Swarm & Subagents across conversations",
+
+    "settings.appearance.shareAgentsDesc": "Off by default: switching conversations scopes Swarm and Subagents to the active chat.",
+
+    "composer.thinkXHigh": "XHigh",
+
+    "swarm.roleLead": "Lead",
+
+    "swarm.roleWorker": "Worker",
+
+    "swarm.sessionModel": "Session swarm model",
+
+    "swarm.followMain": "Follow main",
+
+    "subagents.modelFollowMain": "Model: Follow main",
+
+    "subagents.effortInherit": "Effort: Inherit",
     "updater.available": "Update available · v{version}",
     "updater.downloading": "Downloading update… {pct}%",
     "updater.restartToUpdate": "Restart to update to v{version}"
@@ -17674,6 +18808,60 @@ export const EXTRA_LOCALE_MESSAGES: Readonly<
     "settings.models.autoContext": "Auto",
     "settings.models.keyModeRoundRobin": "Round-robin",
     "settings.models.keyModeStickyPrimary": "Primary first",
+
+    "chat.queueSending": "Sending…",
+
+    "chat.queueQueued": "Queued",
+
+    "chat.sendNow": "Send now",
+
+    "chat.removeQueued": "Remove",
+
+    "chat.reconnecting": "Reconnecting… (attempt {attempt}/{maxAttempts})",
+
+    "chat.reconnectingWithCode": "Reconnecting… (attempt {attempt}/{maxAttempts}, HTTP {statusCode})",
+
+    "settings.models.advancedConn": "Advanced connection, headers & concurrency",
+
+    "settings.models.authMode": "Auth header",
+
+    "settings.models.proxyUrl": "Proxy URL",
+
+    "settings.models.proxyPlaceholder": "http://127.0.0.1:7890 or direct",
+
+    "settings.models.customHeaders": "Custom headers",
+
+    "settings.models.addHeader": "Add header",
+
+    "settings.models.headerKeyPlaceholder": "Header name",
+
+    "settings.models.headerValuePlaceholder": "Value",
+
+    "settings.models.maxConcurrency": "Max concurrency",
+
+    "settings.models.rpmLimit": "RPM limit",
+
+    "settings.models.globalMaxWorkers": "Parallel subagent & tool cap",
+
+    "settings.models.unlimitedPlaceholder": "Auto",
+
+    "settings.appearance.shareAgents": "Share Swarm & Subagents across conversations",
+
+    "settings.appearance.shareAgentsDesc": "Off by default: switching conversations scopes Swarm and Subagents to the active chat.",
+
+    "composer.thinkXHigh": "XHigh",
+
+    "swarm.roleLead": "Lead",
+
+    "swarm.roleWorker": "Worker",
+
+    "swarm.sessionModel": "Session swarm model",
+
+    "swarm.followMain": "Follow main",
+
+    "subagents.modelFollowMain": "Model: Follow main",
+
+    "subagents.effortInherit": "Effort: Inherit",
     "updater.available": "Update available · v{version}",
     "updater.downloading": "Downloading update… {pct}%",
     "updater.restartToUpdate": "Restart to update to v{version}"
@@ -18470,6 +19658,60 @@ export const EXTRA_LOCALE_MESSAGES: Readonly<
     "settings.models.autoContext": "Auto",
     "settings.models.keyModeRoundRobin": "Round-robin",
     "settings.models.keyModeStickyPrimary": "Primary first",
+
+    "chat.queueSending": "Sending…",
+
+    "chat.queueQueued": "Queued",
+
+    "chat.sendNow": "Send now",
+
+    "chat.removeQueued": "Remove",
+
+    "chat.reconnecting": "Reconnecting… (attempt {attempt}/{maxAttempts})",
+
+    "chat.reconnectingWithCode": "Reconnecting… (attempt {attempt}/{maxAttempts}, HTTP {statusCode})",
+
+    "settings.models.advancedConn": "Advanced connection, headers & concurrency",
+
+    "settings.models.authMode": "Auth header",
+
+    "settings.models.proxyUrl": "Proxy URL",
+
+    "settings.models.proxyPlaceholder": "http://127.0.0.1:7890 or direct",
+
+    "settings.models.customHeaders": "Custom headers",
+
+    "settings.models.addHeader": "Add header",
+
+    "settings.models.headerKeyPlaceholder": "Header name",
+
+    "settings.models.headerValuePlaceholder": "Value",
+
+    "settings.models.maxConcurrency": "Max concurrency",
+
+    "settings.models.rpmLimit": "RPM limit",
+
+    "settings.models.globalMaxWorkers": "Parallel subagent & tool cap",
+
+    "settings.models.unlimitedPlaceholder": "Auto",
+
+    "settings.appearance.shareAgents": "Share Swarm & Subagents across conversations",
+
+    "settings.appearance.shareAgentsDesc": "Off by default: switching conversations scopes Swarm and Subagents to the active chat.",
+
+    "composer.thinkXHigh": "XHigh",
+
+    "swarm.roleLead": "Lead",
+
+    "swarm.roleWorker": "Worker",
+
+    "swarm.sessionModel": "Session swarm model",
+
+    "swarm.followMain": "Follow main",
+
+    "subagents.modelFollowMain": "Model: Follow main",
+
+    "subagents.effortInherit": "Effort: Inherit",
     "updater.available": "Update available · v{version}",
     "updater.downloading": "Downloading update… {pct}%",
     "updater.restartToUpdate": "Restart to update to v{version}"
@@ -19266,6 +20508,60 @@ export const EXTRA_LOCALE_MESSAGES: Readonly<
     "settings.models.autoContext": "Auto",
     "settings.models.keyModeRoundRobin": "Round-robin",
     "settings.models.keyModeStickyPrimary": "Primary first",
+
+    "chat.queueSending": "Sending…",
+
+    "chat.queueQueued": "Queued",
+
+    "chat.sendNow": "Send now",
+
+    "chat.removeQueued": "Remove",
+
+    "chat.reconnecting": "Reconnecting… (attempt {attempt}/{maxAttempts})",
+
+    "chat.reconnectingWithCode": "Reconnecting… (attempt {attempt}/{maxAttempts}, HTTP {statusCode})",
+
+    "settings.models.advancedConn": "Advanced connection, headers & concurrency",
+
+    "settings.models.authMode": "Auth header",
+
+    "settings.models.proxyUrl": "Proxy URL",
+
+    "settings.models.proxyPlaceholder": "http://127.0.0.1:7890 or direct",
+
+    "settings.models.customHeaders": "Custom headers",
+
+    "settings.models.addHeader": "Add header",
+
+    "settings.models.headerKeyPlaceholder": "Header name",
+
+    "settings.models.headerValuePlaceholder": "Value",
+
+    "settings.models.maxConcurrency": "Max concurrency",
+
+    "settings.models.rpmLimit": "RPM limit",
+
+    "settings.models.globalMaxWorkers": "Parallel subagent & tool cap",
+
+    "settings.models.unlimitedPlaceholder": "Auto",
+
+    "settings.appearance.shareAgents": "Share Swarm & Subagents across conversations",
+
+    "settings.appearance.shareAgentsDesc": "Off by default: switching conversations scopes Swarm and Subagents to the active chat.",
+
+    "composer.thinkXHigh": "XHigh",
+
+    "swarm.roleLead": "Lead",
+
+    "swarm.roleWorker": "Worker",
+
+    "swarm.sessionModel": "Session swarm model",
+
+    "swarm.followMain": "Follow main",
+
+    "subagents.modelFollowMain": "Model: Follow main",
+
+    "subagents.effortInherit": "Effort: Inherit",
     "updater.available": "Update available · v{version}",
     "updater.downloading": "Downloading update… {pct}%",
     "updater.restartToUpdate": "Restart to update to v{version}"
@@ -20062,6 +21358,60 @@ export const EXTRA_LOCALE_MESSAGES: Readonly<
     "settings.models.autoContext": "Auto",
     "settings.models.keyModeRoundRobin": "Round-robin",
     "settings.models.keyModeStickyPrimary": "Primary first",
+
+    "chat.queueSending": "Sending…",
+
+    "chat.queueQueued": "Queued",
+
+    "chat.sendNow": "Send now",
+
+    "chat.removeQueued": "Remove",
+
+    "chat.reconnecting": "Reconnecting… (attempt {attempt}/{maxAttempts})",
+
+    "chat.reconnectingWithCode": "Reconnecting… (attempt {attempt}/{maxAttempts}, HTTP {statusCode})",
+
+    "settings.models.advancedConn": "Advanced connection, headers & concurrency",
+
+    "settings.models.authMode": "Auth header",
+
+    "settings.models.proxyUrl": "Proxy URL",
+
+    "settings.models.proxyPlaceholder": "http://127.0.0.1:7890 or direct",
+
+    "settings.models.customHeaders": "Custom headers",
+
+    "settings.models.addHeader": "Add header",
+
+    "settings.models.headerKeyPlaceholder": "Header name",
+
+    "settings.models.headerValuePlaceholder": "Value",
+
+    "settings.models.maxConcurrency": "Max concurrency",
+
+    "settings.models.rpmLimit": "RPM limit",
+
+    "settings.models.globalMaxWorkers": "Parallel subagent & tool cap",
+
+    "settings.models.unlimitedPlaceholder": "Auto",
+
+    "settings.appearance.shareAgents": "Share Swarm & Subagents across conversations",
+
+    "settings.appearance.shareAgentsDesc": "Off by default: switching conversations scopes Swarm and Subagents to the active chat.",
+
+    "composer.thinkXHigh": "XHigh",
+
+    "swarm.roleLead": "Lead",
+
+    "swarm.roleWorker": "Worker",
+
+    "swarm.sessionModel": "Session swarm model",
+
+    "swarm.followMain": "Follow main",
+
+    "subagents.modelFollowMain": "Model: Follow main",
+
+    "subagents.effortInherit": "Effort: Inherit",
     "updater.available": "Update available · v{version}",
     "updater.downloading": "Downloading update… {pct}%",
     "updater.restartToUpdate": "Restart to update to v{version}"
@@ -20858,6 +22208,60 @@ export const EXTRA_LOCALE_MESSAGES: Readonly<
     "settings.models.autoContext": "Auto",
     "settings.models.keyModeRoundRobin": "Round-robin",
     "settings.models.keyModeStickyPrimary": "Primary first",
+
+    "chat.queueSending": "Sending…",
+
+    "chat.queueQueued": "Queued",
+
+    "chat.sendNow": "Send now",
+
+    "chat.removeQueued": "Remove",
+
+    "chat.reconnecting": "Reconnecting… (attempt {attempt}/{maxAttempts})",
+
+    "chat.reconnectingWithCode": "Reconnecting… (attempt {attempt}/{maxAttempts}, HTTP {statusCode})",
+
+    "settings.models.advancedConn": "Advanced connection, headers & concurrency",
+
+    "settings.models.authMode": "Auth header",
+
+    "settings.models.proxyUrl": "Proxy URL",
+
+    "settings.models.proxyPlaceholder": "http://127.0.0.1:7890 or direct",
+
+    "settings.models.customHeaders": "Custom headers",
+
+    "settings.models.addHeader": "Add header",
+
+    "settings.models.headerKeyPlaceholder": "Header name",
+
+    "settings.models.headerValuePlaceholder": "Value",
+
+    "settings.models.maxConcurrency": "Max concurrency",
+
+    "settings.models.rpmLimit": "RPM limit",
+
+    "settings.models.globalMaxWorkers": "Parallel subagent & tool cap",
+
+    "settings.models.unlimitedPlaceholder": "Auto",
+
+    "settings.appearance.shareAgents": "Share Swarm & Subagents across conversations",
+
+    "settings.appearance.shareAgentsDesc": "Off by default: switching conversations scopes Swarm and Subagents to the active chat.",
+
+    "composer.thinkXHigh": "XHigh",
+
+    "swarm.roleLead": "Lead",
+
+    "swarm.roleWorker": "Worker",
+
+    "swarm.sessionModel": "Session swarm model",
+
+    "swarm.followMain": "Follow main",
+
+    "subagents.modelFollowMain": "Model: Follow main",
+
+    "subagents.effortInherit": "Effort: Inherit",
     "updater.available": "Update available · v{version}",
     "updater.downloading": "Downloading update… {pct}%",
     "updater.restartToUpdate": "Restart to update to v{version}"
@@ -21654,6 +23058,60 @@ export const EXTRA_LOCALE_MESSAGES: Readonly<
     "settings.models.autoContext": "Auto",
     "settings.models.keyModeRoundRobin": "Round-robin",
     "settings.models.keyModeStickyPrimary": "Primary first",
+
+    "chat.queueSending": "Sending…",
+
+    "chat.queueQueued": "Queued",
+
+    "chat.sendNow": "Send now",
+
+    "chat.removeQueued": "Remove",
+
+    "chat.reconnecting": "Reconnecting… (attempt {attempt}/{maxAttempts})",
+
+    "chat.reconnectingWithCode": "Reconnecting… (attempt {attempt}/{maxAttempts}, HTTP {statusCode})",
+
+    "settings.models.advancedConn": "Advanced connection, headers & concurrency",
+
+    "settings.models.authMode": "Auth header",
+
+    "settings.models.proxyUrl": "Proxy URL",
+
+    "settings.models.proxyPlaceholder": "http://127.0.0.1:7890 or direct",
+
+    "settings.models.customHeaders": "Custom headers",
+
+    "settings.models.addHeader": "Add header",
+
+    "settings.models.headerKeyPlaceholder": "Header name",
+
+    "settings.models.headerValuePlaceholder": "Value",
+
+    "settings.models.maxConcurrency": "Max concurrency",
+
+    "settings.models.rpmLimit": "RPM limit",
+
+    "settings.models.globalMaxWorkers": "Parallel subagent & tool cap",
+
+    "settings.models.unlimitedPlaceholder": "Auto",
+
+    "settings.appearance.shareAgents": "Share Swarm & Subagents across conversations",
+
+    "settings.appearance.shareAgentsDesc": "Off by default: switching conversations scopes Swarm and Subagents to the active chat.",
+
+    "composer.thinkXHigh": "XHigh",
+
+    "swarm.roleLead": "Lead",
+
+    "swarm.roleWorker": "Worker",
+
+    "swarm.sessionModel": "Session swarm model",
+
+    "swarm.followMain": "Follow main",
+
+    "subagents.modelFollowMain": "Model: Follow main",
+
+    "subagents.effortInherit": "Effort: Inherit",
     "updater.available": "Update available · v{version}",
     "updater.downloading": "Downloading update… {pct}%",
     "updater.restartToUpdate": "Restart to update to v{version}"
@@ -22450,6 +23908,60 @@ export const EXTRA_LOCALE_MESSAGES: Readonly<
     "settings.models.autoContext": "Auto",
     "settings.models.keyModeRoundRobin": "Round-robin",
     "settings.models.keyModeStickyPrimary": "Primary first",
+
+    "chat.queueSending": "Sending…",
+
+    "chat.queueQueued": "Queued",
+
+    "chat.sendNow": "Send now",
+
+    "chat.removeQueued": "Remove",
+
+    "chat.reconnecting": "Reconnecting… (attempt {attempt}/{maxAttempts})",
+
+    "chat.reconnectingWithCode": "Reconnecting… (attempt {attempt}/{maxAttempts}, HTTP {statusCode})",
+
+    "settings.models.advancedConn": "Advanced connection, headers & concurrency",
+
+    "settings.models.authMode": "Auth header",
+
+    "settings.models.proxyUrl": "Proxy URL",
+
+    "settings.models.proxyPlaceholder": "http://127.0.0.1:7890 or direct",
+
+    "settings.models.customHeaders": "Custom headers",
+
+    "settings.models.addHeader": "Add header",
+
+    "settings.models.headerKeyPlaceholder": "Header name",
+
+    "settings.models.headerValuePlaceholder": "Value",
+
+    "settings.models.maxConcurrency": "Max concurrency",
+
+    "settings.models.rpmLimit": "RPM limit",
+
+    "settings.models.globalMaxWorkers": "Parallel subagent & tool cap",
+
+    "settings.models.unlimitedPlaceholder": "Auto",
+
+    "settings.appearance.shareAgents": "Share Swarm & Subagents across conversations",
+
+    "settings.appearance.shareAgentsDesc": "Off by default: switching conversations scopes Swarm and Subagents to the active chat.",
+
+    "composer.thinkXHigh": "XHigh",
+
+    "swarm.roleLead": "Lead",
+
+    "swarm.roleWorker": "Worker",
+
+    "swarm.sessionModel": "Session swarm model",
+
+    "swarm.followMain": "Follow main",
+
+    "subagents.modelFollowMain": "Model: Follow main",
+
+    "subagents.effortInherit": "Effort: Inherit",
     "updater.available": "Update available · v{version}",
     "updater.downloading": "Downloading update… {pct}%",
     "updater.restartToUpdate": "Restart to update to v{version}"

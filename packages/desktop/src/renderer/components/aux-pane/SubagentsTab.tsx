@@ -159,7 +159,7 @@ export function SubagentsTab({
               aria-label={isZh ? "切换当前会话子代理模型" : "Switch session subagent model"}
               className="h-6 min-w-0 flex-1 rounded-md border border-zenshi-border bg-zenshi-card px-1.5 font-mono text-[11px] text-zenshi-fg focus-visible:ring-2 focus-visible:ring-[var(--zenshi-focus-ring)]"
             >
-              <option value="">{isZh ? "子代理模型：跟随主对话" : "Model: Follow main"}</option>
+              <option value="">{t("subagents.modelFollowMain")}</option>
               {endpoints
                 .filter((ep) => ep.enabled)
                 .map((ep) => (
@@ -178,13 +178,13 @@ export function SubagentsTab({
               aria-label={isZh ? "子代理推理档位" : "Subagent reasoning effort"}
               className="h-6 rounded-md border border-zenshi-border bg-zenshi-card px-1.5 text-[11px] text-zenshi-fg focus-visible:ring-2 focus-visible:ring-[var(--zenshi-focus-ring)]"
             >
-              <option value="">{isZh ? "档位：跟随主对话" : "Effort: Inherit"}</option>
-              <option value="none">{isZh ? "关闭" : "Off"}</option>
-              <option value="low">{isZh ? "低" : "Low"}</option>
-              <option value="medium">{isZh ? "中" : "Medium"}</option>
-              <option value="high">{isZh ? "高" : "High"}</option>
-              <option value="xhigh">{isZh ? "极高" : "XHigh"}</option>
-              <option value="max">{isZh ? "最大" : "Max"}</option>
+              <option value="">{t("subagents.effortInherit")}</option>
+              <option value="none">{t("composer.thinkOff")}</option>
+              <option value="low">{t("composer.thinkLow")}</option>
+              <option value="medium">{t("composer.thinkMed")}</option>
+              <option value="high">{t("composer.thinkHigh")}</option>
+              <option value="xhigh">{t("composer.thinkXHigh")}</option>
+              <option value="max">{t("composer.thinkMax")}</option>
             </select>
           </div>
         ) : null}

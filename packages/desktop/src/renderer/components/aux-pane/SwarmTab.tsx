@@ -991,14 +991,14 @@ export function SwarmTab({
                 <div className="space-y-1.5">
                   {onUpdateSwarmModel && endpoints.length > 0 ? (
                     <div className="flex items-center justify-between gap-2 pb-0.5 text-[11px] text-zenshi-muted">
-                      <span>{isZh ? "当前会话蜂群模型" : "Session swarm model"}</span>
+                      <span>{t("swarm.sessionModel")}</span>
                       <select
                         value={activeSwarmModel ?? ""}
                         onChange={(e) => onUpdateSwarmModel(e.target.value || null)}
-                        aria-label={isZh ? "切换当前会话蜂群模型" : "Switch session swarm model"}
+                        aria-label={t("swarm.sessionModel")}
                         className="h-6 max-w-[180px] rounded-md border border-zenshi-border bg-zenshi-card px-1.5 font-mono text-[11px] text-zenshi-fg focus-visible:ring-2 focus-visible:ring-[var(--zenshi-focus-ring)]"
                       >
-                        <option value="">{isZh ? "跟随主对话" : "Follow main"}</option>
+                        <option value="">{t("swarm.followMain")}</option>
                         {endpoints
                           .filter((ep) => ep.enabled)
                           .map((ep) => (
@@ -1051,7 +1051,7 @@ export function SwarmTab({
                                       : "text-zenshi-muted"
                                   }`}
                                 >
-                                  {isCoord ? (isZh ? "主控" : "Lead") : isZh ? "子代理" : "Worker"}
+                                  {isCoord ? t("swarm.roleLead") : t("swarm.roleWorker")}
                                 </span>
                                 <span className="shrink-0 text-[11px] text-zenshi-muted">
                                   {stateLabel(member.state)}

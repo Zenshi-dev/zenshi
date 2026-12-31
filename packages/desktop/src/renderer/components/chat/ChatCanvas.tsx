@@ -76,6 +76,7 @@ export interface ChatCanvasProps {
   readonly onReadWorkspaceFile?: (filePath: string) => Promise<string | null>;
   readonly onCancelQueued: (turnId: string) => void;
   readonly onReorderQueued: (orderedIds: readonly string[]) => void;
+  readonly onPromoteQueued?: (turnId: string) => void;
   readonly onQuickPrompt: (prompt: string) => void;
   readonly streamChoreography?: boolean;
   readonly reducedMotion?: boolean;
@@ -3728,6 +3729,7 @@ export function ChatCanvas({
   onReadWorkspaceFile,
   onCancelQueued,
   onReorderQueued,
+  onPromoteQueued,
   onQuickPrompt,
   streamChoreography = true,
   reducedMotion = false,
@@ -4208,9 +4210,16 @@ export function ChatCanvas({
             >
               <span className="h-2 w-2 shrink-0 animate-pulse rounded-full bg-zenshi-warning" aria-hidden="true" />
               <span className="tabular-nums">
-                {locale.startsWith("zh")
-                  ? `正在重新连接…（第 ${reconnectingNotice.attempt}/${reconnectingNotice.maxAttempts} 次重试${reconnectingNotice.statusCode ? `，HTTP ${reconnectingNotice.statusCode}` : ""}）`
-                  : `Reconnecting… (attempt ${reconnectingNotice.attempt}/${reconnectingNotice.maxAttempts}${reconnectingNotice.statusCode ? `, HTTP ${reconnectingNotice.statusCode}` : ""})`}
+                {reconnectingNotice.statusCode
+                  ? t("chat.reconnectingWithCode", {
+                      attempt: reconnectingNotice.attempt,
+                      maxAttempts: reconnectingNotice.maxAttempts,
+                      statusCode: reconnectingNotice.statusCode,
+                    })
+                  : t("chat.reconnecting", {
+                      attempt: reconnectingNotice.attempt,
+                      maxAttempts: reconnectingNotice.maxAttempts,
+                    })}
               </span>
             </div>
           ) : null}
@@ -4241,65 +4250,89 @@ export function ChatCanvas({
             </div>
           ) : null}
 
-          {/* Mid-Turn Queued Message Pills with Reorder & Cancel */}
+          {/* Mid-Turn Queue Bar (`Sending…` / `Queued` with `Send now`, reorder & remove) */}
           {queuedTurns.length > 0 ? (
             <div
-              className="mt-4 space-y-2 border-t border-zenshi-border pt-3"
+              className="mt-4 space-y-1.5 border-t border-zenshi-border pt-3"
               aria-label="Queued mid-turn messages"
               data-testid="queued-turns-list"
             >
-              <div className="text-[11px] font-semibold tracking-wider text-zenshi-muted uppercase">
+              <div className="text-[11px] font-medium text-zenshi-muted">
                 {t("chat.queuedTitle", { count: queuedTurns.length })}
               </div>
-              {queuedTurns.map((item, idx) => (
-                <div
-                  key={item.id}
-                  className="flex items-center justify-between gap-2 rounded-md border border-zenshi-border bg-zenshi-card px-3 py-2 text-xs"
-                >
-                  <div className="flex min-w-0 items-center gap-2">
-                    <span
-                      className={`shrink-0 rounded-md px-2 py-0.5 text-[11px] font-medium ${
-                        item.mode === "steer"
-                          ? "bg-[var(--zenshi-warning-soft)] text-zenshi-warning"
-                          : "bg-[var(--zenshi-accent-soft)] text-zenshi-primary"
-                      }`}
-                    >
-                      {item.mode === "steer" ? t("composer.steer") : t("composer.followUp")}
-                    </span>
-                  <span className="truncate text-zenshi-fg-secondary">{item.text}</span>
-                </div>
-                <div className="flex shrink-0 items-center gap-1">
-                  <button
-                    type="button"
-                    disabled={idx === 0}
-                    onClick={() => moveQueued(queuedTurns, item.id, -1)}
-                    aria-label="Move queued message up"
-                    className="inline-flex h-7 w-7 items-center justify-center rounded-md text-zenshi-muted transition-colors duration-150 ease-out hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg disabled:opacity-35 motion-reduce:transition-none"
+              {queuedTurns.map((item, idx) => {
+                const isSending = item.mode === "steer";
+                return (
+                  <div
+                    key={item.id}
+                    data-testid={`queued-turn-row-${item.id}`}
+                    className="flex items-center justify-between gap-2 rounded-md border border-zenshi-border bg-zenshi-card px-3 py-1.5 text-xs"
                   >
-                    <ArrowUp className="h-3 w-3" aria-hidden="true" />
-                  </button>
-                  <button
-                    type="button"
-                    disabled={idx === queuedTurns.length - 1}
-                    onClick={() => moveQueued(queuedTurns, item.id, 1)}
-                    aria-label="Move queued message down"
-                    className="inline-flex h-7 w-7 items-center justify-center rounded-md text-zenshi-muted transition-colors duration-150 ease-out hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg disabled:opacity-35 motion-reduce:transition-none"
-                  >
-                    <ArrowDown className="h-3 w-3" aria-hidden="true" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => onCancelQueued(item.id)}
-                    aria-label="Cancel queued message"
-                    className="inline-flex h-7 w-7 items-center justify-center rounded-md text-zenshi-muted transition-colors duration-150 ease-out hover:bg-[var(--zenshi-danger-soft)] hover:text-zenshi-danger motion-reduce:transition-none"
-                  >
-                    <X className="h-3 w-3" aria-hidden="true" />
-                  </button>
-                </div>
-              </div>
-            ))}
-          </div>
-        ) : null}
+                    <div className="flex min-w-0 flex-1 items-center gap-2">
+                      {isSending ? (
+                        <span
+                          className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-zenshi-warning"
+                          aria-hidden="true"
+                        />
+                      ) : null}
+                      <span
+                        className={`shrink-0 text-[11px] font-medium ${
+                          isSending ? "text-zenshi-warning" : "text-zenshi-muted"
+                        }`}
+                      >
+                        {isSending ? t("chat.queueSending") : t("chat.queueQueued")}
+                      </span>
+                      <span className="truncate text-zenshi-fg">{item.text}</span>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1">
+                      {!isSending && onPromoteQueued ? (
+                        <button
+                          type="button"
+                          data-testid={`queued-send-now-${item.id}`}
+                          onClick={() => onPromoteQueued(item.id)}
+                          className="inline-flex h-6 items-center gap-1 rounded-md border border-zenshi-border bg-zenshi-surface px-2 text-[11px] font-medium text-zenshi-fg transition-colors duration-150 hover:bg-[var(--zenshi-hover)] focus-visible:ring-2 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none"
+                        >
+                          <ArrowUp className="h-3 w-3" aria-hidden="true" />
+                          <span>{t("chat.sendNow")}</span>
+                        </button>
+                      ) : null}
+                      {queuedTurns.length > 1 ? (
+                        <>
+                          <button
+                            type="button"
+                            disabled={idx === 0}
+                            onClick={() => moveQueued(queuedTurns, item.id, -1)}
+                            aria-label="Move queued message up"
+                            className="inline-flex h-6 w-6 items-center justify-center rounded-md text-zenshi-muted transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg disabled:opacity-35 motion-reduce:transition-none"
+                          >
+                            <ArrowUp className="h-3 w-3" aria-hidden="true" />
+                          </button>
+                          <button
+                            type="button"
+                            disabled={idx === queuedTurns.length - 1}
+                            onClick={() => moveQueued(queuedTurns, item.id, 1)}
+                            aria-label="Move queued message down"
+                            className="inline-flex h-6 w-6 items-center justify-center rounded-md text-zenshi-muted transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg disabled:opacity-35 motion-reduce:transition-none"
+                          >
+                            <ArrowDown className="h-3 w-3" aria-hidden="true" />
+                          </button>
+                        </>
+                      ) : null}
+                      <button
+                        type="button"
+                        onClick={() => onCancelQueued(item.id)}
+                        aria-label={t("chat.removeQueued")}
+                        title={t("chat.removeQueued")}
+                        className="inline-flex h-6 w-6 items-center justify-center rounded-md text-zenshi-muted transition-colors duration-150 hover:bg-[var(--zenshi-danger-soft)] hover:text-zenshi-danger motion-reduce:transition-none"
+                      >
+                        <X className="h-3 w-3" aria-hidden="true" />
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          ) : null}
         </div>
       )}
 

@@ -1049,6 +1049,7 @@ export interface CreateAgentSessionOptions {
   /** Static session-invariant repository instructions. */
   readonly staticInstructions?: string;
   readonly maxTurns?: number;
+  readonly maxParallelWorkers?: number;
   readonly maxOutputTokens?: number;
   readonly temperature?: number;
   readonly reasoningEffort?: ReasoningEffort;
@@ -2674,6 +2675,9 @@ export async function createAgentSession(
       getSwarmModel: () => currentSwarmModel,
       getReasoningEffort: () => agentRef?.reasoningEffort,
       getSubagentReasoningEffort: () => currentSubagentReasoningEffort,
+      ...(options.maxParallelWorkers !== undefined
+        ? { maxConcurrentWorkers: options.maxParallelWorkers }
+        : {}),
       streamFn: dynamicStreamFn,
       searchTools: [...loadedSearchTools, ...loadedWebTools],
       baseGuard: effectiveGuard,
@@ -3429,6 +3433,9 @@ export async function createAgentSession(
       ? { staticInstructions: mergedStaticInstructions }
       : {}),
     ...(options.maxTurns !== undefined ? { maxTurns: options.maxTurns } : {}),
+    ...(options.maxParallelWorkers !== undefined
+      ? { maxParallelToolConcurrency: options.maxParallelWorkers }
+      : {}),
     ...(options.maxOutputTokens !== undefined ? { maxOutputTokens: options.maxOutputTokens } : {}),
     ...(options.temperature !== undefined ? { temperature: options.temperature } : {}),
     ...(options.reasoningEffort !== undefined ? { reasoningEffort: options.reasoningEffort } : {}),

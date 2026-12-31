@@ -806,6 +806,9 @@ class DesktopMainRuntime {
           ...(rec.summary.subagentReasoningEffort
             ? { subagentReasoningEffort: rec.summary.subagentReasoningEffort }
             : {}),
+          ...(fullSettings.routing.maxParallelWorkers !== undefined
+            ? { maxParallelWorkers: fullSettings.routing.maxParallelWorkers }
+            : {}),
           approvalPolicy: mapExecutionPolicyToApproval(effective.execution.policy),
           executionPolicy: effective.execution,
           disabledCapabilities: this.workspace.getDisabledPluginIds(),
@@ -3782,6 +3785,44 @@ class DesktopMainRuntime {
               sessionId: rec.remoteSessionId,
               steering: reordered.filter((t) => t.mode === "steer").map((t) => t.text),
               followUp: reordered.filter((t) => t.mode === "followUp").map((t) => t.text),
+            })
+            .catch(() => undefined);
+        }
+        return { ok: true, queuedTurns: [...rec.queuedTurns] };
+      },
+
+      "session.promoteQueued": async ({ sessionId, turnId }) => {
+        const rec = this.getSessionOrThrow(sessionId);
+        const idx = rec.queuedTurns.findIndex((t) => t.id === turnId);
+        if (idx === -1) {
+          return { ok: false, queuedTurns: [...rec.queuedTurns] };
+        }
+        const target = rec.queuedTurns[idx]!;
+        if (target.mode === "steer") {
+          return { ok: true, queuedTurns: [...rec.queuedTurns] };
+        }
+        const promoted: QueuedTurnItem = { ...target, mode: "steer" };
+        rec.queuedTurns = [
+          promoted,
+          ...rec.queuedTurns.filter((t) => t.id !== turnId),
+        ];
+        this.schedulePersistSessions();
+        this.emitEvent({
+          type: "session:queue",
+          payload: { sessionId, queuedTurns: [...rec.queuedTurns] },
+        });
+        if (this.sidecar.getStatus().state === "ready" && rec.remoteSessionId) {
+          await this.sidecar
+            .request("session.cancelQueued", {
+              sessionId: rec.remoteSessionId,
+              mode: "queue",
+              text: target.text,
+            })
+            .catch(() => undefined);
+          await this.sidecar
+            .request("session.steer", {
+              sessionId: rec.remoteSessionId,
+              instruction: target.text,
             })
             .catch(() => undefined);
         }

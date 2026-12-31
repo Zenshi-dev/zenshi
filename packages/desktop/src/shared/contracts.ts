@@ -319,6 +319,7 @@ export interface RoutingPoolConfig {
   readonly delegationEndpointId?: string;
   readonly cacheAffinityEnabled?: boolean;
   readonly cacheAffinityTtlSec?: number;
+  readonly maxParallelWorkers?: number;
   readonly rules?: readonly RoutingConditionRule[];
 }
 
@@ -2105,6 +2106,10 @@ export interface DesktopRpcMap {
   };
   "session.reorderQueued": {
     readonly params: { readonly sessionId: string; readonly orderedIds: readonly string[] };
+    readonly result: { readonly ok: boolean; readonly queuedTurns: readonly QueuedTurnItem[] };
+  };
+  "session.promoteQueued": {
+    readonly params: { readonly sessionId: string; readonly turnId: string };
     readonly result: { readonly ok: boolean; readonly queuedTurns: readonly QueuedTurnItem[] };
   };
   "session.abort": {

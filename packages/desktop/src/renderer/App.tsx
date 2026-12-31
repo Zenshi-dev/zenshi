@@ -2200,6 +2200,23 @@ export function App({ client: injectedClient }: AppProps = {}) {
     [activeSessionId, client],
   );
 
+  const handlePromoteQueued = useCallback(
+    (turnId: string) => {
+      if (!activeSessionId) return;
+      void client
+        .invoke("session.promoteQueued", { sessionId: activeSessionId, turnId })
+        .then((res) => {
+          setActiveSession((prev) =>
+            prev && prev.summary.id === activeSessionId
+              ? { ...prev, queuedTurns: res.queuedTurns }
+              : prev,
+          );
+        })
+        .catch(() => {});
+    },
+    [activeSessionId, client],
+  );
+
   const handleRespondApproval = useCallback(
     (requestId: string, decision: ApprovalDecisionType) => {
       setPendingApprovals((prev) => prev.filter((p) => p.requestId !== requestId));
@@ -2882,6 +2899,7 @@ export function App({ client: injectedClient }: AppProps = {}) {
                 onReadWorkspaceFile={handleReadWorkspaceFile}
                 onCancelQueued={handleCancelQueued}
                 onReorderQueued={handleReorderQueued}
+                onPromoteQueued={handlePromoteQueued}
                 onQuickPrompt={(prompt) => {
                   void executeSlashOrPrompt(prompt, []);
                 }}

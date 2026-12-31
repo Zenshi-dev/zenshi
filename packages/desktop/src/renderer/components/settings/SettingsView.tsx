@@ -9,6 +9,7 @@ import {
   BookOpen,
   Briefcase,
   Check,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
   Copy,
@@ -691,6 +692,10 @@ export function SettingsView({
   const [editingApiKey, setEditingApiKey] = useState("");
   const [showApiKeyInput, setShowApiKeyInput] = useState(false);
   const [newEndpointOpen, setNewEndpointOpen] = useState(false);
+  const [providerAdvancedOpen, setProviderAdvancedOpen] = useState<Readonly<Record<string, boolean>>>({});
+  const [providerHeaderDrafts, setProviderHeaderDrafts] = useState<
+    Readonly<Record<string, { readonly key: string; readonly value: string }>>
+  >({});
   const [draftEndpoint, setDraftEndpoint] = useState<{
     label: string;
     dialect: ProtocolDialect;
@@ -4968,6 +4973,277 @@ export function SettingsView({
                                           </div>
                                         ) : null}
 
+                                        {/* Collapsible Advanced Connection: Auth Header, Proxy, Custom Headers, Concurrency & RPM */}
+                                        {(() => {
+                                          const sampleEp = grp.endpoints[0];
+                                          if (!sampleEp) return null;
+                                          const advOpen = Boolean(providerAdvancedOpen[grp.key]);
+                                          const updateGrpField = (
+                                            patch: Partial<
+                                              Pick<
+                                                ModelEndpointConfig,
+                                                | "authMode"
+                                                | "proxyUrl"
+                                                | "headers"
+                                                | "maxConcurrency"
+                                                | "requestsPerMinute"
+                                              >
+                                            >,
+                                          ) => {
+                                            const nextEndpoints =
+                                              latestSettingsRef.current.routing.endpoints.map(
+                                                (ep) => {
+                                                  const k = `${ep.dialect}::${normalizeProviderUrl(ep.baseUrl)}`;
+                                                  if (k !== grp.key) return ep;
+                                                  const merged: Record<string, unknown> = {
+                                                    ...ep,
+                                                    ...patch,
+                                                  };
+                                                  if ("proxyUrl" in patch && !patch.proxyUrl) {
+                                                    delete merged["proxyUrl"];
+                                                  }
+                                                  if (
+                                                    "maxConcurrency" in patch &&
+                                                    patch.maxConcurrency === undefined
+                                                  ) {
+                                                    delete merged["maxConcurrency"];
+                                                  }
+                                                  if (
+                                                    "requestsPerMinute" in patch &&
+                                                    patch.requestsPerMinute === undefined
+                                                  ) {
+                                                    delete merged["requestsPerMinute"];
+                                                  }
+                                                  if (
+                                                    "headers" in patch &&
+                                                    (!patch.headers ||
+                                                      Object.keys(patch.headers).length === 0)
+                                                  ) {
+                                                    delete merged["headers"];
+                                                  }
+                                                  return merged as unknown as ModelEndpointConfig;
+                                                },
+                                              );
+                                            void commitRouting({
+                                              ...latestSettingsRef.current.routing,
+                                              endpoints: nextEndpoints,
+                                            });
+                                          };
+                                          const currentHeaders = sampleEp.headers ?? {};
+                                          const headerEntries = Object.entries(currentHeaders);
+                                          const hdrDraft = providerHeaderDrafts[grp.key] ?? {
+                                            key: "",
+                                            value: "",
+                                          };
+                                          return (
+                                            <div
+                                              className="border-t border-zenshi-border pt-2"
+                                              data-testid="provider-advanced-conn"
+                                            >
+                                              <button
+                                                type="button"
+                                                aria-expanded={advOpen}
+                                                onClick={() =>
+                                                  setProviderAdvancedOpen((p) => ({
+                                                    ...p,
+                                                    [grp.key]: !p[grp.key],
+                                                  }))
+                                                }
+                                                className="inline-flex items-center gap-1 text-[11px] font-medium text-zenshi-muted transition-colors hover:text-zenshi-fg"
+                                              >
+                                                {advOpen ? (
+                                                  <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
+                                                ) : (
+                                                  <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
+                                                )}
+                                                <span>{t("settings.models.advancedConn")}</span>
+                                              </button>
+
+                                              {advOpen ? (
+                                                <div className="mt-2.5 space-y-3 rounded-md border border-zenshi-border bg-zenshi-bg p-3 text-xs">
+                                                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                                                    {grp.dialect === "anthropic-messages" ||
+                                                    grp.dialect === "gemini" ? (
+                                                      <label className="block text-[11px] text-zenshi-fg-secondary">
+                                                        <span className="mb-1 block font-medium">
+                                                          {t("settings.models.authMode")}
+                                                        </span>
+                                                        <select
+                                                          value={sampleEp.authMode ?? "auto"}
+                                                          onChange={(e) =>
+                                                            updateGrpField({
+                                                              authMode: e.target.value as
+                                                                | "auto"
+                                                                | "api-key"
+                                                                | "bearer"
+                                                                | "oauth",
+                                                            })
+                                                          }
+                                                          className="h-8 w-full rounded-md border border-zenshi-border-strong bg-zenshi-card px-2 font-mono text-xs text-zenshi-fg"
+                                                        >
+                                                          <option value="auto">auto</option>
+                                                          <option value="api-key">x-api-key</option>
+                                                          <option value="bearer">Bearer</option>
+                                                          <option value="oauth">OAuth</option>
+                                                        </select>
+                                                      </label>
+                                                    ) : null}
+
+                                                    <label className="block text-[11px] text-zenshi-fg-secondary">
+                                                      <span className="mb-1 block font-medium">
+                                                        {t("settings.models.proxyUrl")}
+                                                      </span>
+                                                      <input
+                                                        type="text"
+                                                        defaultValue={sampleEp.proxyUrl ?? ""}
+                                                        onBlur={(e) =>
+                                                          updateGrpField({
+                                                            proxyUrl: e.target.value.trim() || undefined,
+                                                          })
+                                                        }
+                                                        placeholder={t("settings.models.proxyPlaceholder")}
+                                                        className="h-8 w-full rounded-md border border-zenshi-border-strong bg-zenshi-card px-2.5 font-mono text-xs text-zenshi-fg"
+                                                      />
+                                                    </label>
+
+                                                    <label className="block text-[11px] text-zenshi-fg-secondary">
+                                                      <span className="mb-1 block font-medium">
+                                                        {t("settings.models.maxConcurrency")}
+                                                      </span>
+                                                      <input
+                                                        type="number"
+                                                        min={1}
+                                                        max={100}
+                                                        defaultValue={sampleEp.maxConcurrency ?? ""}
+                                                        onBlur={(e) => {
+                                                          const v = Number(e.target.value.trim());
+                                                          updateGrpField({
+                                                            maxConcurrency:
+                                                              Number.isFinite(v) && v >= 1
+                                                                ? Math.min(100, Math.floor(v))
+                                                                : undefined,
+                                                          });
+                                                        }}
+                                                        placeholder={t("settings.models.unlimitedPlaceholder")}
+                                                        className="h-8 w-full rounded-md border border-zenshi-border-strong bg-zenshi-card px-2.5 font-mono text-xs tabular-nums text-zenshi-fg"
+                                                      />
+                                                    </label>
+
+                                                    <label className="block text-[11px] text-zenshi-fg-secondary">
+                                                      <span className="mb-1 block font-medium">
+                                                        {t("settings.models.rpmLimit")}
+                                                      </span>
+                                                      <input
+                                                        type="number"
+                                                        min={1}
+                                                        max={10000}
+                                                        defaultValue={sampleEp.requestsPerMinute ?? ""}
+                                                        onBlur={(e) => {
+                                                          const v = Number(e.target.value.trim());
+                                                          updateGrpField({
+                                                            requestsPerMinute:
+                                                              Number.isFinite(v) && v >= 1
+                                                                ? Math.floor(v)
+                                                                : undefined,
+                                                          });
+                                                        }}
+                                                        placeholder={t("settings.models.unlimitedPlaceholder")}
+                                                        className="h-8 w-full rounded-md border border-zenshi-border-strong bg-zenshi-card px-2.5 font-mono text-xs tabular-nums text-zenshi-fg"
+                                                      />
+                                                    </label>
+                                                  </div>
+
+                                                  <div className="space-y-1.5 border-t border-zenshi-border pt-2.5">
+                                                    <div className="text-[11px] font-medium text-zenshi-fg-secondary">
+                                                      {t("settings.models.customHeaders")}
+                                                    </div>
+                                                    {headerEntries.map(([hk, hv]) => (
+                                                      <div
+                                                        key={hk}
+                                                        className="flex items-center gap-2 border-b border-zenshi-border py-1 font-mono text-[11px]"
+                                                      >
+                                                        <span className="min-w-0 truncate font-medium text-zenshi-fg">
+                                                          {hk}
+                                                        </span>
+                                                        <span className="text-zenshi-muted">:</span>
+                                                        <span className="min-w-0 flex-1 truncate text-zenshi-muted">
+                                                          {hv}
+                                                        </span>
+                                                        <button
+                                                          type="button"
+                                                          aria-label={t("chat.removeQueued")}
+                                                          onClick={() => {
+                                                            const nextHdr = { ...currentHeaders };
+                                                            delete nextHdr[hk];
+                                                            updateGrpField({ headers: nextHdr });
+                                                          }}
+                                                          className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded text-zenshi-muted hover:bg-[var(--zenshi-danger-soft)] hover:text-zenshi-danger"
+                                                        >
+                                                          <X className="h-3 w-3" aria-hidden="true" />
+                                                        </button>
+                                                      </div>
+                                                    ))}
+                                                    <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                                                      <input
+                                                        type="text"
+                                                        value={hdrDraft.key}
+                                                        onChange={(e) =>
+                                                          setProviderHeaderDrafts((p) => ({
+                                                            ...p,
+                                                            [grp.key]: {
+                                                              ...hdrDraft,
+                                                              key: e.target.value,
+                                                            },
+                                                          }))
+                                                        }
+                                                        placeholder={t("settings.models.headerKeyPlaceholder")}
+                                                        className="h-7 w-36 rounded-md border border-zenshi-border-strong bg-zenshi-card px-2 font-mono text-[11px] text-zenshi-fg"
+                                                      />
+                                                      <input
+                                                        type="text"
+                                                        value={hdrDraft.value}
+                                                        onChange={(e) =>
+                                                          setProviderHeaderDrafts((p) => ({
+                                                            ...p,
+                                                            [grp.key]: {
+                                                              ...hdrDraft,
+                                                              value: e.target.value,
+                                                            },
+                                                          }))
+                                                        }
+                                                        placeholder={t("settings.models.headerValuePlaceholder")}
+                                                        className="h-7 min-w-32 flex-1 rounded-md border border-zenshi-border-strong bg-zenshi-card px-2 font-mono text-[11px] text-zenshi-fg"
+                                                      />
+                                                      <button
+                                                        type="button"
+                                                        disabled={!hdrDraft.key.trim()}
+                                                        onClick={() => {
+                                                          const hk = hdrDraft.key.trim();
+                                                          if (!hk) return;
+                                                          updateGrpField({
+                                                            headers: {
+                                                              ...currentHeaders,
+                                                              [hk]: hdrDraft.value.trim(),
+                                                            },
+                                                          });
+                                                          setProviderHeaderDrafts((p) => ({
+                                                            ...p,
+                                                            [grp.key]: { key: "", value: "" },
+                                                          }));
+                                                        }}
+                                                        className="inline-flex h-7 items-center gap-1 rounded-md border border-zenshi-border-strong bg-zenshi-card px-2 text-[11px] font-medium text-zenshi-fg hover:bg-[var(--zenshi-hover)] disabled:opacity-45"
+                                                      >
+                                                        <Plus className="h-3 w-3" aria-hidden="true" />
+                                                        <span>{t("settings.models.addHeader")}</span>
+                                                      </button>
+                                                    </div>
+                                                  </div>
+                                                </div>
+                                              ) : null}
+                                            </div>
+                                          );
+                                        })()}
+
                                         {/* Inline Discovered Models Picker for this Provider */}
                                         {activeDiscovery ? (
                                           <div className="space-y-2 pt-1 text-xs">
@@ -5088,6 +5364,7 @@ export function SettingsView({
                                             ) : null}
                                           </div>
                                         ) : null}
+
                                       </div>
 
                                       {/* Deduplicated Models List with Editable Context Window Badge */}
@@ -6027,6 +6304,44 @@ export function SettingsView({
                             </div>
                           )}
                         </div>
+
+                        {/* Global Parallel Subagent / Swarm / Tool Concurrency Cap */}
+                        <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-zenshi-border bg-zenshi-card px-4 py-3.5">
+                          <div className="min-w-0 flex-1">
+                            <div className="text-sm font-medium text-zenshi-fg">
+                              {t("settings.models.globalMaxWorkers")}
+                            </div>
+                            <p className="mt-0.5 max-w-[60ch] text-xs text-zenshi-muted">
+                              {locale.startsWith("zh")
+                                ? "限制同时调用模型的子代理/蜂群 Worker 与并行工具批数量（1–100），超出后自动排队不丢任务。"
+                                : "Caps concurrently running subagents, swarm workers, and parallel tool slots (1–100); excess tasks queue automatically."}
+                            </p>
+                          </div>
+                          <input
+                            type="number"
+                            min={1}
+                            max={100}
+                            data-testid="global-max-workers-input"
+                            defaultValue={settings.routing.maxParallelWorkers ?? ""}
+                            onBlur={(e) => {
+                              const raw = e.target.value.trim();
+                              const val = Number(raw);
+                              const nextRouting = { ...latestSettingsRef.current.routing };
+                              if (raw && Number.isFinite(val) && val >= 1) {
+                                void commitRouting({
+                                  ...nextRouting,
+                                  maxParallelWorkers: Math.min(100, Math.floor(val)),
+                                });
+                              } else {
+                                const cleaned = { ...nextRouting };
+                                delete (cleaned as { maxParallelWorkers?: number }).maxParallelWorkers;
+                                void commitRouting(cleaned);
+                              }
+                            }}
+                            placeholder={t("settings.models.unlimitedPlaceholder")}
+                            className="h-8 w-24 rounded-md border border-zenshi-border-strong bg-zenshi-bg px-2.5 text-right font-mono text-xs tabular-nums text-zenshi-fg"
+                          />
+                        </div>
                       </div>
                     ) : null}
 
@@ -6393,14 +6708,10 @@ export function SettingsView({
                     <div className="flex items-center justify-between gap-4 border-t border-zenshi-border pt-3">
                       <div className="min-w-0">
                         <div className="text-xs font-medium text-zenshi-fg">
-                          {isZhMem
-                            ? "跨对话共享蜂群与子代理视图"
-                            : "Share Swarm & Subagents across conversations"}
+                          {t("settings.appearance.shareAgents")}
                         </div>
                         <div className="mt-0.5 text-[11px] text-zenshi-muted">
-                          {isZhMem
-                            ? "默认关闭：切换对话时仅显示当前对话关联的蜂群与子代理。"
-                            : "Off by default: switching conversations scopes Swarm and Subagents to the active chat."}
+                          {t("settings.appearance.shareAgentsDesc")}
                         </div>
                       </div>
                       <button
@@ -6408,11 +6719,7 @@ export function SettingsView({
                         role="switch"
                         data-testid="share-agents-switch"
                         aria-checked={settings.appearance.shareAgentsAcrossSessions === true}
-                        aria-label={
-                          isZhMem
-                            ? "跨对话共享蜂群与子代理视图"
-                            : "Share Swarm & Subagents across conversations"
-                        }
+                        aria-label={t("settings.appearance.shareAgents")}
                         onClick={() => {
                           void updateAppearance({
                             shareAgentsAcrossSessions: !(

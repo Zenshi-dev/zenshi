@@ -64,6 +64,10 @@ import { applyStudioThemeToRoot } from "../shared/theme-presets.js";
 import { ChatCanvas } from "./components/chat/ChatCanvas.js";
 import { SessionProgressBar } from "./components/chat/SessionProgressBar.js";
 import {
+  HorizonAuraCanvas,
+  type HorizonAuraPhase,
+} from "./components/chrome/HorizonAuraCanvas.js";
+import {
   TitleBar,
   ZenshiInkMark,
   type CelestialSkyVariant,
@@ -293,9 +297,10 @@ export function App({ client: injectedClient }: AppProps = {}) {
     readonly direction: SplitDirection;
   } | null>(null);
   const [splitSession, setSplitSession] = useState<SessionDetail | null>(null);
-  const [auraSettlePhase, setAuraSettlePhase] = useState<"idle" | "complete" | "error-halted">(
-    "idle",
-  );
+  const [auraSettlePhase, setAuraSettlePhase] = useState<
+    "idle" | "complete" | "long-task-complete" | "error-halted"
+  >("idle");
+  const runStartedAtRef = useRef<number>(0);
   const prevSessionStatusRef = useRef<string | null>(null);
   const settingsRef = useRef<DesktopSettings | null>(null);
   settingsRef.current = settings;
@@ -2382,11 +2387,21 @@ export function App({ client: injectedClient }: AppProps = {}) {
   useEffect(() => {
     const prev = prevSessionStatusRef.current;
     prevSessionStatusRef.current = currentSessionStatus;
+    if (prev !== "working" && currentSessionStatus === "working") {
+      runStartedAtRef.current = Date.now();
+    }
     if (prev === "working" && currentSessionStatus && currentSessionStatus !== "working") {
-      const nextPhase = currentSessionStatus === "error" ? "error-halted" : "complete";
+      const elapsedMs = runStartedAtRef.current > 0 ? Date.now() - runStartedAtRef.current : 0;
+      runStartedAtRef.current = 0;
+      const nextPhase =
+        currentSessionStatus === "error"
+          ? "error-halted"
+          : elapsedMs >= 15_000
+            ? "long-task-complete"
+            : "complete";
       setAuraSettlePhase(nextPhase);
       if (
-        nextPhase === "complete" &&
+        (nextPhase === "complete" || nextPhase === "long-task-complete") &&
         (settingsRef.current?.appearance.soundCues ?? true) &&
         !settingsRef.current?.appearance.reducedMotion
       ) {
@@ -2496,7 +2511,7 @@ export function App({ client: injectedClient }: AppProps = {}) {
     [activeSessionId, pendingApprovals, pendingQuestions],
   );
 
-  const auraPhase = useMemo(() => {
+  const auraPhase: HorizonAuraPhase = useMemo(() => {
     if (activeSessionNeedsDecision) return "awaiting-decision";
     if (currentSessionStatus === "working") return "running";
     if (currentSessionStatus === "error") return "error-halted";
@@ -2628,7 +2643,19 @@ export function App({ client: injectedClient }: AppProps = {}) {
         {...(activeSession?.summary.title
           ? { activeThreadTitle: activeSession.summary.title }
           : {})}
+        activeSessionPinned={Boolean(activeSession?.summary.pinned)}
+        activeSessionArchived={Boolean(activeSession?.summary.archived)}
+        activeSessionUnread={(activeSession?.summary.unreadCount ?? 0) > 0}
+        hasSplitPane={Boolean(splitPane)}
+        mascotStyle={settings.appearance.mascotStyle ?? "obsidian"}
         onRenameSession={handleRenameSession}
+        onTogglePinSession={handleTogglePinSession}
+        onToggleUnreadSession={handleToggleUnreadSession}
+        onToggleArchiveSession={handleToggleArchiveSession}
+        onSplitSession={handleSplitSession}
+        onCopySessionMeta={handleCopySessionMeta}
+        onDuplicateSession={handleDuplicateSession}
+        onOpenPlugins={() => setActiveSection("plugins")}
         streamerMode={settings.appearance.streamerMode === true}
         onToggleStreamerMode={() => {
           const nextStreamer = !(settings.appearance.streamerMode === true);
@@ -2849,11 +2876,11 @@ export function App({ client: injectedClient }: AppProps = {}) {
                   />
                 );
               })()}
-              <div
-                className="zenshi-conv-aura-host"
-                data-aura-phase={auraPhase}
-                data-testid="conv-horizon-aura"
-                aria-hidden="true"
+              <HorizonAuraCanvas
+                phase={auraPhase}
+                resolvedTheme={windowInfo.resolvedTheme}
+                surfacePalette={settings.appearance.surfacePalette ?? "default"}
+                reducedMotion={settings.appearance.reducedMotion}
               />
               <div
                 className={`relative z-10 flex min-h-0 flex-1 overflow-hidden ${

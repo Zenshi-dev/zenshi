@@ -15,9 +15,38 @@ import {
   type RoutingGroupConfig,
 } from "../../../shared/contracts.js";
 import { useI18n } from "../../lib/i18n.js";
+import {
+  DAYLIGHT_WAVE_PALETTE,
+  NIGHT_WAVE_PALETTE,
+  SAKURA_WAVE_PALETTE,
+  detectCurrentLiquidVariant,
+  spawnLiquidWave,
+} from "../../lib/liquid-fx.js";
 import { ModelBrandIcon } from "../common/ModelBrandIcon.js";
 
 export type ModelPickerViewMode = "list";
+
+const MAX_EFFORT_WAVE_SESSION_KEY = "zenshi.maxEffortWavePlayed.v1";
+let maxEffortWavePlayedMem = false;
+
+function consumeMaxEffortFirstTimeWave(): boolean {
+  if (maxEffortWavePlayedMem) return false;
+  try {
+    if (
+      typeof window !== "undefined" &&
+      window.sessionStorage?.getItem(MAX_EFFORT_WAVE_SESSION_KEY) === "1"
+    ) {
+      maxEffortWavePlayedMem = true;
+      return false;
+    }
+    maxEffortWavePlayedMem = true;
+    window.sessionStorage?.setItem(MAX_EFFORT_WAVE_SESSION_KEY, "1");
+    return true;
+  } catch {
+    maxEffortWavePlayedMem = true;
+    return true;
+  }
+}
 
 const EFFORT_STEPS: readonly ReasoningEffort[] = [
   "none",
@@ -231,6 +260,44 @@ export function PeriodicModelConsole({
     activeEndpoint && KNOWN_FIXED_NON_REASONING_RE.test(activeEndpoint.model),
   );
 
+  const triggerMaxEffortInhaleWave = (origin?: {
+    readonly clientX: number;
+    readonly clientY: number;
+  }) => {
+    if (typeof window === "undefined" || !consumeMaxEffortFirstTimeWave()) return;
+    const rect = sliderTrackRef.current?.getBoundingClientRect();
+    const ox =
+      origin?.clientX ?? (rect ? rect.left + rect.width - 14 : window.innerWidth * 0.5);
+    const oy =
+      origin?.clientY ?? (rect ? rect.top + rect.height / 2 : window.innerHeight - 120);
+    const variant = detectCurrentLiquidVariant();
+    spawnLiquidWave(ox, oy, variant === "dark", {
+      mode: "center",
+      peel: false,
+      palette:
+        variant === "sakura"
+          ? SAKURA_WAVE_PALETTE
+          : variant === "dark"
+            ? NIGHT_WAVE_PALETTE
+            : DAYLIGHT_WAVE_PALETTE,
+      anticDur: 0.34,
+      travelDur: 1.9,
+      totalDur: 2.95,
+    });
+  };
+
+  const applyEffortChange = (
+    next: ReasoningEffort,
+    origin?: { readonly clientX: number; readonly clientY: number },
+  ) => {
+    if (next === reasoningEffort) return;
+    const enteredMax = next === "max" && reasoningEffort !== "max";
+    onChangeReasoningEffort(next);
+    if (enteredMax) {
+      triggerMaxEffortInhaleWave(origin);
+    }
+  };
+
   const commitSliderPointer = (clientX: number, snapNearest = false) => {
     if (isEffortLocked) return;
     const el = sliderTrackRef.current;
@@ -244,9 +311,10 @@ export function PeriodicModelConsole({
       ? Math.round(ptrPct * (EFFORT_STEPS.length - 1))
       : detentTargetIndex(targetIdx, ptrPct, EFFORT_STEPS.length);
     const next = EFFORT_STEPS[idx] ?? "medium";
-    if (next !== reasoningEffort) {
-      onChangeReasoningEffort(next);
-    }
+    applyEffortChange(next, {
+      clientX: rect.left + 14 + usable * (idx / (EFFORT_STEPS.length - 1)),
+      clientY: rect.top + rect.height / 2,
+    });
   };
 
   const knobPosCss = `calc(14px + (100% - 28px) * ${visualPct.toFixed(4)})`;
@@ -529,11 +597,11 @@ export function PeriodicModelConsole({
                 if (ev.key === "ArrowRight" || ev.key === "ArrowUp") {
                   ev.preventDefault();
                   const next = EFFORT_STEPS[Math.min(EFFORT_STEPS.length - 1, targetIdx + 1)];
-                  if (next) onChangeReasoningEffort(next);
+                  if (next) applyEffortChange(next);
                 } else if (ev.key === "ArrowLeft" || ev.key === "ArrowDown") {
                   ev.preventDefault();
                   const next = EFFORT_STEPS[Math.max(0, targetIdx - 1)];
-                  if (next) onChangeReasoningEffort(next);
+                  if (next) applyEffortChange(next);
                 }
               }}
               onPointerDown={(ev) => {
@@ -615,7 +683,13 @@ export function PeriodicModelConsole({
                       aria-label={effortLabelFor(lv)}
                       onClick={(ev) => {
                         ev.stopPropagation();
-                        if (!isEffortLocked) onChangeReasoningEffort(lv);
+                        if (!isEffortLocked) {
+                          const r = ev.currentTarget.getBoundingClientRect();
+                          applyEffortChange(lv, {
+                            clientX: r.left + r.width / 2,
+                            clientY: r.top + r.height / 2,
+                          });
+                        }
                       }}
                       className="h-full flex-1 bg-transparent"
                     >

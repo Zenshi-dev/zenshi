@@ -1294,48 +1294,58 @@ button:disabled,
   pointer-events: none;
   z-index: 0;
   transform-origin: 50% 100%;
-  opacity: 0;
+  opacity: 1;
   transition: opacity 360ms var(--zenshi-ease-expo-out);
-  -webkit-mask-image: linear-gradient(to top, rgb(0 0 0 / 0.96) 0%, rgb(0 0 0 / 0.52) 48%, transparent 100%);
-  mask-image: linear-gradient(to top, rgb(0 0 0 / 0.96) 0%, rgb(0 0 0 / 0.52) 48%, transparent 100%);
+  -webkit-mask-image: linear-gradient(to top, rgb(0 0 0 / 0.96) 0%, rgb(0 0 0 / 0.56) 52%, transparent 100%);
+  mask-image: linear-gradient(to top, rgb(0 0 0 / 0.96) 0%, rgb(0 0 0 / 0.56) 52%, transparent 100%);
 }
 
-.zenshi-conv-aura-host[data-aura-phase="running"] {
-  opacity: 1;
+.zenshi-conv-aura-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
+.zenshi-conv-aura-host[data-aura-phase="idle"] {
+  background: radial-gradient(
+    86% 90% at 50% 104%,
+    color-mix(in srgb, var(--zenshi-primary) 7%, transparent) 0%,
+    transparent 76%
+  );
+}
+
+.zenshi-conv-aura-host[data-aura-phase="running"],
+.zenshi-conv-aura-host[data-aura-phase="start"] {
   background: radial-gradient(
     88% 95% at 50% 104%,
-    color-mix(in srgb, var(--zenshi-primary) 16%, transparent) 0%,
-    color-mix(in srgb, #0EA5E9 8%, transparent) 44%,
+    color-mix(in srgb, var(--zenshi-primary) 13%, transparent) 0%,
+    color-mix(in srgb, #0EA5E9 6%, transparent) 46%,
     transparent 82%
   );
-  animation: zenshi-aura-breathe 3.4s ease-in-out infinite;
 }
 
 .zenshi-conv-aura-host[data-aura-phase="awaiting-decision"] {
-  opacity: 1;
   background: radial-gradient(
     88% 95% at 50% 104%,
-    color-mix(in srgb, #F59E0B 18%, transparent) 0%,
-    color-mix(in srgb, var(--zenshi-warning) 9%, transparent) 44%,
-    transparent 82%
+    color-mix(in srgb, #F59E0B 14%, transparent) 0%,
+    transparent 80%
   );
-  animation: zenshi-aura-breathe 2.8s ease-in-out infinite;
 }
 
 .zenshi-conv-aura-host[data-aura-phase="error-halted"] {
-  opacity: 0.92;
   background: radial-gradient(
     86% 92% at 50% 104%,
-    color-mix(in srgb, var(--zenshi-danger) 17%, transparent) 0%,
+    color-mix(in srgb, var(--zenshi-danger) 14%, transparent) 0%,
     transparent 78%
   );
 }
 
-.zenshi-conv-aura-host[data-aura-phase="complete"] {
-  opacity: 0.55;
+.zenshi-conv-aura-host[data-aura-phase="complete"],
+.zenshi-conv-aura-host[data-aura-phase="long-task-complete"] {
   background: radial-gradient(
     86% 90% at 50% 104%,
-    color-mix(in srgb, var(--zenshi-success) 14%, transparent) 0%,
+    color-mix(in srgb, var(--zenshi-success) 12%, transparent) 0%,
     transparent 78%
   );
 }
@@ -1368,206 +1378,238 @@ body.zenshi-liquid-emerging main {
   animation: zenshi-liquid-emerge 360ms var(--zenshi-ease-expo-out) both;
 }
 
+/* ============================================================================
+   Sleeping-Mascot Bed Theme Toggle Switch (Zen / Shi Awake, Sakura Nap, Sleep)
+   ========================================================================== */
+@keyframes zenshi-bed-blink {
+  0%, 44%, 48%, 100% {
+    transform: scaleY(1);
+  }
+  46% {
+    transform: scaleY(0.18);
+  }
+}
+
+@keyframes zenshi-bed-breathe {
+  0%, 100% {
+    transform: translateX(38px) rotate(90deg) scale(1);
+  }
+  50% {
+    transform: translateX(38px) rotate(90deg) scale(1.03);
+  }
+}
+
+@keyframes zenshi-bed-zzz {
+  0% {
+    opacity: 0;
+    transform: translate(0, 1px) scale(0.75);
+  }
+  30%, 70% {
+    opacity: 0.9;
+  }
+  100% {
+    opacity: 0;
+    transform: translate(4px, -7px) scale(1.05);
+  }
+}
+
 .zenshi-celestial-switch {
-  font-size: 13px;
   position: relative;
   display: inline-block;
-  width: 5.5em;
-  height: 2.2em;
-  min-width: 5.5em;
+  width: 68px;
+  height: 30px;
+  min-width: 68px;
   padding: 0;
   border: 0;
   border-radius: var(--zenshi-radius-full);
   background: transparent;
-  box-shadow: 0 1px 6px rgb(0 0 0 / 0.12);
   cursor: pointer;
   vertical-align: middle;
   flex-shrink: 0;
   overflow: visible;
+  outline: none;
 }
 
-.zenshi-celestial-switch .z-ts-slider {
-  position: absolute;
-  inset: 0;
-  background: #23242C;
-  border: 1px solid rgb(255 255 255 / 0.14);
-  transition: background 380ms ease, border-color 380ms ease;
+.zenshi-celestial-switch:focus-visible {
+  box-shadow: 0 0 0 2px var(--zenshi-focus-ring);
+}
+
+.zenshi-celestial-switch .z-bed-track {
+  position: relative;
+  display: block;
+  width: 100%;
+  height: 100%;
   border-radius: var(--zenshi-radius-full);
   overflow: hidden;
+  border: 1px solid rgb(16 17 20 / 0.12);
+  background: #DFDFD8;
+  box-shadow: inset 0 1px 2px rgb(0 0 0 / 0.08);
+  transition: background-color 360ms var(--zenshi-ease-expo-out),
+    border-color 360ms var(--zenshi-ease-expo-out),
+    box-shadow 360ms ease;
+}
+
+.zenshi-celestial-switch.is-pink .z-bed-track {
+  background: #F6D2E2;
+  border-color: rgb(214 51 108 / 0.24);
+}
+
+.zenshi-celestial-switch.is-night .z-bed-track {
+  background: #1B1D23;
+  border-color: rgb(255 255 255 / 0.14);
+  box-shadow: inset 0 1px 3px rgb(0 0 0 / 0.42);
+}
+
+/* Two-tone quilted blanket sweeping across from the left */
+.zenshi-celestial-switch .z-bed-blanket {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: -46px;
+  width: 52px;
+  border-radius: 0 var(--zenshi-radius-full) var(--zenshi-radius-full) 0;
+  background: #2563C9;
+  box-shadow: inset -6px 0 0 0 #58B9FF, 2px 0 6px rgb(0 0 0 / 0.14);
+  transform: translateX(0);
+  transition: transform 380ms cubic-bezier(0.22, 1, 0.36, 1),
+    background-color 320ms ease,
+    box-shadow 320ms ease;
+  z-index: 3;
+  pointer-events: none;
+}
+
+.zenshi-celestial-switch.is-pink .z-bed-blanket {
+  background: #EC629E;
+  box-shadow: inset -6px 0 0 0 #FBCFE8, 2px 0 6px rgb(190 24 93 / 0.18);
+  transform: translateX(26px);
+}
+
+.zenshi-celestial-switch.is-night .z-bed-blanket {
+  background: #2563C9;
+  box-shadow: inset -7px 0 0 0 #58B9FF, 2px 0 8px rgb(0 0 0 / 0.28);
+  transform: translateX(42px);
+}
+
+/* Circular white pillow/thumb housing our pixel mascot Zen / Shi */
+.zenshi-celestial-switch .z-bed-knob {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 24px;
+  height: 24px;
+  border-radius: var(--zenshi-radius-full);
+  background: #FFFFFF;
+  box-shadow: 0 1px 4px rgb(0 0 0 / 0.16), inset 0 1px 0 rgb(255 255 255 / 0.9);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transform: translateX(0) rotate(0deg);
+  transition: transform 380ms cubic-bezier(0.22, 1, 0.36, 1),
+    background-color 320ms ease,
+    box-shadow 320ms ease;
+  z-index: 2;
+  pointer-events: none;
+}
+
+.zenshi-celestial-switch.is-pink .z-bed-knob {
+  background: #FFF9FC;
+  transform: translateX(19px) rotate(12deg);
+}
+
+.zenshi-celestial-switch.is-night .z-bed-knob {
+  background: #E9EEF6;
+  transform: translateX(38px) rotate(90deg);
+  animation: zenshi-bed-breathe 3.6s ease-in-out 500ms infinite;
+}
+
+.zenshi-celestial-switch .z-bed-mascot {
+  width: 20px;
+  height: 20px;
+  image-rendering: pixelated;
   display: block;
 }
 
+/* Eye expressions: awake pill eyes, cozy nap arcs, peaceful sleeping arcs, drowsy wake peek */
+.zenshi-celestial-switch .z-bed-eyes-awake {
+  opacity: 1;
+  transform-origin: 50% 50%;
+  animation: zenshi-bed-blink 5.2s ease-in-out infinite;
+  transition: opacity 180ms ease;
+}
+.zenshi-celestial-switch .z-bed-eyes-sleep {
+  opacity: 0;
+  transition: opacity 180ms ease;
+}
+.zenshi-celestial-switch .z-bed-eyes-nap {
+  opacity: 0;
+  transition: opacity 180ms ease;
+}
+.zenshi-celestial-switch .z-bed-eyes-peek {
+  opacity: 0;
+  transition: opacity 140ms ease;
+}
+
+.zenshi-celestial-switch.is-pink .z-bed-eyes-awake,
+.zenshi-celestial-switch.is-night .z-bed-eyes-awake {
+  opacity: 0;
+  animation: none;
+}
+.zenshi-celestial-switch.is-pink .z-bed-eyes-nap {
+  opacity: 1;
+}
+.zenshi-celestial-switch.is-night .z-bed-eyes-sleep {
+  opacity: 1;
+}
+.zenshi-celestial-switch.is-waking .z-bed-eyes-awake {
+  opacity: 0;
+}
+.zenshi-celestial-switch.is-waking .z-bed-eyes-peek {
+  opacity: 1;
+}
+
+/* Subtle floating z sleep indicator during night mode */
+.zenshi-celestial-switch .z-bed-zzz {
+  position: absolute;
+  right: 7px;
+  top: 2px;
+  font-family: var(--zenshi-font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+  color: #7CC8FF;
+  opacity: 0;
+  transform: scale(0.75);
+  transform-origin: 50% 50%;
+  pointer-events: none;
+  z-index: 4;
+}
+.zenshi-celestial-switch.is-night .z-bed-zzz {
+  animation: zenshi-bed-zzz 2.6s ease-in-out infinite;
+}
+
+/* Subtle click-stop indicator dots on hover */
 .zenshi-celestial-switch .z-ts-stop {
   position: absolute;
   top: 50%;
-  width: 0.24em;
-  height: 0.24em;
+  width: 3px;
+  height: 3px;
   border-radius: var(--zenshi-radius-full);
   transform: translateY(-50%);
-  background: rgb(255 255 255 / 0.36);
+  background: rgb(16 17 20 / 0.24);
   opacity: 0;
-  transition: opacity 200ms ease;
+  transition: opacity 180ms ease;
   pointer-events: none;
   z-index: 1;
+}
+.zenshi-celestial-switch.is-night .z-ts-stop {
+  background: rgb(255 255 255 / 0.34);
 }
 .zenshi-celestial-switch:hover .z-ts-stop {
   opacity: 0.72;
 }
-.zenshi-celestial-switch .z-ts-stop-day {
-  left: 0.98em;
-}
-.zenshi-celestial-switch .z-ts-stop-pink {
-  left: 2.63em;
-}
-.zenshi-celestial-switch .z-ts-stop-night {
-  left: 4.28em;
-}
-
-.zenshi-celestial-switch .z-ts-knob {
-  position: absolute;
-  height: 1.32em;
-  width: 1.32em;
-  border-radius: var(--zenshi-radius-full);
-  left: 0.44em;
-  top: 50%;
-  margin-top: -0.66em;
-  z-index: 3;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  transition: transform 360ms var(--zenshi-ease-expo-out),
-    box-shadow 360ms ease,
-    background 360ms ease;
-  pointer-events: none;
-}
-
-.zenshi-celestial-switch.is-day .z-ts-slider {
-  background: linear-gradient(135deg, #00A2FF 0%, #38BDF8 100%);
-  border-color: rgb(0 125 210 / 0.26);
-}
-.zenshi-celestial-switch.is-day .z-ts-knob {
-  transform: translateX(0);
-  background: radial-gradient(circle at 35% 35%, #FFF5A8 0%, #FFCF48 65%, #F59E0B 100%);
-  box-shadow: 0 0 10px rgb(255 207 72 / 0.65), inset 0 1px 1px rgb(255 255 255 / 0.65);
-}
-
-.zenshi-celestial-switch.is-pink .z-ts-slider {
-  background: linear-gradient(135deg, #FF9EC2 0%, #F472B6 54%, #FBCFE8 100%);
-  border-color: rgb(214 51 108 / 0.3);
-}
-.zenshi-celestial-switch.is-pink .z-ts-knob {
-  transform: translateX(1.65em);
-  background: #FFFBFD;
-  box-shadow: 0 1px 8px rgb(190 24 93 / 0.34), inset 0 0 0 1px rgb(244 114 182 / 0.28);
-}
-
-.zenshi-celestial-switch.is-night .z-ts-slider {
-  background: linear-gradient(135deg, #1D1E26 0%, #2C2D38 100%);
-  border-color: rgb(255 255 255 / 0.14);
-}
-.zenshi-celestial-switch.is-night .z-ts-knob {
-  transform: translateX(3.3em);
-  background: transparent;
-  box-shadow: inset -5px -3px 0 0 #FFFFFF;
-}
-
-.zenshi-celestial-switch .z-ts-blossom {
-  width: 0.92em;
-  height: 0.92em;
-  opacity: 0;
-  transform: scale(0.45) rotate(-35deg);
-  transition: opacity 280ms ease, transform 360ms var(--zenshi-ease-expo-out);
-}
-.zenshi-celestial-switch.is-pink .z-ts-blossom {
-  opacity: 1;
-  transform: scale(1) rotate(0deg);
-}
-
-.zenshi-celestial-switch .z-ts-petal {
-  position: absolute;
-  width: 0.42em;
-  height: 0.26em;
-  border-radius: var(--zenshi-radius-full);
-  background: rgb(255 255 255 / 0.85);
-  opacity: 0;
-  transition: opacity 320ms ease, transform 360ms ease;
-  pointer-events: none;
-  z-index: 2;
-}
-.zenshi-celestial-switch .z-ts-petal-1 {
-  left: 0.72em;
-  top: 0.52em;
-  transform: rotate(-28deg) translateY(3px);
-}
-.zenshi-celestial-switch .z-ts-petal-2 {
-  left: 1.05em;
-  top: 1.32em;
-  width: 0.32em;
-  height: 0.2em;
-  transform: rotate(22deg) translateY(3px);
-}
-.zenshi-celestial-switch .z-ts-petal-3 {
-  right: 0.78em;
-  top: 0.62em;
-  transform: rotate(32deg) translateY(3px);
-}
-.zenshi-celestial-switch .z-ts-petal-4 {
-  right: 1.08em;
-  top: 1.36em;
-  width: 0.3em;
-  height: 0.18em;
-  transform: rotate(-20deg) translateY(3px);
-}
-.zenshi-celestial-switch.is-pink .z-ts-petal {
-  opacity: 0.92;
-  transform: translateY(0) rotate(0deg);
-}
-
-.zenshi-celestial-switch .z-ts-star {
-  background-color: #FFFFFF;
-  border-radius: var(--zenshi-radius-full);
-  position: absolute;
-  width: 0.25em;
-  height: 0.25em;
-  transition: opacity 360ms ease;
-  opacity: 0;
-  z-index: 2;
-}
-.zenshi-celestial-switch .z-ts-star-1 {
-  left: 0.9em;
-  top: 0.52em;
-}
-.zenshi-celestial-switch .z-ts-star-2 {
-  left: 1.75em;
-  top: 1.32em;
-  width: 0.2em;
-  height: 0.2em;
-}
-.zenshi-celestial-switch .z-ts-star-3 {
-  left: 2.35em;
-  top: 0.68em;
-}
-.zenshi-celestial-switch.is-night .z-ts-star {
-  opacity: 0.95;
-}
-
-.zenshi-celestial-switch .z-ts-cloud {
-  width: 2.45em;
-  height: auto;
-  position: absolute;
-  bottom: 0.14em;
-  right: 0.42em;
-  color: #FFFFFF;
-  opacity: 0;
-  transition: opacity 360ms ease, transform 360ms ease;
-  transform: translateX(4px);
-  pointer-events: none;
-  z-index: 2;
-}
-.zenshi-celestial-switch.is-day .z-ts-cloud {
-  opacity: 0.96;
-  transform: translateX(0);
-}
+.zenshi-celestial-switch .z-ts-stop-day { left: 12px; }
+.zenshi-celestial-switch .z-ts-stop-pink { left: 32px; }
+.zenshi-celestial-switch .z-ts-stop-night { left: 52px; }
 
 /* ============================================================================
    Zenshi 6-Step Luminous Token Heatmap Ramp (Accent-Linked Polarity)

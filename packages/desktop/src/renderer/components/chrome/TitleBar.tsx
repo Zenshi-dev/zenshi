@@ -1,17 +1,27 @@
 import { useEffect, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
 import {
   AlertTriangle,
+  Archive,
+  ArchiveRestore,
   ArrowLeft,
   ArrowRight,
   Check,
   ChevronDown,
+  ChevronRight,
+  Columns2,
   Command,
   Copy,
+  GitFork,
   Globe,
+  MessageSquare,
   Minus,
   MoreVertical,
   PanelLeft,
   PanelRight,
+  Pencil,
+  Pin,
+  PinOff,
+  Plug,
   Plus,
   Search,
   Settings,
@@ -23,6 +33,7 @@ import type {
   AppIconId,
   AppUpdaterState,
   LocaleMode,
+  MascotCompanionStyle,
   ResolvedTheme,
   SessionSummary,
   SidebarSectionId,
@@ -52,7 +63,22 @@ export interface TitleBarProps {
   readonly activeSection: SidebarSectionId;
   readonly activeSessionId?: string | null;
   readonly activeThreadTitle?: string;
+  readonly activeSessionPinned?: boolean;
+  readonly activeSessionArchived?: boolean;
+  readonly activeSessionUnread?: boolean;
+  readonly hasSplitPane?: boolean;
+  readonly mascotStyle?: MascotCompanionStyle;
   readonly onRenameSession?: (sessionId: string, title: string) => void;
+  readonly onTogglePinSession?: (sessionId: string) => void;
+  readonly onToggleUnreadSession?: (sessionId: string, unread?: boolean) => void;
+  readonly onToggleArchiveSession?: (sessionId: string, archived?: boolean) => void;
+  readonly onSplitSession?: (
+    sessionId: string,
+    action: "right" | "down" | "replace-new" | "remove",
+  ) => void;
+  readonly onCopySessionMeta?: (label: string, value: string) => void;
+  readonly onDuplicateSession?: (sessionId: string, openInSplit?: "horizontal" | "vertical") => void;
+  readonly onOpenPlugins?: () => void;
   readonly streamerMode?: boolean;
   readonly onToggleStreamerMode?: () => void;
   readonly activeAgentCount: number;
@@ -199,7 +225,19 @@ export function TitleBar({
   activeSection,
   activeSessionId = null,
   activeThreadTitle,
+  activeSessionPinned = false,
+  activeSessionArchived = false,
+  activeSessionUnread = false,
+  hasSplitPane = false,
+  mascotStyle = "obsidian",
   onRenameSession,
+  onTogglePinSession,
+  onToggleUnreadSession,
+  onToggleArchiveSession,
+  onSplitSession,
+  onCopySessionMeta,
+  onDuplicateSession,
+  onOpenPlugins,
   streamerMode = false,
   onToggleStreamerMode,
   activeAgentCount,
@@ -232,6 +270,8 @@ export function TitleBar({
   const { t, locale, mode } = useI18n();
   const [brandMenuOpen, setBrandMenuOpen] = useState(false);
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+  const [activeSubmenu, setActiveSubmenu] = useState<null | "split" | "copy" | "fork">(null);
+  const [isWakingMascot, setIsWakingMascot] = useState(false);
   const [allLocalesOpen, setAllLocalesOpen] = useState(false);
   const [langFilter, setLangFilter] = useState("");
   const [updateTooltipOpen, setUpdateTooltipOpen] = useState(false);
@@ -286,6 +326,35 @@ export function TitleBar({
       : surfacePalette === "sakura"
         ? "sakura"
         : "light";
+
+  const prevVariantRef = useRef<CelestialSkyVariant>(activeCelestialVariant);
+  useEffect(() => {
+    const prev = prevVariantRef.current;
+    prevVariantRef.current = activeCelestialVariant;
+    if (prev === "dark" && activeCelestialVariant === "light") {
+      setIsWakingMascot(true);
+      const t = window.setTimeout(() => setIsWakingMascot(false), 480);
+      return () => window.clearTimeout(t);
+    }
+    return undefined;
+  }, [activeCelestialVariant]);
+
+  useEffect(() => {
+    if (!moreMenuOpen) setActiveSubmenu(null);
+  }, [moreMenuOpen]);
+
+  const mascotBodyColor =
+    mascotStyle === "cobalt"
+      ? "var(--zenshi-spirit-cobalt-body, #3B82F6)"
+      : "var(--zenshi-spirit-body, #181B22)";
+  const mascotHighlightColor =
+    mascotStyle === "cobalt"
+      ? "var(--zenshi-spirit-cobalt-highlight, #60A5FA)"
+      : "var(--zenshi-spirit-highlight, #2D3340)";
+  const mascotEyeColor =
+    mascotStyle === "cobalt"
+      ? "var(--zenshi-spirit-cobalt-eye, #FFFFFF)"
+      : "var(--zenshi-spirit-eye, #FFFFFF)";
 
   const handleCelestialClick = (ev: ReactMouseEvent<HTMLButtonElement>) => {
     const rect = ev.currentTarget.getBoundingClientRect();
@@ -688,16 +757,300 @@ export function TitleBar({
               className="absolute top-full right-0 z-50 mt-1.5 w-72 rounded-xl border border-zenshi-border-strong bg-zenshi-card p-3 text-xs"
               style={{ boxShadow: "var(--zenshi-shadow-md)" }}
             >
-              {/* Row 1: Celestial 3-State Sky Switch (Daylight / Sakura / Night) + System Pill */}
+              {/* Active Conversation Actions (aligned with desktop quick menu) */}
+              {activeSessionId && activeSection === "chat" ? (
+                <div
+                  data-testid="titlebar-session-actions"
+                  className="mb-2.5 space-y-0.5 border-b border-zenshi-border pb-2"
+                >
+                  {onRenameSession ? (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setMoreMenuOpen(false);
+                        setTitleDraft(activeThreadTitle ?? "");
+                        setEditingTitle(true);
+                      }}
+                      className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-zenshi-fg-secondary transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg motion-reduce:transition-none"
+                    >
+                      <Pencil className="h-3.5 w-3.5 text-zenshi-muted" aria-hidden="true" />
+                      <span>{isZh ? "重命名" : "Rename"}</span>
+                    </button>
+                  ) : null}
+
+                  {onTogglePinSession ? (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        onTogglePinSession(activeSessionId);
+                        setMoreMenuOpen(false);
+                      }}
+                      className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-zenshi-fg-secondary transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg motion-reduce:transition-none"
+                    >
+                      {activeSessionPinned ? (
+                        <PinOff className="h-3.5 w-3.5 text-zenshi-muted" aria-hidden="true" />
+                      ) : (
+                        <Pin className="h-3.5 w-3.5 text-zenshi-muted" aria-hidden="true" />
+                      )}
+                      <span>
+                        {activeSessionPinned
+                          ? isZh
+                            ? "取消固定"
+                            : "Unpin"
+                          : isZh
+                            ? "固定对话"
+                            : "Pin"}
+                      </span>
+                    </button>
+                  ) : null}
+
+                  {onToggleUnreadSession ? (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        onToggleUnreadSession(activeSessionId, !activeSessionUnread);
+                        setMoreMenuOpen(false);
+                      }}
+                      className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-zenshi-fg-secondary transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg motion-reduce:transition-none"
+                    >
+                      <MessageSquare className="h-3.5 w-3.5 text-zenshi-muted" aria-hidden="true" />
+                      <span>
+                        {activeSessionUnread
+                          ? isZh
+                            ? "标记为已读"
+                            : "Mark as read"
+                          : isZh
+                            ? "标记为未读"
+                            : "Mark as unread"}
+                      </span>
+                    </button>
+                  ) : null}
+
+                  {onToggleArchiveSession ? (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        onToggleArchiveSession(activeSessionId, !activeSessionArchived);
+                        setMoreMenuOpen(false);
+                      }}
+                      className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-zenshi-fg-secondary transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg motion-reduce:transition-none"
+                    >
+                      {activeSessionArchived ? (
+                        <ArchiveRestore className="h-3.5 w-3.5 text-zenshi-muted" aria-hidden="true" />
+                      ) : (
+                        <Archive className="h-3.5 w-3.5 text-zenshi-muted" aria-hidden="true" />
+                      )}
+                      <span>
+                        {activeSessionArchived
+                          ? isZh
+                            ? "取消归档"
+                            : "Unarchive"
+                          : isZh
+                            ? "归档"
+                            : "Archive"}
+                      </span>
+                    </button>
+                  ) : null}
+
+                  {onSplitSession || onCopySessionMeta || onDuplicateSession || onOpenPlugins ? (
+                    <div className="my-1 border-t border-zenshi-border pt-1 space-y-0.5">
+                      {onSplitSession ? (
+                        <div>
+                          <button
+                            type="button"
+                            role="menuitem"
+                            aria-expanded={activeSubmenu === "split"}
+                            onClick={() => setActiveSubmenu((v) => (v === "split" ? null : "split"))}
+                            className="flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-zenshi-fg-secondary transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg motion-reduce:transition-none"
+                          >
+                            <span className="inline-flex items-center gap-2">
+                              <Columns2 className="h-3.5 w-3.5 text-zenshi-muted" aria-hidden="true" />
+                              <span>{isZh ? "分屏" : "Split"}</span>
+                            </span>
+                            <ChevronRight
+                              className={`h-3.5 w-3.5 text-zenshi-muted transition-transform duration-150 ${activeSubmenu === "split" ? "rotate-90" : ""}`}
+                              aria-hidden="true"
+                            />
+                          </button>
+                          {activeSubmenu === "split" ? (
+                            <div className="ml-5 mt-0.5 space-y-0.5 border-l border-zenshi-border pl-2">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  onSplitSession(activeSessionId, "right");
+                                  setMoreMenuOpen(false);
+                                }}
+                                className="flex w-full items-center rounded-md px-2 py-1 text-left text-[11px] text-zenshi-fg-secondary hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg"
+                              >
+                                {isZh ? "向右分屏" : "Split right"}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  onSplitSession(activeSessionId, "down");
+                                  setMoreMenuOpen(false);
+                                }}
+                                className="flex w-full items-center rounded-md px-2 py-1 text-left text-[11px] text-zenshi-fg-secondary hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg"
+                              >
+                                {isZh ? "向下分屏" : "Split down"}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  onSplitSession(activeSessionId, "replace-new");
+                                  setMoreMenuOpen(false);
+                                }}
+                                className="flex w-full items-center rounded-md px-2 py-1 text-left text-[11px] text-zenshi-fg-secondary hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg"
+                              >
+                                {isZh ? "新对话分屏" : "New split session"}
+                              </button>
+                              {hasSplitPane ? (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    onSplitSession(activeSessionId, "remove");
+                                    setMoreMenuOpen(false);
+                                  }}
+                                  className="flex w-full items-center rounded-md px-2 py-1 text-left text-[11px] text-zenshi-danger hover:bg-[var(--zenshi-hover)]"
+                                >
+                                  {isZh ? "关闭分屏" : "Close split"}
+                                </button>
+                              ) : null}
+                            </div>
+                          ) : null}
+                        </div>
+                      ) : null}
+
+                      {onCopySessionMeta ? (
+                        <div>
+                          <button
+                            type="button"
+                            role="menuitem"
+                            aria-expanded={activeSubmenu === "copy"}
+                            onClick={() => setActiveSubmenu((v) => (v === "copy" ? null : "copy"))}
+                            className="flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-zenshi-fg-secondary transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg motion-reduce:transition-none"
+                          >
+                            <span className="inline-flex items-center gap-2">
+                              <Copy className="h-3.5 w-3.5 text-zenshi-muted" aria-hidden="true" />
+                              <span>{isZh ? "复制" : "Copy"}</span>
+                            </span>
+                            <ChevronRight
+                              className={`h-3.5 w-3.5 text-zenshi-muted transition-transform duration-150 ${activeSubmenu === "copy" ? "rotate-90" : ""}`}
+                              aria-hidden="true"
+                            />
+                          </button>
+                          {activeSubmenu === "copy" ? (
+                            <div className="ml-5 mt-0.5 space-y-0.5 border-l border-zenshi-border pl-2">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  onCopySessionMeta(isZh ? "已复制标题" : "Copied title", activeThreadTitle ?? "");
+                                  setMoreMenuOpen(false);
+                                }}
+                                className="flex w-full items-center rounded-md px-2 py-1 text-left text-[11px] text-zenshi-fg-secondary hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg"
+                              >
+                                {isZh ? "复制标题" : "Copy title"}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  onCopySessionMeta(isZh ? "已复制会话 ID" : "Copied session ID", activeSessionId);
+                                  setMoreMenuOpen(false);
+                                }}
+                                className="flex w-full items-center rounded-md px-2 py-1 text-left text-[11px] text-zenshi-fg-secondary hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg"
+                              >
+                                {isZh ? "复制会话 ID" : "Copy session ID"}
+                              </button>
+                            </div>
+                          ) : null}
+                        </div>
+                      ) : null}
+
+                      {onDuplicateSession ? (
+                        <div>
+                          <button
+                            type="button"
+                            role="menuitem"
+                            aria-expanded={activeSubmenu === "fork"}
+                            onClick={() => setActiveSubmenu((v) => (v === "fork" ? null : "fork"))}
+                            className="flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-zenshi-fg-secondary transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg motion-reduce:transition-none"
+                          >
+                            <span className="inline-flex items-center gap-2">
+                              <GitFork className="h-3.5 w-3.5 text-zenshi-muted" aria-hidden="true" />
+                              <span>Fork</span>
+                            </span>
+                            <ChevronRight
+                              className={`h-3.5 w-3.5 text-zenshi-muted transition-transform duration-150 ${activeSubmenu === "fork" ? "rotate-90" : ""}`}
+                              aria-hidden="true"
+                            />
+                          </button>
+                          {activeSubmenu === "fork" ? (
+                            <div className="ml-5 mt-0.5 space-y-0.5 border-l border-zenshi-border pl-2">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  onDuplicateSession(activeSessionId);
+                                  setMoreMenuOpen(false);
+                                }}
+                                className="flex w-full items-center rounded-md px-2 py-1 text-left text-[11px] text-zenshi-fg-secondary hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg"
+                              >
+                                {isZh ? "Fork 为新对话" : "Fork conversation"}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  onDuplicateSession(activeSessionId, "horizontal");
+                                  setMoreMenuOpen(false);
+                                }}
+                                className="flex w-full items-center rounded-md px-2 py-1 text-left text-[11px] text-zenshi-fg-secondary hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg"
+                              >
+                                {isZh ? "在右侧分屏 Fork" : "Fork in right split"}
+                              </button>
+                            </div>
+                          ) : null}
+                        </div>
+                      ) : null}
+
+                      {onOpenPlugins ? (
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            onOpenPlugins();
+                            setMoreMenuOpen(false);
+                          }}
+                          className="flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-zenshi-fg-secondary transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg motion-reduce:transition-none"
+                        >
+                          <span className="inline-flex items-center gap-2">
+                            <Plug className="h-3.5 w-3.5 text-zenshi-muted" aria-hidden="true" />
+                            <span>{isZh ? "插件" : "Plugins"}</span>
+                          </span>
+                          <ChevronRight className="h-3.5 w-3.5 text-zenshi-muted" aria-hidden="true" />
+                        </button>
+                      ) : null}
+                    </div>
+                  ) : null}
+                </div>
+              ) : null}
+
+              {/* Row 1: Sleeping-Mascot 3-State Theme Switch (Awake Light / Sakura Nap / Sleep Dark) + System Pill */}
               <div className="flex items-center justify-between gap-2">
                 <span className="truncate font-medium text-zenshi-fg">
                   {activeCelestialVariant === "sakura"
                     ? isZh
-                      ? "樱粉昼光"
-                      : "Sakura Daylight"
+                      ? "粉色"
+                      : "Sakura"
                     : activeCelestialVariant === "dark"
-                      ? t("settings.theme.dark")
-                      : t("settings.theme.light")}
+                      ? isZh
+                        ? "黑色"
+                        : "Dark"
+                      : isZh
+                        ? "浅色"
+                        : "Light"}
                 </span>
 
                 <div className="flex shrink-0 items-center gap-1.5">
@@ -721,10 +1074,11 @@ export function TitleBar({
                     onClick={handleCelestialClick}
                     data-testid="celestial-sky-switch"
                     data-theme-state={activeCelestialVariant}
+                    data-mascot-style={mascotStyle}
                     aria-label={
                       isZh
-                        ? "切换白天、樱粉或黑夜主题"
-                        : "Switch Daylight, Sakura, or Night theme"
+                        ? "切换浅色、粉色或黑色主题"
+                        : "Switch Light, Sakura, or Dark theme"
                     }
                     className={`zenshi-celestial-switch ${
                       activeCelestialVariant === "dark"
@@ -732,121 +1086,85 @@ export function TitleBar({
                         : activeCelestialVariant === "sakura"
                           ? "is-pink"
                           : "is-day"
-                    }`}
+                    }${isWakingMascot ? " is-waking" : ""}`}
                   >
-                    <span className="z-ts-slider">
+                    <span className="z-bed-track">
                       <span className="z-ts-stop z-ts-stop-day" />
                       <span className="z-ts-stop z-ts-stop-pink" />
                       <span className="z-ts-stop z-ts-stop-night" />
-                      <span className="z-ts-star z-ts-star-1" />
-                      <span className="z-ts-star z-ts-star-2" />
-                      <span className="z-ts-star z-ts-star-3" />
-                      <span className="z-ts-petal z-ts-petal-1" />
-                      <span className="z-ts-petal z-ts-petal-2" />
-                      <span className="z-ts-petal z-ts-petal-3" />
-                      <span className="z-ts-petal z-ts-petal-4" />
-                      <svg
-                        viewBox="0 0 16 16"
-                        className="z-ts-cloud"
-                        aria-hidden="true"
-                      >
-                        <path
-                          fill="currentColor"
-                          d="m13.45 10.65c-.18 0-.35.02-.52.07-.32-1.15-1.37-2-2.63-2-.25 0-.49.04-.72.1-.53-.92-1.52-1.55-2.66-1.55-1.7 0-3.08 1.38-3.08 3.08 0 .14.01.28.03.41-.89.22-1.55 1.02-1.55 1.98 0 1.13.91 2.04 2.04 2.04h9.09c1.13 0 2.04-.91 2.04-2.04 0-1.13-.91-2.09-2.04-2.09z"
-                        />
-                      </svg>
-                      <span className="z-ts-knob">
+                      {/* Two-tone cobalt/sky-blue (or sakura) blanket sweeping from the left */}
+                      <span className="z-bed-blanket" aria-hidden="true" />
+                      {/* Circular white pillow/thumb housing our pixel mascot Zen / Shi */}
+                      <span className="z-bed-knob" aria-hidden="true">
                         <svg
-                          viewBox="0 0 24 24"
-                          className="z-ts-blossom"
+                          viewBox="0 0 16 16"
+                          className="z-bed-mascot"
                           aria-hidden="true"
                         >
-                          <g fill="var(--zenshi-syntax-tag)">
-                            <ellipse cx="12" cy="6.2" rx="2.7" ry="4.4" />
-                            <ellipse
-                              cx="12"
-                              cy="6.2"
-                              rx="2.7"
-                              ry="4.4"
-                              transform="rotate(72 12 12)"
-                            />
-                            <ellipse
-                              cx="12"
-                              cy="6.2"
-                              rx="2.7"
-                              ry="4.4"
-                              transform="rotate(144 12 12)"
-                            />
-                            <ellipse
-                              cx="12"
-                              cy="6.2"
-                              rx="2.7"
-                              ry="4.4"
-                              transform="rotate(216 12 12)"
-                            />
-                            <ellipse
-                              cx="12"
-                              cy="6.2"
-                              rx="2.7"
-                              ry="4.4"
-                              transform="rotate(288 12 12)"
-                            />
+                          {/* Chamfered pixel mascot silhouette (Zen dark or Shi cobalt) */}
+                          <rect x="3" y="3" width="10" height="1" fill={mascotHighlightColor} />
+                          <rect x="2" y="4" width="12" height="8" fill={mascotBodyColor} />
+                          <rect x="3" y="12" width="10" height="1" fill={mascotBodyColor} />
+                          {/* Awake: vertical pill eyes with catchlight */}
+                          <g className="z-bed-eyes-awake">
+                            <rect x="4" y="6" width="2" height="4" rx="0.8" fill={mascotEyeColor} />
+                            <rect x="10" y="6" width="2" height="4" rx="0.8" fill={mascotEyeColor} />
                           </g>
-                          <circle cx="12" cy="12" r="2.1" fill="var(--zenshi-warning)" />
+                          {/* Sakura nap: gentle smiling squint */}
+                          <g className="z-bed-eyes-nap" fill="none" stroke={mascotEyeColor} strokeWidth="1.2" strokeLinecap="round">
+                            <path d="M4 8.5Q5 6.8 6 8.5" />
+                            <path d="M10 8.5Q11 6.8 12 8.5" />
+                          </g>
+                          {/* Night deep sleep: peaceful closed sleep arcs */}
+                          <g className="z-bed-eyes-sleep" fill="none" stroke={mascotEyeColor} strokeWidth="1.2" strokeLinecap="round">
+                            <path d="M4 7.5Q5 9.4 6 7.5" />
+                            <path d="M10 7.5Q11 9.4 12 7.5" />
+                          </g>
+                          {/* Wake-up transition: drowsy wink peek */}
+                          <g className="z-bed-eyes-peek">
+                            <rect x="4" y="6.8" width="2" height="2.6" rx="0.6" fill={mascotEyeColor} />
+                            <path d="M10 8Q11 9.3 12 8" fill="none" stroke={mascotEyeColor} strokeWidth="1.2" strokeLinecap="round" />
+                          </g>
                         </svg>
                       </span>
+                      <span className="z-bed-zzz" aria-hidden="true">z</span>
                     </span>
                   </button>
                 </div>
               </div>
 
-              {/* Row 2: 6 Curated Surface Palette Swatches */}
+              {/* Row 2: 3 Core Quick Themes (Light / Sakura / Dark); extra presets live in Settings -> Appearance */}
               {onSelectSurfacePalette ? (
                 <div className="mt-2.5 flex items-center justify-between border-t border-zenshi-border pt-2.5">
                   <span className="text-[11px] font-medium text-zenshi-muted">
-                    {t("settings.palette.label")}
+                    {isZh ? "快捷主题" : "Theme"}
                   </span>
                   <div className="flex items-center gap-1.5">
                     {(
                       [
                         {
-                          id: "default",
+                          id: "default" as const,
                           swatch: "zenshi-swatch-default",
-                          label: t("settings.palette.default"),
+                          label: isZh ? "浅色" : "Light",
                         },
                         {
-                          id: "crystal",
-                          swatch: "zenshi-swatch-crystal",
-                          label: t("settings.palette.crystal"),
-                        },
-                        {
-                          id: "alabaster",
-                          swatch: "zenshi-swatch-alabaster",
-                          label: t("settings.palette.alabaster"),
-                        },
-                        {
-                          id: "sakura",
+                          id: "sakura" as const,
                           swatch: "zenshi-swatch-sakura",
-                          label: isZh ? "樱粉花影" : "Sakura Blossom",
+                          label: isZh ? "粉色" : "Sakura",
                         },
                         {
-                          id: "obsidian",
+                          id: "obsidian" as const,
                           swatch: "zenshi-swatch-obsidian",
-                          label: t("settings.palette.obsidian"),
-                        },
-                        {
-                          id: "warm",
-                          swatch: "zenshi-swatch-warm",
-                          label: t("settings.palette.warm"),
+                          label: isZh ? "黑色" : "Dark",
                         },
                       ] as const
                     ).map((item) => {
-                      const isDarkSwatch = item.id === "obsidian" || item.id === "warm";
-                      const active = isDarkSwatch
-                        ? resolvedTheme === "dark" &&
-                          (surfacePalette === item.id ||
-                            (item.id === "obsidian" && surfacePalette === "default"))
-                        : resolvedTheme === "light" && surfacePalette === item.id;
+                      const active =
+                        item.id === "obsidian"
+                          ? resolvedTheme === "dark"
+                          : item.id === "sakura"
+                            ? resolvedTheme === "light" && surfacePalette === "sakura"
+                            : resolvedTheme === "light" && surfacePalette !== "sakura";
                       return (
                         <button
                           key={item.id}
@@ -860,12 +1178,18 @@ export function TitleBar({
                           aria-label={item.label}
                           title={item.label}
                           data-testid={`quick-palette-${item.id}`}
-                          className={`h-5 w-5 rounded-full border transition-transform duration-150 hover:scale-110 motion-reduce:transition-none ${item.swatch} ${
+                          className={`inline-flex h-6 items-center gap-1.5 rounded-full border px-2 text-[11px] transition-colors duration-150 motion-reduce:transition-none ${
                             active
-                              ? "border-zenshi-fg ring-1 ring-zenshi-fg ring-offset-1 ring-offset-zenshi-card"
-                              : "border-zenshi-border-strong"
+                              ? "border-zenshi-fg bg-[var(--zenshi-fill-muted)] font-medium text-zenshi-fg"
+                              : "border-zenshi-border text-zenshi-fg-secondary hover:border-zenshi-border-strong hover:bg-[var(--zenshi-hover)]"
                           }`}
-                        />
+                        >
+                          <span
+                            aria-hidden="true"
+                            className={`h-3 w-3 shrink-0 rounded-full border border-zenshi-border-strong ${item.swatch}`}
+                          />
+                          <span>{item.label}</span>
+                        </button>
                       );
                     })}
                   </div>

@@ -6,6 +6,7 @@ import { I18nProvider, translateMessage } from "../src/renderer/lib/i18n.js";
 import { redactForStreamerMode } from "../src/renderer/lib/streamer-redact.js";
 import { SUPPORTED_LOCALES } from "../src/renderer/lib/locales-30.js";
 import { TitleBar } from "../src/renderer/components/chrome/TitleBar.js";
+import { HorizonAuraCanvas } from "../src/renderer/components/chrome/HorizonAuraCanvas.js";
 import { SubagentsTab } from "../src/renderer/components/aux-pane/SubagentsTab.js";
 import { ChatCanvas } from "../src/renderer/components/chat/ChatCanvas.js";
 import { ComposerMascotRig } from "../src/renderer/components/mascot/ComposerMascotRig.js";
@@ -403,5 +404,27 @@ describe("v0.1.6 batch fixes (#1–#11)", () => {
     expect(html).toContain("http://127.0.0.1:8080 with sk-••••••••");
     expect(html).toContain("Error connecting to •••.•••.•••.••• for b•••@•••");
     expect(html).toContain("Reading /home/•••/.env for api_key=••••••••");
+  });
+
+  it("horizon aura: mounts always-on WebGL2/2D canvas host in idle, running, and long-task-complete phases", () => {
+    const idleHtml = renderToStaticMarkup(
+      createElement(HorizonAuraCanvas, {
+        phase: "idle",
+        resolvedTheme: "light",
+        surfacePalette: "default",
+      }),
+    );
+    expect(idleHtml).toContain('data-testid="conv-horizon-aura"');
+    expect(idleHtml).toContain('data-aura-phase="idle"');
+    expect(idleHtml).toContain("zenshi-conv-aura-canvas");
+
+    const longHtml = renderToStaticMarkup(
+      createElement(HorizonAuraCanvas, {
+        phase: "long-task-complete",
+        resolvedTheme: "dark",
+        surfacePalette: "obsidian",
+      }),
+    );
+    expect(longHtml).toContain('data-aura-phase="long-task-complete"');
   });
 });

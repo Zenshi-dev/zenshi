@@ -2815,6 +2815,7 @@ export function App({ client: injectedClient }: AppProps = {}) {
             }}
             onSelectProject={handleSelectProject}
             onOpenProjectPath={handleOpenProjectPath}
+            onCreateProject={() => void handlePickProjectFolder()}
             onSelectSession={(sid) => {
               handleSelectSession(sid);
               if (isCompactSidebar) setSidebarOpen(false);

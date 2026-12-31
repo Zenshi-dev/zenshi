@@ -11,6 +11,7 @@ import {
   Clock,
   Columns2,
   Copy,
+  FolderPlus,
   GitFork,
   MessageSquare,
   MessageSquareDot,
@@ -75,6 +76,7 @@ export interface SidebarProps {
   readonly onNewConversation: (projectId?: string) => void;
   readonly onSelectProject: (projectId: string | null) => void;
   readonly onOpenProjectPath: (path: string) => void;
+  readonly onCreateProject?: () => void;
   readonly onSelectSession: (sessionId: string) => void;
   readonly onTogglePinSession?: (sessionId: string) => void;
   readonly onToggleArchiveSession?: (sessionId: string, archived?: boolean) => void;
@@ -177,6 +179,7 @@ export function Sidebar({
   pendingApprovals = [],
   onRespondApproval,
   onNewConversation,
+  onCreateProject,
   onSelectSession,
   onTogglePinSession,
   onToggleArchiveSession,
@@ -194,7 +197,15 @@ export function Sidebar({
   const isZh = locale.startsWith("zh");
   const [viewPrefs, setViewPrefs] = useState<SidebarViewPrefs>(loadSidebarPrefs);
   const [pinnedMenuOpen, setPinnedMenuOpen] = useState(false);
+  const [pinnedMenuPos, setPinnedMenuPos] = useState<{ left: number; top: number }>({
+    left: 12,
+    top: 80,
+  });
   const [filterMenuOpen, setFilterMenuOpen] = useState(false);
+  const [filterMenuPos, setFilterMenuPos] = useState<{ left: number; top: number }>({
+    left: 12,
+    top: 80,
+  });
   const [filterSubmenu, setFilterSubmenu] = useState<"group" | "sort" | "filter" | null>(null);
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const pinnedMenuRef = useRef<HTMLDivElement | null>(null);
@@ -638,15 +649,21 @@ export function Sidebar({
         data-testid="sidebar-pinned-sort-trigger"
         aria-label={isZh ? "已固定排序方式" : "Pinned sort options"}
         aria-expanded={pinnedMenuOpen}
+        title={isZh ? "排序方式" : "Sort by"}
         onClick={(e) => {
           e.stopPropagation();
+          const rect = e.currentTarget.getBoundingClientRect();
+          setPinnedMenuPos({
+            left: Math.max(8, Math.min(rect.left, window.innerWidth - 180)),
+            top: Math.max(8, Math.min(rect.bottom + 6, window.innerHeight - 180)),
+          });
           setFilterMenuOpen(false);
           setPinnedMenuOpen((v) => !v);
         }}
-        className={`inline-flex h-7 w-7 items-center justify-center rounded-md transition-colors duration-150 motion-reduce:transition-none ${
+        className={`inline-flex h-6 w-6 items-center justify-center rounded-full transition-colors duration-150 motion-reduce:transition-none ${
           pinnedMenuOpen
             ? "bg-[var(--zenshi-fill-muted)] text-zenshi-fg"
-            : "text-zenshi-muted opacity-0 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg group-hover/sec:opacity-100 focus-visible:opacity-100"
+            : "text-zenshi-muted opacity-0 hover:bg-[var(--zenshi-fill-subtle)] hover:text-zenshi-fg group-hover/sec:opacity-100 focus-visible:opacity-100"
         }`}
       >
         <MoreVertical className="h-3.5 w-3.5" aria-hidden="true" />
@@ -655,10 +672,14 @@ export function Sidebar({
         <div
           role="menu"
           data-testid="sidebar-pinned-sort-menu"
-          className="absolute top-full right-0 z-50 mt-1 w-40 rounded-lg border border-zenshi-border-strong bg-zenshi-card p-1 text-xs"
-          style={{ boxShadow: "var(--zenshi-shadow-md)" }}
+          className="fixed z-50 w-44 rounded-lg border border-zenshi-border-strong bg-zenshi-card p-1 text-[13px]"
+          style={{
+            left: `${pinnedMenuPos.left}px`,
+            top: `${pinnedMenuPos.top}px`,
+            boxShadow: "var(--zenshi-shadow-md)",
+          }}
         >
-          <div className="px-2.5 py-1.5 text-[11px] font-medium text-zenshi-muted">
+          <div className="px-3 py-1.5 text-[11px] font-medium text-zenshi-muted">
             {isZh ? "排序方式" : "Sort by"}
           </div>
           {(["updated", "prompt", "manual"] as const).map((mode) => (
@@ -670,7 +691,7 @@ export function Sidebar({
                 updateViewPrefs({ pinnedSortBy: mode });
                 setPinnedMenuOpen(false);
               }}
-              className="flex h-8 w-full items-center justify-between rounded-md px-2.5 text-left text-zenshi-fg transition-colors hover:bg-[var(--zenshi-hover)]"
+              className="flex h-9 w-full items-center justify-between rounded-md px-3 text-left text-zenshi-fg transition-colors hover:bg-[var(--zenshi-hover)]"
             >
               <span>{sortModeLabel(mode)}</span>
               {viewPrefs.pinnedSortBy === mode ? (
@@ -688,21 +709,26 @@ export function Sidebar({
       <button
         type="button"
         data-testid="sidebar-filter-menu-trigger"
-        aria-label={isZh ? "会话分组、排序与筛选" : "Group, sort, and filter conversations"}
+        aria-label={isZh ? "自定义边栏" : "Customize sidebar"}
         aria-expanded={filterMenuOpen}
-        title={isZh ? "视图选项" : "View options"}
+        title={isZh ? "自定义边栏" : "Customize sidebar"}
         onClick={(e) => {
           e.stopPropagation();
+          const rect = e.currentTarget.getBoundingClientRect();
+          setFilterMenuPos({
+            left: Math.max(8, Math.min(rect.left, window.innerWidth - 248)),
+            top: Math.max(8, Math.min(rect.bottom + 6, window.innerHeight - 280)),
+          });
           setPinnedMenuOpen(false);
           setFilterMenuOpen((v) => {
             if (v) setFilterSubmenu(null);
             return !v;
           });
         }}
-        className={`inline-flex h-7 w-7 items-center justify-center rounded-md transition-colors duration-150 motion-reduce:transition-none ${
+        className={`inline-flex h-6 w-6 items-center justify-center rounded-full transition-colors duration-150 motion-reduce:transition-none ${
           hasActiveFilter || filterMenuOpen
             ? "bg-[var(--zenshi-fill-muted)] text-zenshi-fg"
-            : "text-zenshi-muted hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg"
+            : "text-zenshi-muted hover:bg-[var(--zenshi-fill-subtle)] hover:text-zenshi-fg"
         }`}
       >
         <SlidersHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
@@ -712,25 +738,35 @@ export function Sidebar({
         <div
           role="menu"
           data-testid="sidebar-filter-menu"
-          className="absolute top-full right-0 z-50 mt-1 w-56 rounded-lg border border-zenshi-border-strong bg-zenshi-card p-0.5 text-xs"
-          style={{ boxShadow: "var(--zenshi-shadow-md)" }}
+          className="fixed z-50 w-[228px] rounded-lg border border-zenshi-border-strong bg-zenshi-card p-0.5 text-[13px]"
+          style={{
+            left: `${filterMenuPos.left}px`,
+            top: `${filterMenuPos.top}px`,
+            boxShadow: "var(--zenshi-shadow-md)",
+          }}
         >
           {/* 分组方式 › */}
-          <div className="relative">
+          <div
+            className="relative"
+            onMouseEnter={() => setFilterSubmenu("group")}
+          >
             <button
               type="button"
               role="menuitem"
               onClick={() => setFilterSubmenu((s) => (s === "group" ? null : "group"))}
-              className="flex h-8 w-full items-center justify-between rounded-lg px-2.5 text-left text-zenshi-fg hover:bg-[var(--zenshi-hover)]"
+              className="flex h-9 w-full items-center justify-between rounded-md px-3 text-left text-zenshi-fg transition-colors hover:bg-[var(--zenshi-hover)]"
             >
               <span>{isZh ? "分组方式" : "Group by"}</span>
-              <span className="inline-flex items-center gap-1 text-zenshi-muted">
+              <span className="inline-flex items-center gap-1.5 text-zenshi-muted">
                 <span>{groupModeLabel(viewPrefs.groupBy)}</span>
-                <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
+                <ChevronRight className="h-3.5 w-3.5 opacity-70" aria-hidden="true" />
               </span>
             </button>
             {filterSubmenu === "group" ? (
-              <div className="ml-2 space-y-0.5 border-l border-zenshi-border py-0.5 pl-2">
+              <div
+                className="absolute top-0 left-full z-50 ml-1.5 w-36 rounded-md border border-zenshi-border-strong bg-zenshi-card p-1 text-[13px]"
+                style={{ boxShadow: "var(--zenshi-shadow-md)" }}
+              >
                 {(["status", "project", "none"] as const).map((mode) => (
                   <button
                     key={mode}
@@ -740,7 +776,7 @@ export function Sidebar({
                       updateViewPrefs({ groupBy: mode });
                       setFilterSubmenu(null);
                     }}
-                    className="flex h-7 w-full items-center justify-between rounded-lg px-2 text-left text-zenshi-fg-secondary hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg"
+                    className="flex h-8 w-full items-center justify-between rounded-md px-2.5 text-left text-zenshi-fg transition-colors hover:bg-[var(--zenshi-hover)]"
                   >
                     <span>{groupModeLabel(mode)}</span>
                     {viewPrefs.groupBy === mode ? (
@@ -753,21 +789,27 @@ export function Sidebar({
           </div>
 
           {/* 排序方式 › */}
-          <div className="relative">
+          <div
+            className="relative"
+            onMouseEnter={() => setFilterSubmenu("sort")}
+          >
             <button
               type="button"
               role="menuitem"
               onClick={() => setFilterSubmenu((s) => (s === "sort" ? null : "sort"))}
-              className="flex h-8 w-full items-center justify-between rounded-lg px-2.5 text-left text-zenshi-fg hover:bg-[var(--zenshi-hover)]"
+              className="flex h-9 w-full items-center justify-between rounded-md px-3 text-left text-zenshi-fg transition-colors hover:bg-[var(--zenshi-hover)]"
             >
               <span>{isZh ? "排序方式" : "Sort by"}</span>
-              <span className="inline-flex items-center gap-1 text-zenshi-muted">
+              <span className="inline-flex items-center gap-1.5 text-zenshi-muted">
                 <span>{sortModeLabel(viewPrefs.sortBy)}</span>
-                <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
+                <ChevronRight className="h-3.5 w-3.5 opacity-70" aria-hidden="true" />
               </span>
             </button>
             {filterSubmenu === "sort" ? (
-              <div className="ml-2 space-y-0.5 border-l border-zenshi-border py-0.5 pl-2">
+              <div
+                className="absolute top-0 left-full z-50 ml-1.5 w-36 rounded-md border border-zenshi-border-strong bg-zenshi-card p-1 text-[13px]"
+                style={{ boxShadow: "var(--zenshi-shadow-md)" }}
+              >
                 {(["updated", "prompt", "manual"] as const).map((mode) => (
                   <button
                     key={mode}
@@ -777,7 +819,7 @@ export function Sidebar({
                       updateViewPrefs({ sortBy: mode });
                       setFilterSubmenu(null);
                     }}
-                    className="flex h-7 w-full items-center justify-between rounded-lg px-2 text-left text-zenshi-fg-secondary hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg"
+                    className="flex h-8 w-full items-center justify-between rounded-md px-2.5 text-left text-zenshi-fg transition-colors hover:bg-[var(--zenshi-hover)]"
                   >
                     <span>{sortModeLabel(mode)}</span>
                     {viewPrefs.sortBy === mode ? (
@@ -790,21 +832,27 @@ export function Sidebar({
           </div>
 
           {/* 筛选条件 › */}
-          <div className="relative">
+          <div
+            className="relative"
+            onMouseEnter={() => setFilterSubmenu("filter")}
+          >
             <button
               type="button"
               role="menuitem"
               onClick={() => setFilterSubmenu((s) => (s === "filter" ? null : "filter"))}
-              className="flex h-8 w-full items-center justify-between rounded-lg px-2.5 text-left text-zenshi-fg hover:bg-[var(--zenshi-hover)]"
+              className="flex h-9 w-full items-center justify-between rounded-md px-3 text-left text-zenshi-fg transition-colors hover:bg-[var(--zenshi-hover)]"
             >
               <span>{isZh ? "筛选条件" : "Filter"}</span>
-              <span className="inline-flex items-center gap-1 text-zenshi-muted">
+              <span className="inline-flex items-center gap-1.5 text-zenshi-muted">
                 <span>{viewPrefs.filterMode === "all" ? "" : filterModeLabel(viewPrefs.filterMode)}</span>
-                <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
+                <ChevronRight className="h-3.5 w-3.5 opacity-70" aria-hidden="true" />
               </span>
             </button>
             {filterSubmenu === "filter" ? (
-              <div className="ml-2 space-y-0.5 border-l border-zenshi-border py-0.5 pl-2">
+              <div
+                className="absolute top-0 left-full z-50 ml-1.5 w-40 rounded-md border border-zenshi-border-strong bg-zenshi-card p-1 text-[13px]"
+                style={{ boxShadow: "var(--zenshi-shadow-md)" }}
+              >
                 {(["all", "project", "unread", "working", "waiting"] as const).map((mode) => (
                   <button
                     key={mode}
@@ -814,7 +862,7 @@ export function Sidebar({
                       updateViewPrefs({ filterMode: mode });
                       setFilterSubmenu(null);
                     }}
-                    className="flex h-7 w-full items-center justify-between rounded-lg px-2 text-left text-zenshi-fg-secondary hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg"
+                    className="flex h-8 w-full items-center justify-between rounded-md px-2.5 text-left text-zenshi-fg transition-colors hover:bg-[var(--zenshi-hover)]"
                   >
                     <span>{filterModeLabel(mode)}</span>
                     {viewPrefs.filterMode === mode ? (
@@ -827,7 +875,10 @@ export function Sidebar({
           </div>
 
           {/* 仅限已归档 */}
-          <div className="flex h-8 w-full items-center justify-between rounded-md px-2.5 text-zenshi-fg">
+          <div
+            onMouseEnter={() => setFilterSubmenu(null)}
+            className="flex h-9 w-full items-center justify-between rounded-md px-3 text-zenshi-fg"
+          >
             <span>{isZh ? "仅限已归档" : "Archived only"}</span>
             <button
               type="button"
@@ -836,7 +887,7 @@ export function Sidebar({
               aria-label={isZh ? "仅限已归档" : "Archived only"}
               onClick={() => updateViewPrefs({ archivedOnly: !viewPrefs.archivedOnly })}
               className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors ${
-                viewPrefs.archivedOnly ? "bg-zenshi-primary" : "bg-[var(--zenshi-switch-off-bg)]"
+                viewPrefs.archivedOnly ? "bg-zenshi-fg" : "bg-zenshi-fg/15"
               }`}
             >
               <span
@@ -853,19 +904,20 @@ export function Sidebar({
           <button
             type="button"
             aria-expanded={advancedOpen}
+            onMouseEnter={() => setFilterSubmenu(null)}
             onClick={() => setAdvancedOpen((v) => !v)}
-            className="flex h-8 w-full items-center justify-between rounded-lg px-2.5 text-left text-zenshi-fg hover:bg-[var(--zenshi-hover)]"
+            className="flex h-9 w-full items-center justify-between rounded-md px-3 text-left text-zenshi-fg transition-colors hover:bg-[var(--zenshi-hover)]"
           >
             <span>{isZh ? "高级" : "Advanced"}</span>
             {advancedOpen ? (
-              <ChevronDown className="h-3.5 w-3.5 text-zenshi-muted" aria-hidden="true" />
+              <ChevronDown className="h-3.5 w-3.5 text-zenshi-muted opacity-70" aria-hidden="true" />
             ) : (
-              <ChevronRight className="h-3.5 w-3.5 text-zenshi-muted" aria-hidden="true" />
+              <ChevronRight className="h-3.5 w-3.5 text-zenshi-muted opacity-70" aria-hidden="true" />
             )}
           </button>
           {advancedOpen ? (
-            <div className="space-y-0.5 px-2.5 py-1">
-              <div className="flex h-7 items-center justify-between text-zenshi-fg-secondary">
+            <div className="space-y-0.5 px-3 py-1">
+              <div className="flex h-8 items-center justify-between text-xs text-zenshi-fg-secondary">
                 <span>{isZh ? "显示空会话" : "Show empty"}</span>
                 <button
                   type="button"
@@ -874,7 +926,7 @@ export function Sidebar({
                   aria-label={isZh ? "显示空会话" : "Show empty"}
                   onClick={() => updateViewPrefs({ showEmpty: !viewPrefs.showEmpty })}
                   className={`relative inline-flex h-4 w-7 shrink-0 items-center rounded-full transition-colors ${
-                    viewPrefs.showEmpty ? "bg-zenshi-primary" : "bg-[var(--zenshi-switch-off-bg)]"
+                    viewPrefs.showEmpty ? "bg-zenshi-fg" : "bg-zenshi-fg/15"
                   }`}
                 >
                   <span
@@ -884,7 +936,7 @@ export function Sidebar({
                   />
                 </button>
               </div>
-              <div className="flex h-7 items-center justify-between text-zenshi-fg-secondary">
+              <div className="flex h-8 items-center justify-between text-xs text-zenshi-fg-secondary">
                 <span>{isZh ? "显示时间" : "Show time"}</span>
                 <button
                   type="button"
@@ -893,7 +945,7 @@ export function Sidebar({
                   aria-label={isZh ? "显示时间" : "Show time"}
                   onClick={() => updateViewPrefs({ showTimestamps: !viewPrefs.showTimestamps })}
                   className={`relative inline-flex h-4 w-7 shrink-0 items-center rounded-full transition-colors ${
-                    viewPrefs.showTimestamps ? "bg-zenshi-primary" : "bg-[var(--zenshi-switch-off-bg)]"
+                    viewPrefs.showTimestamps ? "bg-zenshi-fg" : "bg-zenshi-fg/15"
                   }`}
                 >
                   <span
@@ -1140,7 +1192,24 @@ export function Sidebar({
                   <ChevronDown className="h-3.5 w-3.5 shrink-0 opacity-0 transition-opacity duration-150 group-hover/sec:opacity-75 motion-reduce:transition-none" aria-hidden="true" />
                 )}
               </button>
-              {firstVisibleBucket === "idle" ? renderFilterToggle() : null}
+              <div className="flex items-center gap-0.5">
+                {onCreateProject ? (
+                  <button
+                    type="button"
+                    data-testid="sidebar-create-project-btn"
+                    aria-label={isZh ? "创建新项目" : "Create new project"}
+                    title={isZh ? "创建新项目" : "Create new project"}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onCreateProject();
+                    }}
+                    className="inline-flex h-6 w-6 items-center justify-center rounded-full text-zenshi-muted transition-colors duration-150 hover:bg-[var(--zenshi-fill-subtle)] hover:text-zenshi-fg motion-reduce:transition-none"
+                  >
+                    <FolderPlus className="h-3.5 w-3.5" aria-hidden="true" />
+                  </button>
+                ) : null}
+                {firstVisibleBucket === "idle" ? renderFilterToggle() : null}
+              </div>
             </div>
             {!collapsedBuckets["idle"] ? idleList.map(renderSessionRow) : null}
           </div>

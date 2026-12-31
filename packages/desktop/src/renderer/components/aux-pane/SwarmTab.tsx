@@ -3,8 +3,6 @@ import {
   AlertTriangle,
   Check,
   CheckCircle2,
-  ChevronLeft,
-  ChevronRight,
   Circle,
   CircleDot,
   Copy,
@@ -17,11 +15,8 @@ import {
   LayoutGrid,
   MessageSquare,
   Network,
-  Pause,
-  Play,
   RefreshCw,
   Search,
-  SkipBack,
   Users,
   X,
 } from "lucide-react";
@@ -535,8 +530,9 @@ function SwarmMultiSegmentRing({
 }
 
 /**
- * Sleek minimal Zen/Shi squircle avatar matching the Zenshi desktop companion
- * identity (zero spiky head crest, clean state cues).
+ * Dedicated geometric Swarm unit crest: a crisp hexagonal hive core surrounded
+ * by three coordinated satellite nodes. Uses semantic theme tokens exclusively
+ * so it integrates naturally with light, sakura, and dark surfaces.
  */
 export function ZenshiSwarmUnitSprite({
   state,
@@ -550,97 +546,91 @@ export function ZenshiSwarmUnitSprite({
   const isSleeping = state === "stopped";
   const isOffline = state === "killed";
 
-  const bodyFill = isOffline
-    ? "var(--zenshi-border-strong)"
-    : isCoordinator
-      ? "var(--zenshi-fg)"
-      : "var(--zenshi-primary)";
-  const edgeStroke = isOffline
-    ? "transparent"
-    : isCoordinator
-      ? "var(--zenshi-border-strong)"
-      : "var(--zenshi-primary)";
-  const eyeFill = isOffline
+  const accent = isOffline
     ? "var(--zenshi-muted)"
-    : isCoordinator
-      ? "var(--zenshi-bg)"
-      : "var(--zenshi-primary-fg)";
-  const statusColor = isWorking
-    ? "var(--zenshi-success)"
-    : isWaiting
-      ? "var(--zenshi-warning)"
-      : null;
+    : isWorking
+      ? "var(--zenshi-success)"
+      : isWaiting
+        ? "var(--zenshi-warning)"
+        : isCoordinator
+          ? "var(--zenshi-primary)"
+          : "var(--zenshi-fg-secondary)";
+  const hexStroke = isOffline ? "var(--zenshi-border-strong)" : accent;
+  const coreFill = isSleeping || isOffline ? "transparent" : accent;
+  const outerOpacity = isOffline ? 0.35 : isSleeping ? 0.58 : 1;
 
   return (
     <svg
-      viewBox="0 0 36 32"
-      width="36"
+      viewBox="0 0 36 36"
+      width="32"
       height="32"
       aria-hidden="true"
       className="shrink-0"
-      style={isOffline ? { opacity: 0.45 } : undefined}
+      style={{ opacity: outerOpacity }}
     >
-      {/* Subtle grounded shadow */}
-      <ellipse cx="17" cy="28" rx="9" ry="1.8" fill="currentColor" opacity="0.09" />
+      {/* Subtle connecting spokes linking the triad to the central cell */}
+      <g stroke={hexStroke} strokeWidth="1" strokeOpacity={isSleeping ? 0.35 : 0.45}>
+        <line x1="18" y1="6.5" x2="18" y2="11.5" />
+        <line x1="8.2" y1="23.5" x2="12.5" y2="21" />
+        <line x1="27.8" y1="23.5" x2="23.5" y2="21" />
+      </g>
 
-      {/* Clean rounded squircle body (Zen dark / Shi accent) */}
-      <rect
-        x="6"
-        y="7"
-        width="22"
-        height="18"
-        rx="6"
-        fill={bodyFill}
-        stroke={edgeStroke}
-        strokeWidth="1"
+      {/* Outer hexagonal hive cell */}
+      <polygon
+        points="18,10.5 24.5,14.2 24.5,21.8 18,25.5 11.5,21.8 11.5,14.2"
+        fill={isCoordinator && !isOffline && !isSleeping ? accent : "var(--zenshi-bg)"}
+        fillOpacity={isCoordinator && !isOffline && !isSleeping ? 0.14 : 1}
+        stroke={hexStroke}
+        strokeWidth={isCoordinator ? "1.6" : "1.3"}
+        strokeLinejoin="round"
       />
-      {/* Gentle inner top highlight */}
-      {!isOffline ? (
-        <rect x="9" y="9" width="16" height="3" rx="1.5" fill={eyeFill} opacity="0.14" />
-      ) : null}
 
-      {/* Minimal expressive eyes */}
-      {isSleeping || isOffline ? (
-        <g fill={eyeFill} opacity={isOffline ? 0.6 : 0.92}>
-          <rect x="11" y="15.5" width="4" height="1.6" rx="0.8" />
-          <rect x="19" y="15.5" width="4" height="1.6" rx="0.8" />
-        </g>
+      {/* Inner core node (solid diamond for coordinator, circle for worker) */}
+      {isCoordinator ? (
+        <polygon
+          points="18,14.3 21.7,18 18,21.7 14.3,18"
+          fill={coreFill}
+          fillOpacity={isSleeping ? 0 : 0.92}
+          stroke={hexStroke}
+          strokeWidth="1.2"
+          strokeLinejoin="round"
+        />
       ) : (
-        <g fill={eyeFill}>
-          <rect x="11.5" y="13.5" width="3" height="5" rx="1.5" />
-          <rect x="19.5" y="13.5" width="3" height="5" rx="1.5" />
-        </g>
+        <circle
+          cx="18"
+          cy="18"
+          r="3"
+          fill={coreFill}
+          fillOpacity={isSleeping ? 0 : 0.9}
+          stroke={hexStroke}
+          strokeWidth="1.2"
+        />
       )}
 
-      {/* Quiet typographic zzz on stopped state */}
-      {isSleeping ? (
-        <text
-          x="26.5"
-          y="9.5"
-          fontSize="7"
-          fontWeight="600"
-          fontFamily="var(--font-mono, monospace)"
-          fill="var(--zenshi-muted)"
-          opacity="0.72"
-        >
-          z
-        </text>
-      ) : null}
+      {/* Three satellite swarm nodes */}
+      <g>
+        <circle cx="18" cy="5.5" r={isCoordinator ? "2.3" : "1.8"} fill={coreFill} stroke={hexStroke} strokeWidth="1.15" />
+        <circle cx="7.2" cy="24.2" r="1.8" fill={isWorking ? accent : "var(--zenshi-card)"} stroke={hexStroke} strokeWidth="1.15" />
+        <circle cx="28.8" cy="24.2" r="1.8" fill={isWaiting ? accent : "var(--zenshi-card)"} stroke={hexStroke} strokeWidth="1.15" />
+        {isWorking || isWaiting ? (
+          <animateTransform
+            attributeName="transform"
+            type="rotate"
+            from="0 18 18"
+            to="360 18 18"
+            dur={isWorking ? "9s" : "16s"}
+            repeatCount="indefinite"
+          />
+        ) : null}
+      </g>
 
-      {/* Subtle corner status dot for live states */}
-      {statusColor ? (
-        <circle
-          cx="27.5"
-          cy="8"
-          r="3.2"
-          fill={statusColor}
-          stroke="var(--zenshi-card)"
-          strokeWidth="1.4"
-        >
+      {/* Quiet pulsing live ring when actively running */}
+      {isWorking ? (
+        <circle cx="18" cy="18" r="11.5" fill="none" stroke={accent} strokeWidth="1" opacity="0.5">
           <animate
             attributeName="opacity"
-            values="1;0.45;1"
-            dur={isWorking ? "1.4s" : "2.2s"}
+            values="0.55;0.1;0.55"
+            dur="1.8s"
             repeatCount="indefinite"
           />
         </circle>
@@ -669,8 +659,6 @@ export function SwarmTab({
   const [boardFilter, setBoardFilter] = useState<BoardFilterMode>("all");
   const [hideInactive, setHideInactive] = useState(false);
   const [expandBroadcast, setExpandBroadcast] = useState(true);
-  const [replayCursor, setReplayCursor] = useState<number | null>(null);
-  const [isPlayingReplay, setIsPlayingReplay] = useState(false);
   const [activeRawFile, setActiveRawFile] = useState<RawFileId>("members.json");
   const [copiedRaw, setCopiedRaw] = useState(false);
   const copyRawTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -683,36 +671,14 @@ export function SwarmTab({
   }, []);
 
   const summary = useMemo(() => groupSwarmThreadsAndMembers(swarm), [swarm]);
-  const totalPosts = swarm.messages.length;
-  const effectiveStep = replayCursor === null ? totalPosts : Math.min(replayCursor, totalPosts);
-
-  useEffect(() => {
-    if (!isPlayingReplay) return;
-    if (totalPosts === 0) {
-      setIsPlayingReplay(false);
-      return;
-    }
-    const timer = setInterval(() => {
-      setReplayCursor((prev) => {
-        const cur = prev === null ? 0 : prev;
-        if (cur >= totalPosts) {
-          setIsPlayingReplay(false);
-          return null;
-        }
-        return cur + 1;
-      });
-    }, 850);
-    return () => clearInterval(timer);
-  }, [isPlayingReplay, totalPosts]);
 
   const topology = useMemo(
     () =>
       buildSwarmTopologyGraph(swarm, {
-        maxStep: effectiveStep,
         hideInactive,
         expandBroadcast,
       }),
-    [swarm, effectiveStep, hideInactive, expandBroadcast],
+    [swarm, hideInactive, expandBroadcast],
   );
 
   const stateLabel = (state: SwarmMemberState): string => {
@@ -794,9 +760,6 @@ export function SwarmTab({
     if (!hideInactive) return ordered;
     return ordered.filter((m) => m.state === "working" || m.state === "waiting");
   }, [summary.memberGroups, hideInactive]);
-
-  const activeReplayPost =
-    effectiveStep > 0 ? swarm.messages[effectiveStep - 1] ?? null : null;
 
   const rawContent = useMemo(() => {
     if (activeRawFile === "members.json") {
@@ -1172,123 +1135,32 @@ export function SwarmTab({
           </>
         )}
 
-        {/* VIEW 2: Interactive Directed @mention Topology Graph + Post-by-Post Replay Scrubber */}
+        {/* VIEW 2: Clean Directed @mention Collaboration Topology Graph */}
         {subView === "topology" && (
           <section className="border-b border-zenshi-border px-4 py-3" aria-label="Swarm topology">
-            {/* Replay Scrubber Controls */}
-            <div
-              data-testid="swarm-topology-scrubber"
-              className="mb-2.5 flex flex-wrap items-center justify-between gap-2 text-[11px]"
-            >
-              <div className="flex items-center gap-1">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setIsPlayingReplay(false);
-                    setReplayCursor(0);
-                  }}
-                  aria-label="Step to start"
-                  className="inline-flex h-6 w-6 items-center justify-center rounded text-zenshi-muted hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg"
-                >
-                  <SkipBack className="h-3 w-3" />
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setIsPlayingReplay(false);
-                    setReplayCursor(Math.max(0, effectiveStep - 1));
-                  }}
-                  aria-label="Previous post"
-                  className="inline-flex h-6 w-6 items-center justify-center rounded text-zenshi-muted hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg"
-                >
-                  <ChevronLeft className="h-3.5 w-3.5" />
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    if (!isPlayingReplay && effectiveStep >= totalPosts) {
-                      setReplayCursor(0);
-                    }
-                    setIsPlayingReplay((v) => !v);
-                  }}
-                  aria-label={isPlayingReplay ? "Pause replay" : "Play replay"}
-                  className="inline-flex h-6 w-6 items-center justify-center rounded bg-[var(--zenshi-fill-muted)] text-zenshi-fg"
-                >
-                  {isPlayingReplay ? <Pause className="h-3 w-3" /> : <Play className="h-3 w-3" />}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setIsPlayingReplay(false);
-                    const next = Math.min(totalPosts, effectiveStep + 1);
-                    setReplayCursor(next >= totalPosts ? null : next);
-                  }}
-                  aria-label="Next post"
-                  className="inline-flex h-6 w-6 items-center justify-center rounded text-zenshi-muted hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg"
-                >
-                  <ChevronRight className="h-3.5 w-3.5" />
-                </button>
-                <input
-                  type="range"
-                  min={0}
-                  max={Math.max(1, totalPosts)}
-                  value={effectiveStep}
-                  disabled={totalPosts === 0}
-                  onChange={(e) => {
-                    setIsPlayingReplay(false);
-                    const v = Number.parseInt(e.target.value, 10);
-                    setReplayCursor(v >= totalPosts ? null : v);
-                  }}
-                  aria-label="Topology replay step"
-                  className="mx-1 h-1.5 w-20 accent-[var(--zenshi-primary)]"
-                />
-                <button
-                  type="button"
-                  onClick={() => {
-                    setIsPlayingReplay(false);
-                    setReplayCursor(null);
-                  }}
-                  className={`inline-flex h-6 items-center gap-1 rounded px-1.5 font-mono ${
-                    replayCursor === null
-                      ? "bg-[var(--zenshi-fill-muted)] text-zenshi-fg"
-                      : "text-zenshi-muted hover:text-zenshi-fg"
-                  }`}
-                >
-                  <span
-                    className="h-1.5 w-1.5 rounded-full"
-                    style={{
-                      backgroundColor:
-                        replayCursor === null ? "var(--zenshi-success)" : "var(--zenshi-muted)",
-                    }}
-                  />
-                  <span>{replayCursor === null ? "Live" : `#${effectiveStep}/${totalPosts}`}</span>
-                </button>
-              </div>
-
-              <div className="flex items-center gap-1">
-                <button
-                  type="button"
-                  onClick={() => setHideInactive((v) => !v)}
-                  className={`inline-flex h-6 items-center rounded px-1.5 ${
-                    hideInactive
-                      ? "bg-[var(--zenshi-fill-muted)] text-zenshi-fg"
-                      : "text-zenshi-muted hover:text-zenshi-fg"
-                  }`}
-                >
-                  {isZh ? "仅活跃" : "Active only"}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setExpandBroadcast((v) => !v)}
-                  className={`inline-flex h-6 items-center rounded px-1.5 font-mono ${
-                    expandBroadcast
-                      ? "bg-[var(--zenshi-fill-muted)] text-zenshi-fg"
-                      : "text-zenshi-muted hover:text-zenshi-fg"
-                  }`}
-                >
-                  @all
-                </button>
-              </div>
+            <div className="mb-2.5 flex items-center justify-end gap-1 text-[11px]">
+              <button
+                type="button"
+                onClick={() => setHideInactive((v) => !v)}
+                className={`inline-flex h-6 items-center rounded px-2 transition-colors ${
+                  hideInactive
+                    ? "bg-[var(--zenshi-fill-muted)] text-zenshi-fg"
+                    : "text-zenshi-muted hover:text-zenshi-fg"
+                }`}
+              >
+                {isZh ? "仅活跃" : "Active only"}
+              </button>
+              <button
+                type="button"
+                onClick={() => setExpandBroadcast((v) => !v)}
+                className={`inline-flex h-6 items-center rounded px-2 font-mono transition-colors ${
+                  expandBroadcast
+                    ? "bg-[var(--zenshi-fill-muted)] text-zenshi-fg"
+                    : "text-zenshi-muted hover:text-zenshi-fg"
+                }`}
+              >
+                @all
+              </button>
             </div>
 
             {topology.nodes.length === 0 ? (
@@ -1397,13 +1269,7 @@ export function SwarmTab({
                   })}
                 </svg>
 
-                {activeReplayPost ? (
-                  <div className="mt-2 w-full truncate font-mono text-[11px] text-zenshi-muted">
-                    <span className="text-zenshi-fg">#{activeReplayPost.seq}</span>{" "}
-                    <span className="text-zenshi-primary">@{activeReplayPost.agent}</span>:{" "}
-                    <span>{activeReplayPost.text}</span>
-                  </div>
-                ) : topology.edges.length === 0 ? (
+                {topology.edges.length === 0 ? (
                   <p className="mt-2 text-[11px] text-zenshi-muted">{t("swarm.topologyEmpty")}</p>
                 ) : null}
               </div>

@@ -757,9 +757,12 @@ export class WorkspaceService {
   private readonly pluginsStateFile: string;
   private readonly customPluginsFile: string;
   private readonly marketplaceCacheFile: string;
+  private readonly topicDiscoveryCacheFile: string;
   private readonly extensionsDir: string;
   private marketplacePlugins: PluginCatalogItem[] = [];
   private marketplaceUpdatedAt = "";
+  private discoveredTopicPlugins: PluginCatalogItem[] = [];
+  private discoveredTopicUpdatedAt = "";
   private readonly emitEvent?: (event: DesktopEvent) => void;
   private readonly secretVault: SecretVaultAdapter;
   private readonly fallbackAesVault: SecretVaultAdapter;
@@ -795,6 +798,7 @@ export class WorkspaceService {
     this.pluginsStateFile = path.join(this.dataDir, "plugins-state.json");
     this.customPluginsFile = path.join(this.dataDir, "custom-plugins.json");
     this.marketplaceCacheFile = path.join(this.dataDir, "marketplace-cache.json");
+    this.topicDiscoveryCacheFile = path.join(this.dataDir, "topic-discovery-cache.json");
     this.extensionsDir = path.join(this.dataDir, "extensions");
     this.emitEvent = options.emitEvent;
     this.fallbackAesVault = createLocalAesVault(this.dataDir);
@@ -814,6 +818,15 @@ export class WorkspaceService {
       : [];
     this.marketplaceUpdatedAt =
       typeof cachedMarketplace?.updatedAt === "string" ? cachedMarketplace.updatedAt : "";
+    const cachedTopics = readJsonSafe<{
+      readonly updatedAt?: string;
+      readonly plugins?: PluginCatalogItem[];
+    }>(this.topicDiscoveryCacheFile);
+    this.discoveredTopicPlugins = Array.isArray(cachedTopics?.plugins)
+      ? cachedTopics.plugins
+      : [];
+    this.discoveredTopicUpdatedAt =
+      typeof cachedTopics?.updatedAt === "string" ? cachedTopics.updatedAt : "";
     this.projects = this.loadProjects(options.defaultWorkspacePath);
     this.syncManagedExtensions();
   }
@@ -3985,13 +3998,40 @@ export class WorkspaceService {
     const discoveredOnDisk = this.discoverDiskExtensions();
     const seenIds = new Set<string>(hydratedBuiltins.map((b) => b.id));
     const merged: PluginCatalogItem[] = [...hydratedBuiltins];
+    const installedRepos = new Set<string>();
+    for (const lp of this.customLocalPlugins) {
+      if (lp.repository) installedRepos.add(lp.repository.toLowerCase().replace(/\/+$/, ""));
+    }
+    const curatedRepos = new Set<string>();
     for (const remoteItem of this.marketplacePlugins) {
+      if (remoteItem.repository) {
+        curatedRepos.add(remoteItem.repository.toLowerCase().replace(/\/+$/, ""));
+      }
+      if (remoteItem.installSpec?.sourceKind === "github") {
+        curatedRepos.add(
+          `https://github.com/${remoteItem.installSpec.spec.replace(/^github:/i, "").toLowerCase()}`,
+        );
+      }
       if (!seenIds.has(remoteItem.id)) {
         seenIds.add(remoteItem.id);
         merged.push({
           ...remoteItem,
           installed: isRegistryInstalled(remoteItem.id),
           enabled: this.pluginEnabledMap[remoteItem.id] ?? false,
+          source: "registry",
+        });
+      }
+    }
+    for (const topicItem of this.discoveredTopicPlugins) {
+      const repoKey = (topicItem.repository ?? "").toLowerCase().replace(/\/+$/, "");
+      if (repoKey && curatedRepos.has(repoKey)) continue;
+      if (!seenIds.has(topicItem.id)) {
+        seenIds.add(topicItem.id);
+        const alreadyInstalled = Boolean(repoKey && installedRepos.has(repoKey));
+        merged.push({
+          ...topicItem,
+          installed: alreadyInstalled || isRegistryInstalled(topicItem.id),
+          enabled: this.pluginEnabledMap[topicItem.id] ?? false,
           source: "registry",
         });
       }
@@ -4008,8 +4048,12 @@ export class WorkspaceService {
     return merged;
   }
 
-  async syncMarketplaceRegistry(overrideUrl?: string): Promise<{
+  async syncMarketplaceRegistry(
+    overrideUrl?: string,
+    options?: { readonly includeCommunity?: boolean },
+  ): Promise<{
     readonly syncedCount: number;
+    readonly discoveredCount?: number;
     readonly updatedAt: string;
     readonly registryUrl: string;
     readonly fromCache: boolean;
@@ -4135,8 +4179,19 @@ export class WorkspaceService {
         plugins: validItems,
       });
 
+      let discoveredCount: number | undefined;
+      if (options?.includeCommunity !== false) {
+        try {
+          const topicRes = await this.discoverCommunityTopicPlugins("zenshi-plugin");
+          discoveredCount = topicRes.discoveredCount;
+        } catch {
+          discoveredCount = this.discoveredTopicPlugins.length;
+        }
+      }
+
       return {
         syncedCount: validItems.length,
+        ...(discoveredCount !== undefined ? { discoveredCount } : {}),
         updatedAt,
         registryUrl,
         fromCache: false,
@@ -4146,8 +4201,137 @@ export class WorkspaceService {
       if (this.marketplacePlugins.length > 0) {
         return {
           syncedCount: this.marketplacePlugins.length,
+          discoveredCount: this.discoveredTopicPlugins.length,
           updatedAt: this.marketplaceUpdatedAt,
           registryUrl,
+          fromCache: true,
+          plugins: this.listPlugins(),
+        };
+      }
+      throw err;
+    }
+  }
+
+  /**
+   * Auto-discovers community repositories tagged with a GitHub topic (default: `zenshi-plugin`).
+   * Zero central PR required: authors just tag their GitHub repo and users can review & trust-install it.
+   */
+  async discoverCommunityTopicPlugins(topic = "zenshi-plugin"): Promise<{
+    readonly topic: string;
+    readonly discoveredCount: number;
+    readonly updatedAt: string;
+    readonly fromCache: boolean;
+    readonly plugins: readonly PluginCatalogItem[];
+  }> {
+    const safeTopic = topic.trim().toLowerCase().replace(/[^a-z0-9-]/g, "") || "zenshi-plugin";
+    const apiUrl = `https://api.github.com/search/repositories?q=topic:${encodeURIComponent(safeTopic)}&sort=stars&order=desc&per_page=30`;
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 10_000);
+      let payload: unknown;
+      try {
+        const res = await fetch(apiUrl, {
+          signal: controller.signal,
+          headers: {
+            accept: "application/vnd.github+json",
+            "user-agent": "Zenshi-Desktop",
+          },
+        });
+        if (!res.ok) {
+          throw new Error(`GitHub topic discovery returned HTTP ${res.status}`);
+        }
+        payload = await res.json();
+      } finally {
+        clearTimeout(timer);
+      }
+
+      const items =
+        payload && typeof payload === "object" && Array.isArray((payload as { items?: unknown }).items)
+          ? ((payload as { items: unknown[] }).items)
+          : [];
+      const valid: PluginCatalogItem[] = [];
+      const seen = new Set<string>();
+      for (const raw of items) {
+        if (!raw || typeof raw !== "object") continue;
+        const r = raw as Record<string, unknown>;
+        const fullName = typeof r["full_name"] === "string" ? r["full_name"].trim() : "";
+        const htmlUrl = typeof r["html_url"] === "string" ? r["html_url"].trim() : "";
+        if (!fullName || !/^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(htmlUrl)) {
+          continue;
+        }
+        if (r["archived"] === true || r["disabled"] === true) continue;
+        const id = `gh-topic.${fullName.toLowerCase().replace("/", ".")}`;
+        if (seen.has(id)) continue;
+        seen.add(id);
+
+        const repoName = typeof r["name"] === "string" && r["name"].trim() ? r["name"].trim() : fullName;
+        const description =
+          typeof r["description"] === "string" && r["description"].trim()
+            ? r["description"].trim()
+            : `Community GitHub repository (${fullName})`;
+        const ownerObj = r["owner"] as { login?: unknown } | undefined;
+        const author =
+          ownerObj && typeof ownerObj.login === "string" && ownerObj.login.trim()
+            ? ownerObj.login.trim()
+            : fullName.split("/")[0] || "community";
+        const topics = Array.isArray(r["topics"])
+          ? r["topics"].filter((t): t is string => typeof t === "string").map((t) => t.toLowerCase())
+          : [];
+        const hay = `${repoName} ${description} ${topics.join(" ")}`.toLowerCase();
+        const category: PluginCategory = hay.includes("mcp")
+          ? "mcp"
+          : hay.includes("skill")
+            ? "skill"
+            : "plugin";
+        const stars = typeof r["stargazers_count"] === "number" ? r["stargazers_count"] : undefined;
+        const homepage =
+          typeof r["homepage"] === "string" && r["homepage"].startsWith("https://")
+            ? r["homepage"]
+            : htmlUrl;
+
+        valid.push({
+          id,
+          name: repoName,
+          version: "0.0.0",
+          description,
+          category,
+          shelf: "community",
+          author,
+          repository: htmlUrl,
+          homepage,
+          ...(stars !== undefined ? { stars } : {}),
+          capabilities: topics.slice(0, 4),
+          installSpec: { sourceKind: "github", spec: fullName },
+          installSource: "github-topic",
+          installed: false,
+          enabled: false,
+          verifiedSignature: false,
+          source: "registry",
+        });
+      }
+
+      const updatedAt = new Date().toISOString();
+      this.discoveredTopicPlugins = valid;
+      this.discoveredTopicUpdatedAt = updatedAt;
+      writeJsonAtomic(this.topicDiscoveryCacheFile, {
+        topic: safeTopic,
+        updatedAt,
+        plugins: valid,
+      });
+
+      return {
+        topic: safeTopic,
+        discoveredCount: valid.length,
+        updatedAt,
+        fromCache: false,
+        plugins: this.listPlugins(),
+      };
+    } catch (err) {
+      if (this.discoveredTopicPlugins.length > 0) {
+        return {
+          topic: safeTopic,
+          discoveredCount: this.discoveredTopicPlugins.length,
+          updatedAt: this.discoveredTopicUpdatedAt,
           fromCache: true,
           plugins: this.listPlugins(),
         };
@@ -4721,21 +4905,55 @@ export class WorkspaceService {
   }
 
   async installRemotePlugin(input: {
-    readonly sourceKind: "github" | "npm" | "dev-link";
+    readonly sourceKind: "auto" | "github" | "npm" | "dev-link";
     readonly spec: string;
     readonly kind?: "plugin" | "skill" | "mcp";
     readonly trusted?: boolean;
     readonly developmentLink?: boolean;
   }): Promise<PluginCatalogItem> {
-    const cleanSpec = input.spec.trim();
-    if (!cleanSpec) {
+    const rawSpec = input.spec.trim();
+    if (!rawSpec) {
       throw new Error("Extension source specification is required.");
     }
-    if (input.sourceKind !== "dev-link" && input.trusted !== true) {
+
+    // Resolve `auto` source kind and strip optional `github:` / `npm:` prefixes
+    let resolvedKind: "github" | "npm" | "dev-link" | "local";
+    let cleanSpec = rawSpec;
+    if (input.developmentLink || input.sourceKind === "dev-link") {
+      resolvedKind = "dev-link";
+    } else if (input.sourceKind === "auto") {
+      if (/^github:/i.test(rawSpec)) {
+        resolvedKind = "github";
+        cleanSpec = rawSpec.replace(/^github:/i, "").trim();
+      } else if (/^npm:/i.test(rawSpec)) {
+        resolvedKind = "npm";
+        cleanSpec = rawSpec.replace(/^npm:/i, "").trim();
+      } else if (/^https?:\/\/github\.com\//i.test(rawSpec)) {
+        resolvedKind = "github";
+      } else if (/^(?:[A-Za-z]:[\\/]|\/|\.\.?[\\/]|~[\\/])/.test(rawSpec)) {
+        resolvedKind = "local";
+      } else if (/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(rawSpec) && !rawSpec.startsWith("@")) {
+        resolvedKind = "github";
+      } else {
+        resolvedKind = "npm";
+      }
+    } else if (input.sourceKind === "github") {
+      resolvedKind = "github";
+      cleanSpec = rawSpec.replace(/^github:/i, "").trim();
+    } else {
+      resolvedKind = "npm";
+      cleanSpec = rawSpec.replace(/^npm:/i, "").trim();
+    }
+
+    if (resolvedKind === "local") {
+      return this.installLocalPlugin(cleanSpec, input.kind);
+    }
+
+    if (resolvedKind !== "dev-link" && input.trusted !== true) {
       throw new Error("Please confirm source trust before installing third-party code.");
     }
 
-    if (input.sourceKind === "dev-link" || input.developmentLink) {
+    if (resolvedKind === "dev-link") {
       const resolved = path.resolve(cleanSpec);
       if (!fs.existsSync(resolved)) {
         throw new Error(`Development path does not exist: ${resolved}`);
@@ -4822,13 +5040,13 @@ export class WorkspaceService {
       return item;
     }
 
-    if (input.sourceKind === "github") {
+    if (resolvedKind === "github") {
       const ghMatch = /^(?:https?:\/\/github\.com\/)?([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?(?:\/.*)?$/.exec(
         cleanSpec,
       );
       if (!ghMatch?.[1] || !ghMatch[2]) {
         throw new Error(
-          `Invalid GitHub repository specification "${cleanSpec}". Expected "owner/repo" or "https://github.com/owner/repo".`,
+          `Invalid GitHub repository specification "${cleanSpec}". Expected "owner/repo", "github:owner/repo", or "https://github.com/owner/repo".`,
         );
       }
       const owner = ghMatch[1];
@@ -4844,7 +5062,35 @@ export class WorkspaceService {
         timeout: 45_000,
       });
 
-      const installed = this.installLocalPlugin(destDir, input.kind);
+      // Resolve monorepo/multi-plugin repositories cleanly if root has no manifest
+      let targetDir = destDir;
+      const hasRootManifest =
+        fs.existsSync(path.join(destDir, "plugin.json")) ||
+        fs.existsSync(path.join(destDir, "package.json")) ||
+        fs.existsSync(path.join(destDir, "SKILL.md"));
+      if (!hasRootManifest) {
+        const candidates: string[] = [];
+        for (const sub of ["plugins", "skills"]) {
+          const subDir = path.join(destDir, sub);
+          if (!fs.existsSync(subDir)) continue;
+          for (const ent of fs.readdirSync(subDir, { withFileTypes: true })) {
+            if (!ent.isDirectory()) continue;
+            const child = path.join(subDir, ent.name);
+            if (
+              fs.existsSync(path.join(child, "plugin.json")) ||
+              fs.existsSync(path.join(child, "package.json")) ||
+              fs.existsSync(path.join(child, "SKILL.md"))
+            ) {
+              candidates.push(child);
+            }
+          }
+        }
+        if (candidates[0]) {
+          targetDir = candidates[0];
+        }
+      }
+
+      const installed = this.installLocalPlugin(targetDir, input.kind);
       const enriched: PluginCatalogItem = {
         ...installed,
         author: installed.author === "local" ? owner : installed.author,

@@ -4,7 +4,14 @@ import { CLI_HELP_TEXT, parseCliArgs } from "./args.js";
 const CLI_VERSION = "0.1.0";
 
 async function main(): Promise<void> {
-  const parsed = parseCliArgs(process.argv.slice(2));
+  const rawArgs = process.argv.slice(2);
+  if (rawArgs[0] === "plugin") {
+    const { runPluginCliCommand } = await import("./plugin-cmd.js");
+    const code = await runPluginCliCommand(rawArgs.slice(1));
+    process.exit(code);
+  }
+
+  const parsed = parseCliArgs(rawArgs);
 
   if (parsed.error) {
     process.stderr.write(`Error: ${parsed.error}\n`);

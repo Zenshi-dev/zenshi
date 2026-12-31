@@ -1462,7 +1462,8 @@ export type PluginMarketplaceShelf =
   | "developer-tools"
   | "cloud-deploy"
   | "research-browser"
-  | "productivity";
+  | "productivity"
+  | "community";
 
 export interface PluginCatalogItem {
   readonly id: string;
@@ -2504,11 +2505,22 @@ export interface DesktopRpcMap {
     readonly result: readonly PluginCatalogItem[];
   };
   "plugins.syncMarketplace": {
-    readonly params: { readonly registryUrl?: string };
+    readonly params: { readonly registryUrl?: string; readonly includeCommunity?: boolean };
     readonly result: {
       readonly syncedCount: number;
+      readonly discoveredCount?: number;
       readonly updatedAt: string;
       readonly registryUrl: string;
+      readonly fromCache: boolean;
+      readonly plugins: readonly PluginCatalogItem[];
+    };
+  };
+  "plugins.discoverCommunity": {
+    readonly params: { readonly topic?: string };
+    readonly result: {
+      readonly topic: string;
+      readonly discoveredCount: number;
+      readonly updatedAt: string;
       readonly fromCache: boolean;
       readonly plugins: readonly PluginCatalogItem[];
     };
@@ -2530,7 +2542,7 @@ export interface DesktopRpcMap {
   };
   "plugins.installRemote": {
     readonly params: {
-      readonly sourceKind: "github" | "npm" | "dev-link";
+      readonly sourceKind: "auto" | "github" | "npm" | "dev-link";
       readonly spec: string;
       readonly kind?: "plugin" | "skill" | "mcp";
       readonly trusted?: boolean;

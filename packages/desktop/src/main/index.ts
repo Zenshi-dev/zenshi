@@ -4677,8 +4677,12 @@ class DesktopMainRuntime {
       "scheduled.delete": ({ id }) => ({ ok: this.workspace.deleteScheduledTask(id) }),
 
       "plugins.list": () => this.workspace.listPlugins(),
-      "plugins.syncMarketplace": ({ registryUrl }) =>
-        this.workspace.syncMarketplaceRegistry(registryUrl),
+      "plugins.syncMarketplace": ({ registryUrl, includeCommunity }) =>
+        this.workspace.syncMarketplaceRegistry(registryUrl, {
+          ...(includeCommunity !== undefined ? { includeCommunity } : {}),
+        }),
+      "plugins.discoverCommunity": ({ topic }) =>
+        this.workspace.discoverCommunityTopicPlugins(topic),
       "plugins.toggle": ({ id, enabled }) => {
         const toggled = this.workspace.togglePlugin(id, enabled);
         void this.reloadExtensionsAndBroadcast();

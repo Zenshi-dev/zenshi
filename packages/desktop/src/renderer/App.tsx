@@ -3524,14 +3524,26 @@ export function App({ client: injectedClient }: AppProps = {}) {
                 }
               }}
               onSyncMarketplace={async () => {
-                const res = await client.invoke("plugins.syncMarketplace", {});
+                const res = await client.invoke("plugins.syncMarketplace", {
+                  includeCommunity: true,
+                });
                 setPlugins(res.plugins);
+                const extra =
+                  res.discoveredCount && res.discoveredCount > 0
+                    ? ` + ${res.discoveredCount} 个社区`
+                    : "";
                 showNotice(
                   res.fromCache
-                    ? `离线缓存 · ${res.syncedCount} 个扩展`
-                    : `已同步插件市场 · ${res.syncedCount} 个扩展`,
+                    ? `离线缓存 · ${res.syncedCount} 个扩展${extra}`
+                    : `已同步插件市场 · ${res.syncedCount} 个扩展${extra}`,
                 );
-                return { syncedCount: res.syncedCount, fromCache: res.fromCache };
+                return {
+                  syncedCount: res.syncedCount,
+                  ...(res.discoveredCount !== undefined
+                    ? { discoveredCount: res.discoveredCount }
+                    : {}),
+                  fromCache: res.fromCache,
+                };
               }}
               onInstallLocal={async (path, kind) => {
                 try {

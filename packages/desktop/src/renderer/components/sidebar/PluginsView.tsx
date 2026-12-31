@@ -21,6 +21,7 @@ import {
   Search,
   ShieldCheck,
   SlidersHorizontal,
+  Star,
   Trash2,
   Upload,
   Users,
@@ -57,6 +58,7 @@ export interface PluginsPanelProps {
   ) => Promise<void>;
   readonly onSyncMarketplace?: () => Promise<{
     readonly syncedCount: number;
+    readonly discoveredCount?: number;
     readonly fromCache: boolean;
   }>;
 }
@@ -215,6 +217,11 @@ export function PluginsView({
         id: "productivity",
         title: t("plugins.shelfProductivity"),
         subtitle: t("plugins.shelfProductivityDesc"),
+      },
+      {
+        id: "community",
+        title: t("plugins.shelfCommunity"),
+        subtitle: t("plugins.shelfCommunityDesc"),
       },
     ],
     [t],
@@ -848,7 +855,12 @@ export function PluginsView({
                 </span>
               ) : null}
 
-              {mode === "browse" && item.userCount ? (
+              {mode === "browse" && item.stars !== undefined ? (
+                <span className="inline-flex items-center gap-0.5 text-[11px] tabular-nums text-zenshi-muted">
+                  <Star className="h-3 w-3" aria-hidden="true" />
+                  <span>{formatCompactUsers(item.stars)}</span>
+                </span>
+              ) : mode === "browse" && item.userCount ? (
                 <span className="inline-flex items-center gap-0.5 text-[11px] tabular-nums text-zenshi-muted">
                   <Users className="h-3 w-3" aria-hidden="true" />
                   <span>{formatCompactUsers(item.userCount)}</span>
@@ -1086,10 +1098,16 @@ export function PluginsView({
                       setMarketplaceStatus(null);
                       void onSyncMarketplace()
                         .then((res) => {
+                          const extra =
+                            res.discoveredCount && res.discoveredCount > 0
+                              ? isZh
+                                ? ` + ${res.discoveredCount} 个社区`
+                                : ` + ${res.discoveredCount} community`
+                              : "";
                           setMarketplaceStatus(
                             isZh
-                              ? `${res.fromCache ? "离线缓存" : "已同步"} ${res.syncedCount} 个扩展`
-                              : `${res.fromCache ? "Cached" : "Synced"} ${res.syncedCount}`,
+                              ? `${res.fromCache ? "离线缓存" : "已同步"} ${res.syncedCount}${extra}`
+                              : `${res.fromCache ? "Cached" : "Synced"} ${res.syncedCount}${extra}`,
                           );
                         })
                         .catch(() => {
@@ -1615,8 +1633,8 @@ export function PluginsView({
                           onChange={(e) => setRemoteSpec(e.target.value)}
                           placeholder={
                             installSourceKind === "github"
-                              ? "https://github.com/owner/zenshi-plugin  or  owner/repo"
-                              : "@scope/zenshi-plugin@1.0.0"
+                              ? "github:owner/repo  or  owner/repo  or  https://github.com/owner/repo"
+                              : "npm:pkg@1.0.0  or  @scope/zenshi-plugin@1.0.0"
                           }
                           aria-label={
                             installSourceKind === "github"
@@ -1733,15 +1751,32 @@ export function PluginsView({
             <div className="flex flex-col gap-8">
               {shelfDefinitions.map((shelf) => {
                 const shelfItems = marketplaceEntries.filter((i) => i.shelf === shelf.id);
-                if (shelfItems.length === 0) return null;
+                if (shelfItems.length === 0 && shelf.id !== "community") return null;
                 return (
                   <div key={shelf.id} className="flex flex-col gap-2.5">
-                    <div className="px-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2 px-2">
                       <h2 className="text-sm font-medium text-zenshi-fg">{shelf.title}</h2>
+                      {shelf.id === "community" ? (
+                        <span className="max-w-[65ch] text-[11px] text-zenshi-muted">
+                          {isZh
+                            ? "给 GitHub 仓库打上 zenshi-plugin 标签即可自动发现"
+                            : "Tag any GitHub repo with zenshi-plugin for automatic discovery"}
+                        </span>
+                      ) : null}
                     </div>
-                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                      {shelfItems.map((item) => renderPluginCard(item, "browse"))}
-                    </div>
+                    {shelfItems.length === 0 && shelf.id === "community" ? (
+                      <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-zenshi-border bg-[var(--zenshi-fill-subtle)] px-4 py-3 text-xs text-zenshi-muted">
+                        <p className="max-w-[65ch]">
+                          {isZh
+                            ? "暂未发现标记 zenshi-plugin topic 的公开仓库。作者只需给仓库添加该标签，或点击右上角「+ 添加」直接输入 owner/repo、github:owner/repo、npm:包名 安装。"
+                            : "No public repositories tagged zenshi-plugin discovered yet. Authors can add the topic, or install any repo directly via owner/repo, github:owner/repo, or npm:package."}
+                        </p>
+                      </div>
+                    ) : (
+                      <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                        {shelfItems.map((item) => renderPluginCard(item, "browse"))}
+                      </div>
+                    )}
                   </div>
                 );
               })}

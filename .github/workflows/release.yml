@@ -207,7 +207,7 @@ jobs:
           fi
 
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ needs.channel-and-verify.outputs.tag }}
           name: Zenshi ${{ needs.channel-and-verify.outputs.tag }} (${{ needs.channel-and-verify.outputs.channel }})

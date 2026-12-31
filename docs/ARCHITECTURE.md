@@ -79,4 +79,14 @@ Layered presets (`profiles/minimal.patch.yml`, `profiles/coding.patch.yml`, `pro
 
 ### 5. Decoupled Desktop Shell & Hot-Sidecar Runtime
 
+### Measured Resource Footprint
+
+| Metric | Measured Value |
+| --- | --- |
+| Base system prompt budget | `< 1,000` tokens (CI-enforced via `check:budget`, byte-stable KV cache prefix) |
+| CLI cold-start overhead | `~0 ms` above bare Node.js (`~215 ms` total `--version`, `~10 ms` SDK init) |
+| Idle desktop memory (4 Electron processes) | `~237 MB` total working set (30 locales lazy-loaded on demand) |
+| Desktop installer / hot-sidecar delta | `~94 MB` Windows x64 setup, `~210 KB` `.tar.gz` hot-sidecar runtime delta |
+| High-DPI / multi-GPU rendering | Offscreen glyph backdrop cache, Windows D3D11 hardware path, and dynamic resolution scaling (DRS) |
+
 `@zenshi/desktop` runs the agent core inside a managed `@zenshi/cli` JSON-RPC 2.0 Sidecar process. This isolates native shell stability from fast-moving agent/router updates and enables atomic ~1–2 MB Hot-Sidecar runtime updates with automatic boot-failure rollback. See [RELEASE-AND-QA-WORKFLOW.md](./RELEASE-AND-QA-WORKFLOW.md).

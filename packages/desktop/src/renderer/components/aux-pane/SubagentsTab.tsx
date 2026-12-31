@@ -223,7 +223,7 @@ export function SubagentsTab({
       </div>
 
       {/* Subagent Tree */}
-      <div className="flex-1 overflow-y-auto px-4 py-3">
+      <div className="flex-1 overflow-y-auto px-4 pb-3 pt-0">
         {groupedBySession.length === 0 ? (
           <div className="flex flex-col items-center justify-center py-8 text-center">
             <Bot className="h-5 w-5 text-zenshi-muted" />
@@ -238,7 +238,7 @@ export function SubagentsTab({
                   <button
                     type="button"
                     onClick={() => toggleSession(sessionId)}
-                    className="flex w-full items-center gap-1.5 py-1 text-left text-[11px] font-medium text-zenshi-muted hover:text-zenshi-fg focus-visible:ring-2 focus-visible:ring-[var(--zenshi-focus-ring)]"
+                    className="sticky top-0 z-10 -mx-4 flex w-[calc(100%+2rem)] items-center gap-1.5 border-b border-zenshi-border bg-zenshi-card px-4 py-2 text-left text-[11px] font-medium text-zenshi-muted hover:text-zenshi-fg focus-visible:ring-2 focus-visible:ring-[var(--zenshi-focus-ring)]"
                   >
                     {collapsed ? (
                       <ChevronRight className="h-3.5 w-3.5 shrink-0" />
@@ -347,7 +347,10 @@ export function SubagentsTab({
                                   ) : null}
                                 </div>
                                 {sub.transcriptPath && (
-                                  <div className="truncate font-mono text-[11px] text-zenshi-muted">
+                                  <div
+                                    data-privacy="sensitive"
+                                    className="truncate font-mono text-[11px] text-zenshi-muted"
+                                  >
                                     {t("subagents.path", { path: sub.transcriptPath })}
                                   </div>
                                 )}

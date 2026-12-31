@@ -375,55 +375,9 @@ export function buildStarflowerSpiritFrame(opts: {
           ? 3
           : breathSink;
 
-  // 1. Articulated Pinwheel-Starflower Crest ("星花冠") above crown (`centerX = 11`, `crownY = 6 + bounceY`)
+  // Clean crown top (`centerX = 11`, `crownY = 6 + bounceY`) without top flower crest.
   const crownTop = 6 + bounceY;
-  // Flexible 1px stem
-  put(11, crownTop - 1, coat.shade);
-
-  if (isSleep) {
-    // Folded sleeping star-bud
-    put(11, crownTop - 2, coat.crest);
-    put(10, crownTop - 2, coat.crest);
-    put(12, crownTop - 2, coat.crest);
-    put(11, crownTop - 3, coat.crestCore);
-  } else {
-    // 4-phase pixel-aligned rotating pinwheel starburst flower
-    const cx = 11;
-    const cy = crownTop - 3;
-    put(cx, cy, coat.crestCore);
-    const phase = ((crestPhase % 4) + 4) % 4;
-    if (phase === 0 || phase === 2) {
-      // Cardinal + pinwheel curved tips
-      put(cx, cy - 1, coat.crest);
-      put(cx, cy + 1, coat.crest);
-      put(cx - 1, cy, coat.crest);
-      put(cx + 1, cy, coat.crest);
-      if (phase === 0) {
-        put(cx + 1, cy - 2, coat.crest);
-        put(cx + 2, cy + 1, coat.crest);
-        put(cx - 1, cy + 2, coat.crest);
-        put(cx - 2, cy - 1, coat.crest);
-      } else {
-        put(cx - 1, cy - 2, coat.crest);
-        put(cx + 2, cy - 1, coat.crest);
-        put(cx + 1, cy + 2, coat.crest);
-        put(cx - 2, cy + 1, coat.crest);
-      }
-    } else {
-      // Diagonal starflower bloom
-      put(cx - 1, cy - 1, coat.crest);
-      put(cx + 1, cy - 1, coat.crest);
-      put(cx - 1, cy + 1, coat.crest);
-      put(cx + 1, cy + 1, coat.crest);
-      put(cx, cy - 2, coat.crestCore);
-      put(cx - 2, cy, coat.crest);
-      put(cx + 2, cy, coat.crest);
-    }
-    if (pose === "happy" || pose === "pet" || pose === "goal") {
-      put(cx - 3, cy - 1, coat.crestCore);
-      put(cx + 3, cy - 1, coat.crestCore);
-    }
-  }
+  void crestPhase;
 
   // 2. Chamfered Flat-Block Spirit-Monster Torso (`cols 5..17`, `rows 6..14` + `bounceY`)
   // Chunky voxel monster silhouette (13 cells wide x 9 cells tall, zero outline)
@@ -633,13 +587,9 @@ function buildMiniSproutRects(tick: number, index: number): readonly MascotPixel
     index % 2 === 0
       ? "var(--zenshi-spirit-cobalt-body)"
       : "var(--zenshi-spirit-body)";
-  const crest = "var(--zenshi-spirit-crest-core)";
   const eye = "var(--zenshi-spirit-eye)";
 
-  // 1-petal star sprout bud
-  cells.push({ x: 4, y: 1 + bounce, fill: crest });
-  cells.push({ x: 5, y: 0 + Math.max(0, bounce), fill: crest });
-  // Compact 6x4 body
+  // Compact 6x4 body (clean crown, no bud)
   for (let y = 2; y <= 5; y += 1) {
     for (let x = 2; x <= 7; x += 1) {
       cells.push({ x, y: y + bounce, fill: body });
@@ -1127,7 +1077,7 @@ export const ComposerMascotRig = memo(function ComposerMascotRig({
         type="button"
         tabIndex={-1}
         data-testid="zenshi-composer-mascot"
-        aria-label="Zenshi Starflower Spirit Companion"
+        aria-label={styleMode === "cobalt" ? "Shi" : "Zen"}
         onClick={handleMascotClick}
         onContextMenu={handleContextMenu}
         onPointerDown={(e) => {

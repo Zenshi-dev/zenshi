@@ -3335,11 +3335,24 @@ export class WorkspaceService {
       const memberChannels = Array.isArray(m["channels"])
         ? (m["channels"] as unknown[]).filter((c): c is string => typeof c === "string")
         : undefined;
+      const rawName = typeof m["name"] === "string" ? m["name"] : "worker";
+      // Reconcile stale persisted "working" states when board already holds a completion/stall report.
+      const hasDoneOrStall =
+        rawName !== "coordinator" &&
+        messages.some(
+          (msg) =>
+            msg.agent === rawName &&
+            (msg.kind === "done" ||
+              msg.kind === "stall" ||
+              /\[(?:done|stall)\]/i.test(msg.text)),
+        );
+      const effectiveState: SwarmMemberItem["state"] =
+        state === "working" && hasDoneOrStall ? "waiting" : state;
       members.push({
-        name: typeof m["name"] === "string" ? m["name"] : "worker",
+        name: rawName,
         role: typeof m["role"] === "string" ? m["role"] : "agent",
         model: typeof m["model"] === "string" ? m["model"] : "default",
-        state,
+        state: effectiveState,
         workspaceMode,
         ...(branchVal ? { branch: branchVal } : {}),
         ...(typeof m["group"] === "string" ? { group: m["group"] } : {}),
@@ -3350,6 +3363,23 @@ export class WorkspaceService {
         ...(summaryVal ? { taskSummary: summaryVal } : {}),
       });
     }
+
+    // Reconcile coordinator when all worker members have finished and no worker is active.
+    const workersList = members.filter((mb) => mb.name.toLowerCase() !== "coordinator");
+    const anyWorkerActive = workersList.some((mb) => mb.state === "working");
+    const staleByAge = (ts: number): boolean => Date.now() - ts > 15 * 60_000;
+    const reconciledMembers: SwarmMemberItem[] = members.map((mb) => {
+      if (
+        mb.name.toLowerCase() === "coordinator" &&
+        mb.state === "working" &&
+        !anyWorkerActive &&
+        (workersList.length > 0 || staleByAge(mb.lastSeenAt))
+      ) {
+        return { ...mb, state: "waiting" as const };
+      }
+      return mb;
+    });
+    members.splice(0, members.length, ...reconciledMembers);
 
     const threads: SwarmPlanThreadItem[] = [];
     const screenshots: SwarmScreenshotItem[] = [];

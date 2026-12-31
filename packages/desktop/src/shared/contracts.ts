@@ -1672,6 +1672,7 @@ export interface AppearanceSettings {
   readonly autoMemory?: boolean;
   readonly autoCompact?: boolean;
   readonly shareAgentsAcrossSessions?: boolean;
+  readonly streamerMode?: boolean;
   readonly defaultReasoningEffort?: ReasoningEffort;
   readonly soundCues?: boolean;
   readonly quickEntryHotkey?: string;

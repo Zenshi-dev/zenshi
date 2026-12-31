@@ -2970,7 +2970,19 @@ export function SettingsView({
                   </div>
                 </div>
 
-                {/* Smooth Glide Caret, Stream Ink Fade & Reduced Motion */}
+                {/* Smooth Glide Caret, Stream Ink Fade, Streamer Mode & Reduced Motion */}
+                <SwitchRow
+                  label={locale.startsWith("zh") ? "主播模式（自动打码）" : "Streamer Mode"}
+                  description={
+                    locale.startsWith("zh")
+                      ? "录屏或直播时自动模糊本地路径、自定义请求头、API 密钥与终端输出等敏感信息。"
+                      : "Automatically blurs sensitive paths, API keys, custom headers, and terminal outputs during screen sharing."
+                  }
+                  checked={settings.appearance.streamerMode === true}
+                  onChange={(next) => {
+                    void updateAppearance({ streamerMode: next });
+                  }}
+                />
                 <SwitchRow
                   label={t("settings.smoothCaret")}
                   checked={settings.appearance.smoothCaret ?? true}

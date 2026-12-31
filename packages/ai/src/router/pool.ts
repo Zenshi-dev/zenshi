@@ -54,6 +54,7 @@ export interface SuccessRecordMetrics {
   readonly ttftMs?: number;
   readonly outputTokens?: number;
   readonly apiKey?: string;
+  readonly isBuffered?: boolean;
 }
 
 export interface ResolveGroupContext {
@@ -644,13 +645,20 @@ export class AccountPool {
         ? sampleTtft
         : Math.round(state.avgTtftMs * (1 - alpha) + sampleTtft * alpha);
 
-    if (metrics?.outputTokens !== undefined && metrics.outputTokens > 0) {
-      const genWindowMs = Math.max(10, latencyMs - Math.min(latencyMs - 10, sampleTtft));
-      const sampleTps = (metrics.outputTokens * 1000) / Math.max(10, genWindowMs);
-      state.avgTps =
-        state.avgTps === undefined
-          ? Number(sampleTps.toFixed(1))
-          : Number((state.avgTps * (1 - alpha) + sampleTps * alpha).toFixed(1));
+    if (
+      !metrics?.isBuffered &&
+      metrics?.outputTokens !== undefined &&
+      metrics.outputTokens > 0
+    ) {
+      const rawGenWindowMs = latencyMs - sampleTtft;
+      // Only update EWMA decode TPS from genuine streaming windows (avoid sub-250ms buffered spikes).
+      if (rawGenWindowMs >= 250 && rawGenWindowMs >= latencyMs * 0.05) {
+        const sampleTps = (metrics.outputTokens * 1000) / rawGenWindowMs;
+        state.avgTps =
+          state.avgTps === undefined
+            ? Number(sampleTps.toFixed(1))
+            : Number((state.avgTps * (1 - alpha) + sampleTps * alpha).toFixed(1));
+      }
     }
   }
 

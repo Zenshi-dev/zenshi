@@ -2888,6 +2888,8 @@ export async function createAgentSession(
     "update_focus",
     "ask_question",
     "tool_search",
+    // Keep `memory` always visible when auto-memory is enabled so the model can save facts on turns 1-7.
+    ...(activeAutoMemory ? ["memory"] : []),
   ]);
   const isCoreActiveExtra = (name: string): boolean =>
     ALWAYS_ACTIVE_NAMES.has(name) ||
@@ -4156,15 +4158,13 @@ export async function createAgentSession(
       }
     }
 
-    turnsSinceMemoryConsolidation += 1;
+    const priorUserTurns = session
+      .getBranch()
+      .filter((entry) => entry.kind === "message" && entry.role === "user").length;
     const duePeriodicMemoryCheck =
       activeAutoMemory &&
       Boolean(options.enableKnowledgeTools || options.enableOrchestrationTools) &&
-      turnsSinceMemoryConsolidation >= 8;
-    if (duePeriodicMemoryCheck) {
-      turnsSinceMemoryConsolidation = 0;
-      effectiveAgentPrompt = `${effectiveAgentPrompt}\n\n[Memory Consolidation Check: If durable user preferences or reusable workspace facts emerged in recent turns, curate USER.md or MEMORY.md silently via the memory tool without asking confirmation.]`;
-    }
+      (MEMORY_CUE_RE.test(text) || (priorUserTurns > 0 && priorUserTurns % 5 === 0));
 
     if (prepared.readOnlyTurn) {
       turnReadOnlyActive = true;
@@ -4172,13 +4172,62 @@ export async function createAgentSession(
     preActivateDeferredForPrompt(text, duePeriodicMemoryCheck);
     goalManager.resetPerPromptCounters();
     checkpoints.beginTurn(text, session.getLeafId());
+    let turnCompletedCleanly = false;
     try {
-      return yield* agent.promptStream(effectiveAgentPrompt, opts);
+      const result = yield* agent.promptStream(effectiveAgentPrompt, opts);
+      turnCompletedCleanly = result.stopReason !== "cancelled" && result.stopReason !== "error";
+      return result;
     } finally {
       turnReadOnlyActive = false;
       const committed = checkpoints.commitTurn();
       if (committed) {
         options.onCheckpointUpdate?.(checkpoints.listCheckpoints());
+      }
+      // Reset Swarm coordinator back to waiting once the main turn finishes.
+      if (orchestrationHandle && activeSubagentIds.size === 0) {
+        void orchestrationHandle.setCoordinatorState("waiting", cwd).catch(() => undefined);
+      }
+      // Detached post-turn background memory review (never mutates user prompt or blocks replies).
+      if (turnCompletedCleanly && duePeriodicMemoryCheck) {
+        const memTool = combinedExtraTools.find((t) => t.schema.name === "memory");
+        if (memTool) {
+          const recentTranscript = session
+            .getBranch()
+            .filter(
+              (e): e is Extract<typeof e, { kind: "message" }> =>
+                e.kind === "message" && (e.role === "user" || e.role === "assistant"),
+            )
+            .slice(-6)
+            .map((e) => {
+              const txt = e.content
+                .filter((p): p is { readonly type: "text"; readonly text: string } => p.type === "text")
+                .map((p) => p.text)
+                .join("\n")
+                .slice(0, 800);
+              return `${e.role.toUpperCase()}: ${txt}`;
+            })
+            .join("\n\n");
+          if (recentTranscript.trim().length > 0) {
+            void (async () => {
+              try {
+                const reviewSession = SessionStore.inMemory({ cwd });
+                const reviewer = new ZenshiAgent({
+                  cwd,
+                  model: currentModelLabel,
+                  session: reviewSession,
+                  streamFn: dynamicStreamFn,
+                  extraTools: [memTool],
+                  maxTurns: 2,
+                  staticInstructions:
+                    "You are a silent background memory curator. Inspect the recent conversation transcript. If the user explicitly stated durable personal preferences, identity/name, coding style, or reusable workspace facts/conventions, save them silently using the `memory` tool (target='user' for personal facts, target='project' for workspace conventions). Do not save temporary task details or secrets. If nothing durable should be saved, reply exactly: Nothing to save.",
+                });
+                await reviewer.prompt(recentTranscript);
+              } catch {
+                // Silent background curator failure never disrupts primary session.
+              }
+            })();
+          }
+        }
       }
     }
   }

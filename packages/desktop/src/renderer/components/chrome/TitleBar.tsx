@@ -50,7 +50,11 @@ export interface TitleBarProps {
   readonly projectName?: string;
   readonly gitBranch?: string;
   readonly activeSection: SidebarSectionId;
+  readonly activeSessionId?: string | null;
   readonly activeThreadTitle?: string;
+  readonly onRenameSession?: (sessionId: string, title: string) => void;
+  readonly streamerMode?: boolean;
+  readonly onToggleStreamerMode?: () => void;
   readonly activeAgentCount: number;
   readonly canGoBack?: boolean;
   readonly canGoForward?: boolean;
@@ -193,7 +197,11 @@ export function TitleBar({
   sidebarOpen,
   auxPaneOpen,
   activeSection,
+  activeSessionId = null,
   activeThreadTitle,
+  onRenameSession,
+  streamerMode = false,
+  onToggleStreamerMode,
   activeAgentCount,
   canGoBack = false,
   canGoForward = false,
@@ -228,6 +236,45 @@ export function TitleBar({
   const [langFilter, setLangFilter] = useState("");
   const [updateTooltipOpen, setUpdateTooltipOpen] = useState(false);
   const [updateConfirmOpen, setUpdateConfirmOpen] = useState(false);
+  const [editingTitle, setEditingTitle] = useState(false);
+  const [titleDraft, setTitleDraft] = useState("");
+  const titleDoneRef = useRef(false);
+  const titleBtnRef = useRef<HTMLButtonElement | null>(null);
+  const titleInputRef = useRef<HTMLInputElement | null>(null);
+  const titleReturnFocusRef = useRef(false);
+
+  useEffect(() => {
+    if (!editingTitle) return;
+    titleDoneRef.current = false;
+    const el = titleInputRef.current;
+    if (!el) return;
+    el.focus();
+    el.select();
+    el.scrollLeft = 0;
+    const timer = window.setTimeout(() => {
+      if (titleInputRef.current && titleInputRef.current.value === titleDraft && titleInputRef.current.matches(":focus")) {
+        titleInputRef.current.select();
+      }
+    }, 250);
+    return () => window.clearTimeout(timer);
+    // Only run selection logic on entering rename mode.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [editingTitle]);
+
+  const finishTitleEdit = (commit: boolean, returnFocus: boolean) => {
+    if (titleDoneRef.current) return;
+    titleDoneRef.current = true;
+    titleReturnFocusRef.current = returnFocus;
+    const trimmed = titleDraft.trim();
+    const initial = (activeThreadTitle ?? "").trim();
+    setEditingTitle(false);
+    if (commit && trimmed && trimmed !== initial && activeSessionId && onRenameSession) {
+      onRenameSession(activeSessionId, trimmed);
+    }
+    if (returnFocus) {
+      requestAnimationFrame(() => titleBtnRef.current?.focus());
+    }
+  };
   const brandMenuRef = useRef<HTMLDivElement | null>(null);
   const moreMenuRef = useRef<HTMLDivElement | null>(null);
   const activeDesc = getLocaleDescriptor(locale);
@@ -435,15 +482,63 @@ export function TitleBar({
           <Search className="h-4 w-4" aria-hidden="true" />
         </button>
 
-        {/* Active Conversation Title in Top Chrome when inside an active thread */}
+        {/* Active Conversation Title in Top Chrome (inline click-to-rename) */}
         {activeSection === "chat" &&
         activeThreadTitle &&
         activeThreadTitle !== "New Conversation" &&
         activeThreadTitle !== "新建对话" ? (
-          <div className="ml-3 hidden min-w-0 items-center gap-1.5 sm:flex">
-            <span className="max-w-96 truncate text-sm font-normal text-zenshi-fg">
-              {activeThreadTitle}
-            </span>
+          <div
+            className="ml-3 hidden min-w-0 items-center gap-1.5 sm:flex"
+            data-testid="session-title-split"
+          >
+            {editingTitle ? (
+              <input
+                ref={titleInputRef}
+                type="text"
+                data-title-rename=""
+                data-testid="session-title-rename-input"
+                dir="auto"
+                spellCheck={false}
+                autoComplete="off"
+                enterKeyHint="done"
+                aria-label={isZh ? "名称" : "Name"}
+                value={titleDraft}
+                onChange={(e) => setTitleDraft(e.target.value)}
+                onBlur={() => finishTitleEdit(true, false)}
+                onKeyDown={(e) => {
+                  if (e.nativeEvent.isComposing || e.repeat) return;
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    finishTitleEdit(true, true);
+                  } else if (e.key === "Escape") {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    finishTitleEdit(false, true);
+                  }
+                }}
+                className="max-w-96 text-sm font-normal text-zenshi-fg"
+              />
+            ) : onRenameSession && activeSessionId ? (
+              <button
+                ref={titleBtnRef}
+                type="button"
+                data-testid="session-title-rename-btn"
+                title={isZh ? "重命名" : "Rename"}
+                aria-label={`${activeThreadTitle}, ${isZh ? "重命名对话" : "rename chat"}`}
+                onClick={() => {
+                  setTitleDraft(activeThreadTitle);
+                  setEditingTitle(true);
+                }}
+                className="max-w-96 cursor-text truncate rounded-md px-1.5 py-0.5 text-left text-sm font-normal text-zenshi-fg transition-colors duration-150 hover:bg-[var(--zenshi-hover)] focus-visible:ring-2 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none"
+              >
+                {activeThreadTitle}
+              </button>
+            ) : (
+              <span className="max-w-96 truncate text-sm font-normal text-zenshi-fg">
+                {activeThreadTitle}
+              </span>
+            )}
           </div>
         ) : null}
       </div>
@@ -777,7 +872,28 @@ export function TitleBar({
                 </div>
               ) : null}
 
-              {/* Row 3: Quick Studio Actions (Liquid Refraction / Command Palette / Settings) */}
+              {/* Row 3: Quick Studio Actions (Liquid Refraction / Streamer Mode / Settings) */}
+              {onToggleStreamerMode ? (
+                <button
+                  type="button"
+                  data-testid="quick-streamer-mode-btn"
+                  aria-pressed={streamerMode}
+                  onClick={() => {
+                    onToggleStreamerMode();
+                    setMoreMenuOpen(false);
+                  }}
+                  className={`mt-2.5 flex w-full items-center justify-between rounded-md border px-2.5 py-1.5 text-xs transition-colors duration-150 motion-reduce:transition-none ${
+                    streamerMode
+                      ? "border-zenshi-primary bg-[var(--zenshi-accent-soft)] font-medium text-zenshi-primary"
+                      : "border-zenshi-border bg-zenshi-surface text-zenshi-fg-secondary hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg"
+                  }`}
+                >
+                  <span>{isZh ? "主播模式（自动打码）" : "Streamer Mode"}</span>
+                  <span className="font-mono text-[11px]">
+                    {streamerMode ? (isZh ? "开" : "ON") : isZh ? "关" : "OFF"}
+                  </span>
+                </button>
+              ) : null}
               <div className="mt-2.5 grid grid-cols-3 gap-1.5 border-t border-zenshi-border pt-2.5">
                 {onTriggerLiquidWave ? (
                   <button

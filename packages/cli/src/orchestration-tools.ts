@@ -172,6 +172,7 @@ export interface OrchestrationToolsetHandle {
     readonly summary: string;
   }>;
   getSwarmStatus(workDir?: string): Promise<string>;
+  setCoordinatorState(state: "working" | "waiting" | "stopped", workDir?: string): Promise<void>;
   dispose(): Promise<void>;
 }
 
@@ -259,6 +260,7 @@ interface LazySwarmModule {
     readonly title?: string;
     readonly defaultModel?: string;
     readonly maxConcurrentWorkers?: number;
+    readonly onStateChange?: () => void;
     readonly workerExecutor?: (ctx: {
       readonly name: string;
       readonly brief: string;
@@ -269,6 +271,7 @@ interface LazySwarmModule {
     }) => Promise<void>;
   }) => {
     init(): Promise<void>;
+    setCoordinatorState?(state: "working" | "waiting" | "stopped"): Promise<void>;
     dispose(): Promise<void>;
   };
   createSwarmTools: (
@@ -933,7 +936,10 @@ export function createOrchestrationToolset(
 
   // 5. Lazy Swarm Tools (`swarm`, `post_message`, `read_board`, `swarm_wait`)
   type InitializedSwarmEntry = {
-    readonly runtime: { dispose(): Promise<void> };
+    readonly runtime: {
+      setCoordinatorState?(state: "working" | "waiting" | "stopped"): Promise<void>;
+      dispose(): Promise<void>;
+    };
     readonly byName: ReadonlyMap<
       string,
       {
@@ -963,6 +969,7 @@ export function createOrchestrationToolset(
             1,
             Math.min(100, Math.floor(options.maxConcurrentWorkers ?? 3)),
           ),
+          onStateChange: () => options.onSwarmUpdate?.(resolvedDir),
           workerExecutor: async (wctx) => {
             options.onSwarmUpdate?.(resolvedDir);
             const workerSubId = `swarm_${wctx.name}_${Date.now().toString(36)}`;
@@ -1400,6 +1407,13 @@ export function createOrchestrationToolset(
       }
       const res = await swarmImpl.execute({ action: "status" }, { cwd: workDir });
       return res.content;
+    },
+    setCoordinatorState: async (state, workDir = options.cwd) => {
+      const resolvedDir = path.resolve(workDir);
+      const existing = swarmByDir.get(resolvedDir);
+      if (!existing) return;
+      const sw = await existing.catch(() => null);
+      await sw?.runtime.setCoordinatorState?.(state).catch(() => undefined);
     },
     dispose: async () => {
       await Promise.all(

@@ -89,7 +89,7 @@ describe("Desktop verification regressions: Swarm overview map, proxy-safe updat
     expect(overview.active).toBe(true);
     expect(overview.goal).toBe("Parallel Refactor Swarm");
     expect(overview.members.map((m) => `${m.name}:${m.state}`)).toEqual([
-      "coordinator:working",
+      "coordinator:waiting",
       "w1:waiting",
     ]);
     expect(overview.members[1]?.branch).toBe("swarm/w1");

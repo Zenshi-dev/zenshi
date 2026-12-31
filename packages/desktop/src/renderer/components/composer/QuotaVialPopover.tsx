@@ -155,16 +155,22 @@ export function QuotaVialPopover({
 
   // Prefer live in-flight streaming speed while generating, falling back to completed generation TPS
   const outTokens = latestRouteTrace?.usage?.outputTokens ?? 0;
-  const traceGenSec =
+  const traceTotalSec =
     latestRouteTrace?.durationMs && latestRouteTrace.durationMs > 0
-      ? Math.max(
-          0.05,
-          (latestRouteTrace.durationMs - (latestRouteTrace.ttftMs ?? 0)) / 1000,
-        )
+      ? latestRouteTrace.durationMs / 1000
       : 0;
+  const traceRawGenSec =
+    traceTotalSec > 0
+      ? Math.max(0, traceTotalSec - (latestRouteTrace?.ttftMs ?? 0) / 1000)
+      : 0;
+  // Guard against sub-500ms buffered bursts inflating decode TPS (e.g. 46 tok / 0.05s = 920 tok/s).
   const traceTpsNum =
-    latestRouteTrace?.status === "complete" && outTokens > 0 && traceGenSec > 0.05
-      ? outTokens / traceGenSec
+    latestRouteTrace?.status === "complete" && outTokens > 0 && traceTotalSec > 0
+      ? traceRawGenSec >= 0.5 && traceRawGenSec >= traceTotalSec * 0.05
+        ? outTokens / traceRawGenSec
+        : traceTotalSec >= 0.5
+          ? outTokens / traceTotalSec
+          : null
       : null;
 
   const activeTpsNum = isStreaming

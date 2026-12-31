@@ -131,7 +131,8 @@ describe("Zenshi Starflower Ink Spirit Mascot Rig & 30-Locale Optical Parity", (
   it("maintains 100% 30-locale key parity across all new palette, mascot, caret, and stream keys", () => {
     const allKeys = Object.keys(EN_US_MESSAGES) as TranslationKey[];
     expect(Object.keys(ZH_CN_MESSAGES).length).toBe(allKeys.length);
-    expect(ZH_CN_MESSAGES["settings.mascot.obsidian"]).toBe("星花墨灵");
+    expect(ZH_CN_MESSAGES["settings.mascot.obsidian"]).toBe("Zen");
+    expect(ZH_CN_MESSAGES["settings.mascot.cobalt"]).toBe("Shi");
     expect(ZH_CN_MESSAGES["settings.palette.alabaster"]).toBe("暖白纸感");
 
     for (const loc of SUPPORTED_LOCALES) {

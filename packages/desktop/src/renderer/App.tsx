@@ -399,6 +399,9 @@ export function App({ client: injectedClient }: AppProps = {}) {
     document.documentElement.dataset.reducedMotion = settings.appearance.reducedMotion
       ? "true"
       : "false";
+    document.documentElement.dataset.streamerMode = settings.appearance.streamerMode
+      ? "true"
+      : "false";
     document.documentElement.dataset.palette = settings.appearance.surfacePalette ?? "default";
     applyStudioThemeToRoot(
       document.documentElement,
@@ -588,16 +591,27 @@ export function App({ client: injectedClient }: AppProps = {}) {
             meter.firstDeltaAt = nowTs;
           }
           meter.estTokens += chunkTokens;
-          const genSec = Math.max(0.16, (nowTs - meter.firstDeltaAt) / 1000);
-          const instTps = meter.estTokens / genSec;
-          meter.emaTps = meter.emaTps > 0 ? meter.emaTps * 0.45 + instTps * 0.55 : instTps;
-          if (isFirstToken || nowTs - meter.lastUiPushAt >= 160) {
+          const elapsedSec = (nowTs - meter.firstDeltaAt) / 1000;
+          // Wait until at least 250ms of genuine streaming elapsed before computing live tok/s
+          // so single-chunk buffered bursts never spike to ~900 tok/s.
+          if (elapsedSec >= 0.25) {
+            const instTps = meter.estTokens / elapsedSec;
+            meter.emaTps = meter.emaTps > 0 ? meter.emaTps * 0.6 + instTps * 0.4 : instTps;
+            if (nowTs - meter.lastUiPushAt >= 160) {
+              meter.lastUiPushAt = nowTs;
+              const snapTtft = Math.max(10, meter.firstDeltaAt - meter.dispatchAt);
+              const snapTps = meter.emaTps;
+              setLiveSpeedBySession((prev) => ({
+                ...prev,
+                [sessionId]: { ttftMs: snapTtft, tps: snapTps },
+              }));
+            }
+          } else if (isFirstToken) {
             meter.lastUiPushAt = nowTs;
             const snapTtft = Math.max(10, meter.firstDeltaAt - meter.dispatchAt);
-            const snapTps = meter.emaTps;
             setLiveSpeedBySession((prev) => ({
               ...prev,
-              [sessionId]: { ttftMs: snapTtft, tps: snapTps },
+              [sessionId]: { ttftMs: snapTtft, tps: prev[sessionId]?.tps ?? 0 },
             }));
           }
         }
@@ -978,12 +992,12 @@ export function App({ client: injectedClient }: AppProps = {}) {
               return next;
             });
           }
-          const genSec = Math.max(
-            0.05,
-            ((payload.durationMs ?? 0) - (payload.ttftMs ?? 0)) / 1000,
-          );
-          if (matchedSourceId && outTok > 0 && genSec > 0.05) {
-            const exactTps = outTok / genSec;
+          const totalSec = (payload.durationMs ?? 0) / 1000;
+          const rawGenSec = Math.max(0, totalSec - (payload.ttftMs ?? 0) / 1000);
+          // Avoid dividing buffered/non-streaming payloads by a tiny clamped 0.05s window.
+          if (matchedSourceId && outTok > 0 && totalSec >= 0.5) {
+            const validDecodeWindow = rawGenSec >= 0.5 && rawGenSec >= totalSec * 0.05;
+            const exactTps = validDecodeWindow ? outTok / rawGenSec : outTok / totalSec;
             const exactTtft = payload.ttftMs;
             setLiveSpeedBySession((sp) => ({
               ...sp,
@@ -2586,9 +2600,34 @@ export function App({ client: injectedClient }: AppProps = {}) {
         {...(activeProject?.name ? { projectName: activeProject.name } : {})}
         {...(activeProject?.gitBranch ? { gitBranch: activeProject.gitBranch } : {})}
         activeSection={activeSection}
+        activeSessionId={activeSessionId}
         {...(activeSession?.summary.title
           ? { activeThreadTitle: activeSession.summary.title }
           : {})}
+        onRenameSession={handleRenameSession}
+        streamerMode={settings.appearance.streamerMode === true}
+        onToggleStreamerMode={() => {
+          const nextStreamer = !(settings.appearance.streamerMode === true);
+          setSettings((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  appearance: { ...prev.appearance, streamerMode: nextStreamer },
+                }
+              : prev,
+          );
+          void client
+            .invoke("settings.update", {
+              patch: {
+                appearance: {
+                  ...settings.appearance,
+                  streamerMode: nextStreamer,
+                },
+              },
+            })
+            .then((updated) => setSettings(updated))
+            .catch(() => {});
+        }}
         activeAgentCount={activeAgentCount}
         canGoBack={navIndex > 0}
         canGoForward={navIndex >= 0 && navIndex < navHistory.length - 1}
@@ -2892,6 +2931,7 @@ export function App({ client: injectedClient }: AppProps = {}) {
                 onEditMessage={handleEditMessage}
                 onOpenArtifact={handleOpenArtifact}
                 onOpenChangesPane={() => handleOpenAuxTab("files")}
+                onOpenAuxTab={(tab) => handleOpenAuxTab(tab)}
                 onOpenWorkspaceFile={handleOpenWorkspaceFile}
                 onOpenExternalUrl={(url) => {
                   void client.invoke("shell.openExternal", { url }).catch(() => {});

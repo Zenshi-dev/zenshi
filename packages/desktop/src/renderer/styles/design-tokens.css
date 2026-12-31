@@ -532,11 +532,8 @@ body,
   font-family: var(--zenshi-font-sans);
   font-size: var(--zenshi-text-base);
   font-weight: 400;
-  line-height: 1.45;
+  line-height: calc(1.25 / 0.875);
   letter-spacing: 0;
-  -webkit-font-smoothing: antialiased;
-  -moz-osx-font-smoothing: grayscale;
-  font-synthesis: none;
 }
 
 code,
@@ -552,6 +549,45 @@ h1,
 h2,
 h3 {
   text-wrap: balance;
+}
+
+h1,
+h2 {
+  letter-spacing: -0.015em;
+}
+
+h3 {
+  letter-spacing: -0.008em;
+}
+
+/* Titlebar inline conversation rename input */
+[data-title-rename] {
+  font: inherit;
+  letter-spacing: inherit;
+  color: inherit;
+  background: transparent;
+  border: 0;
+  border-radius: var(--zenshi-radius-md);
+  padding: 2px 6px;
+  margin: -2px -6px;
+  min-inline-size: 3rem;
+  max-inline-size: 24rem;
+  field-sizing: content;
+  outline: 2px solid var(--zenshi-primary);
+  outline-offset: 0;
+  visibility: visible;
+}
+
+/* Streamer Mode: automatic blur masking for paths, keys, endpoints, emails & outputs */
+[data-streamer-mode="true"] .zenshi-redact,
+[data-streamer-mode="true"] [data-privacy="sensitive"] {
+  filter: blur(6px);
+  user-select: none;
+  transition: filter 140ms ease;
+}
+[data-streamer-mode="true"] .zenshi-redact:hover,
+[data-streamer-mode="true"] [data-privacy="sensitive"]:hover {
+  filter: blur(2px);
 }
 
 .zenshi-prose p,

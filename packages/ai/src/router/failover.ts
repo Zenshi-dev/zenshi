@@ -678,7 +678,8 @@ export async function* executeWithFailover(
         };
 
         let eventStream: AsyncIterable<StreamEvent>;
-        if (contentType.includes("application/json") || !response.body) {
+        const isBufferedJson = contentType.includes("application/json") || !response.body;
+        if (isBufferedJson) {
           const jsonBody: unknown = await response.json();
           const decodedEvents = translator.decodeJsonResponse(jsonBody, decodeCtx);
           eventStream = (async function* () {
@@ -734,7 +735,13 @@ export async function* executeWithFailover(
             return;
           }
 
-          if (ttftMs === undefined) {
+          if (
+            ttftMs === undefined &&
+            (event.type === "text_delta" ||
+              event.type === "thinking_delta" ||
+              event.type === "tool_call_delta" ||
+              event.type === "tool_call_start")
+          ) {
             clearTtftTimer();
             ttftMs = Math.max(0, pool.now() - attemptStart);
           }
@@ -778,6 +785,7 @@ export async function* executeWithFailover(
             pool.recordSuccess(endpoint.id, durationMs, completeTime, {
               ...(ttftMs !== undefined ? { ttftMs } : {}),
               outputTokens: finalUsage.output,
+              isBuffered: isBufferedJson,
               ...(acquiredApiKey !== undefined ? { apiKey: acquiredApiKey } : {}),
             });
             if (options.cacheAffinityKey) {

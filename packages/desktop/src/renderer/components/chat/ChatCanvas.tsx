@@ -71,6 +71,7 @@ export interface ChatCanvasProps {
   readonly onEditMessage?: (messageId: string, newContent: string) => void;
   readonly onOpenArtifact: (artifact: ArtifactSummary) => void;
   readonly onOpenChangesPane?: () => void;
+  readonly onOpenAuxTab?: (tab: "subagents" | "swarm") => void;
   readonly onOpenWorkspaceFile?: (filePath: string, line?: number) => void;
   readonly onOpenExternalUrl?: (url: string) => void;
   readonly onReadWorkspaceFile?: (filePath: string) => Promise<string | null>;
@@ -302,7 +303,7 @@ function renderInlineMarkdown(
         nodes.push(
           <code
             key={key++}
-            className="rounded-md bg-[var(--zenshi-fill-subtle)] px-1 py-0.5 font-mono text-xs"
+            className="rounded-md bg-[var(--zenshi-fill-subtle)] px-1 py-0.5 font-mono text-[0.9em]"
             style={{ color: "var(--zenshi-code-fg)" }}
           >
             {inner}
@@ -728,7 +729,7 @@ const MarkdownBody = memo(function MarkdownBody({
     ) : null;
 
   return (
-    <div className="zenshi-prose space-y-3 text-sm leading-relaxed text-zenshi-fg">
+    <div className="zenshi-prose space-y-2 text-sm leading-relaxed text-zenshi-fg">
       {blocks.map((block, idx) => {
         const isLastBlock = idx === blocks.length - 1;
         switch (block.kind) {
@@ -759,16 +760,35 @@ const MarkdownBody = memo(function MarkdownBody({
             );
           }
           case "heading":
-            return block.level === 1 ? (
-              <h2 key={idx} className="pt-1 font-display text-base font-semibold text-zenshi-fg">
+            if (block.level === 1) {
+              return (
+                <h1 key={idx} className="mt-6 mb-2 font-display text-[20px] font-semibold leading-snug text-zenshi-fg">
+                  {renderInlineMarkdown(block.text, linkHandlers)}
+                  {inlineCaret(isLastBlock)}
+                </h1>
+              );
+            }
+            if (block.level === 2) {
+              return (
+                <h2 key={idx} className="mt-6 mb-2 font-display text-[18px] font-semibold leading-snug text-zenshi-fg">
+                  {renderInlineMarkdown(block.text, linkHandlers)}
+                  {inlineCaret(isLastBlock)}
+                </h2>
+              );
+            }
+            if (block.level === 3) {
+              return (
+                <h3 key={idx} className="mt-3 mb-1 font-display text-[16px] font-medium leading-snug text-zenshi-fg">
+                  {renderInlineMarkdown(block.text, linkHandlers)}
+                  {inlineCaret(isLastBlock)}
+                </h3>
+              );
+            }
+            return (
+              <h4 key={idx} className="mt-3 mb-1 font-display text-[14px] font-medium leading-snug text-zenshi-fg">
                 {renderInlineMarkdown(block.text, linkHandlers)}
                 {inlineCaret(isLastBlock)}
-              </h2>
-            ) : (
-              <h3 key={idx} className="pt-1 font-display text-sm font-semibold text-zenshi-fg">
-                {renderInlineMarkdown(block.text, linkHandlers)}
-                {inlineCaret(isLastBlock)}
-              </h3>
+              </h4>
             );
           case "alert": {
             const isWarn = block.alertKind === "WARNING" || block.alertKind === "CAUTION";
@@ -1695,10 +1715,12 @@ function ToolCallsSection({
   toolCalls,
   sessionWorking = false,
   onOpenWorkspaceFile,
+  onOpenAuxTab,
 }: {
   readonly toolCalls: readonly ToolCallBlock[];
   readonly sessionWorking?: boolean;
   readonly onOpenWorkspaceFile?: (filePath: string, line?: number) => void;
+  readonly onOpenAuxTab?: (tab: "subagents" | "swarm") => void;
 }) {
   const runs = useMemo(() => {
     const out: Array<
@@ -1753,6 +1775,7 @@ function ToolCallsSection({
             toolCall={run.call}
             sessionWorking={sessionWorking}
             {...(onOpenWorkspaceFile ? { onOpenWorkspaceFile } : {})}
+            {...(onOpenAuxTab ? { onOpenAuxTab } : {})}
           />
         );
       })}
@@ -2360,10 +2383,12 @@ const ToolCallCard = memo(function ToolCallCard({
   toolCall,
   sessionWorking = false,
   onOpenWorkspaceFile,
+  onOpenAuxTab,
 }: {
   readonly toolCall: ToolCallBlock;
   readonly sessionWorking?: boolean;
   readonly onOpenWorkspaceFile?: (filePath: string, line?: number) => void;
+  readonly onOpenAuxTab?: (tab: "subagents" | "swarm") => void;
 }) {
   const { locale } = useI18n();
   const isZh = locale.startsWith("zh");
@@ -2481,14 +2506,27 @@ const ToolCallCard = memo(function ToolCallCard({
               </span>
             ) : null}
           </div>
-          <button
-            type="button"
-            onClick={() => setExpanded((v) => !v)}
-            className="inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-[11px] text-zenshi-muted hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg"
-          >
-            <span>{runningSub ? (isZh ? "运行中" : "Running") : errSub ? (isZh ? "失败" : "Error") : isZh ? "已完成" : "Done"}</span>
-            {expanded ? <ChevronDown className="h-3 w-3" /> : <ChevronRight className="h-3 w-3" />}
-          </button>
+          <div className="flex shrink-0 items-center gap-1.5">
+            {onOpenAuxTab ? (
+              <button
+                type="button"
+                data-testid="open-subagents-hint-btn"
+                onClick={() => onOpenAuxTab("subagents")}
+                className="inline-flex h-6 items-center gap-1 rounded-md px-2 text-[11px] font-medium text-zenshi-primary hover:bg-[var(--zenshi-hover)]"
+              >
+                <span>{isZh ? "查看子智能体" : "View subagents"}</span>
+                <ExternalLink className="h-3 w-3" aria-hidden="true" />
+              </button>
+            ) : null}
+            <button
+              type="button"
+              onClick={() => setExpanded((v) => !v)}
+              className="inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-[11px] text-zenshi-muted hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg"
+            >
+              <span>{runningSub ? (isZh ? "运行中" : "Running") : errSub ? (isZh ? "失败" : "Error") : isZh ? "已完成" : "Done"}</span>
+              {expanded ? <ChevronDown className="h-3 w-3" /> : <ChevronRight className="h-3 w-3" />}
+            </button>
+          </div>
         </div>
         {expanded ? (
           <div className="mt-2 space-y-1.5 border-t border-zenshi-border pt-2 text-[11px] text-zenshi-fg-secondary">
@@ -2583,6 +2621,25 @@ const ToolCallCard = memo(function ToolCallCard({
         </button>
 
         <span className="flex shrink-0 items-center gap-2 font-mono text-[11px] tabular-nums">
+          {(verb === "Swarm" || verb === "Subagent") && onOpenAuxTab ? (
+            <button
+              type="button"
+              data-testid={verb === "Swarm" ? "open-swarm-hint-btn" : "open-subagents-hint-btn"}
+              onClick={() => onOpenAuxTab(verb === "Swarm" ? "swarm" : "subagents")}
+              className="inline-flex h-6 items-center gap-1 rounded-md px-2 font-sans text-[11px] font-medium text-zenshi-primary transition-colors hover:bg-[var(--zenshi-hover)]"
+            >
+              <span>
+                {verb === "Swarm"
+                  ? isZh
+                    ? "查看蜂群"
+                    : "View swarm"
+                  : isZh
+                    ? "查看子智能体"
+                    : "View subagents"}
+              </span>
+              <ExternalLink className="h-3 w-3" aria-hidden="true" />
+            </button>
+          ) : null}
           {targetFilePath && onOpenWorkspaceFile ? (
             <button
               type="button"
@@ -2648,7 +2705,7 @@ const ToolCallCard = memo(function ToolCallCard({
                     {visibleParams.map((p) => (
                       <Fragment key={p.key}>
                         <dt className="text-zenshi-muted">{p.label}</dt>
-                        <dd className="truncate font-mono text-zenshi-fg-secondary">{p.value}</dd>
+                        <dd data-privacy="sensitive" className="truncate font-mono text-zenshi-fg-secondary">{p.value}</dd>
                       </Fragment>
                     ))}
                   </dl>
@@ -2669,6 +2726,7 @@ const ToolCallCard = memo(function ToolCallCard({
               {displayedOutput ? (
                 <pre
                   ref={outputPreRef}
+                  data-privacy="sensitive"
                   className="max-h-56 overflow-auto rounded-md bg-zenshi-surface px-2.5 py-2 font-mono text-[11px] text-zenshi-fg-secondary"
                 >
                   {displayedOutput}
@@ -3063,6 +3121,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
   onEdit,
   onOpenArtifact,
   onOpenChangesPane,
+  onOpenAuxTab,
   onOpenWorkspaceFile,
   onOpenExternalUrl,
   onReadWorkspaceFile,
@@ -3081,6 +3140,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
   readonly onEdit?: (messageId: string, newContent: string) => void;
   readonly onOpenArtifact: (artifact: ArtifactSummary) => void;
   readonly onOpenChangesPane?: () => void;
+  readonly onOpenAuxTab?: (tab: "subagents" | "swarm") => void;
   readonly onOpenWorkspaceFile?: (filePath: string, line?: number) => void;
   readonly onOpenExternalUrl?: (url: string) => void;
   readonly onReadWorkspaceFile?: (filePath: string) => Promise<string | null>;
@@ -3470,6 +3530,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
                     toolCalls={calls}
                     sessionWorking={isActiveStreaming}
                     {...(onOpenWorkspaceFile ? { onOpenWorkspaceFile } : {})}
+                    {...(onOpenAuxTab ? { onOpenAuxTab } : {})}
                   />
                 );
               }
@@ -3589,7 +3650,8 @@ const ChatMessageRow = memo(function ChatMessageRow({
             );
           })()}
 
-          {msg.artifacts && msg.artifacts.length > 0 ? (
+          {/* Defer inline artifact cards until turn completes so in-flight work stays uncluttered */}
+          {!isActiveStreaming && msg.artifacts && msg.artifacts.length > 0 ? (
             <div className="space-y-2 pt-1">
               {msg.artifacts.map((art) => (
                 <ArtifactCard key={art.id} artifact={art} onOpen={onOpenArtifact} />
@@ -3724,6 +3786,7 @@ export function ChatCanvas({
   onEditMessage,
   onOpenArtifact,
   onOpenChangesPane,
+  onOpenAuxTab,
   onOpenWorkspaceFile,
   onOpenExternalUrl,
   onReadWorkspaceFile,
@@ -4193,6 +4256,7 @@ export function ChatCanvas({
                 {...(onEditMessage ? { onEdit: onEditMessage } : {})}
                 onOpenArtifact={onOpenArtifact}
                 {...(onOpenChangesPane ? { onOpenChangesPane } : {})}
+                {...(onOpenAuxTab ? { onOpenAuxTab } : {})}
                 {...(onOpenWorkspaceFile ? { onOpenWorkspaceFile } : {})}
                 {...(onOpenExternalUrl ? { onOpenExternalUrl } : {})}
                 {...(onReadWorkspaceFile ? { onReadWorkspaceFile } : {})}

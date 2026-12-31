@@ -59,6 +59,7 @@ export interface SwarmRuntimeOptions {
   readonly workerExecutor?: WorkerExecutor;
   /** Maximum concurrently executing swarm workers (default: 3 to prevent upstream RPM 429 bursts). */
   readonly maxConcurrentWorkers?: number;
+  readonly onStateChange?: () => void;
   readonly boardPollIntervalMs?: number;
 }
 
@@ -113,6 +114,7 @@ export class SwarmRuntime {
   private readonly defaultModel: string;
   private readonly defaultExecutor?: WorkerExecutor;
   private readonly maxConcurrentWorkers: number;
+  private readonly onStateChange?: () => void;
   private activeWorkerSlots = 0;
   private readonly workerWaitQueue: Array<() => void> = [];
   private readonly workspaces = new Map<string, ProvisionedWorkspace>();
@@ -131,6 +133,7 @@ export class SwarmRuntime {
       1,
       Math.floor(options.maxConcurrentWorkers ?? 3),
     );
+    this.onStateChange = options.onStateChange;
 
     this.board = new SwarmBoard({
       filePath: path.join(this.stateDir, "board.jsonl"),
@@ -162,8 +165,25 @@ export class SwarmRuntime {
         workspacePath: this.repoRoot,
         model: this.defaultModel,
       });
+    } else {
+      // Reconcile any orphaned "working" members persisted from a previous dead process.
+      const members = await this.roster.listMembers();
+      for (const m of members) {
+        if (m.state === "working" && !this.runningWorkers.has(m.name)) {
+          await this.roster.updateState(m.name, "waiting").catch(() => undefined);
+        }
+      }
     }
     this.initialized = true;
+  }
+
+  public async setCoordinatorState(state: "working" | "waiting" | "stopped"): Promise<void> {
+    await this.init();
+    const coord = await this.roster.getMember("coordinator");
+    if (coord && coord.state !== "killed" && coord.state !== state) {
+      await this.roster.updateState("coordinator", state).catch(() => undefined);
+      this.onStateChange?.();
+    }
   }
 
   public async setTitle(title: string, caller = "coordinator"): Promise<void> {
@@ -376,6 +396,8 @@ export class SwarmRuntime {
         if (current && current.state !== "killed") {
           await this.roster.updateState(record.name, "waiting").catch(() => undefined);
         }
+        // Notify UI AFTER members.json has been updated on disk so cards never stick in "working".
+        this.onStateChange?.();
       }
     })();
 
@@ -719,6 +741,14 @@ export class SwarmRuntime {
     }
     await Promise.allSettled(active.map((worker) => worker.completion));
     this.runningWorkers.clear();
+
+    const members = await this.roster.listMembers().catch(() => []);
+    for (const m of members) {
+      if (m.state === "working") {
+        await this.roster.updateState(m.name, "waiting").catch(() => undefined);
+      }
+    }
+    this.onStateChange?.();
 
     if (options.cleanupWorktrees) {
       const remaining = [...this.workspaces.values()];

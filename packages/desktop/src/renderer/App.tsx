@@ -595,6 +595,17 @@ export function App({ client: injectedClient }: AppProps = {}) {
           setCommandPaletteOpen(true);
         }
       }),
+      client.on("app:focusSession", ({ sessionId }) => {
+        setActiveSection("chat");
+        setSettingsModalOpen(false);
+        void client
+          .invoke("session.get", { sessionId })
+          .then((detail) => {
+            setActiveSession(detail);
+            setActiveProjectId(detail.summary.projectId ?? null);
+          })
+          .catch(() => {});
+      }),
       client.on("settings:updated", (nextSettings) => {
         setSettings(nextSettings);
         if (nextSettings.appearance.midTurnDefault) {
@@ -3818,6 +3829,20 @@ export function App({ client: injectedClient }: AppProps = {}) {
                     server,
                     uri,
                     ...(activeSessionId ? { sessionId: activeSessionId } : {}),
+                  })
+                }
+                onListComposerActions={() =>
+                  client
+                    .invoke("plugins.listComposerActions", {
+                      ...(activeSessionId ? { sessionId: activeSessionId } : {}),
+                    })
+                    .then((res) => res.actions)
+                }
+                onInvokeComposerAction={(actionId, draft) =>
+                  client.invoke("plugins.invokeComposerAction", {
+                    ...(activeSessionId ? { sessionId: activeSessionId } : {}),
+                    actionId,
+                    draft,
                   })
                 }
                 onOpenProjectPath={handleOpenProjectPath}

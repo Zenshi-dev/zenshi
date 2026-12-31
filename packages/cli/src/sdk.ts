@@ -402,6 +402,41 @@ interface LoadedPluginHostAdapter {
   setSessionMessageSender(
     sender: (text: string) => Promise<{ readonly queued: boolean; readonly reason?: string }>,
   ): void;
+  setLlmCompleter(
+    completer: (options: {
+      readonly prompt: string;
+      readonly system?: string;
+      readonly model?: string;
+      readonly tier?: "auxiliary" | "primary";
+      readonly maxTokens?: number;
+      readonly temperature?: number;
+    }) => Promise<{
+      readonly ok: boolean;
+      readonly text?: string;
+      readonly model?: string;
+      readonly error?: string;
+    }>,
+  ): void;
+  listComposerActions(): readonly {
+    readonly id: string;
+    readonly pluginId: string;
+    readonly label: string;
+    readonly tooltip?: string;
+  }[];
+  invokeComposerAction(
+    actionId: string,
+    draft: {
+      readonly text: string;
+      readonly selectionStart: number;
+      readonly selectionEnd: number;
+      readonly selectedText: string;
+    },
+  ): Promise<{
+    readonly action: "insert" | "replaceSelection" | "replaceAll" | "setCursor" | "noop";
+    readonly text?: string;
+    readonly cursor?: number;
+    readonly notice?: string;
+  }>;
   updateProviders(
     endpoints: readonly ModelEndpoint[],
     groups: readonly RoutingGroup[],
@@ -971,6 +1006,41 @@ async function loadOptionalLocalPlugins(
                   readonly reason?: string;
                 }>,
               ): void;
+              setLlmCompleter?(
+                completer: (options: {
+                  readonly prompt: string;
+                  readonly system?: string;
+                  readonly model?: string;
+                  readonly tier?: "auxiliary" | "primary";
+                  readonly maxTokens?: number;
+                  readonly temperature?: number;
+                }) => Promise<{
+                  readonly ok: boolean;
+                  readonly text?: string;
+                  readonly model?: string;
+                  readonly error?: string;
+                }>,
+              ): void;
+              listComposerActions?(): readonly {
+                readonly id: string;
+                readonly pluginId: string;
+                readonly label: string;
+                readonly tooltip?: string;
+              }[];
+              invokeComposerAction?(
+                actionId: string,
+                draft: {
+                  readonly text: string;
+                  readonly selectionStart: number;
+                  readonly selectionEnd: number;
+                  readonly selectedText: string;
+                },
+              ): Promise<{
+                readonly action: "insert" | "replaceSelection" | "replaceAll" | "setCursor" | "noop";
+                readonly text?: string;
+                readonly cursor?: number;
+                readonly notice?: string;
+              }>;
             };
             loadLocalPlugins(): Promise<unknown>;
             reloadAll(): Promise<unknown>;
@@ -1180,6 +1250,16 @@ async function loadOptionalLocalPlugins(
             },
             setSessionMessageSender: (sender) => {
               host.kernel.setSessionMessageSender?.(sender);
+            },
+            setLlmCompleter: (completer) => {
+              host.kernel.setLlmCompleter?.(completer);
+            },
+            listComposerActions: () => host.kernel.listComposerActions?.() ?? [],
+            invokeComposerAction: async (actionId, draft) => {
+              if (!host.kernel.invokeComposerAction) {
+                return { action: "noop", notice: "Composer action host unavailable." };
+              }
+              return await host.kernel.invokeComposerAction(actionId, draft);
             },
             updateProviders: async (endpoints, groups) => {
               const snap = buildPluginProvidersSnapshot(endpoints, groups);
@@ -1470,6 +1550,26 @@ export interface AgentSessionHandle {
   listSkills(): Promise<readonly SkillSummaryInfo[]>;
   reloadSkills(): Promise<readonly SkillSummaryInfo[]>;
   listPluginSettingsPages(): readonly Record<string, unknown>[];
+  listPluginComposerActions(): readonly {
+    readonly id: string;
+    readonly pluginId: string;
+    readonly label: string;
+    readonly tooltip?: string;
+  }[];
+  invokePluginComposerAction(
+    actionId: string,
+    draft: {
+      readonly text: string;
+      readonly selectionStart: number;
+      readonly selectionEnd: number;
+      readonly selectedText: string;
+    },
+  ): Promise<{
+    readonly action: "insert" | "replaceSelection" | "replaceAll" | "setCursor" | "noop";
+    readonly text?: string;
+    readonly cursor?: number;
+    readonly notice?: string;
+  }>;
   getPluginConfig(pluginId: string): Readonly<Record<string, unknown>>;
   setPluginConfig(
     pluginId: string,
@@ -4028,6 +4128,36 @@ export async function createAgentSession(
       agent.followUp(text);
       return { queued: true };
     });
+    pluginHostHandle.setLlmCompleter(async (llmOpts) => {
+      if (!activeRouter) {
+        return { ok: false, error: "No configured model router available." };
+      }
+      const targetModel =
+        llmOpts.model?.trim() ||
+        (llmOpts.tier === "auxiliary" && activeAuxiliaryEndpointId
+          ? `model/${activeAuxiliaryEndpointId}`
+          : agent.model);
+      try {
+        const res = await activeRouter.complete({
+          model: targetModel,
+          ...(llmOpts.system ? { system: llmOpts.system } : {}),
+          messages: [{ role: "user", content: [{ type: "text", text: llmOpts.prompt }] }],
+          ...(llmOpts.maxTokens !== undefined ? { maxOutputTokens: llmOpts.maxTokens } : {}),
+          ...(llmOpts.temperature !== undefined ? { temperature: llmOpts.temperature } : {}),
+          metadata: { sessionId, source: "plugin-llm-facade" },
+        });
+        return {
+          ok: true,
+          text: res.text,
+          ...(res.model ? { model: res.model } : {}),
+        };
+      } catch (err) {
+        return {
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
+    });
   }
 
   if (activeExecutionPolicy?.policy === "plan" || modelPlanModeActive) {
@@ -5021,6 +5151,13 @@ export async function createAgentSession(
       activeRouter?.pool.clearCooldown(endpointId);
     },
     listPluginSettingsPages: () => pluginHostHandle?.listSettingsPages() ?? [],
+    listPluginComposerActions: () => pluginHostHandle?.listComposerActions() ?? [],
+    invokePluginComposerAction: async (actionId, draft) => {
+      if (!pluginHostHandle) {
+        return { action: "noop", notice: "Plugin host not loaded." };
+      }
+      return await pluginHostHandle.invokeComposerAction(actionId, draft);
+    },
     getPluginConfig: (pluginId: string) =>
       pluginHostHandle?.getPluginConfig(pluginId) ?? readPersistedPluginConfig(pluginId, homeDir),
     setPluginConfig: async (pluginId: string, patch: Readonly<Record<string, unknown>>) => {

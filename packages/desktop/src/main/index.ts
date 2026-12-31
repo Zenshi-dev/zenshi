@@ -12,6 +12,7 @@ import {
   globalShortcut,
   ipcMain,
   Menu,
+  MenuItem,
   nativeImage,
   nativeTheme,
   net,
@@ -1107,7 +1108,7 @@ class DesktopMainRuntime {
       const decision = await new Promise<ApprovalDecisionType>((resolve) => {
         this.pendingApprovals.set(requestId, { item, resolve });
         this.emitEvent({ type: "approval:requested", payload: item });
-        this.maybeNotifyDesktop("Zenshi Approval Required", `${toolName}: ${item.argsSummary}`);
+        this.maybeNotifyDesktop("Zenshi Approval Required", `${toolName}: ${item.argsSummary}`, localSessionId);
       });
       this.markSessionWaitingForHuman(localSessionId, false);
 
@@ -1150,7 +1151,7 @@ class DesktopMainRuntime {
       const answers = await new Promise<Readonly<Record<string, readonly string[]>>>((resolve) => {
         this.pendingQuestions.set(requestId, { item, resolve });
         this.emitEvent({ type: "question:requested", payload: item });
-        this.maybeNotifyDesktop("Zenshi Question", questions[0]?.question ?? "Clarification needed");
+        this.maybeNotifyDesktop("Zenshi Question", questions[0]?.question ?? "Clarification needed", localSessionId);
       });
       this.markSessionWaitingForHuman(localSessionId, false);
 
@@ -1208,14 +1209,38 @@ class DesktopMainRuntime {
     throw new Error(`Unsupported server request "${method}".`);
   }
 
-  private maybeNotifyDesktop(title: string, body: string): void {
+  private readonly activeNotifications = new Set<Notification>();
+  private activeContextMenu: { readonly menu: Menu; readonly window: BrowserWindow } | null = null;
+
+  private maybeNotifyDesktop(title: string, body: string, sessionId?: string): void {
     try {
       if (!this.workspace.getSettings().appearance.desktopNotifications) return;
       if (this.mainWindow && !this.mainWindow.isDestroyed() && this.mainWindow.isFocused()) {
         return;
       }
       if (Notification.isSupported()) {
-        new Notification({ title, body: body.slice(0, 140) }).show();
+        const notif = new Notification({ title, body: body.slice(0, 140) });
+        this.activeNotifications.add(notif);
+        const cleanup = () => {
+          this.activeNotifications.delete(notif);
+        };
+        notif.once("close", cleanup);
+        notif.once("failed", cleanup);
+        notif.once("click", () => {
+          cleanup();
+          this.focusMainWindow();
+          if (sessionId) {
+            const win = this.mainWindow;
+            if (win && !win.isDestroyed() && win.webContents.isLoading()) {
+              win.webContents.once("did-finish-load", () => {
+                this.emitEvent({ type: "app:focusSession", payload: { sessionId } });
+              });
+            } else {
+              this.emitEvent({ type: "app:focusSession", payload: { sessionId } });
+            }
+          }
+        });
+        notif.show();
       }
     } catch {
       // Ignore OS notification errors
@@ -1665,6 +1690,41 @@ class DesktopMainRuntime {
       if (!activeMsg) return;
 
       const evType = ev["type"];
+
+      if (evType === "turn_retry_reset") {
+        // Preserve already-completed tool/compaction steps from earlier turns in the same
+        // assistant message, discarding only the trailing partial draft from the failed stream.
+        const segs = activeMsg.segments ?? [];
+        let lastDurableIdx = -1;
+        for (let i = segs.length - 1; i >= 0; i -= 1) {
+          const s = segs[i];
+          if (s && (s.kind === "tools" || s.kind === "compaction")) {
+            lastDurableIdx = i;
+            break;
+          }
+        }
+        const keptSegs = lastDurableIdx >= 0 ? segs.slice(0, lastDurableIdx + 1) : [];
+        const keptText = keptSegs
+          .filter((s): s is Extract<typeof s, { readonly kind: "text" }> => s.kind === "text")
+          .map((s) => s.content)
+          .join("\n\n");
+        const keptThinking = keptSegs
+          .filter((s): s is Extract<typeof s, { readonly kind: "thinking" }> => s.kind === "thinking")
+          .map((s) => s.thinking)
+          .join("\n\n");
+        const resetMsg: ChatMessageItem = {
+          ...activeMsg,
+          content: keptText,
+          thinking: keptThinking,
+          segments: keptSegs,
+        };
+        mappedSession.messages[msgIdx] = resetMsg;
+        this.emitEvent({
+          type: "session:message",
+          payload: { sessionId, message: resetMsg },
+        });
+        return;
+      }
 
       // Core `AgentEvent` emits `text` on `text_delta` (also accept `delta` for backwards compatibility)
       if (evType === "text_delta") {
@@ -3747,7 +3807,7 @@ class DesktopMainRuntime {
                 const donePreview =
                   (mIdx !== -1 ? rec.messages[mIdx]?.content : "")?.replace(/\s+/g, " ").trim() ||
                   "Turn completed";
-                this.maybeNotifyDesktop(rec.summary.title, donePreview);
+                this.maybeNotifyDesktop(rec.summary.title, donePreview, sessionId);
               }
               void this.workspace
                 .getGitStatus(rec.summary.cwd)
@@ -3839,7 +3899,7 @@ class DesktopMainRuntime {
               this.schedulePersistSessions();
               this.emitEvent({ type: "session:done", payload: { sessionId, messageId: assistantId } });
               this.emitEvent({ type: "session:updated", payload: { session: rec.summary } });
-              this.maybeNotifyDesktop(rec.summary.title, `Error: ${errText}`);
+              this.maybeNotifyDesktop(rec.summary.title, `Error: ${errText}`, sessionId);
             });
         } else {
           // Local slash commands (/context, /mcp, /hooks, /doctor, /tree, /reload, /verify, /loop, /rollback, /undo) can run via sidecar even without an upstream API key!
@@ -5197,6 +5257,50 @@ class DesktopMainRuntime {
           return { pages: [], providers };
         }
       },
+      "plugins.listComposerActions": async ({ sessionId }) => {
+        if (this.sidecar.getStatus().state !== "ready") {
+          return { actions: [] };
+        }
+        try {
+          const rec = sessionId ? this.sessions.get(sessionId) : undefined;
+          const res = await this.sidecar.request<{
+            readonly actions?: readonly {
+              readonly id: string;
+              readonly pluginId: string;
+              readonly label: string;
+              readonly tooltip?: string;
+            }[];
+          }>("plugins.listComposerActions", {
+            ...(rec?.remoteSessionId ? { sessionId: rec.remoteSessionId } : {}),
+          });
+          return { actions: res.actions ?? [] };
+        } catch {
+          return { actions: [] };
+        }
+      },
+      "plugins.invokeComposerAction": async ({ sessionId, actionId, draft }) => {
+        if (this.sidecar.getStatus().state !== "ready") {
+          return { action: "noop", notice: "Sidecar is not ready." };
+        }
+        try {
+          const rec = sessionId ? this.sessions.get(sessionId) : undefined;
+          return await this.sidecar.request<{
+            readonly action: "insert" | "replaceSelection" | "replaceAll" | "setCursor" | "noop";
+            readonly text?: string;
+            readonly cursor?: number;
+            readonly notice?: string;
+          }>("plugins.invokeComposerAction", {
+            ...(rec?.remoteSessionId ? { sessionId: rec.remoteSessionId } : {}),
+            actionId,
+            draft,
+          });
+        } catch (err) {
+          return {
+            action: "noop",
+            notice: err instanceof Error ? err.message : String(err),
+          };
+        }
+      },
       "plugins.getConfig": async ({ pluginId }) => {
         if (this.sidecar.getStatus().state === "ready") {
           try {
@@ -5423,11 +5527,318 @@ class DesktopMainRuntime {
     if (!this.mainWindow || this.mainWindow.isDestroyed()) {
       this.createMainWindow();
     }
-    if (this.mainWindow?.isMinimized()) {
-      this.mainWindow.restore();
+    const win = this.mainWindow;
+    if (!win || win.isDestroyed()) return;
+    if (win.isMinimized()) {
+      win.restore();
     }
-    this.mainWindow?.show();
-    this.mainWindow?.focus();
+    win.show();
+    if (process.platform === "win32") {
+      win.setAlwaysOnTop(true);
+      win.focus();
+      win.moveTop();
+      win.setAlwaysOnTop(false);
+    } else {
+      win.focus();
+    }
+  }
+
+  private closeActiveContextMenu(): void {
+    const cur = this.activeContextMenu;
+    if (!cur) return;
+    this.activeContextMenu = null;
+    if (!cur.window.isDestroyed()) {
+      try {
+        cur.menu.closePopup(cur.window);
+      } catch {
+        // Ignore already-closed menu
+      }
+    }
+  }
+
+  private installNativeContextMenu(win: BrowserWindow): void {
+    const wc = win.webContents;
+    const isInternalScheme = (rawUrl: string): boolean => {
+      const lower = rawUrl.trim().toLowerCase();
+      return (
+        !lower ||
+        lower.startsWith(`${MEDIA_VIEW_PROTOCOL}:`) ||
+        lower.startsWith(`${PLUGIN_VIEW_PROTOCOL}:`) ||
+        lower.startsWith("file:") ||
+        lower.startsWith("blob:") ||
+        lower.startsWith("data:") ||
+        lower === "about:blank" ||
+        lower === "about:blank#blocked"
+      );
+    };
+
+    const handleBlur = () => {
+      if (win.isFocused()) this.closeActiveContextMenu();
+    };
+    wc.on("blur", handleBlur);
+    win.once("closed", () => this.closeActiveContextMenu());
+
+    wc.on("context-menu", (_event, params) => {
+      if (win.isDestroyed() || wc.isDestroyed()) return;
+      const isZh = this.isZhUi();
+      const menu = new Menu();
+      let needsSep = false;
+      const sep = () => {
+        if (needsSep) {
+          menu.append(new MenuItem({ type: "separator" }));
+          needsSep = false;
+        }
+      };
+
+      // 1. Spellcheck suggestions & Add to dictionary
+      if (Array.isArray(params.dictionarySuggestions) && params.dictionarySuggestions.length > 0) {
+        for (const suggestion of params.dictionarySuggestions) {
+          menu.append(
+            new MenuItem({
+              label: suggestion,
+              click: () => wc.replaceMisspelling(suggestion),
+            }),
+          );
+          needsSep = true;
+        }
+      }
+      if (params.misspelledWord) {
+        sep();
+        menu.append(
+          new MenuItem({
+            label: isZh ? "添加到词典" : "Add to dictionary",
+            click: () => wc.session.addWordToSpellCheckerDictionary(params.misspelledWord),
+          }),
+        );
+        needsSep = true;
+      }
+
+      // 2. External link actions
+      if (params.linkURL && !isInternalScheme(params.linkURL)) {
+        sep();
+        try {
+          const parsed = new URL(params.linkURL);
+          if (
+            (parsed.protocol === "http:" || parsed.protocol === "https:") &&
+            parsed.username === "" &&
+            parsed.password === ""
+          ) {
+            menu.append(
+              new MenuItem({
+                label: isZh ? "在默认浏览器中打开链接" : "Open Link in Default Browser",
+                click: () => {
+                  void shell.openExternal(parsed.toString()).catch(() => {});
+                },
+              }),
+            );
+          }
+        } catch {
+          // Malformed URL
+        }
+        menu.append(
+          new MenuItem({
+            label: isZh ? "复制链接地址" : "Copy Link Address",
+            click: () => clipboard.writeText(params.linkURL),
+          }),
+        );
+        needsSep = true;
+      }
+
+      // 3. Image / media actions
+      const mediaKind =
+        params.mediaType === "video" || params.mediaType === "audio"
+          ? params.mediaType
+          : params.hasImageContents
+            ? "image"
+            : null;
+      const copyableImgUrl =
+        params.hasImageContents && params.srcURL && !isInternalScheme(params.srcURL)
+          ? params.srcURL
+          : "";
+      if (mediaKind || copyableImgUrl) {
+        sep();
+        if (mediaKind && params.srcURL) {
+          const saveLabel =
+            mediaKind === "video"
+              ? isZh
+                ? "视频另存为…"
+                : "Save Video As…"
+              : mediaKind === "audio"
+                ? isZh
+                  ? "音频另存为…"
+                  : "Save Audio As…"
+                : isZh
+                  ? "图片另存为…"
+                  : "Save Image As…";
+          menu.append(
+            new MenuItem({
+              label: saveLabel,
+              click: () => {
+                void this.saveMediaUrlAs(win, params.srcURL, mediaKind);
+              },
+            }),
+          );
+        }
+        if (params.hasImageContents) {
+          menu.append(
+            new MenuItem({
+              label: isZh ? "复制图片" : "Copy Image",
+              click: () => wc.copyImageAt(params.x, params.y),
+            }),
+          );
+        }
+        if (copyableImgUrl && !(params.isEditable && params.linkURL)) {
+          menu.append(
+            new MenuItem({
+              label: isZh ? "复制图片地址" : "Copy Image Address",
+              click: () => clipboard.writeText(copyableImgUrl),
+            }),
+          );
+        }
+        needsSep = true;
+      }
+
+      // 4. Undo / Redo (editable inputs when available)
+      const { editFlags } = params;
+      if (params.isEditable && (editFlags.canUndo || editFlags.canRedo)) {
+        sep();
+        menu.append(
+          new MenuItem({
+            label: isZh ? "撤销" : "Undo",
+            accelerator: "CmdOrCtrl+Z",
+            role: "undo",
+            enabled: editFlags.canUndo,
+          }),
+        );
+        menu.append(
+          new MenuItem({
+            label: isZh ? "重做" : "Redo",
+            accelerator: process.platform === "darwin" ? "Cmd+Shift+Z" : "Ctrl+Y",
+            role: "redo",
+            enabled: editFlags.canRedo,
+          }),
+        );
+        needsSep = true;
+      }
+
+      // 5. Cut / Copy / Paste (editable) or Copy (read-only selection)
+      if (params.isEditable) {
+        sep();
+        menu.append(
+          new MenuItem({
+            label: isZh ? "剪切" : "Cut",
+            accelerator: "CmdOrCtrl+X",
+            role: "cut",
+            enabled: editFlags.canCut,
+          }),
+        );
+        menu.append(
+          new MenuItem({
+            label: isZh ? "复制" : "Copy",
+            accelerator: "CmdOrCtrl+C",
+            role: "copy",
+            enabled: editFlags.canCopy,
+          }),
+        );
+        menu.append(
+          new MenuItem({
+            label: isZh ? "粘贴" : "Paste",
+            accelerator: "CmdOrCtrl+V",
+            role: "paste",
+            enabled: editFlags.canPaste,
+          }),
+        );
+        needsSep = true;
+      } else if (editFlags.canCopy || params.selectionText.trim().length > 0) {
+        sep();
+        menu.append(
+          new MenuItem({
+            label: isZh ? "复制" : "Copy",
+            accelerator: "CmdOrCtrl+C",
+            role: "copy",
+            enabled: editFlags.canCopy,
+          }),
+        );
+        needsSep = true;
+      }
+
+      // 6. Select All
+      if (editFlags.canSelectAll) {
+        sep();
+        menu.append(
+          new MenuItem({
+            label: isZh ? "全选" : "Select All",
+            accelerator: "CmdOrCtrl+A",
+            role: "selectAll",
+          }),
+        );
+        needsSep = true;
+      }
+
+      // 7. Inspect Element (non-packaged / DevTools enabled)
+      if (!app.isPackaged || process.env["ZENSHI_DEVTOOLS"] === "1") {
+        sep();
+        menu.append(
+          new MenuItem({
+            label: isZh ? "检查元素" : "Inspect Element",
+            click: () => {
+              wc.inspectElement(params.x, params.y);
+              if (wc.isDevToolsOpened()) {
+                wc.devToolsWebContents?.focus();
+              }
+            },
+          }),
+        );
+      }
+
+      if (menu.items.length === 0) return;
+      this.closeActiveContextMenu();
+      this.activeContextMenu = { menu, window: win };
+      menu.popup({
+        window: win,
+        callback: () => {
+          if (this.activeContextMenu?.menu === menu) {
+            this.activeContextMenu = null;
+          }
+        },
+      });
+    });
+  }
+
+  private async saveMediaUrlAs(
+    win: BrowserWindow,
+    srcUrl: string,
+    kind: "image" | "video" | "audio",
+  ): Promise<void> {
+    try {
+      let localSourcePath: string | null = null;
+      if (srcUrl.startsWith(`${MEDIA_VIEW_PROTOCOL}://`)) {
+        const u = new URL(srcUrl);
+        const p = u.searchParams.get("path");
+        if (p && path.isAbsolute(p) && fs.existsSync(p)) {
+          localSourcePath = path.resolve(p);
+        }
+      }
+      const defaultName = localSourcePath
+        ? path.basename(localSourcePath)
+        : kind === "video"
+          ? "video.mp4"
+          : kind === "audio"
+            ? "audio.mp3"
+            : "image.png";
+      const picked = await dialog.showSaveDialog(win, { defaultPath: defaultName });
+      if (picked.canceled || !picked.filePath) return;
+      if (localSourcePath) {
+        fs.copyFileSync(localSourcePath, picked.filePath);
+        return;
+      }
+      const resp = await net.fetch(srcUrl);
+      if (!resp.ok) return;
+      const buf = Buffer.from(await resp.arrayBuffer());
+      fs.writeFileSync(picked.filePath, buf);
+    } catch {
+      // Ignore save cancellation or I/O errors
+    }
   }
 
   private dispatchMenuAction(
@@ -5689,6 +6100,7 @@ class DesktopMainRuntime {
       }
       return { action: "deny" };
     });
+    this.installNativeContextMenu(win);
     const fgHex = resolvedTheme === "dark" ? SURFACE_HEX.darkFg : SURFACE_HEX.lightFg;
     const maskFileName = activeAppIcon.startsWith("starflower")
       ? "mask-starflower.png"
@@ -6221,6 +6633,10 @@ const writeGpuGuard = (state: GpuGuardState): void => {
     // Ignore non-fatal guard persistence failure
   }
 };
+
+if (process.platform === "win32") {
+  app.setAppUserModelId("dev.zenshi.desktop");
+}
 
 const initialGpuGuard = readGpuGuard();
 const gpuSafeMode =

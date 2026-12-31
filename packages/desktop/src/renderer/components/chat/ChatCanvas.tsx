@@ -411,9 +411,76 @@ export function parseWorkspaceLinkTarget(
 const INLINE_CODE_FILE_REF_RE =
   /^([A-Za-z0-9_./\\-]+\.(?:ts|tsx|js|jsx|mjs|cjs|json|md|css|html|py|rs|go|java|kt|c|cpp|h|hpp|yml|yaml|toml|sh|ps1|ipynb))(?::(\d+)(?::\d+)?|#L(\d+)(?:-L?\d+)?)?$/i;
 
+const INLINE_IMAGE_EXT_RE = /\.(?:png|apng|webp|gif|jpe?g|bmp|svg|avif|ico)(?:$|[?#])/i;
+const INLINE_VIDEO_EXT_RE = /\.(?:mp4|webm|mov|m4v|ogv)(?:$|[?#])/i;
+
+export interface ResolvedInlineMediaTarget {
+  readonly mediaKind: "image" | "video";
+  readonly url: string;
+  readonly filePath?: string;
+}
+
+export function resolveInlineMediaTarget(
+  rawSrc: string,
+  sessionCwd?: string,
+): ResolvedInlineMediaTarget | null {
+  const trimmed = rawSrc.trim().replace(/^<|>$/g, "");
+  if (!trimmed) return null;
+
+  if (/^data:image\//i.test(trimmed)) {
+    return { mediaKind: "image", url: trimmed };
+  }
+  if (/^https?:\/\//i.test(trimmed)) {
+    if (INLINE_VIDEO_EXT_RE.test(trimmed)) {
+      return { mediaKind: "video", url: trimmed };
+    }
+    return { mediaKind: "image", url: trimmed };
+  }
+  if (/^zenshi-media:\/\//i.test(trimmed)) {
+    const isVid = INLINE_VIDEO_EXT_RE.test(trimmed);
+    return { mediaKind: isVid ? "video" : "image", url: trimmed };
+  }
+
+  let normalized = trimmed.split(/[?#]/)[0] ?? "";
+  if (/^file:\/\//i.test(normalized)) {
+    normalized = normalized.replace(/^file:\/\/\/?/i, "");
+    if (!/^[A-Za-z]:[\\/]/.test(normalized) && !normalized.startsWith("/")) {
+      normalized = `/${normalized}`;
+    }
+  }
+  try {
+    normalized = decodeURIComponent(normalized);
+  } catch {
+    // Keep raw path when already unencoded
+  }
+
+  const mediaKind: "image" | "video" | null = INLINE_VIDEO_EXT_RE.test(normalized)
+    ? "video"
+    : INLINE_IMAGE_EXT_RE.test(normalized)
+      ? "image"
+      : null;
+  if (!mediaKind) return null;
+
+  let absPath = normalized;
+  const isAbs = /^[A-Za-z]:[\\/]/.test(absPath) || absPath.startsWith("/");
+  if (!isAbs) {
+    const base = sessionCwd?.trim();
+    if (!base || base === ".") return null;
+    const sep = base.includes("\\") ? "\\" : "/";
+    absPath = `${base.replace(/[\\/]+$/, "")}${sep}${absPath.replace(/^[./\\]+/, "")}`;
+  }
+
+  return {
+    mediaKind,
+    url: `zenshi-media://local/file?path=${encodeURIComponent(absPath)}`,
+    filePath: absPath,
+  };
+}
+
 interface InlineLinkHandlers {
   readonly onOpenWorkspaceFile?: (filePath: string, line?: number) => void;
   readonly onOpenExternalUrl?: (url: string) => void;
+  readonly sessionCwd?: string;
   readonly streamerMode?: boolean;
   readonly streamerTerms?: readonly string[];
 }
@@ -424,7 +491,7 @@ function renderInlineMarkdown(
 ): React.ReactNode[] {
   const nodes: React.ReactNode[] = [];
   const pattern =
-    /(<br\s*\/?>|`[^`]+`|\*\*[^*]+\*\*|\*[^*]+\*|\[([^\]]+)\]\(([^)\s]+)\))/gi;
+    /(<br\s*\/?>|`[^`]+`|\*\*[^*]+\*\*|\*[^*]+\*|!\[([^\]]*)\]\(([^)\s]+)\)|\[([^\]]+)\]\(([^)\s]+)\))/gi;
   let lastIndex = 0;
   let match: RegExpExecArray | null;
   let key = 0;
@@ -467,9 +534,26 @@ function renderInlineMarkdown(
             {renderStreamerBlurText(token.slice(1, -1), true, terms)}
           </em>,
         );
+      } else if (match[2] !== undefined && match[3]) {
+        const alt = match[2];
+        const src = match[3];
+        const media = resolveInlineMediaTarget(src, handlers.sessionCwd);
+        if (media && media.mediaKind === "image") {
+          nodes.push(
+            <img
+              key={key++}
+              src={media.url}
+              alt={alt}
+              loading="lazy"
+              className="zenshi-streamer-blur my-2 max-h-80 max-w-full rounded-md border border-zenshi-border object-contain"
+            />,
+          );
+        } else {
+          pushText(alt || src);
+        }
       } else {
-        const label = match[2] ?? token;
-        const href = match[3] ?? "#";
+        const label = match[4] ?? token;
+        const href = match[5] ?? "#";
         nodes.push(
           <a
             key={key++}
@@ -543,9 +627,47 @@ function renderInlineMarkdown(
           {token.slice(1, -1)}
         </em>,
       );
-    } else if (match[2] && match[3]) {
-      const label = match[2];
-      const href = match[3];
+    } else if (match[2] !== undefined && match[3]) {
+      const alt = match[2];
+      const src = match[3];
+      const media = resolveInlineMediaTarget(src, handlers?.sessionCwd);
+      if (media && media.mediaKind === "image") {
+        nodes.push(
+          <img
+            key={key++}
+            src={media.url}
+            alt={alt}
+            loading="lazy"
+            className="my-2 block max-h-[420px] max-w-full rounded-md border border-zenshi-border object-contain"
+          />,
+        );
+      } else if (media && media.mediaKind === "video") {
+        nodes.push(
+          <video
+            key={key++}
+            src={media.url}
+            controls
+            playsInline
+            preload="metadata"
+            className="my-2 block max-h-[420px] w-full rounded-md border border-zenshi-border bg-zenshi-bg object-contain"
+          />,
+        );
+      } else {
+        nodes.push(
+          <button
+            key={key++}
+            type="button"
+            onClick={() => handlers?.onOpenWorkspaceFile?.(src)}
+            title={src}
+            className="zenshi-file-link"
+          >
+            {alt || src}
+          </button>,
+        );
+      }
+    } else if (match[4] && match[5]) {
+      const label = match[4];
+      const href = match[5];
       const isHttp = /^https?:\/\//i.test(href);
       const wsTarget = !isHttp ? parseWorkspaceLinkTarget(href) : null;
       nodes.push(
@@ -592,6 +714,7 @@ export type AlertKind = "NOTE" | "TIP" | "IMPORTANT" | "WARNING" | "CAUTION";
 export type MarkdownBlock =
   | { readonly kind: "code"; readonly language: string; readonly code: string }
   | { readonly kind: "mermaid"; readonly title?: string; readonly code: string }
+  | { readonly kind: "media"; readonly alt: string; readonly src: string }
   | {
       readonly kind: "embed";
       readonly title?: string;
@@ -716,6 +839,31 @@ export function parseMarkdownBlocks(markdown: string): readonly MarkdownBlock[] 
       continue;
     }
 
+    // Standalone Markdown image (`![alt](src)`) or standalone local video link (`[label](path.mp4)`)
+    const standaloneImgMatch = /^!\[([^\]]*)\]\(([^)\r\n]+)\)$/.exec(trimmed);
+    if (standaloneImgMatch && standaloneImgMatch[2]) {
+      blocks.push({
+        kind: "media",
+        alt: standaloneImgMatch[1] ?? "",
+        src: standaloneImgMatch[2].trim(),
+      });
+      i += 1;
+      continue;
+    }
+    const standaloneVideoLinkMatch =
+      /^(?:\*\*)?\[([^\]]+)\]\(([^)\r\n]+\.(?:mp4|webm|mov|m4v|ogv)(?:[?#][^)\r\n]*)?)\)(?:\*\*)?$/i.exec(
+        trimmed,
+      );
+    if (standaloneVideoLinkMatch && standaloneVideoLinkMatch[2]) {
+      blocks.push({
+        kind: "media",
+        alt: standaloneVideoLinkMatch[1] ?? "",
+        src: standaloneVideoLinkMatch[2].trim(),
+      });
+      i += 1;
+      continue;
+    }
+
     // Heading
     const headingMatch = /^(#{1,4})\s+(.+)$/.exec(trimmed);
     if (headingMatch) {
@@ -795,6 +943,10 @@ export function parseMarkdownBlocks(markdown: string): readonly MarkdownBlock[] 
         cur.startsWith("```") ||
         cur.startsWith("<agent-embed") ||
         cur.startsWith("<zenshi-artifact") ||
+        /^!\[[^\]]*\]\([^)\r\n]+\)$/.test(cur) ||
+        /^(?:\*\*)?\[[^\]]+\]\([^)\r\n]+\.(?:mp4|webm|mov|m4v|ogv)(?:[?#][^)\r\n]*)?\)(?:\*\*)?$/i.test(
+          cur,
+        ) ||
         /^(?:-{3,}|\*{3,}|_{3,})$/.test(cur) ||
         /^#{1,4}\s+/.test(cur) ||
         cur.startsWith(">") ||
@@ -920,6 +1072,7 @@ const MarkdownBody = memo(function MarkdownBody({
   content,
   messageId,
   resolvedTheme,
+  sessionCwd,
   showStreamingCaret = false,
   streamerMode = false,
   streamerTerms,
@@ -928,10 +1081,12 @@ const MarkdownBody = memo(function MarkdownBody({
   onOpenWorkspaceFile,
   onOpenExternalUrl,
   onReadWorkspaceFile,
+  onInspectAttachment,
 }: {
   readonly content: string;
   readonly messageId: string;
   readonly resolvedTheme: ResolvedTheme;
+  readonly sessionCwd?: string;
   readonly showStreamingCaret?: boolean;
   readonly streamerMode?: boolean;
   readonly streamerTerms?: readonly string[];
@@ -940,6 +1095,7 @@ const MarkdownBody = memo(function MarkdownBody({
   readonly onOpenWorkspaceFile?: (filePath: string, line?: number) => void;
   readonly onOpenExternalUrl?: (url: string) => void;
   readonly onReadWorkspaceFile?: (filePath: string) => Promise<string | null>;
+  readonly onInspectAttachment?: (att: ConversationAttachment) => void;
 }) {
   const healed = useMemo(
     () => healStreamingMarkdown(content, showStreamingCaret),
@@ -950,10 +1106,11 @@ const MarkdownBody = memo(function MarkdownBody({
     () => ({
       ...(onOpenWorkspaceFile ? { onOpenWorkspaceFile } : {}),
       ...(onOpenExternalUrl ? { onOpenExternalUrl } : {}),
+      ...(sessionCwd ? { sessionCwd } : {}),
       ...(streamerMode ? { streamerMode: true } : {}),
       ...(streamerMode && streamerTerms ? { streamerTerms } : {}),
     }),
-    [onOpenWorkspaceFile, onOpenExternalUrl, streamerMode, streamerTerms],
+    [onOpenWorkspaceFile, onOpenExternalUrl, sessionCwd, streamerMode, streamerTerms],
   );
   const inlineCaret = (isLast: boolean) =>
     showStreamingCaret && isLast ? (
@@ -985,6 +1142,102 @@ const MarkdownBody = memo(function MarkdownBody({
             );
           case "mermaid":
             return <MermaidDiagramPreview key={idx} source={block.code} compact={true} />;
+          case "media": {
+            const media = resolveInlineMediaTarget(block.src, sessionCwd);
+            if (!media) {
+              const fallbackTarget = parseWorkspaceLinkTarget(block.src);
+              return (
+                <p key={idx} className="m-0 max-w-[65ch]">
+                  {fallbackTarget && onOpenWorkspaceFile ? (
+                    <button
+                      type="button"
+                      onClick={() => onOpenWorkspaceFile(fallbackTarget.filePath, fallbackTarget.line)}
+                      className="zenshi-file-link"
+                    >
+                      {block.alt || block.src}
+                    </button>
+                  ) : (
+                    <span>{block.alt || block.src}</span>
+                  )}
+                </p>
+              );
+            }
+            const fileName =
+              media.filePath?.split(/[\\/]/).pop() || block.alt || block.src;
+            if (media.mediaKind === "video") {
+              return (
+                <figure
+                  key={idx}
+                  data-testid="chat-inline-video"
+                  className="my-2 overflow-hidden rounded-xl border border-zenshi-border bg-[var(--zenshi-fill-subtle)]"
+                >
+                  <video
+                    src={media.url}
+                    controls
+                    playsInline
+                    preload="metadata"
+                    className={`block max-h-[460px] w-full bg-zenshi-bg object-contain ${
+                      streamerMode ? "zenshi-streamer-blur" : ""
+                    }`}
+                  />
+                  <figcaption className="flex items-center justify-between gap-2 border-t border-zenshi-border px-3 py-1.5 text-[11px] text-zenshi-muted">
+                    <span className="min-w-0 truncate">{block.alt || fileName}</span>
+                    {media.filePath && onOpenWorkspaceFile ? (
+                      <button
+                        type="button"
+                        onClick={() => onOpenWorkspaceFile(media.filePath!)}
+                        className="shrink-0 text-zenshi-fg-secondary transition-colors hover:text-zenshi-fg"
+                      >
+                        {fileName}
+                      </button>
+                    ) : null}
+                  </figcaption>
+                </figure>
+              );
+            }
+            return (
+              <figure
+                key={idx}
+                data-testid="chat-inline-image"
+                className="my-2 overflow-hidden rounded-xl border border-zenshi-border bg-[var(--zenshi-fill-subtle)]"
+              >
+                <div className="flex justify-center p-2">
+                  <img
+                    src={media.url}
+                    alt={block.alt || fileName}
+                    loading="lazy"
+                    onClick={() => {
+                      if (!onInspectAttachment) return;
+                      onInspectAttachment({
+                        id: `${messageId}-img-${idx}`,
+                        kind: "image",
+                        name: block.alt || fileName,
+                        ...(media.filePath ? { path: media.filePath } : {}),
+                        previewDataUrl: media.url,
+                      });
+                    }}
+                    className={`max-h-[480px] max-w-full cursor-zoom-in rounded-md object-contain ${
+                      streamerMode ? "zenshi-streamer-blur" : ""
+                    }`}
+                  />
+                </div>
+                {block.alt || (media.filePath && onOpenWorkspaceFile) ? (
+                  <figcaption className="flex items-center justify-between gap-2 border-t border-zenshi-border px-3 py-1.5 text-[11px] text-zenshi-muted">
+                    <span className="min-w-0 truncate">{block.alt || fileName}</span>
+                    {media.filePath && onOpenWorkspaceFile ? (
+                      <button
+                        type="button"
+                        onClick={() => onOpenWorkspaceFile(media.filePath!)}
+                        className="shrink-0 text-zenshi-fg-secondary transition-colors hover:text-zenshi-fg"
+                      >
+                        {fileName}
+                      </button>
+                    ) : null}
+                  </figcaption>
+                ) : null}
+              </figure>
+            );
+          }
           case "embed": {
             const embedId = `${messageId}-embed-${idx}`;
             return (
@@ -3451,6 +3704,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
   isLatestMessage,
   copied,
   resolvedTheme,
+  sessionCwd,
   onCopy,
   onFork,
   onRevert,
@@ -3477,6 +3731,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
   readonly isLatestMessage: boolean;
   readonly copied: boolean;
   readonly resolvedTheme: ResolvedTheme;
+  readonly sessionCwd?: string;
   readonly onCopy: (msg: ChatMessageItem) => void;
   readonly onFork: (messageId: string) => void;
   readonly onRevert?: (messageId: string) => void;
@@ -3940,6 +4195,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
                   content={redactForStreamerMode(seg.content, streamerMode)}
                   messageId={`${msg.id}-${segIdx}`}
                   resolvedTheme={resolvedTheme}
+                  {...(sessionCwd ? { sessionCwd } : {})}
                   streamerMode={streamerMode}
                   streamerBlurOutputs={streamerBlurOutputs}
                   {...(streamerTerms ? { streamerTerms } : {})}
@@ -3948,6 +4204,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
                   {...(onOpenWorkspaceFile ? { onOpenWorkspaceFile } : {})}
                   {...(onOpenExternalUrl ? { onOpenExternalUrl } : {})}
                   {...(onReadWorkspaceFile ? { onReadWorkspaceFile } : {})}
+                  {...(onInspectAttachment ? { onInspectAttachment } : {})}
                 />
               ) : null;
             };
@@ -4779,6 +5036,7 @@ export const ChatCanvas = memo(function ChatCanvas({
                 }
                 copied={copiedMsgId === msg.id}
                 resolvedTheme={resolvedTheme}
+                {...(session?.summary.cwd ? { sessionCwd: session.summary.cwd } : {})}
                 onCopy={handleCopyMessage}
                 onFork={onForkMessage}
                 {...(onRevertMessage ? { onRevert: onRevertMessage } : {})}

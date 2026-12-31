@@ -239,21 +239,25 @@ function classifyRetryErrorCategory(error: StreamErrorInfo): RetryableErrorCateg
   return null;
 }
 
-function isInfiniteModeNonPermanentError(error: StreamErrorInfo): boolean {
-  if (error.code === "ABORTED" || error.code === "NO_ENDPOINTS" || error.code === "AUTH_ERROR") {
-    return false;
+function matchesRetryKeywords(
+  error: StreamErrorInfo,
+  keywords?: readonly string[],
+): boolean {
+  if (!keywords || keywords.length === 0) return false;
+  const haystack = `${error.code} ${error.message} ${
+    error.statusCode !== undefined ? `HTTP ${error.statusCode} ${error.statusCode}` : ""
+  }`.toLowerCase();
+  for (const raw of keywords) {
+    const needle = raw.trim().toLowerCase();
+    if (needle.length > 0 && haystack.includes(needle)) {
+      return true;
+    }
   }
-  if (
-    error.statusCode === 400 ||
-    error.statusCode === 401 ||
-    error.statusCode === 403 ||
-    error.statusCode === 404 ||
-    error.statusCode === 413 ||
-    error.statusCode === 422
-  ) {
-    return false;
-  }
-  return !PERMANENT_NON_RETRYABLE_ERROR_RE.test(`${error.code} ${error.message}`);
+  return false;
+}
+
+function isInfiniteModeRetryableError(error: StreamErrorInfo): boolean {
+  return error.code !== "ABORTED" && error.code !== "NO_ENDPOINTS";
 }
 
 function isTransientSameNodeRetryable(
@@ -808,6 +812,7 @@ export async function* executeWithFailover(
 
     pool.markRequestStart(endpoint.id, attemptStart);
     let hasCommittedOutput = false;
+    let hasEmittedToolCall = false;
     let emittedRouteSelected = false;
     let ttftMs: number | undefined;
     let finalUsage: TokenUsage = EMPTY_USAGE;
@@ -948,11 +953,21 @@ export async function* executeWithFailover(
 
         for await (const event of eventStream) {
           if (event.type === "error") {
-            if (!hasCommittedOutput && event.error.retryable) {
+            const allowMidStreamRecovery = Boolean(
+              retryPolicy && retryPolicy.mode !== "off",
+            );
+            const canRecoverStreamError =
+              !hasEmittedToolCall &&
+              (!hasCommittedOutput || allowMidStreamRecovery) &&
+              (isInfiniteRetry ||
+                event.error.retryable ||
+                matchesRetryKeywords(event.error, retryPolicy?.matchKeywords) ||
+                (!hasCommittedOutput && isCompatPayloadReject(event.error)));
+            if (canRecoverStreamError) {
               attemptError = event.error;
               break;
             }
-            // Post-commit or non-retryable upstream stream error.
+            // Post-tool-call or non-retryable upstream stream error.
             clearAllTimers();
             pool.recordFailure(endpoint.id, {
               ...(event.error.statusCode !== undefined
@@ -977,6 +992,14 @@ export async function* executeWithFailover(
             });
             yield event;
             return;
+          }
+
+          if (
+            event.type === "tool_call_start" ||
+            event.type === "tool_call_delta" ||
+            event.type === "tool_call_end"
+          ) {
+            hasEmittedToolCall = true;
           }
 
           if (
@@ -1234,20 +1257,22 @@ export async function* executeWithFailover(
 
       const isRateLimitErr =
         attemptError.code === "RATE_LIMITED" || attemptError.statusCode === 429;
+      const keywordMatched = matchesRetryKeywords(attemptError, retryPolicy?.matchKeywords);
       const canRetryPluginForced =
         pluginAfterErrorAction === "retry" &&
         (isInfiniteRetry || pluginForcedRetriesUsed < MAX_PLUGIN_FORCED_RETRIES);
       const canRetryByPolicy =
         isInfiniteRetry
-          ? (isTransientSameNodeRetryable(attemptError, allowedRetryCategories) ||
-              (!allowedRetryCategories && isInfiniteModeNonPermanentError(attemptError)))
+          ? isInfiniteModeRetryableError(attemptError)
           : (isRateLimitErr
               ? rateRetriesUsed < maxRateLimitRetries
               : transientRetriesUsed < maxTransientRetries) &&
-            isTransientSameNodeRetryable(attemptError, allowedRetryCategories);
+            (keywordMatched || isTransientSameNodeRetryable(attemptError, allowedRetryCategories));
 
+      const allowMidStreamRetry = Boolean(retryPolicy && retryPolicy.mode !== "off");
       if (
-        !hasCommittedOutput &&
+        !hasEmittedToolCall &&
+        (!hasCommittedOutput || allowMidStreamRetry) &&
         (canRetryPluginForced || canRetryByPolicy) &&
         !callerSignal?.aborted
       ) {
@@ -1318,6 +1343,14 @@ export async function* executeWithFailover(
             });
             yield { type: "error", error: abortedInfo };
             return;
+          }
+          if (hasCommittedOutput) {
+            yield {
+              type: "retry_reset",
+              attempt: retryNumber,
+              maxAttempts: retryBudget,
+              reason: attemptError.message,
+            };
           }
           continue;
         }

@@ -561,6 +561,28 @@ export interface ComposerProps {
     server: string,
     uri: string,
   ) => Promise<{ readonly server: string; readonly uri: string; readonly content: string; readonly mimeType?: string } | null>;
+  readonly onListComposerActions?: () => Promise<
+    readonly {
+      readonly id: string;
+      readonly pluginId: string;
+      readonly label: string;
+      readonly tooltip?: string;
+    }[]
+  >;
+  readonly onInvokeComposerAction?: (
+    actionId: string,
+    draft: {
+      readonly text: string;
+      readonly selectionStart: number;
+      readonly selectionEnd: number;
+      readonly selectedText: string;
+    },
+  ) => Promise<{
+    readonly action: "insert" | "replaceSelection" | "replaceAll" | "setCursor" | "noop";
+    readonly text?: string;
+    readonly cursor?: number;
+    readonly notice?: string;
+  }>;
 }
 
 const MENTION_CATEGORY_META: Readonly<
@@ -657,8 +679,76 @@ export function Composer({
   onCaptureScreenshot,
   onListMcpResources,
   onReadMcpResource,
+  onListComposerActions,
+  onInvokeComposerAction,
 }: ComposerProps) {
   const { t, locale } = useI18n();
+  const [pluginComposerActions, setPluginComposerActions] = useState<
+    readonly {
+      readonly id: string;
+      readonly pluginId: string;
+      readonly label: string;
+      readonly tooltip?: string;
+    }[]
+  >([]);
+
+  useEffect(() => {
+    if (!onListComposerActions) {
+      setPluginComposerActions([]);
+      return;
+    }
+    let cancelled = false;
+    void onListComposerActions()
+      .then((list) => {
+        if (!cancelled) setPluginComposerActions(list);
+      })
+      .catch(() => {
+        if (!cancelled) setPluginComposerActions([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [onListComposerActions, session?.id]);
+
+  const applyPluginComposerDirective = (
+    directive: {
+      readonly action: "insert" | "replaceSelection" | "replaceAll" | "setCursor" | "noop";
+      readonly text?: string;
+      readonly cursor?: number;
+    },
+    start: number,
+    end: number,
+  ) => {
+    const el = textareaRef.current;
+    if (directive.action === "noop") return;
+    if (directive.action === "setCursor") {
+      const pos = Math.max(0, Math.min(draftText.length, directive.cursor ?? end));
+      requestAnimationFrame(() => {
+        el?.focus();
+        el?.setSelectionRange(pos, pos);
+      });
+      return;
+    }
+    const inserted = directive.text ?? "";
+    let nextText = draftText;
+    let nextPos = end;
+    if (directive.action === "replaceAll") {
+      nextText = inserted;
+      nextPos = directive.cursor ?? nextText.length;
+    } else if (directive.action === "replaceSelection") {
+      nextText = `${draftText.slice(0, start)}${inserted}${draftText.slice(end)}`;
+      nextPos = directive.cursor ?? start + inserted.length;
+    } else if (directive.action === "insert") {
+      nextText = `${draftText.slice(0, end)}${inserted}${draftText.slice(end)}`;
+      nextPos = directive.cursor ?? end + inserted.length;
+    }
+    onDraftChange(nextText);
+    const clampedPos = Math.max(0, Math.min(nextText.length, nextPos));
+    requestAnimationFrame(() => {
+      el?.focus();
+      el?.setSelectionRange(clampedPos, clampedPos);
+    });
+  };
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const composerRootRef = useRef<HTMLDivElement | null>(null);
@@ -2281,6 +2371,40 @@ export function Composer({
                               )}
                             </div>
                           ) : null}
+                        </div>
+                      ) : null}
+
+                      {pluginComposerActions.length > 0 && onInvokeComposerAction ? (
+                        <div className="mt-1 border-t border-zenshi-border pt-1" data-testid="composer-plugin-actions">
+                          {pluginComposerActions.map((act) => (
+                            <button
+                              key={act.id}
+                              type="button"
+                              role="menuitem"
+                              data-testid={`composer-plugin-action-${act.id}`}
+                              title={act.tooltip ?? act.label}
+                              onClick={() => {
+                                setOpenMenu(null);
+                                const el = textareaRef.current;
+                                const start = el?.selectionStart ?? draftText.length;
+                                const end = el?.selectionEnd ?? draftText.length;
+                                void onInvokeComposerAction(act.id, {
+                                  text: draftText,
+                                  selectionStart: start,
+                                  selectionEnd: end,
+                                  selectedText: draftText.slice(start, end),
+                                })
+                                  .then((directive) => {
+                                    applyPluginComposerDirective(directive, start, end);
+                                  })
+                                  .catch(() => {});
+                              }}
+                              className="flex h-8 w-full items-center gap-2.5 rounded-md px-2 text-left text-zenshi-fg transition-colors duration-150 hover:bg-[var(--zenshi-hover)] motion-reduce:transition-none"
+                            >
+                              <Plug className="h-3.5 w-3.5 shrink-0 text-zenshi-fg-secondary" aria-hidden="true" />
+                              <span className="truncate">{act.label}</span>
+                            </button>
+                          ))}
                         </div>
                       ) : null}
                     </div>

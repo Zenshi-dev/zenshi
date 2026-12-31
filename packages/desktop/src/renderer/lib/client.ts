@@ -2278,6 +2278,12 @@ function createBrowserPreviewBridge(): ZenshiDesktopBridge {
             }));
             return { pages: [], providers };
           }
+          case "plugins.listComposerActions": {
+            return { actions: [] };
+          }
+          case "plugins.invokeComposerAction": {
+            return { action: "noop" };
+          }
           case "plugins.getConfig": {
             const p = params as DesktopRpcMap["plugins.getConfig"]["params"];
             return { pluginId: p.pluginId, config: {} };

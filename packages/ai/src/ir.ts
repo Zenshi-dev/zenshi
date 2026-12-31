@@ -249,6 +249,13 @@ export interface ErrorEvent {
   readonly error: StreamErrorInfo;
 }
 
+export interface RetryResetEvent {
+  readonly type: "retry_reset";
+  readonly attempt: number;
+  readonly maxAttempts: number;
+  readonly reason: string;
+}
+
 export type StreamEvent =
   | RouteSelectedEvent
   | TextDeltaEvent
@@ -258,7 +265,8 @@ export type StreamEvent =
   | ToolCallEndEvent
   | UsageEvent
   | DoneEvent
-  | ErrorEvent;
+  | ErrorEvent
+  | RetryResetEvent;
 
 export interface CollectedResponse {
   readonly responseId?: string;
@@ -626,6 +634,16 @@ export async function collectStreamResponse(
       case "route_selected": {
         route = event;
         model = event.model;
+        break;
+      }
+      case "retry_reset": {
+        textParts.length = 0;
+        thinkingParts.length = 0;
+        signatureParts.length = 0;
+        toolCalls.length = 0;
+        activeToolCalls.clear();
+        usage = EMPTY_USAGE;
+        error = undefined;
         break;
       }
       case "text_delta": {

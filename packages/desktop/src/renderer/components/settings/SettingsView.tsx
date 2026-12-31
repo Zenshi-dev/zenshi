@@ -811,6 +811,7 @@ export function SettingsView({
   );
   const [providerDiscoveredFilter, setProviderDiscoveredFilter] = useState("");
   const [newPluginDir, setNewPluginDir] = useState("");
+  const [retryKeywordDraft, setRetryKeywordDraft] = useState("");
   const [saveFeedback, setSaveFeedback] = useState<string | null>(null);
   const [testingEpId, setTestingEpId] = useState<string | null>(null);
   const [epTestNotice, setEpTestNotice] = useState<{
@@ -6608,6 +6609,9 @@ export function SettingsView({
                               baseDelayMs: policy.baseDelayMs ?? 800,
                               maxDelayMs: policy.maxDelayMs ?? 30_000,
                               retryableCategories: Array.from(activeCats),
+                              ...(policy.matchKeywords && policy.matchKeywords.length > 0
+                                ? { matchKeywords: policy.matchKeywords }
+                                : {}),
                               ...patch,
                             };
                             void commitRouting({
@@ -6783,6 +6787,85 @@ export function SettingsView({
                                           className="h-7 w-24 rounded-md border border-zenshi-border-strong bg-zenshi-bg px-2 text-right font-mono text-xs tabular-nums text-zenshi-fg focus:border-zenshi-fg focus:outline-none focus-visible:ring-2 focus-visible:ring-zenshi-primary/40"
                                         />
                                       </label>
+                                    </div>
+
+                                    {/* Custom Error Keyword Matchers (#42) */}
+                                    <div className="space-y-1.5 border-t border-zenshi-border pt-2.5">
+                                      <div className="text-[11px] font-medium text-zenshi-fg-secondary">
+                                        {isZh
+                                          ? "自定义错误关键词匹配（命中即自动重试）"
+                                          : "Custom error keywords (auto-retry on match)"}
+                                      </div>
+                                      {(policy.matchKeywords ?? []).length > 0 ? (
+                                        <div className="flex flex-wrap gap-1.5">
+                                          {(policy.matchKeywords ?? []).map((kw) => (
+                                            <span
+                                              key={kw}
+                                              data-testid="retry-keyword-chip"
+                                              className="inline-flex items-center gap-1 rounded-md border border-zenshi-border bg-[var(--zenshi-fill-subtle)] px-2 py-0.5 font-mono text-[11px] text-zenshi-fg"
+                                            >
+                                              <span>{kw}</span>
+                                              <button
+                                                type="button"
+                                                aria-label={isZh ? `移除 ${kw}` : `Remove ${kw}`}
+                                                onClick={() => {
+                                                  const next = (policy.matchKeywords ?? []).filter(
+                                                    (x) => x !== kw,
+                                                  );
+                                                  updateRetryPolicy({ matchKeywords: next });
+                                                }}
+                                                className="inline-flex h-4 w-4 items-center justify-center rounded text-zenshi-muted hover:text-zenshi-danger"
+                                              >
+                                                <X className="h-3 w-3" aria-hidden="true" />
+                                              </button>
+                                            </span>
+                                          ))}
+                                        </div>
+                                      ) : null}
+                                      <div className="flex items-center gap-1.5">
+                                        <input
+                                          type="text"
+                                          data-testid="retry-keyword-input"
+                                          value={retryKeywordDraft}
+                                          onChange={(e) => setRetryKeywordDraft(e.target.value)}
+                                          onKeyDown={(e) => {
+                                            if (e.key === "Enter") {
+                                              e.preventDefault();
+                                              const kw = retryKeywordDraft.trim();
+                                              if (!kw) return;
+                                              const prev = policy.matchKeywords ?? [];
+                                              if (!prev.includes(kw)) {
+                                                updateRetryPolicy({ matchKeywords: [...prev, kw] });
+                                              }
+                                              setRetryKeywordDraft("");
+                                            }
+                                          }}
+                                          placeholder={
+                                            isZh
+                                              ? "例如：[RESPONSES_ERROR] 或 HTTP 502"
+                                              : "e.g. [RESPONSES_ERROR] or HTTP 502"
+                                          }
+                                          className="h-7 min-w-44 flex-1 rounded-md border border-zenshi-border-strong bg-zenshi-bg px-2 font-mono text-[11px] text-zenshi-fg"
+                                        />
+                                        <button
+                                          type="button"
+                                          data-testid="retry-keyword-add-btn"
+                                          disabled={!retryKeywordDraft.trim()}
+                                          onClick={() => {
+                                            const kw = retryKeywordDraft.trim();
+                                            if (!kw) return;
+                                            const prev = policy.matchKeywords ?? [];
+                                            if (!prev.includes(kw)) {
+                                              updateRetryPolicy({ matchKeywords: [...prev, kw] });
+                                            }
+                                            setRetryKeywordDraft("");
+                                          }}
+                                          className="inline-flex h-7 items-center gap-1 rounded-md border border-zenshi-border-strong bg-zenshi-bg px-2 text-[11px] font-medium text-zenshi-fg hover:bg-[var(--zenshi-hover)] disabled:opacity-45"
+                                        >
+                                          <Plus className="h-3 w-3" aria-hidden="true" />
+                                          <span>{isZh ? "添加" : "Add"}</span>
+                                        </button>
+                                      </div>
                                     </div>
                                   </div>
                                 </details>

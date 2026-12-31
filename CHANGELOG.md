@@ -3,6 +3,18 @@
 All notable changes to Zenshi are documented in this file.
 Full release downloads and platform installers are published on [GitHub Releases](https://github.com/Zenshi-dev/zenshi/releases).
 
+## [0.1.24] - 2027-01-01
+
+### Added
+- **Inline Local Image, APNG & Video Playback in Chat (#44):** Upgraded the conversation Markdown renderer to resolve absolute and workspace-relative `.png`/`.apng`/`.webp`/`.gif`/`.jpg`/`.svg` images and `.mp4`/`.webm`/`.mov` videos directly through the zero-copy `zenshi-media://` streaming protocol—rendering animated captures and native HTML5 video players inline inside the conversation without external pop-up windows.
+- **Native Desktop Context Menu (#43):** Installed a full native Electron context menu on the main window with spellcheck suggestions and dictionary additions, external link open/copy, image/video/audio save and copy, Undo/Redo, Cut/Copy/Paste, Select All, and dev-mode Inspect Element, with automatic cleanup on blur/close.
+- **Plugin SDK Phase 1 — Host-Proxied LLM & Declarative Composer Actions (#40):** Added `ctx.llm.complete()` (guarded host-proxied model completion with zero API key exposure) and `ctx.ui.registerComposerAction()` (declarative toolbar actions that receive `{ text, selectionStart, selectionEnd, selectedText }` and return safe `insert`/`replaceSelection`/`replaceAll`/`setCursor` edit directives).
+- **Custom Error Keyword Retry Rules (#42):** Added optional `matchKeywords` matching in retry policy settings so custom relay/gateway error strings can trigger automatic retries in limited mode.
+
+### Fixed
+- **Mid-Stream Infinite Retry Recovery (#42):** Upgraded the router failover and core loop to recover from mid-stream errors (such as `[RESPONSES_ERROR] Upstream responses stream failed` after partial thinking/text output) by emitting a clean `retry_reset` to discard the incomplete draft before retrying, and ensured `mode: "infinite"` retries all non-abort errors regardless of category filters.
+- **Windows Desktop Notification Click & App Identity (#41):** Set `app.setAppUserModelId("dev.zenshi.desktop")` on Windows (replacing `electron.app.Zenshi` in system toasts), retained active `Notification` instances against premature GC, and wired notification clicks to restore/focus the main window and navigate directly to the corresponding session.
+
 ## [0.1.23] - 2026-12-31
 
 ### Added

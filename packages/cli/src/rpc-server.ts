@@ -1219,6 +1219,53 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
         }
       }
 
+      case "plugins.listComposerActions": {
+        const targetSid =
+          typeof params["sessionId"] === "string" && sessions.has(params["sessionId"])
+            ? params["sessionId"]
+            : activeSessionId;
+        if (targetSid && sessions.has(targetSid)) {
+          return { actions: sessions.get(targetSid)!.handle.listPluginComposerActions() };
+        }
+        const first = sessions.values().next().value;
+        return { actions: first ? first.handle.listPluginComposerActions() : [] };
+      }
+
+      case "plugins.invokeComposerAction": {
+        const actionId = typeof params["actionId"] === "string" ? params["actionId"].trim() : "";
+        const rawDraft =
+          params["draft"] && typeof params["draft"] === "object"
+            ? (params["draft"] as Record<string, unknown>)
+            : {};
+        if (!actionId) {
+          return { action: "noop", notice: "Missing actionId." };
+        }
+        const targetSid =
+          typeof params["sessionId"] === "string" && sessions.has(params["sessionId"])
+            ? params["sessionId"]
+            : activeSessionId;
+        const managed =
+          (targetSid ? sessions.get(targetSid) : undefined) ?? sessions.values().next().value;
+        if (!managed) {
+          return { action: "noop", notice: "No active session." };
+        }
+        const text = typeof rawDraft["text"] === "string" ? rawDraft["text"] : "";
+        const selectionStart =
+          typeof rawDraft["selectionStart"] === "number" ? rawDraft["selectionStart"] : text.length;
+        const selectionEnd =
+          typeof rawDraft["selectionEnd"] === "number" ? rawDraft["selectionEnd"] : text.length;
+        const selectedText =
+          typeof rawDraft["selectedText"] === "string"
+            ? rawDraft["selectedText"]
+            : text.slice(selectionStart, selectionEnd);
+        return await managed.handle.invokePluginComposerAction(actionId, {
+          text,
+          selectionStart,
+          selectionEnd,
+          selectedText,
+        });
+      }
+
       case "plugins.getConfig": {
         const pluginId = typeof params["pluginId"] === "string" ? params["pluginId"].trim() : "";
         if (!pluginId) {

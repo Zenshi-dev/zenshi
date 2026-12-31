@@ -231,6 +231,74 @@ export interface PluginSessionSendMessageResult {
   readonly reason?: string;
 }
 
+export interface PluginLlmCompleteOptions {
+  readonly prompt: string;
+  readonly system?: string;
+  /** Target routing group/model id; defaults to `"auxiliary"` tier or active session model. */
+  readonly model?: string;
+  /** Prefer lightweight auxiliary model (`"auxiliary"`) or primary chat model (`"primary"`). */
+  readonly tier?: "auxiliary" | "primary";
+  readonly maxTokens?: number;
+  readonly temperature?: number;
+}
+
+export interface PluginLlmCompleteResult {
+  readonly ok: boolean;
+  readonly text?: string;
+  readonly model?: string;
+  readonly error?: string;
+}
+
+export interface PluginLlmFacade {
+  /** Run a host-proxied completion using Zenshi's configured models without exposing API keys. */
+  complete(options: PluginLlmCompleteOptions): Promise<PluginLlmCompleteResult>;
+}
+
+export interface PluginComposerDraftSnapshot {
+  readonly text: string;
+  readonly selectionStart: number;
+  readonly selectionEnd: number;
+  readonly selectedText: string;
+}
+
+export type PluginComposerEditDirective =
+  | {
+      readonly action: "insert" | "replaceSelection" | "replaceAll";
+      readonly text: string;
+      readonly cursor?: number;
+      readonly notice?: string;
+    }
+  | {
+      readonly action: "setCursor";
+      readonly cursor: number;
+      readonly notice?: string;
+    }
+  | {
+      readonly action: "noop";
+      readonly notice?: string;
+    };
+
+export interface PluginComposerActionDefinition {
+  readonly id: string;
+  readonly label: string;
+  readonly tooltip?: string;
+  readonly onTrigger: (
+    draft: PluginComposerDraftSnapshot,
+  ) => Promise<PluginComposerEditDirective | void> | PluginComposerEditDirective | void;
+}
+
+export interface PluginComposerActionSnapshot {
+  readonly id: string;
+  readonly pluginId: string;
+  readonly label: string;
+  readonly tooltip?: string;
+}
+
+export interface PluginUiFacade {
+  /** Register a declarative action button/item inside the chat composer toolbar. */
+  registerComposerAction(action: PluginComposerActionDefinition): Disposable;
+}
+
 export interface PluginSessionFacade {
   /** Trigger host-guarded session compaction with re-entrancy protection and timeout isolation. */
   compact(options?: PluginSessionCompactOptions): Promise<PluginSessionCompactResult>;
@@ -296,6 +364,8 @@ export interface PluginContext {
   readonly providers: PluginProvidersFacade;
   readonly config: PluginConfigFacade;
   readonly session: PluginSessionFacade;
+  readonly llm?: PluginLlmFacade;
+  readonly ui?: PluginUiFacade;
   readonly invalidated: boolean;
   onDispose(fn: DisposeFn): Disposable;
   provide<T>(seam: SeamToken<T>, impl: T): Disposable;

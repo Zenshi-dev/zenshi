@@ -30,6 +30,8 @@ export interface RetryPolicyConfig {
   readonly maxDelayMs?: number;
   /** Eligible error categories for automatic retry. */
   readonly retryableCategories?: readonly RetryableErrorCategory[];
+  /** Optional case-insensitive error message/code/status substrings that force automatic retry when matched. */
+  readonly matchKeywords?: readonly string[];
 }
 
 export type RoutingStrategy =

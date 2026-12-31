@@ -24,12 +24,19 @@ import {
   type PluginCommandContext,
   type PluginCommandDefinition,
   type PluginCommandResult,
+  type PluginComposerActionDefinition,
+  type PluginComposerActionSnapshot,
+  type PluginComposerDraftSnapshot,
+  type PluginComposerEditDirective,
   type PluginConfigChangeListener,
   type PluginConfigFacade,
   type PluginContext,
   type PluginHookEvent,
   type PluginHookHandler,
   type PluginHookResult,
+  type PluginLlmCompleteOptions,
+  type PluginLlmCompleteResult,
+  type PluginLlmFacade,
   type PluginLogger,
   type PluginModuleExport,
   type PluginProviderInfo,
@@ -46,6 +53,7 @@ import {
   type PluginToolDefinition,
   type PluginToolExecutionContext,
   type PluginToolResult,
+  type PluginUiFacade,
   type SeamConsumerHandler,
   type SeamToken,
 } from "@zenshi/plugin-sdk";
@@ -265,6 +273,15 @@ export class MicroSeamKernel {
     Set<PluginConfigChangeListener<Record<string, unknown>>>
   >();
   private readonly settingsPages = new Map<string, PluginSettingsPageSnapshot>();
+  private readonly composerActions = new Map<
+    string,
+    {
+      readonly pluginId: string;
+      readonly action: PluginComposerActionDefinition;
+      readonly timeoutMs: number;
+      readonly failurePolicy: FailurePolicy;
+    }
+  >();
   private readonly providerListeners = new Set<PluginProvidersChangeListener>();
   private providers: readonly PluginProviderInfo[] = [];
   private routingGroups: readonly PluginRoutingGroupInfo[] = [];
@@ -274,9 +291,13 @@ export class MicroSeamKernel {
   private sessionMessageSender?: (
     text: string,
   ) => Promise<PluginSessionSendMessageResult>;
+  private llmCompleter?: (
+    options: PluginLlmCompleteOptions,
+  ) => Promise<PluginLlmCompleteResult>;
   private compactionInFlight = false;
   private lastPluginCompactionAt = 0;
   private lastPluginSendAt = 0;
+  private lastPluginLlmAt = 0;
   private readonly storageDir?: string;
   private readonly deprecations: DeprecationNotice[] = [];
   private readonly logs: KernelLogEntry[] = [];
@@ -550,6 +571,84 @@ export class MicroSeamKernel {
     this.sessionMessageSender = sender;
   }
 
+  setLlmCompleter(
+    completer: (options: PluginLlmCompleteOptions) => Promise<PluginLlmCompleteResult>,
+  ): void {
+    this.llmCompleter = completer;
+  }
+
+  listComposerActions(): readonly PluginComposerActionSnapshot[] {
+    return Array.from(this.composerActions.values()).map((entry) => ({
+      id: `${entry.pluginId}:${entry.action.id}`,
+      pluginId: entry.pluginId,
+      label: entry.action.label,
+      ...(entry.action.tooltip ? { tooltip: entry.action.tooltip } : {}),
+    }));
+  }
+
+  async invokeComposerAction(
+    qualifiedId: string,
+    draft: PluginComposerDraftSnapshot,
+  ): Promise<PluginComposerEditDirective> {
+    const entry = this.composerActions.get(qualifiedId);
+    if (!entry) {
+      return { action: "noop", notice: `Composer action "${qualifiedId}" not found.` };
+    }
+    const guarded = await executeGuarded(
+      entry.pluginId,
+      `ui.composerAction:${entry.action.id}`,
+      async () => await entry.action.onTrigger(draft),
+      {
+        timeoutMs: Math.max(entry.timeoutMs, 30_000),
+        failurePolicy: "fail-open",
+        quarantine: this.quarantine,
+      },
+    );
+    if (!guarded.ok) {
+      return { action: "noop", notice: guarded.error.message };
+    }
+    return guarded.value ?? { action: "noop" };
+  }
+
+  private async runGuardedLlmComplete(
+    pluginId: string,
+    options: PluginLlmCompleteOptions,
+  ): Promise<PluginLlmCompleteResult> {
+    if (!this.llmCompleter) {
+      return { ok: false, error: "Host LLM completion is unavailable in this host." };
+    }
+    const prompt = options.prompt.trim();
+    if (!prompt) {
+      return { ok: false, error: "Prompt must be non-empty." };
+    }
+    const now = Date.now();
+    if (now - this.lastPluginLlmAt < 500) {
+      return { ok: false, error: "LLM completion rate-limited (500ms cooldown)." };
+    }
+    this.lastPluginLlmAt = now;
+    const guarded = await executeGuarded(
+      pluginId,
+      "llm.complete",
+      async () =>
+        await this.llmCompleter!({
+          ...options,
+          prompt,
+          ...(options.maxTokens !== undefined
+            ? { maxTokens: Math.max(16, Math.min(8192, Math.floor(options.maxTokens))) }
+            : {}),
+        }),
+      {
+        timeoutMs: 45_000,
+        failurePolicy: "fail-open",
+        quarantine: this.quarantine,
+      },
+    );
+    if (!guarded.ok) {
+      return { ok: false, error: guarded.error.message };
+    }
+    return guarded.value;
+  }
+
   private async runGuardedSessionSendMessage(
     pluginId: string,
     text: string,
@@ -787,6 +886,29 @@ export class MicroSeamKernel {
         sendMessage: async (text: string): Promise<PluginSessionSendMessageResult> => {
           assertActive();
           return await this.runGuardedSessionSendMessage(pluginId, text);
+        },
+      }),
+      llm: Object.freeze<PluginLlmFacade>({
+        complete: async (llmOpts: PluginLlmCompleteOptions): Promise<PluginLlmCompleteResult> => {
+          assertActive();
+          return await this.runGuardedLlmComplete(pluginId, llmOpts);
+        },
+      }),
+      ui: Object.freeze<PluginUiFacade>({
+        registerComposerAction: (action: PluginComposerActionDefinition): Disposable => {
+          assertActive();
+          const cleanId = action.id.trim();
+          if (!cleanId) {
+            throw new Error("Composer action requires a non-empty id.");
+          }
+          const qualifiedId = `${pluginId}:${cleanId}`;
+          const entry = { pluginId, action: { ...action, id: cleanId }, timeoutMs, failurePolicy };
+          this.composerActions.set(qualifiedId, entry);
+          return pluginScope.onDispose(() => {
+            if (this.composerActions.get(qualifiedId) === entry) {
+              this.composerActions.delete(qualifiedId);
+            }
+          });
         },
       }),
       get invalidated(): boolean {

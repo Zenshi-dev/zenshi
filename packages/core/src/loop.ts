@@ -61,6 +61,12 @@ export type AgentEvent =
   | { readonly type: "agent_start"; readonly sessionId: string; readonly model: string }
   | { readonly type: "turn_start"; readonly turnIndex: number; readonly prefixHash: string }
   | { readonly type: "route_selected"; readonly route: RouteSelectedEvent }
+  | {
+      readonly type: "turn_retry_reset";
+      readonly attempt: number;
+      readonly maxAttempts: number;
+      readonly reason: string;
+    }
   | { readonly type: "text_delta"; readonly text: string }
   | { readonly type: "thinking_delta"; readonly thinking: string; readonly signature?: string }
   | { readonly type: "tool_call_start"; readonly id: string; readonly name: string }
@@ -1035,6 +1041,21 @@ export async function* runAgentLoop(
           case "route_selected":
             resolvedModel = event.model;
             yield { type: "route_selected", route: event };
+            break;
+          case "retry_reset":
+            textChunks.length = 0;
+            thinkingChunks.length = 0;
+            thinkingSignature = undefined;
+            pendingToolCalls.length = 0;
+            turnUsage = EMPTY_USAGE;
+            turnError = undefined;
+            turnStopReason = "end_turn";
+            yield {
+              type: "turn_retry_reset",
+              attempt: event.attempt,
+              maxAttempts: event.maxAttempts,
+              reason: event.reason,
+            };
             break;
           case "text_delta":
             if (turnTtftMs === undefined) turnTtftMs = Date.now() - turnStartMs;

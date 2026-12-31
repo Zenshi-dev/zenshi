@@ -326,6 +326,7 @@ export interface RetryPolicyConfig {
   readonly baseDelayMs?: number;
   readonly maxDelayMs?: number;
   readonly retryableCategories?: readonly RetryableErrorCategory[];
+  readonly matchKeywords?: readonly string[];
 }
 
 export interface RoutingPoolConfig {
@@ -2737,6 +2738,35 @@ export interface DesktopRpcMap {
       readonly providers: readonly PluginProviderSummaryContract[];
     };
   };
+  "plugins.listComposerActions": {
+    readonly params: { readonly sessionId?: string };
+    readonly result: {
+      readonly actions: readonly {
+        readonly id: string;
+        readonly pluginId: string;
+        readonly label: string;
+        readonly tooltip?: string;
+      }[];
+    };
+  };
+  "plugins.invokeComposerAction": {
+    readonly params: {
+      readonly sessionId?: string;
+      readonly actionId: string;
+      readonly draft: {
+        readonly text: string;
+        readonly selectionStart: number;
+        readonly selectionEnd: number;
+        readonly selectedText: string;
+      };
+    };
+    readonly result: {
+      readonly action: "insert" | "replaceSelection" | "replaceAll" | "setCursor" | "noop";
+      readonly text?: string;
+      readonly cursor?: number;
+      readonly notice?: string;
+    };
+  };
   "plugins.getConfig": {
     readonly params: { readonly pluginId: string };
     readonly result: {
@@ -2975,6 +3005,9 @@ export interface DesktopEventMap {
       | "toggle-sidebar"
       | "toggle-aux"
       | "command-palette";
+  };
+  readonly "app:focusSession": {
+    readonly sessionId: string;
   };
 }
 

@@ -1,0 +1,53 @@
+# Changelog
+
+All notable changes to Zenshi are documented in this file.
+Full release downloads and platform installers are published on [GitHub Releases](https://github.com/koko2376/zenshi/releases).
+
+## [0.1.15] - 2026-12-31
+
+### Changed
+- **Concentric Window-to-Sheet & Menu Curvature:** Aligned `.zenshi-inset-shell` and nested containers to the concentric curvature formula (`R_inner = max(0, R_outer - inset)`) per OS (`win32`: 8px outer − 4px inset = 4px; `darwin`: 14px − 6px = 8px; `linux`: 12px − 4px = 8px; maximized windows flush outer edges cleanly) and added progressive G2/G3 continuous curvature (`corner-shape: superellipse(1.5)`).
+- **Repository Governance:** Added `SECURITY.md`, `CODE_OF_CONDUCT.md`, `CHANGELOG.md`, `PULL_REQUEST_TEMPLATE.md`, `CODEOWNERS`, and `dependabot.yml`.
+
+## [0.1.14] - 2026-12-31
+
+### Added
+- **Windows System Tray Context Menu:** Added `New Conversation`, `Settings…`, `Check for Updates…`, and `About Zenshi` with live Chinese/English localization alongside `Show Zenshi` and `Quit Zenshi`.
+- **Top-Level Settings Access:** Promoted `Settings` directly to the first level of the custom title-bar menu with shortcut hint.
+- **GitHub Issue Forms:** Enforced structured Bug Report and Feature Request forms requiring version, OS, and latest-release verification (`blank_issues_enabled: false`).
+
+## [0.1.13] - 2026-12-31
+
+### Added
+- **Native macOS Application Menu:** Added `About Zenshi`, `Check for Updates…`, `Settings… (⌘,)`, `File`, `Edit`, `View`, and `Window` menus wired to renderer actions.
+- **OS-Aware Shortcut Labels:** Automatically renders `⌘ / ⇧ / ⌥ / ⏎` on macOS and `Ctrl+` on Windows/Linux across menus, sidebar, composer, tooltips, and settings.
+- **Sidebar Top Alignment:** Aligned `+ New Conversation` flush with the inset canvas sheet top edge.
+
+## [0.1.12] - 2026-12-31
+
+### Fixed
+- **macOS Dock Icon Scale:** Rebuilt macOS Dock icon plates using Apple HIG continuous superellipse geometry (824×824 plate inside 1024×1024 canvas with 100px optical margin).
+
+## [0.1.11] - 2026-12-31
+
+### Added
+- **Configurable Retry Policy:** Added `off`, `limited` (1–99 attempts), and `infinite (∞)` retry modes with category toggles, exponential backoff, and a borderless inline reconnecting status bar.
+- **Plugin Lifecycle Hooks:** Added host-guarded `ctx.session.compact()` (re-entrancy lock, cooldown, timeout, quarantine isolation) and `request:afterError` hook.
+
+### Fixed
+- **Reduced Motion Dark-Mode Canvas:** Eliminated the white-box artifact when toggling Reduced Motion by keeping the WebGL2 context intact and probing software renderers on an offscreen canvas.
+
+## [0.1.10] - 2026-12-31
+
+### Fixed
+- **Per-Session Swarm & Subagent Isolation:** Scoped Swarm overview and subagent lists strictly to the active conversation session.
+
+## [0.1.9] - 2026-12-31
+
+### Added
+- **Extended Plugin Platform APIs:** Added `ctx.providers`, disk-backed `ctx.storage`, live-reloading `ctx.config`, and `ctx.registerSettingsPage` (declarative fields, searchable provider tables, and sandboxed custom HTML settings views).
+
+## [0.1.8] - 2026-12-31
+
+### Added
+- **Proactive Memory Curator:** Implemented 3-tier auxiliary model fallback, key-prefix deduplication, overflow auto-consolidation, audit history, and low-cost background extraction guardrails.

@@ -1,5 +1,8 @@
 blank_issues_enabled: false
 contact_links:
+  - name: Discussions / 使用咨询与交流
+    url: https://github.com/koko2376/zenshi/discussions
+    about: 使用问题、配置咨询、最佳实践与开放式想法请发在 Discussions。
   - name: Releases / 下载最新版本
     url: https://github.com/koko2376/zenshi/releases
     about: 提交 Bug 前请先确认是否已升级到最新的 Zenshi 版本。

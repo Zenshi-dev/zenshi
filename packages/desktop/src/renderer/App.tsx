@@ -449,6 +449,13 @@ export function App({ client: injectedClient }: AppProps = {}) {
     return () => window.removeEventListener("themechange", onThemeChange);
   }, []);
 
+  // Sync OS platform & maximize state to root dataset for OS-aware concentric shell curvature
+  useEffect(() => {
+    if (typeof document === "undefined") return;
+    document.documentElement.dataset.platform = windowInfo.platform;
+    document.documentElement.dataset.maximized = windowInfo.isMaximized ? "true" : "false";
+  }, [windowInfo.platform, windowInfo.isMaximized]);
+
   // Apply reduced-motion, optical surface palette, and Dual-Mode Studio Theme Engine tokens
   useEffect(() => {
     if (typeof document === "undefined" || !settings) return;
@@ -3154,9 +3161,8 @@ export function App({ client: injectedClient }: AppProps = {}) {
 
         {/* Unified Inset Rounded Sheet Hosting Both Center Canvas & Right AuxPane Launcher */}
         <div
-          className={`zenshi-inset-shell relative mr-2 mb-2 flex min-w-0 flex-1 overflow-hidden ${
-            sidebarOpen && !isCompactSidebar ? "" : "ml-2"
-          }`}
+          data-sidebar-collapsed={sidebarOpen && !isCompactSidebar ? "false" : "true"}
+          className="zenshi-inset-shell relative flex min-w-0 flex-1 overflow-hidden"
         >
           <main className="relative flex min-w-0 flex-1 flex-col overflow-hidden bg-zenshi-card">
           {activeSection === "chat" ? (

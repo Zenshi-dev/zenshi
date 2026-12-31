@@ -476,7 +476,7 @@ export function TitleBar({
               role="menu"
               aria-label="Zenshi menu"
               data-testid="brand-app-menu"
-              className="absolute top-full left-0 z-50 mt-1 w-48 rounded-xl border border-zenshi-border-strong bg-zenshi-card p-1 text-xs"
+              className="zenshi-menu absolute top-full left-0 z-50 mt-1 w-48 rounded-xl border border-zenshi-border-strong bg-zenshi-card p-1 text-xs"
               style={{ boxShadow: "var(--zenshi-shadow-md)" }}
             >
               {/* 文件 > */}
@@ -498,7 +498,7 @@ export function TitleBar({
                 {brandSubmenu === "file" ? (
                   <div
                     role="menu"
-                    className="absolute top-0 left-full z-50 ml-1 w-44 rounded-md border border-zenshi-border-strong bg-zenshi-card p-1 text-xs"
+                    className="zenshi-menu absolute top-0 left-full z-50 ml-1 w-44 rounded-md border border-zenshi-border-strong bg-zenshi-card p-1 text-xs"
                     style={{ boxShadow: "var(--zenshi-shadow-md)" }}
                   >
                     {onNewConversation ? (
@@ -563,7 +563,7 @@ export function TitleBar({
                 {brandSubmenu === "zoom" ? (
                   <div
                     role="menu"
-                    className="absolute top-0 left-full z-50 ml-1 w-44 rounded-md border border-zenshi-border-strong bg-zenshi-card p-1 text-xs"
+                    className="zenshi-menu absolute top-0 left-full z-50 ml-1 w-44 rounded-md border border-zenshi-border-strong bg-zenshi-card p-1 text-xs"
                     style={{ boxShadow: "var(--zenshi-shadow-md)" }}
                   >
                     <button

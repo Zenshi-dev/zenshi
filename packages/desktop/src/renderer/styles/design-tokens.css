@@ -236,6 +236,14 @@
   --zenshi-radius-lg: 16px;
   --zenshi-radius-full: 9999px;
 
+  /* Concentric Window-to-Sheet Geometry (R_inner = max(0px, R_outer - inset)) */
+  --zenshi-window-radius: 8px;
+  --zenshi-shell-inset: 4px;
+  --zenshi-shell-radius: max(0px, calc(var(--zenshi-window-radius) - var(--zenshi-shell-inset)));
+  --zenshi-shell-inner-corner: 6px;
+  --zenshi-menu-inset: 4px;
+  --zenshi-menu-item-radius: max(0px, calc(var(--zenshi-radius-md) - var(--zenshi-menu-inset)));
+
   /* Motion & Ergonomics */
   --zenshi-ease-expo-out: cubic-bezier(0.16, 1, 0.3, 1);
   --zenshi-dur-micro: 120ms;
@@ -697,12 +705,71 @@ h3 {
   background: color-mix(in srgb, var(--zenshi-fg) 28%, transparent);
 }
 
+/* OS-Aware Concentric Shell Curvature (Windows 11 DWM 8px, macOS ~14px, Linux 12px) */
+:root[data-platform="win32"] {
+  --zenshi-window-radius: 8px;
+  --zenshi-shell-inset: 4px;
+  --zenshi-shell-inner-corner: 6px;
+}
+
+:root[data-platform="darwin"] {
+  --zenshi-window-radius: 14px;
+  --zenshi-shell-inset: 6px;
+  --zenshi-shell-inner-corner: 8px;
+}
+
+:root[data-platform="linux"] {
+  --zenshi-window-radius: 12px;
+  --zenshi-shell-inset: 4px;
+  --zenshi-shell-inner-corner: 8px;
+}
+
+:root[data-maximized="true"] {
+  --zenshi-window-radius: 0px;
+  --zenshi-shell-inset: 0px;
+}
+
 /* Inset Shell, Raised Sidebar Button, Soft Watermark & Concentric Composer */
 .zenshi-inset-shell {
   background-color: var(--zenshi-card);
   border: 1px solid color-mix(in srgb, var(--zenshi-fg) 4.5%, transparent);
-  border-radius: var(--zenshi-radius-lg);
+  margin-right: var(--zenshi-shell-inset);
+  margin-bottom: var(--zenshi-shell-inset);
+  border-radius: var(--zenshi-shell-radius);
+  corner-shape: superellipse(1.5);
   box-shadow: 0 1px 3px 0 rgb(15 18 24 / 0.025);
+}
+
+.zenshi-inset-shell[data-sidebar-collapsed="true"] {
+  margin-left: var(--zenshi-shell-inset);
+}
+
+:root[data-maximized="true"] .zenshi-inset-shell {
+  border-right: 0;
+  border-bottom: 0;
+  border-radius: 0;
+  border-top-left-radius: var(--zenshi-shell-inner-corner);
+}
+
+:root[data-maximized="true"] .zenshi-inset-shell[data-sidebar-collapsed="true"] {
+  border-left: 0;
+  border-top-left-radius: 0;
+}
+
+/* G2/G3 Continuous Curvature & Concentric Nested Menu Radii (R_inner = R_outer - padding) */
+.zenshi-menu,
+[role="menu"],
+.zenshi-composer-elevated,
+.zenshi-surface-composer,
+.zenshi-surface-composer-card,
+.zenshi-sidebar-raised,
+[role="dialog"] > div {
+  corner-shape: superellipse(1.5);
+}
+
+.zenshi-menu [role="menuitem"] {
+  border-radius: var(--zenshi-menu-item-radius);
+  corner-shape: superellipse(1.5);
 }
 
 :root.dark .zenshi-inset-shell,

@@ -454,6 +454,42 @@ export function scanMemoryThreat(text: string): string | null {
   return null;
 }
 
+export interface MemoryAuditRecord {
+  readonly ts: string;
+  readonly target: "user" | "project";
+  readonly source: "agent" | "background-curator" | "user";
+  readonly action: string;
+  readonly summary: string;
+  readonly usedChars: number;
+  readonly limitChars: number;
+  readonly autoConsolidated?: boolean;
+}
+
+export interface AuxiliaryCandidateEndpoint {
+  readonly id: string;
+  readonly model: string;
+  readonly enabled?: boolean;
+  readonly tier?: "fast" | "balanced" | "flagship";
+  readonly billing?: "local" | "free" | "subscription" | "included" | "payg";
+  readonly priority?: number;
+  readonly pricing?: {
+    readonly inputPerMillionUsd: number;
+    readonly outputPerMillionUsd: number;
+  };
+}
+
+export interface ResolvedAuxiliaryModel {
+  readonly model: string;
+  readonly tier: "explicit" | "auto-fast" | "fallback";
+  readonly endpointId?: string;
+}
+
+const MEMORY_AUDIT_MAX_BYTES = 256 * 1024;
+const MEMORY_AUDIT_KEEP_LINES = 200;
+const FAST_MODEL_NAME_RE = /\b(?:mini|flash|haiku|nano|lite|small|fast|8b|7b|3b|turbo)\b/i;
+const TRIVIAL_TURN_RE =
+  /^(?:hi|hello|hey|ok|okay|yes|no|yep|nope|thanks|thx|ty|cool|nice|sure|got it|continue|go on|好的?|嗯+|哦+|你好|您好|收到|谢谢|感谢|明白|继续|开始|可以|行|没问题|ok了|知道了|好哒|行吧|对|是的)[!！.。?？~\s]*$/i;
+
 export function resolveMemoryFilePaths(cwd: string, homeDir = os.homedir()): {
   readonly projectMemoryPath: string;
   readonly userProfilePath: string;
@@ -462,6 +498,211 @@ export function resolveMemoryFilePaths(cwd: string, homeDir = os.homedir()): {
     projectMemoryPath: path.join(path.resolve(cwd), ".zenshi", "MEMORY.md"),
     userProfilePath: path.join(homeDir, ".zenshi", "USER.md"),
   };
+}
+
+export function resolveMemoryAuditPath(
+  cwd: string,
+  target: "user" | "project",
+  homeDir = os.homedir(),
+): string {
+  return target === "user"
+    ? path.join(homeDir, ".zenshi", "memory-audit.jsonl")
+    : path.join(path.resolve(cwd), ".zenshi", "memory-audit.jsonl");
+}
+
+function appendMemoryAuditRecord(auditPath: string, record: MemoryAuditRecord): void {
+  try {
+    fs.mkdirSync(path.dirname(auditPath), { recursive: true });
+    fs.appendFileSync(auditPath, `${JSON.stringify(record)}\n`, "utf8");
+    const st = fs.statSync(auditPath);
+    if (st.size > MEMORY_AUDIT_MAX_BYTES) {
+      const lines = fs
+        .readFileSync(auditPath, "utf8")
+        .split(/\r?\n/)
+        .filter((l) => l.trim().length > 0);
+      const trimmed = lines.slice(-MEMORY_AUDIT_KEEP_LINES).join("\n");
+      fs.writeFileSync(auditPath, trimmed ? `${trimmed}\n` : "", "utf8");
+    }
+  } catch {
+    // Non-fatal: audit log write failure never blocks memory persistence.
+  }
+}
+
+export function readMemoryAuditHistory(
+  auditPath: string,
+  limit = 20,
+): readonly MemoryAuditRecord[] {
+  if (!fs.existsSync(auditPath)) return [];
+  try {
+    const rawLines = fs
+      .readFileSync(auditPath, "utf8")
+      .split(/\r?\n/)
+      .filter((l) => l.trim().length > 0);
+    const bounded = Math.max(1, Math.min(100, Math.floor(limit)));
+    const parsed: MemoryAuditRecord[] = [];
+    for (let i = rawLines.length - 1; i >= 0 && parsed.length < bounded; i -= 1) {
+      try {
+        const obj = JSON.parse(rawLines[i]!) as Partial<MemoryAuditRecord>;
+        if (typeof obj.ts === "string" && typeof obj.action === "string") {
+          parsed.push({
+            ts: obj.ts,
+            target: obj.target === "user" ? "user" : "project",
+            source:
+              obj.source === "background-curator" || obj.source === "user"
+                ? obj.source
+                : "agent",
+            action: obj.action,
+            summary: typeof obj.summary === "string" ? obj.summary : "",
+            usedChars: typeof obj.usedChars === "number" ? obj.usedChars : 0,
+            limitChars: typeof obj.limitChars === "number" ? obj.limitChars : 0,
+            ...(obj.autoConsolidated ? { autoConsolidated: true } : {}),
+          });
+        }
+      } catch {
+        // Ignore malformed JSONL lines
+      }
+    }
+    return parsed;
+  } catch {
+    return [];
+  }
+}
+
+export function extractMemoryKeyPrefix(line: string): string | null {
+  const stripped = line.replace(/^[-*]\s+/, "").trim();
+  if (!stripped || stripped.startsWith("#")) return null;
+  const colonIdx = stripped.search(/[:：]/);
+  if (colonIdx < 2 || colonIdx > 48) return null;
+  const key = stripped.slice(0, colonIdx).trim();
+  if (!key || /[.!?。！？]/.test(key)) return null;
+  return key.replace(/\s+/g, " ").toLowerCase();
+}
+
+export function compactMemoryLines(
+  lines: readonly string[],
+  limitChars: number,
+  protectedLines?: ReadonlySet<string>,
+): { readonly lines: string[]; readonly evictedCount: number } {
+  const deduped: string[] = [];
+  const seenExact = new Set<string>();
+  const seenPrefix = new Map<string, number>();
+
+  for (const raw of lines) {
+    const cleaned = raw.replace(/[ \t]+/g, " ").trim();
+    if (!cleaned) continue;
+    const norm = cleaned.toLowerCase();
+    if (seenExact.has(norm)) continue;
+    const prefix = extractMemoryKeyPrefix(cleaned);
+    if (prefix && seenPrefix.has(prefix)) {
+      const prevIdx = seenPrefix.get(prefix)!;
+      seenExact.delete(deduped[prevIdx]!.toLowerCase());
+      deduped[prevIdx] = cleaned;
+      seenExact.add(norm);
+      continue;
+    }
+    seenExact.add(norm);
+    if (prefix) seenPrefix.set(prefix, deduped.length);
+    deduped.push(cleaned);
+  }
+
+  let evictedCount = 0;
+  const working = [...deduped];
+  while (working.join("\n").length > limitChars && working.length > 1) {
+    let dropIdx = working.findIndex(
+      (line) => !line.startsWith("#") && !(protectedLines?.has(line) ?? false),
+    );
+    if (dropIdx === -1) {
+      dropIdx = working.findIndex((line) => !(protectedLines?.has(line) ?? false));
+    }
+    if (dropIdx === -1) {
+      dropIdx = 0;
+    }
+    working.splice(dropIdx, 1);
+    evictedCount += 1;
+  }
+
+  if (working.length === 1 && working[0]!.length > limitChars) {
+    working[0] = working[0]!.slice(0, Math.max(0, limitChars)).trimEnd();
+  }
+
+  return { lines: working, evictedCount };
+}
+
+export function isSubstantiveMemoryTurn(text: string, memoryCueRe?: RegExp): boolean {
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  if (memoryCueRe?.test(trimmed)) return true;
+  if (TRIVIAL_TURN_RE.test(trimmed)) return false;
+  return trimmed.length >= 12;
+}
+
+export function resolveAuxiliaryModelId(params: {
+  readonly endpoints?: readonly AuxiliaryCandidateEndpoint[];
+  readonly auxiliaryEndpointId?: string;
+  readonly fallbackModel: string;
+  readonly isEndpointHealthy?: (endpointId: string) => boolean;
+}): ResolvedAuxiliaryModel {
+  const healthy = (params.endpoints ?? []).filter(
+    (ep) =>
+      ep.enabled !== false &&
+      (params.isEndpointHealthy ? params.isEndpointHealthy(ep.id) : true),
+  );
+
+  // Tier 1: Explicit user-selected auxiliary endpoint from Settings.
+  const rawAux = params.auxiliaryEndpointId?.trim();
+  if (rawAux) {
+    const normalizedAux = rawAux.startsWith("model/") ? rawAux.slice("model/".length) : rawAux;
+    const matched = healthy.find(
+      (ep) => ep.id === rawAux || ep.id === normalizedAux,
+    );
+    if (matched) {
+      return { model: matched.id, tier: "explicit", endpointId: matched.id };
+    }
+  }
+
+  // Tier 2: Auto-pick cheapest/fastest healthy endpoint when a multi-endpoint pool exists.
+  if (healthy.length >= 2) {
+    const totalPrice = (ep: AuxiliaryCandidateEndpoint): number =>
+      ep.pricing
+        ? ep.pricing.inputPerMillionUsd + ep.pricing.outputPerMillionUsd
+        : Number.POSITIVE_INFINITY;
+
+    const fastOrFree = healthy.filter(
+      (ep) =>
+        ep.tier === "fast" ||
+        ep.billing === "free" ||
+        ep.billing === "local" ||
+        FAST_MODEL_NAME_RE.test(ep.model),
+    );
+    if (fastOrFree.length > 0) {
+      const picked = [...fastOrFree].sort((a, b) => {
+        const freeDiff =
+          (a.billing === "free" || a.billing === "local" ? 0 : 1) -
+          (b.billing === "free" || b.billing === "local" ? 0 : 1);
+        if (freeDiff !== 0) return freeDiff;
+        const tierDiff = (a.tier === "fast" ? 0 : 1) - (b.tier === "fast" ? 0 : 1);
+        if (tierDiff !== 0) return tierDiff;
+        const priceDiff = totalPrice(a) - totalPrice(b);
+        if (Number.isFinite(priceDiff) && priceDiff !== 0) return priceDiff;
+        return (a.priority ?? 100) - (b.priority ?? 100);
+      })[0]!;
+      return { model: picked.id, tier: "auto-fast", endpointId: picked.id };
+    }
+
+    const priced = healthy
+      .filter((ep) => ep.pricing !== undefined)
+      .sort((a, b) => totalPrice(a) - totalPrice(b));
+    if (
+      priced.length >= 2 &&
+      totalPrice(priced[0]!) < totalPrice(priced[priced.length - 1]!)
+    ) {
+      const cheapest = priced[0]!;
+      return { model: cheapest.id, tier: "auto-fast", endpointId: cheapest.id };
+    }
+  }
+
+  // Tier 3: Single-provider / single-model seamless fallback to active model.
+  return { model: params.fallbackModel, tier: "fallback" };
 }
 
 export function loadPersistentMemoryInstructions(
@@ -1014,8 +1255,9 @@ export function createKnowledgeToolset(
         properties: {
           action: {
             type: "string",
-            enum: ["read", "add", "patch", "replace", "remove"],
-            description: "Memory operation to perform (optional when 'operations' batch is supplied).",
+            enum: ["read", "add", "patch", "replace", "remove", "history"],
+            description:
+              "Memory operation to perform (optional when 'operations' batch is supplied). Use 'history' to inspect recent audit log records.",
           },
           target: {
             type: "string",
@@ -1037,6 +1279,20 @@ export function createKnowledgeToolset(
           new_text: {
             type: "string",
             description: "Alias for 'entry' when patching an existing substring.",
+          },
+          autoConsolidate: {
+            type: "boolean",
+            description:
+              "When true, automatically deduplicate and evict oldest entries if edits would exceed the character budget.",
+          },
+          source: {
+            type: "string",
+            enum: ["agent", "background-curator", "user"],
+            description: "Mutation source recorded in the memory audit log.",
+          },
+          limit: {
+            type: "integer",
+            description: "Maximum number of audit records to return when action='history' (default 20).",
           },
           operations: {
             type: "array",
@@ -1082,6 +1338,36 @@ export function createKnowledgeToolset(
         ? (args["operations"] as readonly Record<string, unknown>[])
         : null;
       const topAction = String(args["action"] ?? (rawOps && rawOps.length > 0 ? "batch" : "read"));
+      const autoConsolidate = args["autoConsolidate"] === true;
+      const source: MemoryAuditRecord["source"] =
+        args["source"] === "background-curator" || args["source"] === "user"
+          ? args["source"]
+          : "agent";
+      const auditPath = resolveMemoryAuditPath(cwd, target, homeDir);
+
+      if (topAction === "history" && (!rawOps || rawOps.length === 0)) {
+        const limit = typeof args["limit"] === "number" ? args["limit"] : 20;
+        const records = readMemoryAuditHistory(auditPath, limit);
+        const formatted =
+          records.length === 0
+            ? `(${target} memory audit history at ${auditPath} is empty)`
+            : [
+                `[${target} memory audit history — latest ${records.length} record(s)]`,
+                ...records.map(
+                  (r) =>
+                    `- ${r.ts} [${r.source}] ${r.action}: ${r.summary} (${r.usedChars}/${r.limitChars} chars${r.autoConsolidated ? ", auto-consolidated" : ""})`,
+                ),
+              ].join("\n");
+        return {
+          content: formatted,
+          isError: false,
+          metadata: {
+            target,
+            count: records.length,
+            records,
+          },
+        };
+      }
 
       if (topAction === "read" && (!rawOps || rawOps.length === 0)) {
         const current = readLines();
@@ -1116,6 +1402,8 @@ export function createKnowledgeToolset(
             ];
 
       const working = [...readLines()];
+      const protectedLines = new Set<string>();
+      const summaryParts: string[] = [];
 
       for (let i = 0; i < opsToApply.length; i += 1) {
         const op = opsToApply[i]!;
@@ -1156,8 +1444,19 @@ export function createKnowledgeToolset(
           const bullet = formatBullet(entryRaw);
           const normBullet = bullet.toLowerCase();
           if (!working.some((l) => l.toLowerCase() === normBullet)) {
-            working.push(bullet);
+            const keyPrefix = extractMemoryKeyPrefix(bullet);
+            const existingPrefixIdx = keyPrefix
+              ? working.findIndex((l) => extractMemoryKeyPrefix(l) === keyPrefix)
+              : -1;
+            if (existingPrefixIdx >= 0) {
+              working[existingPrefixIdx] = bullet;
+              summaryParts.push(`updated "${bullet.slice(0, 64)}"`);
+            } else {
+              working.push(bullet);
+              summaryParts.push(`added "${bullet.slice(0, 64)}"`);
+            }
           }
+          protectedLines.add(bullet);
         } else if (act === "patch") {
           if (!matchRaw) {
             return {
@@ -1179,7 +1478,10 @@ export function createKnowledgeToolset(
           if (patchThreat) {
             return { content: patchThreat, isError: true };
           }
-          working[idx] = formatBullet(patched.replace(/^-\s+/, ""));
+          const nextLine = formatBullet(patched.replace(/^-\s+/, ""));
+          working[idx] = nextLine;
+          protectedLines.add(nextLine);
+          summaryParts.push(`patched "${matchRaw.slice(0, 40)}"`);
         } else if (act === "replace") {
           if (!matchRaw) {
             return {
@@ -1191,7 +1493,10 @@ export function createKnowledgeToolset(
           if (idx === -1) {
             return { content: `No memory line matched "${matchRaw}".`, isError: true };
           }
-          working[idx] = formatBullet(entryRaw);
+          const nextLine = formatBullet(entryRaw);
+          working[idx] = nextLine;
+          protectedLines.add(nextLine);
+          summaryParts.push(`replaced "${matchRaw.slice(0, 40)}"`);
         } else if (act === "remove") {
           if (!matchRaw) {
             return {
@@ -1204,35 +1509,63 @@ export function createKnowledgeToolset(
             return { content: `No memory line matched "${matchRaw}".`, isError: true };
           }
           working.splice(0, working.length, ...filtered);
+          summaryParts.push(`removed "${matchRaw.slice(0, 40)}"`);
         } else {
           return { content: `Unsupported memory action "${act}".`, isError: true };
         }
       }
 
-      const nextBody = working.join("\n");
+      let finalLines = working;
+      let nextBody = finalLines.join("\n");
+      let autoConsolidated = false;
+      let evictedCount = 0;
+
       if (nextBody.length > limitChars) {
-        return {
-          content: `Memory character budget exceeded for ${target} (${nextBody.length}/${limitChars} chars). Consolidate, shorten, or remove outdated bullets in a single 'operations' batch instead of truncating.`,
-          isError: true,
-          metadata: {
-            target,
-            usedChars: nextBody.length,
-            limitChars,
-          },
-        };
+        if (autoConsolidate) {
+          const compacted = compactMemoryLines(finalLines, limitChars, protectedLines);
+          finalLines = compacted.lines;
+          evictedCount = compacted.evictedCount;
+          nextBody = finalLines.join("\n");
+          autoConsolidated = true;
+        } else {
+          return {
+            content: `Memory character budget exceeded for ${target} (${nextBody.length}/${limitChars} chars). Consolidate, shorten, or remove outdated bullets in a single 'operations' batch instead of truncating.`,
+            isError: true,
+            metadata: {
+              target,
+              usedChars: nextBody.length,
+              limitChars,
+            },
+          };
+        }
       }
 
       fs.mkdirSync(path.dirname(filePath), { recursive: true });
-      fs.writeFileSync(filePath, working.length > 0 ? `${nextBody}\n` : "", "utf8");
+      fs.writeFileSync(filePath, finalLines.length > 0 ? `${nextBody}\n` : "", "utf8");
       const pct = Math.min(100, Math.round((nextBody.length / limitChars) * 100));
+      appendMemoryAuditRecord(auditPath, {
+        ts: new Date().toISOString(),
+        target,
+        source,
+        action: rawOps && rawOps.length > 0 ? "batch" : topAction,
+        summary: (summaryParts.join("; ") || `${topAction} (${finalLines.length} lines)`).slice(
+          0,
+          180,
+        ),
+        usedChars: nextBody.length,
+        limitChars,
+        ...(autoConsolidated ? { autoConsolidated: true } : {}),
+      });
       return {
-        content: `Updated ${target} memory (${filePath}, ${working.length} line(s), budget ${nextBody.length}/${limitChars} chars, ${pct}%).`,
+        content: `Updated ${target} memory (${filePath}, ${finalLines.length} line(s), budget ${nextBody.length}/${limitChars} chars, ${pct}%${autoConsolidated ? `, auto-consolidated${evictedCount > 0 ? ` (-${evictedCount} stale)` : ""}` : ""}).`,
         isError: false,
         metadata: {
           target,
           usedChars: nextBody.length,
           limitChars,
-          entries: working.length,
+          entries: finalLines.length,
+          autoConsolidated,
+          evictedCount,
         },
       };
     },

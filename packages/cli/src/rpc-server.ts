@@ -111,6 +111,8 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
   let sharedEndpoints: readonly ModelEndpoint[] | undefined = options.defaultSessionOptions?.endpoints;
   let sharedGroups: readonly RoutingGroup[] | undefined = options.defaultSessionOptions?.groups;
   let sharedActiveGroupId: string | undefined = options.defaultSessionOptions?.group;
+  let sharedAuxiliaryEndpointId: string | undefined =
+    options.defaultSessionOptions?.auxiliaryEndpointId;
   let sharedSecretMasker: SecretMasker | undefined = options.defaultSessionOptions?.secretMasker;
   let sharedLocalPluginDirs: readonly string[] | undefined =
     options.defaultSessionOptions?.localPluginDirs;
@@ -407,6 +409,12 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
           ...(paramEndpoints !== undefined ? { endpoints: paramEndpoints } : {}),
           ...(paramGroups !== undefined ? { groups: paramGroups } : {}),
           ...(sharedActiveGroupId !== undefined ? { group: sharedActiveGroupId } : {}),
+          ...(typeof params["auxiliaryEndpointId"] === "string" &&
+          params["auxiliaryEndpointId"].trim().length > 0
+            ? { auxiliaryEndpointId: params["auxiliaryEndpointId"].trim() }
+            : sharedAuxiliaryEndpointId !== undefined
+              ? { auxiliaryEndpointId: sharedAuxiliaryEndpointId }
+              : {}),
           ...(typeof params["cwd"] === "string" ? { cwd: params["cwd"] } : {}),
           ...(typeof params["model"] === "string" ? { model: params["model"] } : {}),
           ...(typeof params["group"] === "string" ? { group: params["group"] } : {}),
@@ -1047,6 +1055,14 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
         const groups = params["groups"] as readonly RoutingGroup[];
         const activeGroupId =
           typeof params["activeGroupId"] === "string" ? params["activeGroupId"] : undefined;
+        const auxiliaryUpdated = "auxiliaryEndpointId" in params;
+        if (auxiliaryUpdated) {
+          const rawAux =
+            typeof params["auxiliaryEndpointId"] === "string"
+              ? params["auxiliaryEndpointId"].trim()
+              : "";
+          sharedAuxiliaryEndpointId = rawAux || undefined;
+        }
 
         sharedEndpoints = endpoints;
         sharedGroups = groups;
@@ -1063,6 +1079,7 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
             endpoints,
             groups,
             ...(activeGroupId !== undefined ? { activeGroupId } : {}),
+            ...(auxiliaryUpdated ? { auxiliaryEndpointId: sharedAuxiliaryEndpointId ?? null } : {}),
             ...(secretMaskingUpdated ? { secretMasker: sharedSecretMasker ?? null } : {}),
           });
           bindTelemetry(managed);

@@ -762,6 +762,7 @@ class DesktopMainRuntime {
         endpoints: payload.endpoints,
         groups: payload.groups,
         activeGroupId: payload.activeGroupId,
+        auxiliaryEndpointId: routingCfg.auxiliaryEndpointId ?? "",
         secretMaskingEnabled: Boolean(routingCfg.secretMaskingEnabled),
       });
       this.routerConfigured = true;
@@ -824,6 +825,9 @@ class DesktopMainRuntime {
           localPluginDirs: fullSettings.pluginsRegistry.localPluginDirs,
           webOptions: buildEngineWebOptions(fullSettings.webSearch),
           secretMaskingEnabled: Boolean(fullSettings.routing.secretMaskingEnabled),
+          ...(fullSettings.routing.auxiliaryEndpointId
+            ? { auxiliaryEndpointId: fullSettings.routing.auxiliaryEndpointId }
+            : {}),
           autoMemory: fullSettings.appearance.autoMemory !== false,
           autoCompact: fullSettings.appearance.autoCompact !== false,
           enableSearchTools: true,

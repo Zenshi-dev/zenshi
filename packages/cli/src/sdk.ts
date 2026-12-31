@@ -82,16 +82,26 @@ import {
   type StandingGoalStatus,
 } from "./goal-loop.js";
 import {
+  compactMemoryLines,
   createKnowledgeToolset,
+  extractMemoryKeyPrefix,
+  isSubstantiveMemoryTurn,
   loadPersistentMemoryInstructions,
   normalizeTodoItemStatus,
   PROJECT_MEMORY_CHAR_LIMIT,
+  readMemoryAuditHistory,
+  resolveAuxiliaryModelId,
+  resolveMemoryAuditPath,
+  resolveMemoryFilePaths,
   scanMemoryThreat,
   scanSkillSecurity,
   SessionTodoStore,
   USER_MEMORY_CHAR_LIMIT,
+  type AuxiliaryCandidateEndpoint,
   type CronjobBridgeItem,
   type CronjobManagementBridge,
+  type MemoryAuditRecord,
+  type ResolvedAuxiliaryModel,
   type StepItemInput,
   type StepItemStatus,
   type TodoItem,
@@ -115,21 +125,29 @@ import {
 import { createWorkflowExecutionTool } from "./workflow-tool.js";
 
 export {
+  compactMemoryLines,
   createKnowledgeToolset,
   createWebTools,
   createWorkflowExecutionTool,
   detectWorkspaceVerificationCommands,
+  extractMemoryKeyPrefix,
   FileCheckpointManager,
   htmlToCleanMarkdown,
+  isSubstantiveMemoryTurn,
   loadPersistentMemoryInstructions,
   normalizeTodoItemStatus,
   PROJECT_MEMORY_CHAR_LIMIT,
+  readMemoryAuditHistory,
   redactAdvisoryText,
+  resolveAuxiliaryModelId,
+  resolveMemoryAuditPath,
+  resolveMemoryFilePaths,
   scanMemoryThreat,
   scanSkillSecurity,
   SessionGoalManager,
   SessionTodoStore,
   USER_MEMORY_CHAR_LIMIT,
+  type AuxiliaryCandidateEndpoint,
   type CheckpointSummary,
   type RevertFilePreview,
   type RollbackPreviewResult,
@@ -140,8 +158,10 @@ export {
   type GoalCompletionContract,
   type GoalJudgeVerdict,
   type LoopStatusSnapshot,
+  type MemoryAuditRecord,
   type MoaAdvisorResult,
   type PromptImageInput,
+  type ResolvedAuxiliaryModel,
   type RollbackResult,
   type StandingGoalSnapshot,
   type StandingGoalStatus,
@@ -1064,6 +1084,10 @@ export interface CreateAgentSessionOptions {
   readonly enableKnowledgeTools?: boolean;
   /** Enable proactive automatic curation of `USER.md` and `MEMORY.md` without confirmation prompts (default: `true`). */
   readonly autoMemory?: boolean;
+  /** Optional preferred auxiliary endpoint ID for lightweight background memory curation. */
+  readonly auxiliaryEndpointId?: string;
+  /** Optional cooldown (ms) between periodic background memory reviews (default: 45_000). */
+  readonly memoryReviewCooldownMs?: number;
   /** Auto-discover and inject budgeted rules (`AGENTS.md`, `.zenshi/rules/`) + Layer 1 skill index into static prefix. */
   readonly enableSkills?: boolean;
   /** Auto-discover and mount local `.ts`/`.mjs` plugins via `@zenshi/plugin-host`. */
@@ -1185,6 +1209,7 @@ export interface AgentSessionHandle {
     readonly endpoints: readonly ModelEndpoint[];
     readonly groups: readonly RoutingGroup[];
     readonly activeGroupId?: string;
+    readonly auxiliaryEndpointId?: string | null;
     readonly secretMasker?: SecretMasker | null;
   }): Promise<void>;
   getRouterHealth(): readonly import("@zenshi/ai").EndpointHealthSnapshot[];
@@ -2061,6 +2086,7 @@ export async function createAgentSession(
     });
 
   let currentModelLabel = activeModel;
+  let activeAuxiliaryEndpointId = options.auxiliaryEndpointId?.trim() || undefined;
   let currentSubagentModel = options.subagentModel?.trim() || undefined;
   let currentSwarmModel = options.swarmModel?.trim() || undefined;
   let currentSubagentReasoningEffort: ReasoningEffort | undefined = options.subagentReasoningEffort;
@@ -3621,7 +3647,10 @@ export async function createAgentSession(
     agent.activateTools(["enter_plan_mode", "exit_plan_mode"]);
   }
 
-  let turnsSinceMemoryConsolidation = 0;
+  let substantiveTurnsSinceReview = 0;
+  let lastMemoryReviewAt = 0;
+  let memoryReviewInFlight = false;
+  const memoryReviewCooldownMs = Math.max(0, options.memoryReviewCooldownMs ?? 45_000);
   const MEMORY_CUE_RE =
     /(?:我叫|叫我|称呼我|我是|记住|记一下|我的偏好|我的习惯|以后都|默认用|上次对话|之前对话|\bmy name is\b|\bcall me\b|\bi prefer\b|\bremember that\b|\bremember my\b|\bsave to memory\b|\buser\.md\b|\bmemory\.md\b)/i;
 
@@ -4319,13 +4348,16 @@ export async function createAgentSession(
       }
     }
 
-    const priorUserTurns = session
-      .getBranch()
-      .filter((entry) => entry.kind === "message" && entry.role === "user").length;
+    const branchLenBeforeTurn = session.getBranch().length;
+    const cueHit = MEMORY_CUE_RE.test(text);
+    const substantiveTurn = isSubstantiveMemoryTurn(text, MEMORY_CUE_RE);
     const duePeriodicMemoryCheck =
       activeAutoMemory &&
       Boolean(options.enableKnowledgeTools || options.enableOrchestrationTools) &&
-      (MEMORY_CUE_RE.test(text) || (priorUserTurns > 0 && priorUserTurns % 5 === 0));
+      (cueHit ||
+        (substantiveTurn &&
+          substantiveTurnsSinceReview + 1 >= 2 &&
+          Date.now() - lastMemoryReviewAt >= memoryReviewCooldownMs));
 
     if (prepared.readOnlyTurn) {
       turnReadOnlyActive = true;
@@ -4349,44 +4381,153 @@ export async function createAgentSession(
         void orchestrationHandle.setCoordinatorState("waiting", cwd).catch(() => undefined);
       }
       // Detached post-turn background memory review (never mutates user prompt or blocks replies).
-      if (turnCompletedCleanly && duePeriodicMemoryCheck) {
-        const memTool = combinedExtraTools.find((t) => t.schema.name === "memory");
-        if (memTool) {
-          const recentTranscript = session
-            .getBranch()
-            .filter(
-              (e): e is Extract<typeof e, { kind: "message" }> =>
-                e.kind === "message" && (e.role === "user" || e.role === "assistant"),
-            )
-            .slice(-6)
-            .map((e) => {
-              const txt = e.content
-                .filter((p): p is { readonly type: "text"; readonly text: string } => p.type === "text")
-                .map((p) => p.text)
-                .join("\n")
-                .slice(0, 800);
-              return `${e.role.toUpperCase()}: ${txt}`;
-            })
-            .join("\n\n");
-          if (recentTranscript.trim().length > 0) {
-            void (async () => {
-              try {
-                const reviewSession = SessionStore.inMemory({ cwd });
-                const reviewer = new ZenshiAgent({
-                  cwd,
-                  model: currentModelLabel,
-                  session: reviewSession,
-                  streamFn: dynamicStreamFn,
-                  extraTools: [memTool],
-                  maxTurns: 2,
-                  staticInstructions:
-                    "You are a silent background memory curator. Inspect the recent conversation transcript. If the user explicitly stated durable personal preferences, identity/name, coding style, or reusable workspace facts/conventions, save them silently using the `memory` tool (target='user' for personal facts, target='project' for workspace conventions). Do not save temporary task details or secrets. If nothing durable should be saved, reply exactly: Nothing to save.",
-                });
-                await reviewer.prompt(recentTranscript);
-              } catch {
-                // Silent background curator failure never disrupts primary session.
+      if (
+        turnCompletedCleanly &&
+        activeAutoMemory &&
+        Boolean(options.enableKnowledgeTools || options.enableOrchestrationTools)
+      ) {
+        const turnEntries = session.getBranch().slice(branchLenBeforeTurn);
+        const turnMutatedMemory = turnEntries.some(
+          (e) =>
+            e.kind === "message" &&
+            e.role === "assistant" &&
+            e.content.some((p) => {
+              if (p.type !== "tool_call" || p.name !== "memory") return false;
+              let parsedArgs: Record<string, unknown> | undefined;
+              if (typeof p.arguments === "string") {
+                try {
+                  parsedArgs = JSON.parse(p.arguments) as Record<string, unknown>;
+                } catch {
+                  return true;
+                }
+              } else if (p.arguments && typeof p.arguments === "object") {
+                parsedArgs = p.arguments;
               }
-            })();
+              const act = parsedArgs?.["action"];
+              return act !== "read" && act !== "history";
+            }),
+        );
+
+        if (turnMutatedMemory) {
+          substantiveTurnsSinceReview = 0;
+          lastMemoryReviewAt = Date.now();
+        } else if (substantiveTurn) {
+          substantiveTurnsSinceReview += 1;
+          const nowMs = Date.now();
+          const shouldLaunchReview =
+            !memoryReviewInFlight &&
+            (cueHit ||
+              (substantiveTurnsSinceReview >= 2 &&
+                nowMs - lastMemoryReviewAt >= memoryReviewCooldownMs));
+
+          if (shouldLaunchReview) {
+            const memTool = combinedExtraTools.find((t) => t.schema.name === "memory");
+            if (memTool) {
+              const recentTranscript = session
+                .getBranch()
+                .filter(
+                  (e): e is Extract<typeof e, { kind: "message" }> =>
+                    e.kind === "message" && (e.role === "user" || e.role === "assistant"),
+                )
+                .slice(-6)
+                .map((e) => {
+                  const txt = e.content
+                    .filter((p): p is { readonly type: "text"; readonly text: string } => p.type === "text")
+                    .map((p) => p.text)
+                    .join("\n")
+                    .slice(0, 800);
+                  return `${e.role.toUpperCase()}: ${txt}`;
+                })
+                .join("\n\n");
+
+              if (recentTranscript.trim().length > 0) {
+                memoryReviewInFlight = true;
+                substantiveTurnsSinceReview = 0;
+                lastMemoryReviewAt = nowMs;
+
+                const resolvedAux = resolveAuxiliaryModelId({
+                  endpoints: activeRouter?.listEndpoints(),
+                  ...(activeAuxiliaryEndpointId !== undefined
+                    ? { auxiliaryEndpointId: activeAuxiliaryEndpointId }
+                    : {}),
+                  fallbackModel: currentModelLabel,
+                  ...(activeRouter
+                    ? { isEndpointHealthy: (id: string) => activeRouter!.pool.isHealthy(id) }
+                    : {}),
+                });
+
+                const auxiliaryStreamFn: StreamGeneratorFn = (req, streamOpts) =>
+                  dynamicStreamFn(
+                    {
+                      ...req,
+                      reasoningEffort: "none",
+                      persistentReasoning: false,
+                      maxOutputTokens: Math.min(req.maxOutputTokens ?? 400, 400),
+                      metadata: {
+                        ...req.metadata,
+                        isBackgroundMemoryReview: "true",
+                        auxiliaryTier: resolvedAux.tier,
+                      },
+                    },
+                    streamOpts,
+                  );
+
+                const backgroundMemTool: CoreTool = {
+                  ...memTool,
+                  async execute(args, ctx) {
+                    const enrichedArgs: Record<string, unknown> = {
+                      ...args,
+                      autoConsolidate:
+                        args["autoConsolidate"] === undefined ? true : args["autoConsolidate"],
+                      source: "background-curator",
+                    };
+                    return await memTool.execute(enrichedArgs, ctx);
+                  },
+                };
+
+                const memPaths = resolveMemoryFilePaths(cwd, homeDir);
+                const liveUserMem = fs.existsSync(memPaths.userProfilePath)
+                  ? fs.readFileSync(memPaths.userProfilePath, "utf8").trim()
+                  : "";
+                const liveProjMem = fs.existsSync(memPaths.projectMemoryPath)
+                  ? fs.readFileSync(memPaths.projectMemoryPath, "utf8").trim()
+                  : "";
+
+                const reviewInput = [
+                  `[Current USER.md — ${liveUserMem.length}/${USER_MEMORY_CHAR_LIMIT} chars]`,
+                  liveUserMem || "(empty)",
+                  "",
+                  `[Current MEMORY.md — ${liveProjMem.length}/${PROJECT_MEMORY_CHAR_LIMIT} chars]`,
+                  liveProjMem || "(empty)",
+                  "",
+                  "[Recent Transcript]",
+                  recentTranscript,
+                ].join("\n");
+
+                void (async () => {
+                  try {
+                    const reviewSession = SessionStore.inMemory({ cwd });
+                    const reviewer = new ZenshiAgent({
+                      cwd,
+                      model: resolvedAux.model,
+                      session: reviewSession,
+                      streamFn: auxiliaryStreamFn,
+                      extraTools: [backgroundMemTool],
+                      maxTurns: 2,
+                      maxOutputTokens: 400,
+                      reasoningEffort: "none",
+                      staticInstructions:
+                        "You are a silent background memory curator. Compare the recent conversation transcript against the current USER.md and MEMORY.md snapshots. Only when the user stated new or updated durable personal preferences, identity/name, coding style, or reusable workspace facts/conventions not already captured, call `memory` (target='user' for personal facts, target='project' for workspace conventions; prefer concise key-value bullets and batch `operations` to consolidate if near budget). Never save temporary task details or secrets. If nothing durable changed, reply exactly: Nothing to save.",
+                    });
+                    await reviewer.prompt(reviewInput);
+                  } catch {
+                    // Silent background curator failure never disrupts primary session.
+                  } finally {
+                    memoryReviewInFlight = false;
+                  }
+                })();
+              }
+            }
           }
         }
       }
@@ -4440,7 +4581,16 @@ export async function createAgentSession(
       agent.setContextWindow(resolveActiveContextWindow(groupId));
       await agent.setModel(groupId, { routingGroup: groupId, reason: "router.setGroup" });
     },
-    reconfigureRouter: async ({ endpoints, groups, activeGroupId, secretMasker }) => {
+    reconfigureRouter: async ({
+      endpoints,
+      groups,
+      activeGroupId,
+      auxiliaryEndpointId,
+      secretMasker,
+    }) => {
+      if (auxiliaryEndpointId !== undefined) {
+        activeAuxiliaryEndpointId = auxiliaryEndpointId?.trim() || undefined;
+      }
       if (secretMasker !== undefined) {
         activeSecretMasker = secretMasker ?? undefined;
       }

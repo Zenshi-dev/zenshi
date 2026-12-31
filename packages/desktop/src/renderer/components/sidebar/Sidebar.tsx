@@ -111,6 +111,19 @@ interface SidebarViewPrefs {
 }
 
 const SIDEBAR_PREFS_KEY = "zenshi.sidebar.viewPrefs.v1";
+const SIDEBAR_MANUAL_ORDER_KEY = "zenshi.sidebar.manualOrder.v1";
+
+function loadManualOrder(): readonly string[] {
+  if (typeof window === "undefined") return [];
+  try {
+    const raw = window.localStorage.getItem(SIDEBAR_MANUAL_ORDER_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((id): id is string => typeof id === "string") : [];
+  } catch {
+    return [];
+  }
+}
 const DEFAULT_SIDEBAR_PREFS: SidebarViewPrefs = {
   groupBy: "status",
   sortBy: "updated",
@@ -196,6 +209,9 @@ export function Sidebar({
   const { t, locale } = useI18n();
   const isZh = locale.startsWith("zh");
   const [viewPrefs, setViewPrefs] = useState<SidebarViewPrefs>(loadSidebarPrefs);
+  const [manualOrder, setManualOrder] = useState<readonly string[]>(loadManualOrder);
+  const [dragSessionId, setDragSessionId] = useState<string | null>(null);
+  const [dropTargetId, setDropTargetId] = useState<string | null>(null);
   const [pinnedMenuOpen, setPinnedMenuOpen] = useState(false);
   const [pinnedMenuPos, setPinnedMenuPos] = useState<{ left: number; top: number }>({
     left: 12,
@@ -301,11 +317,45 @@ export function Sidebar({
 
   const sortSessions = (list: readonly SessionSummary[], mode: SidebarSortMode): SessionSummary[] => {
     const copy = [...list];
-    if (mode === "manual") return copy;
+    if (mode === "manual") {
+      if (manualOrder.length === 0) return copy;
+      const rank = new Map<string, number>();
+      manualOrder.forEach((id, i) => rank.set(id, i));
+      return copy.sort((a, b) => {
+        const ra = rank.get(a.id) ?? Number.MAX_SAFE_INTEGER;
+        const rb = rank.get(b.id) ?? Number.MAX_SAFE_INTEGER;
+        if (ra !== rb) return ra - rb;
+        return b.updatedAt - a.updatedAt;
+      });
+    }
     if (mode === "prompt") {
-      return copy.sort((a, b) => b.updatedAt - a.updatedAt);
+      return copy.sort(
+        (a, b) => (b.lastPromptAt ?? b.updatedAt) - (a.lastPromptAt ?? a.updatedAt),
+      );
     }
     return copy.sort((a, b) => b.updatedAt - a.updatedAt);
+  };
+
+  const reorderManualSession = (sourceId: string, targetId: string) => {
+    if (!sourceId || !targetId || sourceId === targetId) return;
+    setManualOrder((prev) => {
+      const baseIds = prev.length > 0 ? [...prev] : sessions.map((s) => s.id);
+      for (const s of sessions) {
+        if (!baseIds.includes(s.id)) baseIds.push(s.id);
+      }
+      const fromIdx = baseIds.indexOf(sourceId);
+      const toIdx = baseIds.indexOf(targetId);
+      if (fromIdx < 0 || toIdx < 0) return prev;
+      const [moved] = baseIds.splice(fromIdx, 1);
+      if (!moved) return prev;
+      baseIds.splice(toIdx, 0, moved);
+      try {
+        window.localStorage.setItem(SIDEBAR_MANUAL_ORDER_KEY, JSON.stringify(baseIds));
+      } catch {
+        // Ignore storage quota errors
+      }
+      return baseIds;
+    });
   };
 
   const visibleSessions = useMemo(() => {
@@ -443,6 +493,39 @@ export function Sidebar({
         key={session.id}
         data-selected={isSelected ? "true" : undefined}
         data-thread-status={session.status}
+        draggable={
+          !isEditing &&
+          (session.pinned
+            ? viewPrefs.pinnedSortBy === "manual"
+            : viewPrefs.sortBy === "manual")
+        }
+        onDragStart={(e) => {
+          setDragSessionId(session.id);
+          e.dataTransfer.effectAllowed = "move";
+          e.dataTransfer.setData("text/plain", session.id);
+        }}
+        onDragOver={(e) => {
+          if (!dragSessionId || dragSessionId === session.id) return;
+          e.preventDefault();
+          e.dataTransfer.dropEffect = "move";
+          if (dropTargetId !== session.id) setDropTargetId(session.id);
+        }}
+        onDragLeave={() => {
+          if (dropTargetId === session.id) setDropTargetId(null);
+        }}
+        onDrop={(e) => {
+          e.preventDefault();
+          const sourceId = dragSessionId || e.dataTransfer.getData("text/plain");
+          setDragSessionId(null);
+          setDropTargetId(null);
+          if (sourceId && sourceId !== session.id) {
+            reorderManualSession(sourceId, session.id);
+          }
+        }}
+        onDragEnd={() => {
+          setDragSessionId(null);
+          setDropTargetId(null);
+        }}
         onMouseEnter={(e) => {
           if (!rowPendingApproval || !onRespondApproval) return;
           if (hoverCloseTimerRef.current) {
@@ -470,6 +553,8 @@ export function Sidebar({
           setContextMenu({ sessionId: session.id, x: menuX, y: menuY });
         }}
         className={`zenshi-row group/thread relative flex w-full items-center rounded-lg text-sm transition-colors duration-150 ease-out motion-reduce:transition-none ${
+          dropTargetId === session.id ? "ring-1 ring-zenshi-primary" : ""
+        } ${
           isSelected
             ? "bg-[var(--zenshi-fill-muted)] font-medium text-zenshi-fg"
             : "text-zenshi-fg-secondary hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg"
@@ -1203,7 +1288,7 @@ export function Sidebar({
                       e.stopPropagation();
                       onCreateProject();
                     }}
-                    className="inline-flex h-6 w-6 items-center justify-center rounded-full text-zenshi-muted transition-colors duration-150 hover:bg-[var(--zenshi-fill-subtle)] hover:text-zenshi-fg motion-reduce:transition-none"
+                    className="inline-flex h-6 w-6 items-center justify-center rounded-full text-zenshi-muted opacity-0 transition-all duration-150 hover:bg-[var(--zenshi-fill-subtle)] hover:text-zenshi-fg group-hover/sec:opacity-100 focus-visible:opacity-100 motion-reduce:transition-none"
                   >
                     <FolderPlus className="h-3.5 w-3.5" aria-hidden="true" />
                   </button>

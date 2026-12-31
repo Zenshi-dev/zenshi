@@ -507,7 +507,7 @@ describe("TerminalsTab ANSI parsing & AuxPane width clamping", () => {
       createElement(ZenshiSwarmUnitSprite, { state: "working", isCoordinator: true }),
     );
     expect(spriteMarkup).toContain("<animate");
-    expect(spriteMarkup).toContain("var(--zenshi-mascot-glow)");
+    expect(spriteMarkup).toContain("var(--zenshi-success)");
 
     const zhAuxMarkup = renderToStaticMarkup(
       createElement(

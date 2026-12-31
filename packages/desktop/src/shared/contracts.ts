@@ -1160,6 +1160,7 @@ export interface SessionSummary {
   readonly leafId: string | null;
   readonly branchCount: number;
   readonly updatedAt: number;
+  readonly lastPromptAt?: number;
   readonly contextUsedTokens: number;
   readonly contextWindowTokens: number;
   readonly cacheHitRatePct: number;

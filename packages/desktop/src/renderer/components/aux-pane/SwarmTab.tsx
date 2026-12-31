@@ -535,7 +535,8 @@ function SwarmMultiSegmentRing({
 }
 
 /**
- * Procedural pixel-crisp Zenshi colony drone sprite with lifecycle frame animations.
+ * Sleek minimal Zen/Shi squircle avatar matching the Zenshi desktop companion
+ * identity (zero spiky head crest, clean state cues).
  */
 export function ZenshiSwarmUnitSprite({
   state,
@@ -550,123 +551,99 @@ export function ZenshiSwarmUnitSprite({
   const isOffline = state === "killed";
 
   const bodyFill = isOffline
+    ? "var(--zenshi-border-strong)"
+    : isCoordinator
+      ? "var(--zenshi-fg)"
+      : "var(--zenshi-primary)";
+  const edgeStroke = isOffline
+    ? "transparent"
+    : isCoordinator
+      ? "var(--zenshi-border-strong)"
+      : "var(--zenshi-primary)";
+  const eyeFill = isOffline
     ? "var(--zenshi-muted)"
     : isCoordinator
+      ? "var(--zenshi-bg)"
+      : "var(--zenshi-primary-fg)";
+  const statusColor = isWorking
+    ? "var(--zenshi-success)"
+    : isWaiting
       ? "var(--zenshi-warning)"
-      : "var(--zenshi-mascot-body)";
-  const hiFill = isOffline ? "var(--zenshi-border-strong)" : "var(--zenshi-mascot-highlight)";
-  const shadeFill = isOffline ? "var(--zenshi-border)" : "var(--zenshi-mascot-shade)";
+      : null;
 
   return (
     <svg
-      viewBox="0 0 24 20"
-      width="48"
-      height="40"
-      shapeRendering="crispEdges"
+      viewBox="0 0 36 32"
+      width="36"
+      height="32"
       aria-hidden="true"
+      className="shrink-0"
       style={isOffline ? { opacity: 0.45 } : undefined}
     >
+      {/* Subtle grounded shadow */}
+      <ellipse cx="17" cy="28" rx="9" ry="1.8" fill="currentColor" opacity="0.09" />
+
+      {/* Clean rounded squircle body (Zen dark / Shi accent) */}
       <rect
-        x="7"
-        y="18"
-        width="10"
-        height="1"
-        fill="var(--zenshi-border-strong)"
-        opacity={isSleeping ? "0.8" : "0.35"}
+        x="6"
+        y="7"
+        width="22"
+        height="18"
+        rx="6"
+        fill={bodyFill}
+        stroke={edgeStroke}
+        strokeWidth="1"
       />
-
-      {isCoordinator ? (
-        <g>
-          <rect x="8" y="2" width="1" height="2" fill="var(--zenshi-mascot-glow)" />
-          <rect x="11" y="1" width="2" height="3" fill="var(--zenshi-mascot-glow)" />
-          <rect x="15" y="2" width="1" height="2" fill="var(--zenshi-mascot-glow)" />
-          <rect x="8" y="4" width="8" height="1" fill="var(--zenshi-mascot-highlight)" />
-        </g>
-      ) : (
-        <g>
-          <rect
-            x="11"
-            y="2"
-            width="2"
-            height="1"
-            fill={isWorking ? "var(--zenshi-success)" : "var(--zenshi-mascot-glow)"}
-          />
-          <rect x="11" y="3" width="2" height="2" fill={shadeFill} />
-        </g>
-      )}
-
-      {isSleeping || isOffline ? (
-        <g>
-          <rect x="4" y="10" width="2" height="3" fill="var(--zenshi-mascot-wing)" opacity="0.6" />
-          <rect x="18" y="10" width="2" height="3" fill="var(--zenshi-mascot-wing)" opacity="0.6" />
-        </g>
-      ) : (
-        <>
-          <g>
-            <rect x="2" y="7" width="4" height="2" fill="var(--zenshi-mascot-wing)" />
-            <rect x="3" y="9" width="3" height="1" fill="var(--zenshi-mascot-highlight)" />
-            <rect x="18" y="7" width="4" height="2" fill="var(--zenshi-mascot-wing)" />
-            <rect x="18" y="9" width="3" height="1" fill="var(--zenshi-mascot-highlight)" />
-            <animate
-              attributeName="opacity"
-              values="1;0;1"
-              dur={isWorking ? "0.22s" : "0.85s"}
-              calcMode="discrete"
-              repeatCount="indefinite"
-            />
-          </g>
-          <g opacity="0">
-            <rect x="2" y="10" width="4" height="2" fill="var(--zenshi-mascot-wing)" />
-            <rect x="18" y="10" width="4" height="2" fill="var(--zenshi-mascot-wing)" />
-            <animate
-              attributeName="opacity"
-              values="0;1;0"
-              dur={isWorking ? "0.22s" : "0.85s"}
-              calcMode="discrete"
-              repeatCount="indefinite"
-            />
-          </g>
-        </>
-      )}
-
-      <rect x="7" y="5" width="10" height="1" fill={hiFill} />
-      <rect x="6" y="6" width="12" height="9" fill={bodyFill} />
-      <rect x="7" y="6" width="4" height="1" fill={hiFill} />
-      <rect x="7" y="15" width="10" height="1" fill={shadeFill} />
-
-      {isSleeping || isOffline ? (
-        <g>
-          <rect x="8" y="10" width="2" height="1" fill="var(--zenshi-mascot-eye)" />
-          <rect x="14" y="10" width="2" height="1" fill="var(--zenshi-mascot-eye)" />
-        </g>
-      ) : (
-        <g>
-          <rect x="8" y="9" width="2" height="2" fill="var(--zenshi-mascot-eye)" />
-          <rect x="8" y="9" width="1" height="1" fill={hiFill} />
-          <rect x="14" y="9" width="2" height="2" fill="var(--zenshi-mascot-eye)" />
-          <rect x="14" y="9" width="1" height="1" fill={hiFill} />
-        </g>
-      )}
-
-      <rect x="8" y="16" width="2" height="1" fill={shadeFill} />
-      <rect x="14" y="16" width="2" height="1" fill={shadeFill} />
-
-      {isSleeping ? (
-        <g fill="var(--zenshi-muted)">
-          <rect x="19" y="2" width="3" height="1" />
-          <rect x="20" y="3" width="1" height="1" />
-          <rect x="19" y="4" width="3" height="1" />
-        </g>
+      {/* Gentle inner top highlight */}
+      {!isOffline ? (
+        <rect x="9" y="9" width="16" height="3" rx="1.5" fill={eyeFill} opacity="0.14" />
       ) : null}
 
-      {isWorking || isWaiting ? (
-        <rect
-          x="19"
-          y="3"
-          width="2"
-          height="2"
-          fill={isWorking ? "var(--zenshi-success)" : "var(--zenshi-warning)"}
-        />
+      {/* Minimal expressive eyes */}
+      {isSleeping || isOffline ? (
+        <g fill={eyeFill} opacity={isOffline ? 0.6 : 0.92}>
+          <rect x="11" y="15.5" width="4" height="1.6" rx="0.8" />
+          <rect x="19" y="15.5" width="4" height="1.6" rx="0.8" />
+        </g>
+      ) : (
+        <g fill={eyeFill}>
+          <rect x="11.5" y="13.5" width="3" height="5" rx="1.5" />
+          <rect x="19.5" y="13.5" width="3" height="5" rx="1.5" />
+        </g>
+      )}
+
+      {/* Quiet typographic zzz on stopped state */}
+      {isSleeping ? (
+        <text
+          x="26.5"
+          y="9.5"
+          fontSize="7"
+          fontWeight="600"
+          fontFamily="var(--font-mono, monospace)"
+          fill="var(--zenshi-muted)"
+          opacity="0.72"
+        >
+          z
+        </text>
+      ) : null}
+
+      {/* Subtle corner status dot for live states */}
+      {statusColor ? (
+        <circle
+          cx="27.5"
+          cy="8"
+          r="3.2"
+          fill={statusColor}
+          stroke="var(--zenshi-card)"
+          strokeWidth="1.4"
+        >
+          <animate
+            attributeName="opacity"
+            values="1;0.45;1"
+            dur={isWorking ? "1.4s" : "2.2s"}
+            repeatCount="indefinite"
+          />
+        </circle>
       ) : null}
     </svg>
   );

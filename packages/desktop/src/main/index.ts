@@ -1795,6 +1795,7 @@ class DesktopMainRuntime {
             ...mappedSession.summary,
             messageCount: mappedSession.messages.length,
             updatedAt: echoedMsg.createdAt,
+            lastPromptAt: echoedMsg.createdAt,
           };
           this.emitEvent({
             type: "session:message",
@@ -3320,6 +3321,7 @@ class DesktopMainRuntime {
           messageCount: rec.messages.length,
           leafId: userMsg.id,
           updatedAt: now,
+          lastPromptAt: now,
         };
         this.emitEvent({ type: "session:message", payload: { sessionId, message: userMsg } });
         this.emitEvent({ type: "session:updated", payload: { session: rec.summary } });

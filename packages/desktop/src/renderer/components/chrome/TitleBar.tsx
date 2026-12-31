@@ -531,7 +531,7 @@ export function TitleBar({
           aria-label={sidebarOpen ? t("titlebar.collapseSidebar") : t("titlebar.expandSidebar")}
           aria-pressed={sidebarOpen}
           title={`${sidebarOpen ? t("titlebar.collapseSidebar") : t("titlebar.expandSidebar")} (Ctrl+B)`}
-          className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-zenshi-fg-secondary transition-colors duration-150 ease-out hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg motion-reduce:transition-none"
+          className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-zenshi-fg-secondary transition-colors duration-150 ease-out hover:bg-[var(--zenshi-fill-subtle)] hover:text-zenshi-fg motion-reduce:transition-none"
         >
           <PanelLeft className="h-4 w-4" aria-hidden="true" />
         </button>
@@ -542,7 +542,7 @@ export function TitleBar({
           onClick={onGoBack}
           aria-label={t("titlebar.back")}
           title={t("titlebar.back")}
-          className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-zenshi-fg-secondary transition-colors duration-150 ease-out hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg disabled:opacity-35 disabled:hover:bg-transparent motion-reduce:transition-none"
+          className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-zenshi-fg-secondary transition-colors duration-150 ease-out hover:bg-[var(--zenshi-fill-subtle)] hover:text-zenshi-fg disabled:opacity-35 disabled:hover:bg-transparent motion-reduce:transition-none"
         >
           <ArrowLeft className="h-4 w-4" aria-hidden="true" />
         </button>
@@ -553,7 +553,7 @@ export function TitleBar({
           onClick={onGoForward}
           aria-label={t("titlebar.forward")}
           title={t("titlebar.forward")}
-          className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-zenshi-fg-secondary transition-colors duration-150 ease-out hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg disabled:opacity-35 disabled:hover:bg-transparent motion-reduce:transition-none"
+          className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-zenshi-fg-secondary transition-colors duration-150 ease-out hover:bg-[var(--zenshi-fill-subtle)] hover:text-zenshi-fg disabled:opacity-35 disabled:hover:bg-transparent motion-reduce:transition-none"
         >
           <ArrowRight className="h-4 w-4" aria-hidden="true" />
         </button>
@@ -563,7 +563,7 @@ export function TitleBar({
           onClick={onOpenCommandPalette}
           aria-label={t("titlebar.searchCommands")}
           title={`${t("titlebar.searchCommands")} (${isMac ? "Cmd+K" : "Ctrl+K"})`}
-          className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-zenshi-fg-secondary transition-colors duration-150 ease-out hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg motion-reduce:transition-none"
+          className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-zenshi-fg-secondary transition-colors duration-150 ease-out hover:bg-[var(--zenshi-fill-subtle)] hover:text-zenshi-fg motion-reduce:transition-none"
         >
           <Search className="h-4 w-4" aria-hidden="true" />
         </button>
@@ -761,7 +761,7 @@ export function TitleBar({
             aria-expanded={moreMenuOpen}
             title={t("titlebar.moreControls")}
             data-testid="titlebar-lang-toggle"
-            className="inline-flex h-7 w-7 items-center justify-center rounded-md text-zenshi-fg-secondary transition-colors duration-150 ease-out hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg motion-reduce:transition-none"
+            className="inline-flex h-7 w-7 items-center justify-center rounded-full text-zenshi-fg-secondary transition-colors duration-150 ease-out hover:bg-[var(--zenshi-fill-subtle)] hover:text-zenshi-fg motion-reduce:transition-none"
           >
             <MoreVertical className="h-4 w-4" aria-hidden="true" />
           </button>
@@ -1337,8 +1337,8 @@ export function TitleBar({
             title={`${auxPaneOpen ? t("titlebar.hideAuxPane") : t("titlebar.showAuxPane")} (Ctrl+J)`}
             className={
               auxPaneOpen
-                ? "inline-flex h-7 w-7 items-center justify-center rounded-md bg-[var(--zenshi-fill-muted)] text-zenshi-fg transition-colors duration-150 ease-out hover:bg-[var(--zenshi-press)] motion-reduce:transition-none"
-                : "inline-flex h-7 w-7 items-center justify-center rounded-md text-zenshi-fg-secondary transition-colors duration-150 ease-out hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg motion-reduce:transition-none"
+                ? "inline-flex h-7 w-7 items-center justify-center rounded-full bg-[var(--zenshi-fill-muted)] text-zenshi-fg transition-colors duration-150 ease-out hover:bg-[var(--zenshi-press)] motion-reduce:transition-none"
+                : "inline-flex h-7 w-7 items-center justify-center rounded-full text-zenshi-fg-secondary transition-colors duration-150 ease-out hover:bg-[var(--zenshi-fill-subtle)] hover:text-zenshi-fg motion-reduce:transition-none"
             }
           >
             <PanelRight className="h-4 w-4" aria-hidden="true" />
@@ -1352,7 +1352,7 @@ export function TitleBar({
               type="button"
               onClick={onMinimize}
               aria-label="Minimize window"
-              className="inline-flex h-7 w-7 items-center justify-center rounded-md text-zenshi-fg-secondary transition-colors duration-150 ease-out hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg motion-reduce:transition-none"
+              className="inline-flex h-7 w-7 items-center justify-center rounded-full text-zenshi-fg-secondary transition-colors duration-150 ease-out hover:bg-[var(--zenshi-fill-subtle)] hover:text-zenshi-fg motion-reduce:transition-none"
             >
               <Minus className="h-3.5 w-3.5" aria-hidden="true" />
             </button>
@@ -1360,7 +1360,7 @@ export function TitleBar({
               type="button"
               onClick={onToggleMaximize}
               aria-label={isMaximized ? "Restore window" : "Maximize window"}
-              className="inline-flex h-7 w-7 items-center justify-center rounded-md text-zenshi-fg-secondary transition-colors duration-150 ease-out hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg motion-reduce:transition-none"
+              className="inline-flex h-7 w-7 items-center justify-center rounded-full text-zenshi-fg-secondary transition-colors duration-150 ease-out hover:bg-[var(--zenshi-fill-subtle)] hover:text-zenshi-fg motion-reduce:transition-none"
             >
               {isMaximized ? (
                 <Copy className="h-3 w-3" aria-hidden="true" />
@@ -1372,7 +1372,7 @@ export function TitleBar({
               type="button"
               onClick={onClose}
               aria-label="Close window"
-              className="inline-flex h-7 w-7 items-center justify-center rounded-md text-zenshi-fg-secondary transition-colors duration-150 ease-out hover:bg-[var(--zenshi-window-close-hover)] hover:text-[var(--zenshi-window-close-hover-fg)] motion-reduce:transition-none"
+              className="inline-flex h-7 w-7 items-center justify-center rounded-full text-zenshi-fg-secondary transition-colors duration-150 ease-out hover:bg-[var(--zenshi-window-close-hover)] hover:text-[var(--zenshi-window-close-hover-fg)] motion-reduce:transition-none"
             >
               <X className="h-3.5 w-3.5" aria-hidden="true" />
             </button>

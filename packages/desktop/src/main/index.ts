@@ -14,6 +14,7 @@ import {
   Menu,
   nativeImage,
   nativeTheme,
+  net,
   Notification,
   powerSaveBlocker,
   protocol,
@@ -99,6 +100,7 @@ import { resolveDefaultCliBinPath, SidecarSupervisor } from "./sidecar.js";
 import { TerminalManager } from "./terminal-manager.js";
 import {
   AppUpdaterService,
+  createProxySafeUpdaterFetch,
   HotSidecarRuntimeManager,
 } from "./updater.js";
 import {
@@ -678,6 +680,7 @@ class DesktopMainRuntime {
       isPackaged: app.isPackaged,
       ...(customFeedUrl ? { feedBaseUrl: customFeedUrl } : {}),
       runtimeManager: this.runtimeManager,
+      fetchImpl: createProxySafeUpdaterFetch((url) => net.fetch(url)),
       getSidecarStatus: () => this.sidecar.getStatus(),
       onApplyInstall: (downloadedPath) => {
         if (process.platform === "win32" && downloadedPath.toLowerCase().endsWith(".exe")) {

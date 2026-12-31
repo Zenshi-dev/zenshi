@@ -481,4 +481,88 @@ describe("updater: Redacted QA Diagnostics Exporter & Renderer preview client", 
     expect(states).toContain("beta:up-to-date");
     client.dispose();
   });
+
+  it("emits real monotonic byte-stream progress percentages while downloading update artifacts", async () => {
+    const dir = makeTempDir("zenshi-updater-stream-");
+    const runtime = new HotSidecarRuntimeManager({
+      userDataDir: dir,
+      bundledVersion: "0.1.4",
+      bundledCliPath: null,
+    });
+
+    const chunk1 = Buffer.alloc(1024, 0x41);
+    const chunk2 = Buffer.alloc(1024, 0x42);
+    const chunk3 = Buffer.alloc(1024, 0x43);
+    const chunk4 = Buffer.alloc(1024, 0x44);
+    const fullPayload = Buffer.concat([chunk1, chunk2, chunk3, chunk4]);
+    const sha512 = computeSha512Base64(fullPayload);
+    const yaml = [
+      "version: 0.1.5",
+      "files:",
+      "  - url: Zenshi-Setup-0.1.5-x64.exe",
+      `    sha512: ${sha512}`,
+      `    size: ${fullPayload.byteLength}`,
+      "path: Zenshi-Setup-0.1.5-x64.exe",
+      `sha512: ${sha512}`,
+    ].join("\n");
+
+    const fetchMock: UpdaterFetchFn = async (url) => {
+      if (url.endsWith("/latest.yml")) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () => yaml,
+          arrayBuffer: async () => new ArrayBuffer(0),
+        };
+      }
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new Uint8Array(chunk1));
+          controller.enqueue(new Uint8Array(chunk2));
+          controller.enqueue(new Uint8Array(chunk3));
+          controller.enqueue(new Uint8Array(chunk4));
+          controller.close();
+        },
+      });
+      return {
+        ok: true,
+        status: 200,
+        headers: {
+          get: (name: string) =>
+            name.toLowerCase() === "content-length" ? String(fullPayload.byteLength) : null,
+        },
+        body: stream,
+        text: async () => "",
+        arrayBuffer: async () => new ArrayBuffer(0),
+      };
+    };
+
+    const progressHistory: number[] = [];
+    const updater = new AppUpdaterService({
+      currentVersion: "0.1.4",
+      userDataDir: dir,
+      isPackaged: true,
+      feedBaseUrl: "https://releases.zenshi.dev/desktop",
+      runtimeManager: runtime,
+      fetchImpl: fetchMock,
+      onStateChange: (st) => {
+        if (st.status === "downloading" || st.status === "downloaded") {
+          progressHistory.push(st.downloadProgressPct);
+        }
+      },
+    });
+
+    const checked = await updater.checkForUpdates("stable");
+    expect(checked.status).toBe("available");
+
+    const downloaded = await updater.downloadUpdate();
+    expect(downloaded.status).toBe("downloaded");
+    expect(downloaded.downloadProgressPct).toBe(100);
+    expect(progressHistory).toContain(0);
+    expect(progressHistory).toContain(25);
+    expect(progressHistory).toContain(50);
+    expect(progressHistory).toContain(75);
+    expect(progressHistory).toContain(99);
+    expect(progressHistory).toContain(100);
+  });
 });

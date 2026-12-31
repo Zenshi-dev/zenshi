@@ -21,7 +21,9 @@ export const DEFAULT_UPDATE_FEED_BASE_URL =
 
 const AUTO_UPDATE_LOG_MAX_BYTES = 2 * 1024 * 1024;
 
-function createProxySafeUpdaterFetch(): UpdaterFetchFn | undefined {
+export function createProxySafeUpdaterFetch(
+  systemFetch?: UpdaterFetchFn,
+): UpdaterFetchFn | undefined {
   const isLoopbackHost = (hostname: string): boolean => {
     const clean = hostname.trim().toLowerCase().replace(/^\[|\]$/g, "");
     return (
@@ -37,35 +39,46 @@ function createProxySafeUpdaterFetch(): UpdaterFetchFn | undefined {
     if (isLoopbackHost(parsed.hostname)) {
       const isHttps = parsed.protocol === "https:";
       const mod = isHttps ? https : http;
-      const buf = await new Promise<{ readonly status: number; readonly body: Buffer }>(
-        (resolve, reject) => {
-          const req = mod.request(
-            {
-              protocol: parsed.protocol,
-              hostname: parsed.hostname.replace(/^\[|\]$/g, ""),
-              port: parsed.port ? Number(parsed.port) : isHttps ? 443 : 80,
-              path: `${parsed.pathname}${parsed.search}`,
-              method: "GET",
-              agent: false,
-            },
-            (res) => {
-              const chunks: Buffer[] = [];
-              res.on("data", (c: Buffer) => chunks.push(c));
-              res.on("end", () =>
-                resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks) }),
-              );
-            },
-          );
-          req.setTimeout(15_000, () => {
-            req.destroy(new Error(`Updater feed request timed out: ${url}`));
-          });
-          req.on("error", reject);
-          req.end();
-        },
-      );
+      const buf = await new Promise<{
+        readonly status: number;
+        readonly contentLength: string | null;
+        readonly body: Buffer;
+      }>((resolve, reject) => {
+        const req = mod.request(
+          {
+            protocol: parsed.protocol,
+            hostname: parsed.hostname.replace(/^\[|\]$/g, ""),
+            port: parsed.port ? Number(parsed.port) : isHttps ? 443 : 80,
+            path: `${parsed.pathname}${parsed.search}`,
+            method: "GET",
+            agent: false,
+          },
+          (res) => {
+            const chunks: Buffer[] = [];
+            res.on("data", (c: Buffer) => chunks.push(c));
+            res.on("end", () => {
+              const rawLen = res.headers["content-length"];
+              resolve({
+                status: res.statusCode ?? 0,
+                contentLength: typeof rawLen === "string" ? rawLen : null,
+                body: Buffer.concat(chunks),
+              });
+            });
+          },
+        );
+        req.setTimeout(15_000, () => {
+          req.destroy(new Error(`Updater feed request timed out: ${url}`));
+        });
+        req.on("error", reject);
+        req.end();
+      });
       return {
         ok: buf.status >= 200 && buf.status < 300,
         status: buf.status,
+        headers: {
+          get: (name: string) =>
+            name.toLowerCase() === "content-length" ? buf.contentLength : null,
+        },
         text: async () => buf.body.toString("utf8"),
         arrayBuffer: async () =>
           buf.body.buffer.slice(
@@ -75,6 +88,9 @@ function createProxySafeUpdaterFetch(): UpdaterFetchFn | undefined {
       };
     }
 
+    if (systemFetch) {
+      return await systemFetch(url);
+    }
     if (typeof globalThis.fetch === "function") {
       return await globalThis.fetch(url);
     }
@@ -763,6 +779,10 @@ export function exportDiagnosticsBundle(
 export interface UpdaterFetchResponse {
   readonly ok: boolean;
   readonly status: number;
+  readonly headers?: {
+    get(name: string): string | null;
+  };
+  readonly body?: ReadableStream<Uint8Array> | null;
   text(): Promise<string>;
   arrayBuffer(): Promise<ArrayBuffer>;
 }
@@ -1063,7 +1083,7 @@ export class AppUpdaterService {
 
     this.setState({
       status: "downloading",
-      downloadProgressPct: 10,
+      downloadProgressPct: 0,
       lastError: undefined,
     });
 
@@ -1088,8 +1108,46 @@ export class AppUpdaterService {
       });
     }
 
-    this.setState({ downloadProgressPct: 65 });
-    const bytes = Buffer.from(await response.arrayBuffer());
+    const headerLenRaw = response.headers?.get("content-length");
+    const headerLen = headerLenRaw ? Number(headerLenRaw) : 0;
+    const manifestSize = release.files[0]?.size ?? 0;
+    const totalBytes =
+      Number.isFinite(headerLen) && headerLen > 0
+        ? headerLen
+        : Number.isFinite(manifestSize) && manifestSize > 0
+          ? manifestSize
+          : 0;
+
+    let bytes: Buffer;
+    if (response.body && typeof response.body.getReader === "function") {
+      const reader = response.body.getReader();
+      const chunks: Uint8Array[] = [];
+      let receivedBytes = 0;
+      let lastEmittedPct = 0;
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (!value || value.byteLength === 0) continue;
+          chunks.push(value);
+          receivedBytes += value.byteLength;
+          const pct =
+            totalBytes > 0
+              ? Math.min(99, Math.floor((receivedBytes / totalBytes) * 100))
+              : Math.min(95, Math.round(95 * (1 - Math.exp(-receivedBytes / (25 * 1024 * 1024)))));
+          if (pct > lastEmittedPct) {
+            lastEmittedPct = pct;
+            this.setState({ downloadProgressPct: pct });
+          }
+        }
+      } finally {
+        reader.releaseLock();
+      }
+      bytes = Buffer.concat(chunks.map((c) => Buffer.from(c.buffer, c.byteOffset, c.byteLength)));
+    } else {
+      bytes = Buffer.from(await response.arrayBuffer());
+      this.setState({ downloadProgressPct: 99 });
+    }
 
     // Strict SHA-512 integrity check before touching disk
     if (!verifySha512Base64(bytes, release.sha512)) {

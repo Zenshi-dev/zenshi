@@ -254,7 +254,7 @@ export function PeriodicModelConsole({
     if (waveDelayRef.current) clearTimeout(waveDelayRef.current);
     const rect = sliderTrackRef.current?.getBoundingClientRect();
     const ox =
-      origin?.clientX ?? (rect ? rect.left + rect.width - 14 : window.innerWidth * 0.5);
+      origin?.clientX ?? (rect ? rect.left + rect.width - 11 : window.innerWidth * 0.5);
     const oy =
       origin?.clientY ?? (rect ? rect.top + rect.height / 2 : window.innerHeight - 120);
     // Defer WebGL2 mount until after the slider spring frame renders so dragging never hitches
@@ -294,21 +294,21 @@ export function PeriodicModelConsole({
     const el = sliderTrackRef.current;
     if (!el) return;
     const rect = el.getBoundingClientRect();
-    if (rect.width <= 28) return;
-    // Align pointer coordinate to exact knob centers [14px .. width - 14px]
-    const usable = rect.width - 28;
-    const ptrPct = Math.min(1, Math.max(0, (clientX - (rect.left + 14)) / usable));
+    if (rect.width <= 22) return;
+    // Align pointer coordinate to exact knob centers [11px .. width - 11px]
+    const usable = rect.width - 22;
+    const ptrPct = Math.min(1, Math.max(0, (clientX - (rect.left + 11)) / usable));
     const idx = snapNearest
       ? Math.round(ptrPct * (EFFORT_STEPS.length - 1))
       : detentTargetIndex(targetIdx, ptrPct, EFFORT_STEPS.length);
     const next = EFFORT_STEPS[idx] ?? "medium";
     applyEffortChange(next, {
-      clientX: rect.left + 14 + usable * (idx / (EFFORT_STEPS.length - 1)),
+      clientX: rect.left + 11 + usable * (idx / (EFFORT_STEPS.length - 1)),
       clientY: rect.top + rect.height / 2,
     });
   };
 
-  const knobPosCss = `calc(14px + (100% - 28px) * ${visualPct.toFixed(4)})`;
+  const knobPosCss = `calc(11px + (100% - 22px) * ${visualPct.toFixed(4)})`;
   const isOff = reasoningEffort === "none";
   const energyAttr =
     reasoningEffort === "max"
@@ -332,16 +332,16 @@ export function PeriodicModelConsole({
       role="menu"
       aria-label="Routing group or model"
       data-testid="composer-model-popover"
-      className="absolute bottom-full left-0 z-30 mb-2 w-[min(23rem,calc(100vw-1.5rem))] rounded-2xl border border-zenshi-border-strong bg-zenshi-card p-2.5 text-xs"
+      className="absolute bottom-full left-0 z-30 mb-1.5 w-[264px] max-w-[min(18.5rem,calc(100vw-1rem))] rounded-xl border border-zenshi-border-strong bg-zenshi-card p-1 text-xs"
       style={{ boxShadow: "var(--zenshi-shadow-md)" }}
     >
       <div data-testid="model-selector-panel" className="flex flex-col">
         {/* Header */}
         <div
           data-testid="model-selector-header"
-          className="flex items-center justify-between gap-2 pb-1.5"
+          className="flex items-center justify-between gap-2 px-2 pt-1 pb-1"
         >
-          <span className="px-1 text-[11px] font-medium text-zenshi-muted">
+          <span className="text-[11px] font-medium text-zenshi-muted">
             {t("composer.modelsHeader")}
           </span>
           <button
@@ -349,7 +349,7 @@ export function PeriodicModelConsole({
             onClick={() => onRefreshModels?.()}
             aria-label="Refresh models"
             title="Refresh models"
-            className="inline-flex h-6 w-6 items-center justify-center rounded-md text-zenshi-muted transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg motion-reduce:transition-none"
+            className="inline-flex h-5 w-5 items-center justify-center rounded-md text-zenshi-muted transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg motion-reduce:transition-none"
           >
             <RefreshCw className="h-3 w-3" aria-hidden="true" />
           </button>
@@ -357,8 +357,8 @@ export function PeriodicModelConsole({
 
         {/* Filter Input when 5+ endpoints are configured */}
         {enabledEndpoints.length >= 5 ? (
-          <div className="pb-2">
-            <div className="flex h-7 items-center gap-1.5 rounded-md border border-zenshi-border bg-[var(--zenshi-fill-subtle)] px-2">
+          <div className="px-1 pb-1">
+            <div className="flex h-6 items-center gap-1.5 rounded-md border border-zenshi-border bg-[var(--zenshi-fill-subtle)] px-2">
               <Search className="h-3 w-3 shrink-0 text-zenshi-muted" aria-hidden="true" />
               <input
                 type="text"
@@ -373,9 +373,9 @@ export function PeriodicModelConsole({
         ) : null}
 
         {/* Configured Models & Smart Multi-Endpoint Routers */}
-        <div data-testid="model-picker-list-view" className="max-h-60 overflow-y-auto">
+        <div data-testid="model-picker-list-view" className="max-h-52 overflow-y-auto">
           {visibleGroups.length > 0 ? (
-            <div className="space-y-0.5 pb-1.5">
+            <div className="flex flex-col gap-px pb-1">
               {visibleGroups.map((grp) => {
                 const selected = grp.id === activeGroupId;
                 const isOrchestrator = grp.strategy === "orchestrator";
@@ -412,24 +412,22 @@ export function PeriodicModelConsole({
                       onSelectGroup(grp.id);
                       onClose();
                     }}
-                    className={`flex min-h-8 w-full items-center justify-between gap-2 rounded-md px-2 py-1 text-left transition-colors duration-150 motion-reduce:transition-none ${
+                    className={`flex h-7 w-full items-center justify-between gap-1.5 rounded-md pl-1.5 pr-2 text-left transition-colors duration-150 motion-reduce:transition-none ${
                       selected
                         ? "bg-[var(--zenshi-fill-muted)] font-medium text-zenshi-fg"
                         : "text-zenshi-fg-secondary hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg"
                     }`}
                   >
-                    <span className="flex min-w-0 items-center gap-2">
-                      <ModelBrandIcon label={grp.label} className="h-4 w-4 shrink-0" />
-                      <span className="min-w-0">
-                        <span className="block truncate">{grp.label}</span>
-                        {pairSubtitle ? (
-                          <span className="block truncate font-mono text-[11px] font-normal text-zenshi-muted">
-                            {pairSubtitle}
-                          </span>
-                        ) : null}
-                      </span>
+                    <span className="flex min-w-0 flex-1 items-center gap-1.5">
+                      <ModelBrandIcon label={grp.label} className="h-3.5 w-3.5 shrink-0" />
+                      <span className="shrink-0 truncate">{grp.label}</span>
+                      {pairSubtitle ? (
+                        <span className="min-w-0 truncate text-[11px] font-normal text-zenshi-muted">
+                          {pairSubtitle}
+                        </span>
+                      ) : null}
                     </span>
-                    <span className="flex shrink-0 items-center gap-1.5">
+                    <span className="flex shrink-0 items-center gap-1">
                       <span className="font-mono text-[11px] text-zenshi-muted">
                         {isOrchestrator ? "PAIR" : "AUTO"}
                       </span>
@@ -445,8 +443,8 @@ export function PeriodicModelConsole({
 
           {filteredEndpoints.length > 0 ? (
             <div
-              className={`space-y-0.5 ${
-                visibleGroups.length > 0 ? "border-t border-zenshi-border pt-1.5" : ""
+              className={`flex flex-col gap-px ${
+                visibleGroups.length > 0 ? "border-t border-zenshi-border pt-1" : ""
               }`}
             >
               {filteredEndpoints.map((ep) => {
@@ -479,29 +477,28 @@ export function PeriodicModelConsole({
                       onSelectGroup(pinId);
                       onClose();
                     }}
-                    className={`flex min-h-8 w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left transition-colors duration-150 motion-reduce:transition-none ${
+                    title={showModelSub ? `${displayTitle} · ${ep.model}` : displayTitle}
+                    className={`flex h-7 w-full items-center justify-between gap-1.5 rounded-md pl-1.5 pr-2 text-left transition-colors duration-150 motion-reduce:transition-none ${
                       selected
                         ? "bg-[var(--zenshi-fill-muted)] font-medium text-zenshi-fg"
                         : "text-zenshi-fg-secondary hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg"
                     }`}
                   >
-                    <span className="flex min-w-0 items-center gap-2">
+                    <span className="flex min-w-0 flex-1 items-center gap-1.5">
                       <ModelBrandIcon
                         model={ep.model}
                         label={ep.label}
                         baseUrl={ep.baseUrl}
-                        className="h-4 w-4 shrink-0"
+                        className="h-3.5 w-3.5 shrink-0"
                       />
-                      <span className="min-w-0">
-                        <span className="block truncate">{displayTitle}</span>
-                        {showModelSub ? (
-                          <span className="block truncate font-mono text-[11px] font-normal text-zenshi-muted">
-                            {ep.model}
-                          </span>
-                        ) : null}
-                      </span>
+                      <span className="shrink-0 max-w-[54%] truncate">{displayTitle}</span>
+                      {showModelSub ? (
+                        <span className="min-w-0 truncate font-mono text-[11px] font-normal text-zenshi-muted">
+                          {ep.model}
+                        </span>
+                      ) : null}
                     </span>
-                    <span className="flex shrink-0 items-center gap-1.5 font-mono text-[11px] tabular-nums">
+                    <span className="flex shrink-0 items-center gap-1 font-mono text-[11px] tabular-nums">
                       {remSub !== null ? (
                         <span
                           className={
@@ -525,40 +522,40 @@ export function PeriodicModelConsole({
               })}
             </div>
           ) : enabledEndpoints.length === 0 ? (
-            <div className="py-2">
-              <p className="px-1 text-zenshi-muted">{t("composer.noModelsConfigured")}</p>
+            <div className="px-1.5 py-1.5">
+              <p className="text-zenshi-muted">{t("composer.noModelsConfigured")}</p>
               <button
                 type="button"
                 onClick={() => {
                   onClose();
                   onOpenRoutingSettings();
                 }}
-                className="mt-2 inline-flex h-7 w-full items-center justify-center rounded-md bg-zenshi-fg px-2.5 text-xs font-medium text-zenshi-bg transition-opacity duration-150 hover:opacity-90 motion-reduce:transition-none"
+                className="mt-1.5 inline-flex h-6 w-full items-center justify-center rounded-md bg-zenshi-fg px-2 text-xs font-medium text-zenshi-bg transition-opacity duration-150 hover:opacity-90 motion-reduce:transition-none"
               >
                 {t("composer.configureModel")}
               </button>
             </div>
           ) : (
-            <p className="px-2 py-3 text-center text-zenshi-muted">
+            <p className="px-2 py-2.5 text-center text-zenshi-muted">
               {isZh ? "无匹配模型" : "No matching models"}
             </p>
           )}
         </div>
 
-        {/* Full-Bleed 28px Optical Starfield Reasoning Effort Slider */}
+        {/* Compact 22px Optical Starfield Reasoning Effort Slider */}
         {enabledEndpoints.length > 0 ? (
           <div
             data-testid="model-selector-effort-section"
-            className="mt-2 border-t border-zenshi-border pt-2"
+            className="mt-1 border-t border-zenshi-border px-1.5 pt-1.5 pb-1"
           >
-            <div className="mb-1.5 flex min-h-5 items-center justify-between gap-2 px-0.5">
-              <span className="text-xs font-medium text-zenshi-fg-secondary">
+            <div className="mb-1 flex items-center justify-between gap-2 px-0.5">
+              <span className="text-[11px] font-medium text-zenshi-fg-secondary">
                 {t("composer.thinking")}
               </span>
               <span
                 key={riseKey}
                 data-testid="model-selector-effort-active-label"
-                className={`zenshi-effort-val-rise inline-flex items-center gap-1 text-xs font-semibold ${
+                className={`zenshi-effort-val-rise inline-flex items-center gap-1 text-[11px] font-semibold ${
                   isEffortLocked || isOff
                     ? "text-zenshi-muted"
                     : "text-zenshi-primary"
@@ -658,11 +655,11 @@ export function PeriodicModelConsole({
                 </div>
               ) : null}
 
-              {/* 5 Subtle 3px Detent Tick Dots + Accessible Step Click Targets */}
+              {/* Subtle 3px Detent Tick Dots + Accessible Step Click Targets */}
               <div className="absolute inset-0 flex" aria-hidden="false">
                 {EFFORT_STEPS.map((lv, idx) => {
                   const stepPct = idx / (EFFORT_STEPS.length - 1);
-                  const tickPos = `calc(14px + (100% - 28px) * ${stepPct})`;
+                  const tickPos = `calc(11px + (100% - 22px) * ${stepPct})`;
                   const reached = idx <= targetIdx && !isOff && !isEffortLocked;
                   return (
                     <button
@@ -695,7 +692,7 @@ export function PeriodicModelConsole({
                 })}
               </div>
 
-              {/* Full-Height 28x28px Pure White Tactile Knob (or 24x30px Notched Fader Cap for Claude) */}
+              {/* Compact 22x22px Pure White Tactile Knob (or 18x24px Notched Fader Cap) */}
               <div
                 aria-hidden="true"
                 data-fader={isClaudeSelected ? "claude" : "orb"}
@@ -710,8 +707,8 @@ export function PeriodicModelConsole({
           </div>
         ) : null}
 
-        {/* Footer Actions: View Usage | Manage Models */}
-        <div className="mt-2 grid grid-cols-2 gap-1 border-t border-zenshi-border pt-1.5">
+        {/* Footer Actions: View Usage & Manage Models */}
+        <div className="mt-1 flex flex-col gap-px border-t border-zenshi-border pt-1">
           {onOpenUsageSettings ? (
             <button
               type="button"
@@ -720,7 +717,7 @@ export function PeriodicModelConsole({
                 onClose();
                 onOpenUsageSettings();
               }}
-              className="flex h-7 items-center justify-between rounded-md px-2 text-zenshi-fg-secondary transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg motion-reduce:transition-none"
+              className="flex h-7 items-center justify-between rounded-md pl-1.5 pr-2 text-zenshi-fg-secondary transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg motion-reduce:transition-none"
             >
               <span className="inline-flex items-center gap-1.5 truncate">
                 <BarChart3 className="h-3.5 w-3.5 shrink-0 text-zenshi-muted" aria-hidden="true" />
@@ -736,7 +733,7 @@ export function PeriodicModelConsole({
               onClose();
               onOpenRoutingSettings();
             }}
-            className="flex h-7 items-center justify-between rounded-md px-2 text-zenshi-fg-secondary transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg motion-reduce:transition-none"
+            className="flex h-7 items-center justify-between rounded-md pl-1.5 pr-2 text-zenshi-fg-secondary transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg motion-reduce:transition-none"
           >
             <span className="inline-flex items-center gap-1.5 truncate">
               <SlidersHorizontal className="h-3.5 w-3.5 shrink-0 text-zenshi-muted" aria-hidden="true" />

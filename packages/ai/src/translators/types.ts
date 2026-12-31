@@ -184,3 +184,137 @@ export function budgetTokensToReasoningEffort(budget: number | undefined): Reaso
   }
   return "max";
 }
+
+const META_SCHEMA_KEYS = new Set([
+  "$schema",
+  "$id",
+  "$vocabulary",
+  "$comment",
+  "examples",
+]);
+
+const COMPAT_STRIP_SCHEMA_KEYS = new Set([
+  "patternProperties",
+  "propertyNames",
+  "dependentRequired",
+  "dependentSchemas",
+  "if",
+  "then",
+  "else",
+  "not",
+  "format",
+  "pattern",
+  "exclusiveMinimum",
+  "exclusiveMaximum",
+  "minProperties",
+  "maxProperties",
+  "uniqueItems",
+  "unevaluatedProperties",
+  "unevaluatedItems",
+]);
+
+function sanitizeSchemaNode(
+  node: unknown,
+  compatMode: boolean,
+  depth: number,
+): unknown {
+  if (depth > 16 || node === null || typeof node !== "object") {
+    return node;
+  }
+  if (Array.isArray(node)) {
+    return node.map((item) => sanitizeSchemaNode(item, compatMode, depth + 1));
+  }
+
+  const raw = node as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+
+  // Flatten simple nullable scalar unions like `anyOf: [{ type: "string" }, { type: "null" }]`
+  // into a single primitive schema so strict inference grammar compilers never choke.
+  const unionKey = Array.isArray(raw.anyOf)
+    ? "anyOf"
+    : Array.isArray(raw.oneOf)
+      ? "oneOf"
+      : null;
+  let flattenedFromUnion: Record<string, unknown> | null = null;
+  if (unionKey) {
+    const variants = (raw[unionKey] as unknown[]).filter(isRecord);
+    const nonNull = variants.filter((v) => v.type !== "null");
+    if (
+      nonNull.length === 1 &&
+      variants.length === (raw[unionKey] as unknown[]).length &&
+      typeof nonNull[0]?.type === "string"
+    ) {
+      flattenedFromUnion = nonNull[0]!;
+    }
+  }
+
+  const source = flattenedFromUnion ? { ...raw, ...flattenedFromUnion } : raw;
+  for (const [key, val] of Object.entries(source)) {
+    if (flattenedFromUnion && key === unionKey) continue;
+    if (META_SCHEMA_KEYS.has(key)) continue;
+    if (compatMode && COMPAT_STRIP_SCHEMA_KEYS.has(key)) continue;
+    if (key === "maximum" && val === Number.MAX_SAFE_INTEGER) continue;
+    if (key === "minimum" && val === Number.MIN_SAFE_INTEGER) continue;
+    if (key === "additionalProperties" && compatMode && isRecord(val)) {
+      continue;
+    }
+
+    if (key === "properties" && isRecord(val)) {
+      const cleanedProps: Record<string, unknown> = {};
+      for (const [propName, propSchema] of Object.entries(val)) {
+        cleanedProps[propName] = sanitizeSchemaNode(propSchema, compatMode, depth + 1);
+      }
+      out[key] = cleanedProps;
+    } else if (key === "items") {
+      out[key] = sanitizeSchemaNode(val, compatMode, depth + 1);
+    } else if (key === "anyOf" || key === "oneOf" || key === "allOf") {
+      if (Array.isArray(val)) {
+        out[key] = val.map((item) => sanitizeSchemaNode(item, compatMode, depth + 1));
+      }
+    } else if (isRecord(val) || Array.isArray(val)) {
+      out[key] = sanitizeSchemaNode(val, compatMode, depth + 1);
+    } else {
+      out[key] = val;
+    }
+  }
+
+  return out;
+}
+
+/**
+ * Losslessly normalize a tool JSON Schema for cross-provider wire compatibility.
+ *
+ * - Normal mode: removes meta keys (`$schema`, `$id`, `$comment`, `examples`), JS safe-integer
+ *   sentinel bounds, and flattens simple nullable unions (`anyOf: [T, null]`) while preserving
+ *   all structural constraints, enums, required keys, and nested object schemas.
+ * - Compat mode (`compatMode: true`): additionally strips advanced JSON Schema keywords that
+ *   can crash strict inference grammar compilers (e.g. vLLM guidance/xgrammar) on retry.
+ */
+export function sanitizeToolParameterSchema(
+  schema: Readonly<Record<string, unknown>> | undefined,
+  options?: { readonly compatMode?: boolean },
+): Record<string, unknown> {
+  const compatMode = options?.compatMode === true;
+  if (!schema || !isRecord(schema)) {
+    return { type: "object", properties: {} };
+  }
+  const cleaned = sanitizeSchemaNode(schema, compatMode, 0);
+  if (!isRecord(cleaned)) {
+    return { type: "object", properties: {} };
+  }
+  if (cleaned.type === undefined) {
+    cleaned.type = "object";
+  }
+  if (cleaned.type === "object" && !isRecord(cleaned.properties)) {
+    cleaned.properties = {};
+  }
+  return cleaned;
+}
+
+/**
+ * Shared pattern detecting upstream inference grammar / structural-tag compiler crashes
+ * (such as vLLM `guidance` backend `Invalid grammar specification: 'triggers'`) that may
+ * surface either as HTTP 400 or mid-stream HTTP 200 SSE error events.
+ */
+export const UPSTREAM_GRAMMAR_FAULT_RE =
+  /(?:invalid\s+grammar\s+specification|structural_tag|xgrammar|llguidance|grammar\s+compilation|unsupported\s+json\s+schema)/i;

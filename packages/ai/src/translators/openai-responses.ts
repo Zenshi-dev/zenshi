@@ -34,7 +34,9 @@ import {
   asString,
   isRecord,
   resolveApiUrl,
+  sanitizeToolParameterSchema,
   toolResultContentToString,
+  UPSTREAM_GRAMMAR_FAULT_RE,
   type DecodeStreamContext,
   type EndpointAuthContext,
   type InboundDecodeMeta,
@@ -194,10 +196,20 @@ export const openaiResponsesTranslator: ProtocolTranslator = {
 
   encodeRequest(req: GenerationRequest, ctx: EndpointAuthContext): OutboundHttpRequest {
     const url = resolveApiUrl(ctx.baseUrl, "/v1", "/responses");
+    const useCompatFallback = ctx.headers?.["x-zenshi-compat-fallback"] === "1";
+    const cleanedCustomHeaders: Record<string, string> = {};
+    if (ctx.headers) {
+      for (const [hk, hv] of Object.entries(ctx.headers)) {
+        const lower = hk.toLowerCase();
+        if (lower !== "x-zenshi-auth-mode" && lower !== "x-zenshi-compat-fallback") {
+          cleanedCustomHeaders[hk] = hv;
+        }
+      }
+    }
     const headers: Record<string, string> = {
       "content-type": "application/json",
       accept: "text/event-stream",
-      ...ctx.headers,
+      ...cleanedCustomHeaders,
     };
     if (ctx.apiKey) {
       headers.authorization = `Bearer ${ctx.apiKey}`;
@@ -218,8 +230,12 @@ export const openaiResponsesTranslator: ProtocolTranslator = {
         type: "function",
         name: tool.name,
         description: tool.description,
-        parameters: tool.parameters,
-        ...(tool.strict !== undefined ? { strict: tool.strict } : {}),
+        parameters: sanitizeToolParameterSchema(tool.parameters, {
+          compatMode: useCompatFallback,
+        }),
+        ...(!useCompatFallback && tool.strict !== undefined
+          ? { strict: tool.strict }
+          : {}),
       }));
     }
     if (req.toolChoice !== undefined) {
@@ -293,9 +309,11 @@ export const openaiResponsesTranslator: ProtocolTranslator = {
     let emittedDone = false;
 
     const isRetryableStreamError = (code: string | undefined, message: string): boolean => {
-      const combined = `${code ?? ""} ${message}`.toLowerCase();
-      return /(?:overloaded|server_error|rate_limit|too_many_requests|service_unavailable|temporarily|timeout|502|503|504|529)/.test(
-        combined,
+      const combined = `${code ?? ""} ${message}`;
+      return (
+        /(?:overloaded|server_error|rate_limit|too_many_requests|service_unavailable|temporarily|timeout|502|503|504|529)/i.test(
+          combined,
+        ) || UPSTREAM_GRAMMAR_FAULT_RE.test(combined)
       );
     };
 

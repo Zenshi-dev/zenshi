@@ -1232,11 +1232,16 @@ export const Sidebar = memo(function Sidebar({
                   </div>
                 );
               })
-            ) : (
-              <div className="px-2 py-3 text-xs text-zenshi-muted">
-                {isZh ? "点击右上角文件夹图标打开一个工作区" : "Click the folder icon above to open a workspace"}
-              </div>
-            )}
+            ) : onCreateProject ? (
+              <button
+                type="button"
+                onClick={onCreateProject}
+                className="flex h-8 w-full items-center gap-2 rounded-md px-2 text-xs text-zenshi-muted transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zenshi-primary/40 motion-reduce:transition-none"
+              >
+                <FolderPlus className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <span>{isZh ? "打开工作区" : "Open workspace"}</span>
+              </button>
+            ) : null}
           </div>
         ) : viewPrefs.groupBy === "none" ? (
           <div className="space-y-0.5">

@@ -1507,11 +1507,6 @@ export function App({ client: injectedClient }: AppProps = {}) {
             setActiveSection("chat");
             pushNavEntry({ section: "chat", sessionId: created.summary.id });
           }
-          showNotice(
-            activeLocale.startsWith("zh")
-              ? `已打开工作区：${ws.name}`
-              : `Opened workspace: ${ws.name}`,
-          );
           return client.invoke("projects.gitStatus", { cwd: ws.path });
         })
         .then((status) => setGitStatus(status))

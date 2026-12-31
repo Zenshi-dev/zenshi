@@ -19,6 +19,7 @@ import {
 import { parseSseStream } from "../sse.js";
 import type { RouteTelemetryBus } from "../telemetry.js";
 import { getTranslator } from "../translators/index.js";
+import { UPSTREAM_GRAMMAR_FAULT_RE } from "../translators/types.js";
 import {
   parseRetryAfterMs,
   resolveWireModel,
@@ -185,7 +186,8 @@ function classifyRetryErrorCategory(error: StreamErrorInfo): RetryableErrorCateg
   if (
     error.code === "UPSTREAM_SERVER_ERROR" ||
     error.code === "SERVER_OVERLOADED" ||
-    (error.statusCode !== undefined && error.statusCode >= 500)
+    (error.statusCode !== undefined && error.statusCode >= 500) ||
+    UPSTREAM_GRAMMAR_FAULT_RE.test(`${error.code} ${error.message}`)
   ) {
     return "server-error";
   }
@@ -607,13 +609,15 @@ export async function* executeWithFailover(
     err.statusCode === 529;
 
   const isCompatPayloadReject = (err: StreamErrorInfo): boolean =>
-    err.statusCode === 400 &&
-    /(?:unsupported|unknown\s+param|unrecognized\s+request\s+argument|not\s+supported|extra\s+inputs?\s+are\s+not\s+permitted|anthropic-beta|output_config|adaptive|display|prompt_cache_key|stream_options|max_completion_tokens|reasoning_effort|thinking)/i.test(
-      err.message,
-    );
+    UPSTREAM_GRAMMAR_FAULT_RE.test(`${err.code} ${err.message}`) ||
+    (err.statusCode === 400 &&
+      /(?:unsupported|unknown\s+param|unrecognized\s+request\s+argument|not\s+supported|extra\s+inputs?\s+are\s+not\s+permitted|anthropic-beta|output_config|adaptive|display|prompt_cache_key|stream_options|max_completion_tokens|reasoning_effort|thinking)/i.test(
+        err.message,
+      ));
 
   const isCompatFallbackFailure = (err: StreamErrorInfo): boolean =>
     err.statusCode === 422 ||
+    UPSTREAM_GRAMMAR_FAULT_RE.test(`${err.code} ${err.message}`) ||
     (err.statusCode === 400 &&
       /(?:unsupported|unknown\s+param|unrecognized\s+request\s+argument|not\s+supported|context_length_exceeded|model.*not\s+found|does\s+not\s+support)/i.test(
         err.message,
@@ -1038,12 +1042,12 @@ export async function* executeWithFailover(
         });
       }
 
-      // 0. Automatic HTTP 400 compatibility retry on the same endpoint (strips optional beta /
-      //    output_config / prompt_cache_key / stream_options / max_completion_tokens flags).
+      // 0. Automatic compatibility retry on the same endpoint (strips optional beta /
+      //    output_config / prompt_cache_key / stream_options / max_completion_tokens / strict
+      //    schema extensions on HTTP 400 rejects or mid-stream upstream grammar compiler crashes).
       if (
         !hasCommittedOutput &&
         !compatFallbackUsed.has(endpoint.id) &&
-        (endpoint.dialect === "anthropic-messages" || endpoint.dialect === "openai-chat") &&
         isCompatPayloadReject(attemptError)
       ) {
         compatFallbackUsed.add(endpoint.id);
@@ -1051,7 +1055,10 @@ export async function* executeWithFailover(
           reqId,
           fromNode: endpoint.id,
           toNode: endpoint.id,
-          reason: `compat_retry:http_${attemptError.statusCode}`,
+          reason:
+            attemptError.statusCode !== undefined
+              ? `compat_retry:http_${attemptError.statusCode}`
+              : `compat_retry:${attemptError.code}`,
           ...(attemptError.statusCode !== undefined ? { statusCode: attemptError.statusCode } : {}),
           timestamp: pool.now(),
         });

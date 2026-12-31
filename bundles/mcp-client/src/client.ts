@@ -48,6 +48,60 @@ export function formatNamespacedToolName(serverName: string, toolName: string): 
   return `mcp_${sanitizeSegment(serverName)}_${sanitizeSegment(toolName)}`;
 }
 
+const MCP_SCHEMA_META_KEYS = new Set([
+  "$schema",
+  "$id",
+  "$vocabulary",
+  "$comment",
+  "examples",
+]);
+
+function cleanMcpPropSchema(propVal: Record<string, unknown>): JsonSchemaProperty {
+  let effective: Record<string, unknown> = propVal;
+  // Flatten simple nullable unions `{ anyOf: [{ type: "string" }, { type: "null" }] }`
+  const unionKey = Array.isArray(propVal["anyOf"])
+    ? "anyOf"
+    : Array.isArray(propVal["oneOf"])
+      ? "oneOf"
+      : null;
+  if (unionKey) {
+    const variants = (propVal[unionKey] as unknown[]).filter(isRecord);
+    const nonNull = variants.filter((v) => v["type"] !== "null");
+    if (
+      nonNull.length === 1 &&
+      variants.length === (propVal[unionKey] as unknown[]).length &&
+      typeof nonNull[0]?.["type"] === "string"
+    ) {
+      const merged = { ...propVal, ...nonNull[0] };
+      delete merged[unionKey];
+      effective = merged;
+    }
+  }
+
+  const cleaned: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(effective)) {
+    if (MCP_SCHEMA_META_KEYS.has(k)) continue;
+    if (k === "maximum" && v === Number.MAX_SAFE_INTEGER) continue;
+    if (k === "minimum" && v === Number.MIN_SAFE_INTEGER) continue;
+    cleaned[k] = v;
+  }
+
+  const t = cleaned["type"];
+  const normalizedType: JsonSchemaProperty["type"] =
+    t === "string" ||
+    t === "number" ||
+    t === "integer" ||
+    t === "boolean" ||
+    t === "array" ||
+    t === "object"
+      ? t
+      : "string";
+  return {
+    ...cleaned,
+    type: normalizedType,
+  };
+}
+
 /**
  * Normalize an MCP tool's JSON Schema into a `@zenshi/core`-compatible {@link ToolParameterSchema}.
  */
@@ -58,20 +112,7 @@ function normalizeParameterSchema(
   if (raw && isRecord(raw.properties)) {
     for (const [key, propVal] of Object.entries(raw.properties)) {
       if (!isRecord(propVal)) continue;
-      const t = propVal["type"];
-      const normalizedType: JsonSchemaProperty["type"] =
-        t === "string" ||
-        t === "number" ||
-        t === "integer" ||
-        t === "boolean" ||
-        t === "array" ||
-        t === "object"
-          ? t
-          : "string";
-      props[key] = {
-        ...propVal,
-        type: normalizedType,
-      };
+      props[key] = cleanMcpPropSchema(propVal);
     }
   }
 

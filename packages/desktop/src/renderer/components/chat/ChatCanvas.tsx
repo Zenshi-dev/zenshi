@@ -1537,6 +1537,23 @@ function isRealToolError(toolCall: ToolCallBlock): boolean {
   return toolCall.status === "error" && !isCancelledToolCall(toolCall);
 }
 
+/**
+ * Strip leading Windows UTF-8 console boilerplate (`chcp 65001`, `[Console]::OutputEncoding`, etc.)
+ * from single-line collapsed command headings so users immediately see the actual command being run.
+ * Full raw command text remains untouched when expanded.
+ */
+function stripLeadingShellEncodingBoilerplate(command: string): string {
+  let rest = command.trim();
+  const boilerplatePrefixRe =
+    /^(?:(?:chcp\s+65001(?:\s*(?:>\s*\$?null|\|\s*Out-Null|>\s*nul(?:\s*2>&1)?))?)|(?:\[Console\]::(?:Input|Output)Encoding\s*=\s*[^;&]+)|(?:\$OutputEncoding\s*=\s*[^;&]+))\s*(?:;|&&)\s*/i;
+  for (let i = 0; i < 6; i += 1) {
+    const next = rest.replace(boilerplatePrefixRe, "").trim();
+    if (next === rest) break;
+    rest = next;
+  }
+  return rest.length > 0 ? rest : command.trim();
+}
+
 export function formatToolCallHeading(toolCall: ToolCallBlock): {
   readonly verb: string;
   readonly target: string;
@@ -1585,10 +1602,10 @@ export function formatToolCallHeading(toolCall: ToolCallBlock): {
       const val = parsed[k];
       if (typeof val === "string" && val.trim().length > 0) {
         const clean = val.trim().replace(/\s+/g, " ");
-        return {
-          verb,
-          target: k === "command" || k === "CommandLine" ? `$ ${clean}` : clean,
-        };
+        if (k === "command" || k === "CommandLine") {
+          return { verb, target: `$ ${stripLeadingShellEncodingBoilerplate(clean)}` };
+        }
+        return { verb, target: clean };
       }
     }
   } catch {
@@ -1598,10 +1615,12 @@ export function formatToolCallHeading(toolCall: ToolCallBlock): {
   if (toolCall.argsSummary && toolCall.argsSummary.trim().length > 0) {
     const trimmed = toolCall.argsSummary.trim();
     if (verb === "Bash") {
-      const cleaned = trimmed
-        .replace(/^command=/i, "")
-        .replace(/\s+cwd=\S+.*$/i, "")
-        .trim();
+      const cleaned = stripLeadingShellEncodingBoilerplate(
+        trimmed
+          .replace(/^command=/i, "")
+          .replace(/\s+cwd=\S+.*$/i, "")
+          .trim(),
+      );
       return { verb, target: cleaned || trimmed };
     }
     return { verb, target: trimmed };

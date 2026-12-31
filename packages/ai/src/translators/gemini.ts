@@ -39,6 +39,7 @@ import {
   budgetTokensToReasoningEffort,
   isRecord,
   reasoningEffortToBudgetTokens,
+  sanitizeToolParameterSchema,
   stripTrailingSlashes,
   toolResultContentToString,
   type DecodeStreamContext,
@@ -224,10 +225,12 @@ export const geminiTranslator: ProtocolTranslator = {
       Boolean(ctx.apiKey) &&
       (ctx.apiKey!.trim().startsWith("ya29.") ||
         ctx.headers?.["x-zenshi-auth-mode"] === "oauth");
+    const useCompatFallback = ctx.headers?.["x-zenshi-compat-fallback"] === "1";
     const cleanedCustomHeaders: Record<string, string> = {};
     if (ctx.headers) {
       for (const [hk, hv] of Object.entries(ctx.headers)) {
-        if (hk.toLowerCase() !== "x-zenshi-auth-mode") {
+        const lower = hk.toLowerCase();
+        if (lower !== "x-zenshi-auth-mode" && lower !== "x-zenshi-compat-fallback") {
           cleanedCustomHeaders[hk] = hv;
         }
       }
@@ -262,7 +265,9 @@ export const geminiTranslator: ProtocolTranslator = {
           functionDeclarations: req.tools.map((tool) => ({
             name: tool.name,
             description: tool.description,
-            parameters: tool.parameters,
+            parameters: sanitizeToolParameterSchema(tool.parameters, {
+              compatMode: useCompatFallback,
+            }),
           })),
         },
       ];

@@ -515,6 +515,8 @@ function SegmentedPill<T extends string>({
   readonly options: readonly {
     readonly id: T;
     readonly label: string;
+    readonly disabled?: boolean;
+    readonly title?: string;
     readonly Icon?: React.ComponentType<{
       readonly className?: string;
       readonly "aria-hidden"?: boolean | "true" | "false";
@@ -535,12 +537,18 @@ function SegmentedPill<T extends string>({
           <button
             key={opt.id}
             type="button"
+            disabled={opt.disabled}
+            title={opt.title}
             aria-pressed={active}
-            onClick={() => onChange(opt.id)}
+            onClick={() => {
+              if (!opt.disabled) onChange(opt.id);
+            }}
             className={`inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-xs transition-colors duration-150 motion-reduce:transition-none ${
               active
                 ? "bg-zenshi-card font-medium text-zenshi-fg"
-                : "text-zenshi-muted hover:text-zenshi-fg"
+                : opt.disabled
+                  ? "cursor-not-allowed text-zenshi-muted/45"
+                  : "text-zenshi-muted hover:text-zenshi-fg"
             }`}
             style={active ? { boxShadow: "var(--zenshi-shadow-sm)" } : undefined}
           >
@@ -7194,6 +7202,14 @@ export function SettingsView({
                     {
                       id: "workspace-agents",
                       label: locale.startsWith("zh") ? "项目 AGENTS.md" : "Project AGENTS.md",
+                      disabled: !memoryFiles.some((f) => f.id === "workspace-agents"),
+                      ...(!memoryFiles.some((f) => f.id === "workspace-agents")
+                        ? {
+                            title: locale.startsWith("zh")
+                              ? "打开项目后可用"
+                              : "Available when a project is open",
+                          }
+                        : {}),
                     },
                   ]}
                   onChange={setActiveMemoryId}
@@ -7402,8 +7418,8 @@ export function SettingsView({
                       <span data-privacy="sensitive" className="truncate font-mono text-xs text-zenshi-muted">
                         {missingProjectScope
                           ? locale.startsWith("zh")
-                            ? "未打开项目工作区 — 请先打开一个项目目录以编辑项目级 AGENTS.md，或切换到「全局 AGENTS.md」"
-                            : "No project workspace open — open a project folder to edit project AGENTS.md, or switch to Global AGENTS.md"
+                            ? "未打开项目"
+                            : "No project open"
                           : (activeFile?.path ?? activeMemoryId)}
                       </span>
                       <div className="flex items-center gap-2">

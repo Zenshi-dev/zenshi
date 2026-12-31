@@ -31,9 +31,9 @@ export function classifyTurnError(input: {
   const hay = `${code ?? ""} ${rawMessage}`.toLowerCase();
 
   let category: TurnErrorCategory = "execution";
-  let retryable = input.retryable ?? true;
+  let retryable = true;
   let continuable = false;
-  let modelSwitchHelps = false;
+  let modelSwitchHelps = true;
 
   if (
     code === "MAX_TURNS_EXCEEDED" ||
@@ -42,6 +42,7 @@ export function classifyTurnError(input: {
     category = "max_turns";
     retryable = false;
     continuable = true;
+    modelSwitchHelps = false;
   } else if (
     code === "MAX_TOKENS_TRUNCATED" ||
     /max_tokens|output reached max_tokens|truncated/i.test(hay)
@@ -49,6 +50,7 @@ export function classifyTurnError(input: {
     category = "max_tokens";
     retryable = false;
     continuable = true;
+    modelSwitchHelps = false;
   } else if (
     httpStatus === 429 ||
     /rate.?limit|too many requests|quota|rpm|tpm/i.test(hay)
@@ -65,7 +67,9 @@ export function classifyTurnError(input: {
     modelSwitchHelps = true;
   } else if (
     (httpStatus !== undefined && httpStatus >= 500) ||
-    /bad gateway|service unavailable|gateway timeout|internal server error/i.test(hay)
+    /bad gateway|service unavailable|gateway timeout|internal server error|invalid\s+grammar\s+specification|structural_tag|xgrammar|llguidance|grammar\s+compilation/i.test(
+      hay,
+    )
   ) {
     category = "server_error";
     retryable = true;
@@ -103,6 +107,7 @@ export function classifyTurnError(input: {
   ) {
     category = "content_filter";
     retryable = false;
+    modelSwitchHelps = false;
   } else if (
     /fetch failed|econnreset|econnrefused|etimedout|enotfound|socket|network|timed out|timeout|stream ended/i.test(
       hay,

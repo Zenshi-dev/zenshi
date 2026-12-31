@@ -38,7 +38,9 @@ import {
   asString,
   isRecord,
   resolveApiUrl,
+  sanitizeToolParameterSchema,
   toolResultContentToString,
+  UPSTREAM_GRAMMAR_FAULT_RE,
   type DecodeStreamContext,
   type EndpointAuthContext,
   type InboundDecodeMeta,
@@ -468,8 +470,12 @@ export const openaiChatTranslator: ProtocolTranslator = {
         function: {
           name: tool.name,
           description: tool.description,
-          parameters: tool.parameters,
-          ...(tool.strict !== undefined ? { strict: tool.strict } : {}),
+          parameters: sanitizeToolParameterSchema(tool.parameters, {
+            compatMode: useCompatFallback,
+          }),
+          ...(!useCompatFallback && tool.strict !== undefined
+            ? { strict: tool.strict }
+            : {}),
         },
       }));
     }
@@ -603,9 +609,11 @@ export const openaiChatTranslator: ProtocolTranslator = {
         const code =
           asString(parsed.error.code) ?? asString(parsed.error.type) ?? "UPSTREAM_ERROR";
         const message = asString(parsed.error.message) ?? "Upstream stream error";
-        const retryable = /(?:overloaded|server_error|rate_limit|too_many_requests|service_unavailable|temporarily|timeout|502|503|504|529)/i.test(
-          `${code} ${message}`,
-        );
+        const combined = `${code} ${message}`;
+        const retryable =
+          /(?:overloaded|server_error|rate_limit|too_many_requests|service_unavailable|temporarily|timeout|502|503|504|529)/i.test(
+            combined,
+          ) || UPSTREAM_GRAMMAR_FAULT_RE.test(combined);
         yield {
           type: "error",
           error: {

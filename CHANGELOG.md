@@ -3,6 +3,14 @@
 All notable changes to Zenshi are documented in this file.
 Full release downloads and platform installers are published on [GitHub Releases](https://github.com/Zenshi-dev/zenshi/releases).
 
+## [0.1.21] - 2026-12-31
+
+### Fixed
+- **Upstream Grammar / vLLM Self-Healing & Tool Schema Sanitizer (#17):** Added lossless cross-provider tool JSON Schema normalization across all 4 protocol translators and MCP tool discovery (`$schema`/`$id`/`examples`/safe-integer sentinel cleanup and nullable union flattening), plus automatic pre-commit compat retry (stripping `strict` and advanced schema extensions) and routing-pool failover when upstream inference engines throw `Invalid grammar specification` / `structural_tag` / `xgrammar` / `llguidance` errors (including mid-stream HTTP 200 SSE error events).
+- **Actionable Recovery on Upstream Stream Errors (#17):** Fixed `classifyTurnError` so upstream grammar crashes and generic `execution` / `invalid_prompt` errors consistently expose inline **Try again** and **Switch model** recovery actions instead of showing retry copy with no buttons.
+- **Cleaner Windows Command Headings:** Collapsed `Ran $` single-line tool headings now strip leading Windows UTF-8 encoding boilerplate (`chcp 65001`, `[Console]::OutputEncoding`, etc.) while keeping the full raw command intact when expanded.
+- **Layout-First Workspace & Rules Polish:** Replaced instructional empty-state copy in the Workspaces sidebar with a direct clickable `Open workspace` button, disabled the `Project AGENTS.md` tab cleanly when no project is open, and removed the redundant open-workspace toast.
+
 ## [0.1.20] - 2026-12-31
 
 ### Fixed

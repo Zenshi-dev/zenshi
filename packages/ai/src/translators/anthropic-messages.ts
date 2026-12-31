@@ -40,6 +40,7 @@ import {
   isRecord,
   reasoningEffortToBudgetTokens,
   resolveApiUrl,
+  sanitizeToolParameterSchema,
   type DecodeStreamContext,
   type EndpointAuthContext,
   type InboundDecodeMeta,
@@ -310,7 +311,9 @@ export const anthropicMessagesTranslator: ProtocolTranslator = {
             const entry: Record<string, unknown> = {
               name: tool.name,
               description: tool.description,
-              input_schema: tool.parameters,
+              input_schema: sanitizeToolParameterSchema(tool.parameters, {
+                compatMode: useCompatFallback,
+              }),
             };
             const isLast = idx === req.tools!.length - 1;
             if (tool.cacheControl && remainingBreakpoints.count > 0) {

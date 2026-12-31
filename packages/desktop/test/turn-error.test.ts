@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { formatToolCallHeading } from "../src/renderer/components/chat/ChatCanvas.js";
 import { classifyTurnError } from "../src/shared/turn-error.js";
 
 describe("classifyTurnError", () => {
@@ -49,5 +50,42 @@ describe("classifyTurnError", () => {
       "context_length",
     );
     expect(classifyTurnError({ message: "TypeError: fetch failed (ECONNRESET)" }).category).toBe("network");
+  });
+
+  it("#17: classifies upstream vLLM grammar crashes and generic execution faults with Retry + Switch model actions", () => {
+    const grammarErr = classifyTurnError({
+      code: "invalid_prompt",
+      message: "Invalid grammar specification: 'triggers'",
+      retryable: false,
+    });
+    expect(grammarErr.category).toBe("server_error");
+    expect(grammarErr.retryable).toBe(true);
+    expect(grammarErr.modelSwitchHelps).toBe(true);
+
+    const genericErr = classifyTurnError({
+      code: "invalid_prompt",
+      message: "Unexpected upstream validation error",
+      retryable: false,
+    });
+    expect(genericErr.category).toBe("execution");
+    expect(genericErr.retryable).toBe(true);
+    expect(genericErr.modelSwitchHelps).toBe(true);
+  });
+});
+
+describe("formatToolCallHeading Windows shell boilerplate denoising", () => {
+  it("strips leading chcp 65001 and Console encoding setup from single-line Bash headings", () => {
+    const heading = formatToolCallHeading({
+      id: "tc-1",
+      name: "bash",
+      argsSummary: "",
+      argsJson: JSON.stringify({
+        command:
+          "chcp 65001 > $null; [Console]::InputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); Get-Content ~/.zenshi/mcp.json",
+      }),
+      status: "done",
+    });
+    expect(heading.verb).toBe("Bash");
+    expect(heading.target).toBe("$ Get-Content ~/.zenshi/mcp.json");
   });
 });

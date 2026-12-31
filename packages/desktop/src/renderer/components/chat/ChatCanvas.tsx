@@ -173,15 +173,15 @@ const CodeBlockView = memo(function CodeBlockView({
   };
 
   return (
-    <div className="my-2 overflow-hidden rounded-md border border-zenshi-border bg-zenshi-surface">
-      <div className="sticky top-0 z-10 flex items-center justify-between border-b border-zenshi-border bg-zenshi-surface px-3 py-1 text-[11px] text-zenshi-muted">
-        <span className="font-mono uppercase">{language?.trim() || "text"}</span>
+    <div className="my-3 overflow-hidden rounded-xl border border-zenshi-border bg-[var(--zenshi-fill-subtle)]">
+      <div className="sticky top-0 z-10 flex items-center justify-between border-b border-zenshi-border px-3.5 py-1.5 text-[11px] text-zenshi-muted">
+        <span className="font-mono">{language?.trim() || "text"}</span>
         <div className="flex items-center gap-1">
           {canFold ? (
             <button
               type="button"
               onClick={() => setFolded((v) => !v)}
-              className="inline-flex h-7 items-center gap-1 rounded-md px-2 tabular-nums text-[11px] text-zenshi-muted transition-colors duration-150 ease-out hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg motion-reduce:transition-none"
+              className="inline-flex h-6 items-center gap-1 rounded-md px-2 tabular-nums text-[11px] text-zenshi-muted transition-colors duration-150 ease-out hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg motion-reduce:transition-none"
             >
               {folded ? (
                 <ChevronRight className="h-3 w-3" aria-hidden="true" />
@@ -198,7 +198,7 @@ const CodeBlockView = memo(function CodeBlockView({
           <button
             type="button"
             onClick={handleCopy}
-            className="inline-flex h-7 items-center gap-1 rounded-md px-2 text-[11px] text-zenshi-muted transition-colors duration-150 ease-out hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg motion-reduce:transition-none"
+            className="inline-flex h-6 items-center gap-1 rounded-md px-2 text-[11px] text-zenshi-muted transition-colors duration-150 ease-out hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg motion-reduce:transition-none"
           >
             {copied ? (
               <>
@@ -215,7 +215,7 @@ const CodeBlockView = memo(function CodeBlockView({
         </div>
       </div>
       <pre
-        className={`overflow-x-auto px-3 py-2 font-mono text-xs leading-relaxed ${
+        className={`overflow-x-auto px-3.5 py-3 font-mono text-[12.5px] leading-[1.6] ${
           streamerMode && streamerBlurOutputs ? "zenshi-streamer-blur !block" : ""
         }`}
         data-testid={streamerMode && streamerBlurOutputs ? "streamer-blur-block" : undefined}
@@ -342,7 +342,7 @@ function renderInlineMarkdown(
 ): React.ReactNode[] {
   const nodes: React.ReactNode[] = [];
   const pattern =
-    /(`[^`]+`|\*\*[^*]+\*\*|\*[^*]+\*|\[([^\]]+)\]\(([^)\s]+)\))/g;
+    /(<br\s*\/?>|`[^`]+`|\*\*[^*]+\*\*|\*[^*]+\*|\[([^\]]+)\]\(([^)\s]+)\))/gi;
   let lastIndex = 0;
   let match: RegExpExecArray | null;
   let key = 0;
@@ -357,15 +357,13 @@ function renderInlineMarkdown(
         pushText(text.slice(lastIndex, match.index));
       }
       const token = match[0];
-      if (token.startsWith("`") && token.endsWith("`")) {
+      if (/^<br\s*\/?>$/i.test(token)) {
+        nodes.push(<br key={key++} />);
+      } else if (token.startsWith("`") && token.endsWith("`")) {
         const inner = token.slice(1, -1);
         const blurWhole = shouldBlurInlineCode(inner, terms);
         nodes.push(
-          <code
-            key={key++}
-            className="rounded-md bg-[var(--zenshi-fill-subtle)] px-1 py-0.5 font-mono text-[0.9em]"
-            style={{ color: "var(--zenshi-code-fg)" }}
-          >
+          <code key={key++} className="zenshi-inline-code">
             {blurWhole ? (
               <span className="zenshi-streamer-blur" data-testid="streamer-blur-span">
                 {inner}
@@ -394,7 +392,7 @@ function renderInlineMarkdown(
           <a
             key={key++}
             href={href}
-            className="text-zenshi-primary underline decoration-zenshi-primary/40 underline-offset-2"
+            className="zenshi-file-link"
             onClick={(e) => {
               e.preventDefault();
               handlers.onOpenExternalUrl?.(href);
@@ -417,7 +415,9 @@ function renderInlineMarkdown(
       nodes.push(<Fragment key={key++}>{text.slice(lastIndex, match.index)}</Fragment>);
     }
     const token = match[0];
-    if (token.startsWith("`") && token.endsWith("`")) {
+    if (/^<br\s*\/?>$/i.test(token)) {
+      nodes.push(<br key={key++} />);
+    } else if (token.startsWith("`") && token.endsWith("`")) {
       const inner = token.slice(1, -1);
       const codeRef = INLINE_CODE_FILE_REF_RE.exec(inner.trim());
       if (
@@ -437,19 +437,14 @@ function renderInlineMarkdown(
             type="button"
             onClick={() => handlers.onOpenWorkspaceFile?.(refPath, refLine)}
             title={inner}
-            className="inline-flex min-h-[24px] items-center gap-1 rounded-md border border-zenshi-border bg-[var(--zenshi-fill-subtle)] px-1.5 py-0.5 font-mono text-xs text-zenshi-primary transition-colors duration-150 hover:bg-[var(--zenshi-hover)] motion-reduce:transition-none"
+            className="zenshi-file-link"
           >
-            <FileCode2 className="h-3 w-3 shrink-0" aria-hidden="true" />
-            <span>{inner}</span>
+            {inner}
           </button>,
         );
       } else {
         nodes.push(
-          <code
-            key={key++}
-            className="rounded-md bg-[var(--zenshi-fill-subtle)] px-1 py-0.5 font-mono text-[0.9em]"
-            style={{ color: "var(--zenshi-code-fg)" }}
-          >
+          <code key={key++} className="zenshi-inline-code">
             {inner}
           </code>,
         );
@@ -478,10 +473,9 @@ function renderInlineMarkdown(
             type="button"
             onClick={() => handlers?.onOpenWorkspaceFile?.(wsTarget.filePath, wsTarget.line)}
             title={href}
-            className="inline-flex min-h-[24px] items-center gap-1 rounded-md border border-zenshi-border bg-[var(--zenshi-fill-subtle)] px-1.5 py-0.5 font-mono text-xs text-zenshi-primary transition-colors duration-150 hover:bg-[var(--zenshi-hover)] motion-reduce:transition-none"
+            className="zenshi-file-link"
           >
-            <FileCode2 className="h-3 w-3 shrink-0" aria-hidden="true" />
-            <span>{label}</span>
+            {label}
           </button>
         ) : (
           <a
@@ -495,8 +489,7 @@ function renderInlineMarkdown(
                 handlers.onOpenExternalUrl(href);
               }
             }}
-            className="underline decoration-zenshi-border-strong underline-offset-2"
-            style={{ color: "var(--zenshi-link)" }}
+            className="zenshi-file-link"
           >
             {label}
           </a>
@@ -532,6 +525,7 @@ export type MarkdownBlock =
     }
   | { readonly kind: "list"; readonly ordered: boolean; readonly items: readonly string[] }
   | { readonly kind: "quote"; readonly text: string }
+  | { readonly kind: "hr" }
   | { readonly kind: "paragraph"; readonly text: string };
 
 function splitTableRow(raw: string): string[] {
@@ -633,6 +627,13 @@ export function parseMarkdownBlocks(markdown: string): readonly MarkdownBlock[] 
       continue;
     }
 
+    // Horizontal Rule (`---`, `***`, `___`)
+    if (/^(?:-{3,}|\*{3,}|_{3,})$/.test(trimmed)) {
+      blocks.push({ kind: "hr" });
+      i += 1;
+      continue;
+    }
+
     // Heading
     const headingMatch = /^(#{1,4})\s+(.+)$/.exec(trimmed);
     if (headingMatch) {
@@ -712,6 +713,7 @@ export function parseMarkdownBlocks(markdown: string): readonly MarkdownBlock[] 
         cur.startsWith("```") ||
         cur.startsWith("<agent-embed") ||
         cur.startsWith("<zenshi-artifact") ||
+        /^(?:-{3,}|\*{3,}|_{3,})$/.test(cur) ||
         /^#{1,4}\s+/.test(cur) ||
         cur.startsWith(">") ||
         /^[-*]\s+/.test(cur) ||
@@ -881,10 +883,12 @@ const MarkdownBody = memo(function MarkdownBody({
     ) : null;
 
   return (
-    <div className="zenshi-prose space-y-2 text-sm leading-relaxed text-zenshi-fg">
+    <div className="zenshi-prose space-y-3 text-sm leading-[1.68] text-zenshi-fg">
       {blocks.map((block, idx) => {
         const isLastBlock = idx === blocks.length - 1;
         switch (block.kind) {
+          case "hr":
+            return <hr key={idx} className="my-4 border-0 border-t border-zenshi-border" />;
           case "code":
             return (
               <CodeBlockView
@@ -917,7 +921,7 @@ const MarkdownBody = memo(function MarkdownBody({
           case "heading":
             if (block.level === 1) {
               return (
-                <h1 key={idx} className="mt-6 mb-2 font-display text-[20px] font-semibold leading-snug text-zenshi-fg">
+                <h1 key={idx} className="mt-6 mb-2 font-display text-[19px] font-semibold leading-snug text-zenshi-fg">
                   {renderInlineMarkdown(block.text, linkHandlers)}
                   {inlineCaret(isLastBlock)}
                 </h1>
@@ -925,7 +929,7 @@ const MarkdownBody = memo(function MarkdownBody({
             }
             if (block.level === 2) {
               return (
-                <h2 key={idx} className="mt-6 mb-2 font-display text-[18px] font-semibold leading-snug text-zenshi-fg">
+                <h2 key={idx} className="mt-5 mb-1.5 font-display text-[16px] font-semibold leading-snug text-zenshi-fg">
                   {renderInlineMarkdown(block.text, linkHandlers)}
                   {inlineCaret(isLastBlock)}
                 </h2>
@@ -933,7 +937,7 @@ const MarkdownBody = memo(function MarkdownBody({
             }
             if (block.level === 3) {
               return (
-                <h3 key={idx} className="mt-3 mb-1 font-display text-[16px] font-medium leading-snug text-zenshi-fg">
+                <h3 key={idx} className="mt-4 mb-1 font-display text-[14.5px] font-semibold leading-snug text-zenshi-fg">
                   {renderInlineMarkdown(block.text, linkHandlers)}
                   {inlineCaret(isLastBlock)}
                 </h3>
@@ -995,13 +999,13 @@ const MarkdownBody = memo(function MarkdownBody({
             return (
               <div
                 key={idx}
-                className="my-2 overflow-x-auto rounded-md border border-zenshi-border bg-zenshi-surface"
+                className="my-3 overflow-x-auto rounded-xl border border-zenshi-border bg-zenshi-card"
               >
-                <table className="w-full border-collapse text-left text-xs">
+                <table className="w-full border-collapse text-left text-[13px] leading-relaxed">
                   <thead>
                     <tr className="border-b border-zenshi-border bg-[var(--zenshi-fill-subtle)]">
                       {block.headers.map((header, hIdx) => (
-                        <th key={hIdx} className="px-3 py-2 font-semibold text-zenshi-fg">
+                        <th key={hIdx} className="px-3.5 py-2 align-top text-xs font-medium text-zenshi-fg">
                           {renderInlineMarkdown(header, linkHandlers)}
                         </th>
                       ))}
@@ -1009,9 +1013,9 @@ const MarkdownBody = memo(function MarkdownBody({
                   </thead>
                   <tbody className="divide-y divide-zenshi-border tabular-nums">
                     {block.rows.map((row, rIdx) => (
-                      <tr key={rIdx}>
+                      <tr key={rIdx} className="transition-colors duration-100 hover:bg-[var(--zenshi-fill-subtle)] motion-reduce:transition-none">
                         {row.map((cell, cIdx) => (
-                          <td key={cIdx} className="px-3 py-2 text-zenshi-fg-secondary">
+                          <td key={cIdx} className="px-3.5 py-2.5 align-top text-zenshi-fg">
                             {renderInlineMarkdown(cell, linkHandlers)}
                           </td>
                         ))}
@@ -1025,7 +1029,7 @@ const MarkdownBody = memo(function MarkdownBody({
             return (
               <blockquote
                 key={idx}
-                className="border-l-2 border-zenshi-border-strong pl-3 text-[13px] text-zenshi-muted"
+                className="border-l-2 border-zenshi-border-strong pl-3.5 text-[13.5px] text-zenshi-muted"
               >
                 {renderInlineMarkdown(block.text, linkHandlers)}
                 {inlineCaret(isLastBlock)}
@@ -1033,7 +1037,7 @@ const MarkdownBody = memo(function MarkdownBody({
             );
           case "list":
             return block.ordered ? (
-              <ol key={idx} className="max-w-[68ch] list-decimal space-y-1 pl-5">
+              <ol key={idx} className="max-w-[68ch] list-decimal space-y-1.5 pl-5">
                 {block.items.map((item, itemIdx) => (
                   <li key={itemIdx}>
                     {renderInlineMarkdown(item, linkHandlers)}
@@ -1042,7 +1046,7 @@ const MarkdownBody = memo(function MarkdownBody({
                 ))}
               </ol>
             ) : (
-              <ul key={idx} className="max-w-[68ch] list-disc space-y-1 pl-5">
+              <ul key={idx} className="max-w-[68ch] list-disc space-y-1.5 pl-5">
                 {block.items.map((item, itemIdx) => (
                   <li key={itemIdx}>
                     {renderInlineMarkdown(item, linkHandlers)}
@@ -1284,10 +1288,7 @@ function renderThoughtBodyWithInlineCode(
     if (part.startsWith("`") && part.endsWith("`") && part.length >= 3) {
       const inner = part.slice(1, -1);
       return (
-        <code
-          key={idx}
-          className="rounded-md bg-[var(--zenshi-fill-subtle)] px-1 py-0.5 font-mono text-[11px] text-zenshi-fg-secondary"
-        >
+        <code key={idx} className="zenshi-inline-code">
           {streamerMode && shouldBlurInlineCode(inner, streamerTerms) ? (
             <span className="zenshi-streamer-blur" data-testid="streamer-blur-span">
               {inner}

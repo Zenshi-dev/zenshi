@@ -429,7 +429,7 @@ export function TitleBar({
 
   return (
     <header
-      className="zenshi-drag-region flex h-10 shrink-0 select-none items-center justify-between bg-zenshi-bg px-2.5 text-xs text-zenshi-fg"
+      className="zenshi-drag-region zenshi-titlebar-frosted relative z-30 flex h-10 shrink-0 select-none items-center justify-between px-2.5 text-xs text-zenshi-fg"
       style={isMac ? { paddingLeft: "80px" } : undefined}
       data-testid="workbench-titlebar"
     >
@@ -738,19 +738,6 @@ export function TitleBar({
             </div>
           );
         })() : null}
-
-        {streamerMode ? (
-          <button
-            type="button"
-            data-testid="streamer-mode-active-badge"
-            onClick={() => onToggleStreamerMode?.()}
-            title={platform === "darwin" ? "⌘⇧H" : "Ctrl+Shift+H"}
-            className="inline-flex h-6 items-center gap-1.5 rounded-full border border-zenshi-primary/50 bg-[var(--zenshi-accent-soft)] px-2 text-[11px] font-medium text-zenshi-primary transition-colors duration-150 hover:opacity-85 motion-reduce:transition-none"
-          >
-            <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-zenshi-primary" />
-            <span>{isZh ? "主播打码中" : "Masked"}</span>
-          </button>
-        ) : null}
 
         {activeAgentCount > 0 ? (
           <button

@@ -231,6 +231,71 @@ export interface AgentLoopConfig {
     },
   ) => Promise<string | undefined> | string | undefined;
   /**
+   * Optional request-level hook invoked right before building the LLM wire
+   * payload. Plugins may rewrite transient wire messages or inject trailing
+   * context while keeping the frozen system prompt KV-cache prefix untouched.
+   */
+  readonly onTransformContext?: (info: {
+    readonly sessionId: string;
+    readonly cwd: string;
+    readonly turnIndex: number;
+    readonly model: string;
+    readonly systemPrompt: string;
+    readonly messages: readonly AiMessage[];
+  }) =>
+    | Promise<{
+        readonly messages?: readonly AiMessage[];
+        readonly additionalContext?: string;
+      } | void>
+    | {
+        readonly messages?: readonly AiMessage[];
+        readonly additionalContext?: string;
+      }
+    | void;
+  /**
+   * Optional request-level pre-flight hook (`turn:before`). May cancel the turn
+   * or adjust `maxOutputTokens` (clamped safely to the active context window).
+   */
+  readonly onBeforeTurn?: (info: {
+    readonly sessionId: string;
+    readonly cwd: string;
+    readonly turnIndex: number;
+    readonly model: string;
+    readonly prefixHash: string;
+    readonly messages: readonly AiMessage[];
+    readonly maxOutputTokens?: number;
+  }) =>
+    | Promise<{
+        readonly cancel?: boolean;
+        readonly reason?: string;
+        readonly maxOutputTokens?: number;
+        readonly additionalContext?: string;
+      } | void>
+    | {
+        readonly cancel?: boolean;
+        readonly reason?: string;
+        readonly maxOutputTokens?: number;
+        readonly additionalContext?: string;
+      }
+    | void;
+  /**
+   * Optional post-turn hook (`turn:after`). Invoked once streaming completes
+   * (including `max_tokens` truncation) so plugins can adapt output budgets.
+   */
+  readonly onAfterTurn?: (info: {
+    readonly sessionId: string;
+    readonly cwd: string;
+    readonly turnIndex: number;
+    readonly model: string;
+    readonly stopReason: StopReason;
+    readonly outputTokens: number;
+    readonly hadError: boolean;
+    readonly maxOutputTokens?: number;
+  }) =>
+    | Promise<{ readonly nextMaxOutputTokens?: number } | void>
+    | { readonly nextMaxOutputTokens?: number }
+    | void;
+  /**
    * Optional turn-end stop gate (backing `/goal` quality gates, judge loops,
    * lifecycle `Stop` hooks, and `verify-on-stop` checks).
    */
@@ -683,6 +748,7 @@ export async function* runAgentLoop(
   let lastStopReason: StopReason = "end_turn";
   let lastAssistantText = "";
   let lastTtftMs: number | undefined;
+  let adaptiveMaxOutputTokens: number | undefined = config.maxOutputTokens;
   const allMutatedPaths = new Set<string>();
   const unverifiedMutatedPaths = new Set<string>();
   let verifiedSinceLastMutation = true;
@@ -805,15 +871,75 @@ export async function* runAgentLoop(
             minCharsToSlim: 2_400,
           }).messages
         : sessionCtx.messages;
-    const outboundMessages = evictStaleOutboundToolImages(
-      wireContextMessages.map(contextMessageToAiMessage),
-    );
+    let outboundMessages: AiMessage[] = [
+      ...evictStaleOutboundToolImages(wireContextMessages.map(contextMessageToAiMessage)),
+    ];
+    if (config.onTransformContext) {
+      const ctxPatch = await config.onTransformContext({
+        sessionId,
+        cwd: config.cwd,
+        turnIndex,
+        model,
+        systemPrompt: stablePrefix.systemPrompt,
+        messages: outboundMessages,
+      });
+      if (ctxPatch?.messages && Array.isArray(ctxPatch.messages) && ctxPatch.messages.length > 0) {
+        outboundMessages = [...ctxPatch.messages];
+      }
+      if (ctxPatch?.additionalContext && ctxPatch.additionalContext.trim().length > 0) {
+        outboundMessages.push({
+          role: "user",
+          content: [{ type: "text", text: ctxPatch.additionalContext.trim() }],
+        });
+      }
+    }
+    let effectiveMaxOutputTokens = adaptiveMaxOutputTokens;
+    if (config.onBeforeTurn) {
+      const preTurn = await config.onBeforeTurn({
+        sessionId,
+        cwd: config.cwd,
+        turnIndex,
+        model,
+        prefixHash: stablePrefix.prefixHash,
+        messages: outboundMessages,
+        ...(effectiveMaxOutputTokens !== undefined ? { maxOutputTokens: effectiveMaxOutputTokens } : {}),
+      });
+      if (preTurn?.cancel) {
+        const cancelMsg = preTurn.reason ?? "Turn cancelled by plugin hook.";
+        yield {
+          type: "error",
+          error: {
+            code: "PLUGIN_TURN_CANCELLED",
+            message: cancelMsg,
+            retryable: false,
+          },
+        };
+        lastStopReason = "cancelled";
+        break outerLoop;
+      }
+      if (preTurn?.additionalContext && preTurn.additionalContext.trim().length > 0) {
+        outboundMessages.push({
+          role: "user",
+          content: [{ type: "text", text: preTurn.additionalContext.trim() }],
+        });
+      }
+      if (
+        typeof preTurn?.maxOutputTokens === "number" &&
+        Number.isFinite(preTurn.maxOutputTokens) &&
+        preTurn.maxOutputTokens > 0
+      ) {
+        effectiveMaxOutputTokens = Math.max(
+          256,
+          Math.min(contextWindow, Math.floor(preTurn.maxOutputTokens)),
+        );
+      }
+    }
     const clampedMaxOut =
-      config.maxOutputTokens !== undefined
+      effectiveMaxOutputTokens !== undefined
         ? clampMaxTokensToContextWindow(
             contextWindow,
             sessionCtx.estimatedTokens,
-            config.maxOutputTokens,
+            effectiveMaxOutputTokens,
           )
         : undefined;
     const request: GenerationRequest = {
@@ -1044,6 +1170,30 @@ export async function* runAgentLoop(
     } else {
       overflowCompactionRetried = false;
       consecutiveAutoCompactFailures = 0;
+    }
+    if (config.onAfterTurn) {
+      const postTurn = await config.onAfterTurn({
+        sessionId,
+        cwd: config.cwd,
+        turnIndex,
+        model: resolvedModel,
+        stopReason: turnStopReason,
+        outputTokens: turnUsage.output,
+        hadError: Boolean(turnError),
+        ...(effectiveMaxOutputTokens !== undefined
+          ? { maxOutputTokens: effectiveMaxOutputTokens }
+          : {}),
+      });
+      if (
+        typeof postTurn?.nextMaxOutputTokens === "number" &&
+        Number.isFinite(postTurn.nextMaxOutputTokens) &&
+        postTurn.nextMaxOutputTokens > 0
+      ) {
+        adaptiveMaxOutputTokens = Math.max(
+          256,
+          Math.min(contextWindow, Math.floor(postTurn.nextMaxOutputTokens)),
+        );
+      }
     }
     const assistantParts: SessionContentPart[] = [];
     if (assistantThinking.length > 0) {

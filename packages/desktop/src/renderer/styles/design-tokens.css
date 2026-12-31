@@ -1027,7 +1027,6 @@ button:disabled,
   border: 1px solid var(--zenshi-border-strong);
   border-radius: var(--zenshi-radius-md);
   box-shadow: 0 4px 12px -4px rgb(16 24 40 / 0.16), 0 1px 2px rgb(16 24 40 / 0.06);
-  -webkit-backdrop-filter: blur(20px) saturate(1.6);
   backdrop-filter: blur(20px) saturate(1.6);
   animation: zenshi-tip-in 120ms ease-out both;
   line-height: 1.4;
@@ -1658,16 +1657,31 @@ body.zenshi-liquid-emerging main {
   --zenshi-heatmap-h1: #EE9B7A;
   --zenshi-heatmap-h2: #F6C2A8;
 }
+.zenshi-titlebar-frosted {
+  background: color-mix(in srgb, var(--zenshi-bg) 94%, transparent);
+}
+
+.zenshi-scroll-top-fade {
+  background: linear-gradient(
+    to bottom,
+    var(--zenshi-card) 0%,
+    color-mix(in srgb, var(--zenshi-card) 74%, transparent) 44%,
+    transparent 100%
+  );
+  backdrop-filter: blur(10px);
+  mask-image: linear-gradient(to bottom, #000000 0%, rgb(0 0 0 / 0.78) 44%, transparent 100%);
+  -webkit-mask-image: linear-gradient(to bottom, #000000 0%, rgb(0 0 0 / 0.78) 44%, transparent 100%);
+}
+
 .zenshi-heatmap-cell {
   border-radius: 2px;
   border: 0;
   background-color: var(--zenshi-heatmap-empty);
-  transition: transform 120ms ease, background-color 200ms ease, box-shadow 120ms ease;
+  transition: background-color 180ms ease;
 }
 .zenshi-heatmap-cell:hover,
 .zenshi-heatmap-cell:focus-visible {
-  transform: scale(1.14);
-  outline: 1px solid color-mix(in srgb, var(--zenshi-fg) 42%, transparent);
+  outline: 1px solid color-mix(in srgb, var(--zenshi-fg) 38%, transparent);
   z-index: 2;
 }
 .zenshi-heatmap-cell[data-level="0"] {
@@ -1691,7 +1705,6 @@ body.zenshi-liquid-emerging main {
 }
 .zenshi-heatmap-cell[data-level="5"] {
   background-color: color-mix(in srgb, var(--zenshi-heatmap-h2) 38%, var(--zenshi-heatmap-accent));
-  box-shadow: 0 0 8px color-mix(in srgb, var(--zenshi-heatmap-h1) 36%, transparent);
 }
 .zenshi-heatmap-tooltip {
   border-radius: 999px;

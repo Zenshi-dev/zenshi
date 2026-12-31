@@ -329,7 +329,12 @@ interface LoadedPluginHostAdapter {
     cwd: string,
   ): Promise<{ readonly handled: boolean; readonly output?: string } | undefined>;
   emitPluginHook(
-    event: "beforeToolCall" | "afterToolCall",
+    event:
+      | "beforeToolCall"
+      | "afterToolCall"
+      | "turn:before"
+      | "turn:after"
+      | "context:transform",
     data: Readonly<Record<string, unknown>>,
     signal?: AbortSignal,
   ): Promise<{
@@ -337,6 +342,9 @@ interface LoadedPluginHostAdapter {
     readonly cancelReason?: string;
     readonly modifiedArgs?: Record<string, unknown>;
     readonly additionalContext?: string;
+    readonly transformedMessages?: readonly unknown[];
+    readonly maxOutputTokens?: number;
+    readonly nextMaxOutputTokens?: number;
   }>;
   reload(): Promise<readonly CoreTool[]>;
   dispose(): Promise<void>;
@@ -739,7 +747,12 @@ async function loadOptionalLocalPlugins(
                 cwd?: string,
               ): Promise<{ handled?: boolean; output?: string } | void>;
               emitHook(
-                event: "beforeToolCall" | "afterToolCall",
+                event:
+                  | "beforeToolCall"
+                  | "afterToolCall"
+                  | "turn:before"
+                  | "turn:after"
+                  | "context:transform",
                 data: Readonly<Record<string, unknown>>,
                 signal?: AbortSignal,
               ): Promise<{
@@ -833,10 +846,22 @@ async function loadOptionalLocalPlugins(
             emitPluginHook: async (event, data, signal) => {
               const report = await host.kernel.emitHook(event, data, signal);
               let modifiedArgs: Record<string, unknown> | undefined;
+              let transformedMessages: readonly unknown[] | undefined;
+              let maxOutputTokens: number | undefined;
+              let nextMaxOutputTokens: number | undefined;
               const contextSnippets: string[] = [];
               for (const item of report.results) {
                 if (item.data && typeof item.data["args"] === "object" && item.data["args"] !== null) {
                   modifiedArgs = { ...(item.data["args"] as Record<string, unknown>) };
+                }
+                if (item.data && Array.isArray(item.data["messages"])) {
+                  transformedMessages = item.data["messages"] as readonly unknown[];
+                }
+                if (item.data && typeof item.data["maxOutputTokens"] === "number" && Number.isFinite(item.data["maxOutputTokens"])) {
+                  maxOutputTokens = item.data["maxOutputTokens"];
+                }
+                if (item.data && typeof item.data["nextMaxOutputTokens"] === "number" && Number.isFinite(item.data["nextMaxOutputTokens"])) {
+                  nextMaxOutputTokens = item.data["nextMaxOutputTokens"];
                 }
                 if (item.data && typeof item.data["additionalContext"] === "string") {
                   contextSnippets.push(item.data["additionalContext"]);
@@ -846,6 +871,9 @@ async function loadOptionalLocalPlugins(
                 cancelled: report.cancelled,
                 ...(report.cancelReason ? { cancelReason: report.cancelReason } : {}),
                 ...(modifiedArgs ? { modifiedArgs } : {}),
+                ...(transformedMessages ? { transformedMessages } : {}),
+                ...(maxOutputTokens !== undefined ? { maxOutputTokens } : {}),
+                ...(nextMaxOutputTokens !== undefined ? { nextMaxOutputTokens } : {}),
                 ...(contextSnippets.length > 0
                   ? { additionalContext: contextSnippets.join("\n") }
                   : {}),
@@ -3452,6 +3480,63 @@ export async function createAgentSession(
       : {}),
     onBeforeCompaction: handleBeforeCompaction,
     onAfterCompaction: handleAfterCompaction,
+    onTransformContext: async (info) => {
+      if (!pluginHostHandle) return undefined;
+      const res = await pluginHostHandle
+        .emitPluginHook("context:transform", {
+          sessionId: info.sessionId,
+          cwd: info.cwd,
+          turnIndex: info.turnIndex,
+          model: info.model,
+          systemPrompt: info.systemPrompt,
+          messages: info.messages,
+        })
+        .catch(() => undefined);
+      if (!res) return undefined;
+      return {
+        ...(res.transformedMessages
+          ? { messages: res.transformedMessages as typeof info.messages }
+          : {}),
+        ...(res.additionalContext ? { additionalContext: res.additionalContext } : {}),
+      };
+    },
+    onBeforeTurn: async (info) => {
+      if (!pluginHostHandle) return undefined;
+      const res = await pluginHostHandle
+        .emitPluginHook("turn:before", {
+          sessionId: info.sessionId,
+          cwd: info.cwd,
+          turnIndex: info.turnIndex,
+          model: info.model,
+          prefixHash: info.prefixHash,
+          messages: info.messages,
+          ...(info.maxOutputTokens !== undefined ? { maxOutputTokens: info.maxOutputTokens } : {}),
+        })
+        .catch(() => undefined);
+      if (!res) return undefined;
+      return {
+        ...(res.cancelled ? { cancel: true, ...(res.cancelReason ? { reason: res.cancelReason } : {}) } : {}),
+        ...(res.maxOutputTokens !== undefined ? { maxOutputTokens: res.maxOutputTokens } : {}),
+        ...(res.additionalContext ? { additionalContext: res.additionalContext } : {}),
+      };
+    },
+    onAfterTurn: async (info) => {
+      if (!pluginHostHandle) return undefined;
+      const res = await pluginHostHandle
+        .emitPluginHook("turn:after", {
+          sessionId: info.sessionId,
+          cwd: info.cwd,
+          turnIndex: info.turnIndex,
+          model: info.model,
+          stopReason: info.stopReason,
+          outputTokens: info.outputTokens,
+          hadError: info.hadError,
+          ...(info.maxOutputTokens !== undefined ? { maxOutputTokens: info.maxOutputTokens } : {}),
+        })
+        .catch(() => undefined);
+      if (!res || res.nextMaxOutputTokens === undefined) return undefined;
+      return { nextMaxOutputTokens: res.nextMaxOutputTokens };
+    },
     onStopGate: handleStopGate,
   });
   agentRef = agent;

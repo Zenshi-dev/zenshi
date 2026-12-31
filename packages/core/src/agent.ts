@@ -21,6 +21,7 @@ import {
   createLlmCompactionSummarizer,
   runAgentLoop,
   type AgentEvent,
+  type AgentLoopConfig,
   type AgentRunSummary,
   type PromptImageInput,
   type StopGateContext,
@@ -122,6 +123,9 @@ export interface ZenshiAgentOptions {
       readonly customInstructions?: string;
     },
   ) => Promise<string | undefined> | string | undefined;
+  readonly onTransformContext?: AgentLoopConfig["onTransformContext"];
+  readonly onBeforeTurn?: AgentLoopConfig["onBeforeTurn"];
+  readonly onAfterTurn?: AgentLoopConfig["onAfterTurn"];
   readonly onStopGate?: (ctx: StopGateContext) => Promise<StopGateDecision | void>;
   /**
    * Optional request-level metadata forwarded to `@zenshi/ai` `SmartRouter`
@@ -168,6 +172,9 @@ export class ZenshiAgent {
   readonly #compactionSummarizer?: CompactionSummarizer;
   readonly #onBeforeCompaction?: ZenshiAgentOptions["onBeforeCompaction"];
   readonly #onAfterCompaction?: ZenshiAgentOptions["onAfterCompaction"];
+  readonly #onTransformContext?: AgentLoopConfig["onTransformContext"];
+  readonly #onBeforeTurn?: AgentLoopConfig["onBeforeTurn"];
+  readonly #onAfterTurn?: AgentLoopConfig["onAfterTurn"];
   readonly #onStopGate?: (ctx: StopGateContext) => Promise<StopGateDecision | void>;
   readonly #requestMetadata?: Readonly<Record<string, string>>;
   readonly #toolContextProvider?: ZenshiAgentOptions["toolContextProvider"];
@@ -226,6 +233,9 @@ export class ZenshiAgent {
         : undefined);
     this.#onBeforeCompaction = options.onBeforeCompaction;
     this.#onAfterCompaction = options.onAfterCompaction;
+    this.#onTransformContext = options.onTransformContext;
+    this.#onBeforeTurn = options.onBeforeTurn;
+    this.#onAfterTurn = options.onAfterTurn;
     this.#onStopGate = options.onStopGate;
     this.#toolContextProvider = options.toolContextProvider;
 
@@ -556,6 +566,15 @@ export class ZenshiAgent {
           : {}),
         ...(this.#onAfterCompaction !== undefined
           ? { onAfterCompaction: this.#onAfterCompaction }
+          : {}),
+        ...(this.#onTransformContext !== undefined
+          ? { onTransformContext: this.#onTransformContext }
+          : {}),
+        ...(this.#onBeforeTurn !== undefined
+          ? { onBeforeTurn: this.#onBeforeTurn }
+          : {}),
+        ...(this.#onAfterTurn !== undefined
+          ? { onAfterTurn: this.#onAfterTurn }
           : {}),
         ...(this.#onStopGate !== undefined ? { onStopGate: this.#onStopGate } : {}),
         ...(this.#requestMetadata !== undefined ? { requestMetadata: this.#requestMetadata } : {}),

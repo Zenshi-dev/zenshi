@@ -2909,6 +2909,11 @@ export function App({ client: injectedClient }: AppProps = {}) {
                 }`}
               >
               <div className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+              <div
+                aria-hidden="true"
+                data-testid="conversation-top-fade"
+                className="zenshi-scroll-top-fade pointer-events-none absolute inset-x-0 top-0 z-20 h-11"
+              />
               {findBarOpen ? (
                 <div
                   role="search"

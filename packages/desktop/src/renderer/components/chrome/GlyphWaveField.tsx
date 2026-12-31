@@ -28,7 +28,7 @@ const CELL_W = 8;
 const CELL_H = 15;
 const FONT_SIZE = 10;
 const GLYPH_POOL = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
-const MAX_DPR = 1.5;
+const MAX_DPR = 1.25;
 
 function latticeHash(x: number, y: number): number {
   let h = (x * 374761393 + y * 668265263) | 0;
@@ -169,9 +169,12 @@ export const GlyphWaveField = memo(function GlyphWaveField({
     let prev = new Float32Array(1);
     let curr = new Float32Array(1);
     let next = new Float32Array(1);
-    let glyphSeed = new Uint8Array(1);
     let baseAlpha = new Float32Array(1);
+    let idleChars: string[] = [];
     let activeEnergy = 0;
+    let rafId = 0;
+    let lastDrawMs = 0;
+    let disposed = false;
 
     const rebuildGrid = () => {
       const rect = host.getBoundingClientRect();
@@ -200,8 +203,8 @@ export const GlyphWaveField = memo(function GlyphWaveField({
       prev = new Float32Array(count);
       curr = new Float32Array(count);
       next = new Float32Array(count);
-      glyphSeed = new Uint8Array(count);
       baseAlpha = new Float32Array(count);
+      idleChars = new Array<string>(count);
 
       for (let r = 0; r < rows; r += 1) {
         const ny = (r + 0.5) / rows;
@@ -216,9 +219,15 @@ export const GlyphWaveField = memo(function GlyphWaveField({
             0.65 *
               smoothNoise((c * CELL_W) / 110 + 13.7, (r * CELL_H) / 110 + 7.1);
           baseAlpha[idx] = edge * patch;
-          glyphSeed[idx] = Math.floor(latticeHash(c * 19 + 3, r * 31 + 7) * GLYPH_POOL.length);
+          const seed = Math.floor(latticeHash(c * 19 + 3, r * 31 + 7) * GLYPH_POOL.length);
+          idleChars[idx] = GLYPH_POOL.charAt(seed);
         }
       }
+    };
+
+    const wakeLoop = () => {
+      if (disposed || rafId || configRef.current.reducedMotion) return;
+      rafId = window.requestAnimationFrame(tick);
     };
 
     const injectRipple = (clientX: number, clientY: number, strength: number, radiusPx: number) => {
@@ -251,6 +260,7 @@ export const GlyphWaveField = memo(function GlyphWaveField({
         }
       }
       activeEnergy = 1;
+      wakeLoop();
     };
 
     let lastMoveAt = 0;
@@ -334,12 +344,12 @@ export const GlyphWaveField = memo(function GlyphWaveField({
           const alpha = Math.min(cfg.dark ? 0.72 : 0.58, baseA + waveBoost);
           if (alpha < 0.018) continue;
 
-          const chShift =
+          const ch =
             amp > 0.12
-              ? Math.floor(latticeHash(c + tickBucket * 5, r + tickBucket * 3) * GLYPH_POOL.length)
-              : (glyphSeed[i]! + (latticeHash(c, r + tickBucket) > 0.965 ? 1 : 0)) %
-                GLYPH_POOL.length;
-          const ch = GLYPH_POOL.charAt(chShift);
+              ? GLYPH_POOL.charAt(
+                  Math.floor(latticeHash(c + tickBucket * 5, r + tickBucket * 3) * GLYPH_POOL.length),
+                )
+              : idleChars[i]!;
 
           if (amp > 0.045) {
             const hueT = px / Math.max(width, 1) * 0.8 + timeSec * 0.06 + wv * 0.45;
@@ -360,39 +370,25 @@ export const GlyphWaveField = memo(function GlyphWaveField({
     rebuildGrid();
     renderFrame(performance.now() * 0.001);
 
-    let rafId = 0;
-    let lastDrawMs = 0;
-    let disposed = false;
-
     const tick = (nowMs: number) => {
+      rafId = 0;
       if (disposed) return;
       const cfg = configRef.current;
       const hidden = typeof document !== "undefined" && document.hidden;
-      const blurred =
-        typeof document !== "undefined" &&
-        typeof document.hasFocus === "function" &&
-        !document.hasFocus();
-      const gapMs =
-        cfg.reducedMotion || hidden || blurred
-          ? 2000
-          : activeEnergy > 0.008
-            ? 28
-            : 180;
-      if (nowMs - lastDrawMs >= gapMs || lastDrawMs === 0) {
+      if (cfg.reducedMotion || hidden) {
+        activeEnergy = 0;
+        return;
+      }
+      if (nowMs - lastDrawMs >= 28 || lastDrawMs === 0) {
         lastDrawMs = nowMs;
-        if (activeEnergy > 0.004 && !cfg.reducedMotion && !hidden) {
-          stepSimulation();
-        }
+        stepSimulation();
         renderFrame(nowMs * 0.001);
       }
-      if (!cfg.reducedMotion) {
+      // Demand-driven loop: sleep completely at 0% idle CPU once ripples settle!
+      if (activeEnergy > 0.004) {
         rafId = window.requestAnimationFrame(tick);
       }
     };
-
-    if (!configRef.current.reducedMotion) {
-      rafId = window.requestAnimationFrame(tick);
-    }
 
     const ro =
       typeof ResizeObserver !== "undefined"
@@ -408,11 +404,12 @@ export const GlyphWaveField = memo(function GlyphWaveField({
     return () => {
       disposed = true;
       if (rafId) window.cancelAnimationFrame(rafId);
+      rafId = 0;
       window.removeEventListener("pointermove", onPointerMove);
       window.removeEventListener("pointerdown", onPointerDown);
       ro?.disconnect();
     };
-  }, [reducedMotion]);
+  }, [reducedMotion, mode, resolvedTheme, surfacePalette]);
 
   return (
     <div

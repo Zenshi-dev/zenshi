@@ -1520,16 +1520,49 @@ export const RouteGraphCanvas = React.memo(function RouteGraphCanvas({
           <div className="inline-flex flex-wrap items-center gap-0.5 rounded-lg border border-[var(--zenshi-border)] bg-[var(--zenshi-fill-subtle)] p-0.5">
             {(
               [
-                { id: "chat", zh: "日常问答", en: "Quick Q&A" },
-                { id: "code-refactor", zh: "代码重构", en: "Refactor" },
-                { id: "vision", zh: "视觉", en: "Vision" },
-                { id: "long-context", zh: "长上下文", en: "Long Context" },
-                { id: "high-reasoning", zh: "深度推理", en: "Reasoning" },
+                {
+                  id: "chat",
+                  zh: "日常问答",
+                  en: "Quick Q&A",
+                  tipZh: "模拟轻量对话：smart 优先 fast → balanced 档位；orchestrator 分配至执行模型，命中 fast-aux 条件规则。",
+                  tipEn: "Simulates lightweight Q&A: smart prefers fast → balanced tiers; orchestrator routes to executor and matches fast-aux rule.",
+                },
+                {
+                  id: "code-refactor",
+                  zh: "代码重构",
+                  en: "Refactor",
+                  tipZh: "模拟复杂编码重构：smart 优先 flagship → balanced 档位；orchestrator 分配至规划模型，命中 code-refactor 规则。",
+                  tipEn: "Simulates complex refactoring: smart prefers flagship → balanced tiers; orchestrator routes to planner and matches code-refactor rule.",
+                },
+                {
+                  id: "vision",
+                  zh: "视觉",
+                  en: "Vision",
+                  tipZh: "模拟多模态图片输入：smart 优先 balanced → flagship；命中 vision 条件规则（hasImages=true）。",
+                  tipEn: "Simulates image inputs: smart prefers balanced → flagship and matches vision rule (hasImages=true).",
+                },
+                {
+                  id: "long-context",
+                  zh: "长上下文",
+                  en: "Long Context",
+                  tipZh: "模拟超长上下文：context-fit 要求 ≥180K 窗口（常规 12K），命中 long-context 条件规则。",
+                  tipEn: "Simulates long context: context-fit requires ≥180K window (vs 12K default) and matches long-context rule.",
+                },
+                {
+                  id: "high-reasoning",
+                  zh: "深度推理",
+                  en: "Reasoning",
+                  tipZh: "模拟高推理档位任务：smart 优先 flagship 旗舰节点；orchestrator 分配至规划模型，命中 high-reasoning 规则。",
+                  tipEn: "Simulates deep reasoning: smart prefers flagship tier; orchestrator routes to planner and matches high-reasoning rule.",
+                },
               ] as const
             ).map((item) => (
               <button
                 key={item.id}
                 type="button"
+                title={isZh ? item.tipZh : item.tipEn}
+                data-tooltip={isZh ? item.tipZh : item.tipEn}
+                aria-label={`${isZh ? item.zh : item.en}: ${isZh ? item.tipZh : item.tipEn}`}
                 onClick={() => setDryRunIntent(item.id)}
                 className={`rounded-md px-2 py-0.5 text-[11px] transition-colors duration-150 motion-reduce:transition-none ${
                   dryRunIntent === item.id

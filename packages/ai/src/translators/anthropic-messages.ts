@@ -255,14 +255,20 @@ export const anthropicMessagesTranslator: ProtocolTranslator = {
 
   encodeRequest(req: GenerationRequest, ctx: EndpointAuthContext): OutboundHttpRequest {
     const url = resolveApiUrl(ctx.baseUrl, "/v1", "/messages");
+    const explicitAuthMode = ctx.headers?.["x-zenshi-auth-mode"]?.toLowerCase();
+    const useCompatFallback = ctx.headers?.["x-zenshi-compat-fallback"] === "1";
     const useOAuthBearer =
       Boolean(ctx.apiKey) &&
-      (ctx.apiKey!.trim().startsWith("sk-ant-oat") ||
-        ctx.headers?.["x-zenshi-auth-mode"] === "oauth");
+      explicitAuthMode !== "api-key" &&
+      explicitAuthMode !== "bearer" &&
+      (ctx.apiKey!.trim().startsWith("sk-ant-oat") || explicitAuthMode === "oauth");
+    const usePlainBearer =
+      Boolean(ctx.apiKey) && explicitAuthMode === "bearer";
     const cleanedCustomHeaders: Record<string, string> = {};
     if (ctx.headers) {
       for (const [hk, hv] of Object.entries(ctx.headers)) {
-        if (hk.toLowerCase() !== "x-zenshi-auth-mode") {
+        const lower = hk.toLowerCase();
+        if (lower !== "x-zenshi-auth-mode" && lower !== "x-zenshi-compat-fallback") {
           cleanedCustomHeaders[hk] = hv;
         }
       }
@@ -274,7 +280,7 @@ export const anthropicMessagesTranslator: ProtocolTranslator = {
       ...cleanedCustomHeaders,
     };
     if (ctx.apiKey) {
-      if (useOAuthBearer) {
+      if (useOAuthBearer || usePlainBearer) {
         headers["authorization"] = `Bearer ${ctx.apiKey.trim()}`;
       } else {
         headers["x-api-key"] = ctx.apiKey;
@@ -321,6 +327,7 @@ export const anthropicMessagesTranslator: ProtocolTranslator = {
     const caps = inferModelCapabilities(ctx.model, ctx.baseUrl, "anthropic-messages");
     const encodedMessages = encodeAnthropicMessages(req, enableCache, remainingBreakpoints);
     const useAdaptiveThinking =
+      !useCompatFallback &&
       caps.anthropicAdaptiveThinking &&
       req.reasoningBudgetTokens === undefined &&
       req.reasoningEffort !== undefined &&
@@ -328,7 +335,8 @@ export const anthropicMessagesTranslator: ProtocolTranslator = {
     const rawThinkingBudget = useAdaptiveThinking
       ? undefined
       : reasoningEffortToBudgetTokens(req.reasoningEffort, req.reasoningBudgetTokens);
-    const thinkingBudget = caps.anthropicSupportsThinking ? rawThinkingBudget : undefined;
+    const thinkingBudget =
+      !useCompatFallback && caps.anthropicSupportsThinking ? rawThinkingBudget : undefined;
     const thinkingActive = useAdaptiveThinking || thinkingBudget !== undefined;
 
     const betaFlags: string[] = [];
@@ -344,7 +352,7 @@ export const anthropicMessagesTranslator: ProtocolTranslator = {
     if (useOAuthBearer && !betaFlags.includes("oauth-2025-04-20")) {
       betaFlags.push("oauth-2025-04-20");
     }
-    if (thinkingActive && !existingBetaKey) {
+    if (!useCompatFallback && thinkingActive && !existingBetaKey) {
       if (caps.anthropicInterleavedThinking) {
         betaFlags.push("interleaved-thinking-2025-05-14", "fine-grained-tool-streaming-2025-05-14");
       } else if (useAdaptiveThinking) {
@@ -390,7 +398,9 @@ export const anthropicMessagesTranslator: ProtocolTranslator = {
     }
     if (useAdaptiveThinking && req.reasoningEffort) {
       body.thinking = { type: "adaptive", display: "summarized" };
-      body.output_config = { effort: req.reasoningEffort };
+      const mappedEffort =
+        req.reasoningEffort === "xhigh" ? "max" : req.reasoningEffort;
+      body.output_config = { effort: mappedEffort };
     } else if (thinkingBudget !== undefined) {
       body.thinking = { type: "enabled", budget_tokens: thinkingBudget };
     } else if (req.temperature !== undefined && caps.anthropicSupportsTemperature) {
@@ -636,11 +646,12 @@ export const anthropicMessagesTranslator: ProtocolTranslator = {
         yield { type: "usage", usage: finalUsage };
       }
       yield {
-        type: "done",
-        stopReason,
-        ...(finalUsage ? { usage: finalUsage } : {}),
-        ...(responseId ? { responseId } : {}),
-        ...(model ? { model } : {}),
+        type: "error",
+        error: {
+          code: "STREAM_TRUNCATED",
+          message: "Upstream messages stream ended unexpectedly before message_stop",
+          retryable: true,
+        },
       };
     }
   },
@@ -886,16 +897,15 @@ export const anthropicMessagesTranslator: ProtocolTranslator = {
     const adaptiveEffortRaw =
       thinkingObj?.type === "adaptive" ? asString(outputConfigObj?.effort) : undefined;
     const adaptiveEffort: ReasoningEffort | undefined =
-      adaptiveEffortRaw === "xhigh"
-        ? "max"
-        : adaptiveEffortRaw === "low" ||
-            adaptiveEffortRaw === "medium" ||
-            adaptiveEffortRaw === "high" ||
-            adaptiveEffortRaw === "max"
-          ? adaptiveEffortRaw
-          : thinkingObj?.type === "adaptive"
-            ? "high"
-            : undefined;
+      adaptiveEffortRaw === "low" ||
+      adaptiveEffortRaw === "medium" ||
+      adaptiveEffortRaw === "high" ||
+      adaptiveEffortRaw === "xhigh" ||
+      adaptiveEffortRaw === "max"
+        ? adaptiveEffortRaw
+        : thinkingObj?.type === "adaptive"
+          ? "high"
+          : undefined;
     const reasoningEffort = adaptiveEffort ?? budgetTokensToReasoningEffort(reasoningBudgetTokens);
     const maxOutputTokens = asNumber(body.max_tokens);
     const temperature = asNumber(body.temperature);

@@ -605,6 +605,7 @@ export function toGeminiThinkingLevel(
     case "medium":
       return "MEDIUM";
     case "high":
+    case "xhigh":
     case "max":
       return "HIGH";
     case "none":

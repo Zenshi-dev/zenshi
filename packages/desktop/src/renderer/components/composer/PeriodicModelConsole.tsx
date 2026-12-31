@@ -24,6 +24,7 @@ const EFFORT_STEPS: readonly ReasoningEffort[] = [
   "low",
   "medium",
   "high",
+  "xhigh",
   "max",
 ] as const;
 
@@ -204,12 +205,12 @@ export function PeriodicModelConsole({
 
   const visibleGroups = useMemo(
     () =>
-      enabledEndpoints.length >= 2
-        ? routingGroups.filter(
-            (g) => !q || `${g.label} ${g.strategy}`.toLowerCase().includes(q),
-          )
-        : [],
-    [enabledEndpoints.length, routingGroups, q],
+      routingGroups.filter(
+        (g) =>
+          (enabledEndpoints.length >= 2 || g.strategy === "orchestrator" || g.id === activeGroupId) &&
+          (!q || `${g.label} ${g.strategy}`.toLowerCase().includes(q)),
+      ),
+    [enabledEndpoints.length, routingGroups, q, activeGroupId],
   );
 
   const activeEndpoint = useMemo(() => {
@@ -253,7 +254,7 @@ export function PeriodicModelConsole({
   const energyAttr =
     reasoningEffort === "max"
       ? "max"
-      : reasoningEffort === "high"
+      : reasoningEffort === "high" || reasoningEffort === "xhigh"
         ? "high"
         : "normal";
 
@@ -393,7 +394,9 @@ export function PeriodicModelConsole({
                 const pinId = `model/${ep.id}`;
                 const selected =
                   activeGroupId === pinId ||
-                  (enabledEndpoints.length === 1 && !activeGroupId.startsWith("model/"));
+                  (enabledEndpoints.length === 1 &&
+                    !activeGroupId.startsWith("model/") &&
+                    !routingGroups.some((g) => g.id === activeGroupId && g.strategy === "orchestrator"));
                 const ctxTokens =
                   ep.contextWindow ?? inferDesktopModelContextWindow(ep.model, ep.baseUrl);
                 const remSub =

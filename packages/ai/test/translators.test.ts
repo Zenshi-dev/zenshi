@@ -1014,7 +1014,7 @@ describe("Cross-dialect bidirectional SSE golden round-trip", () => {
       input: "hi",
       reasoning: { effort: "xhigh" },
     });
-    expect(inboundXhigh.reasoningEffort).toBe("max");
+    expect(inboundXhigh.reasoningEffort).toBe("xhigh");
 
     // 2. Claude Opus 5.6 / Fable 5.2 / Opus 4.6: 1M context, 128k max_tokens, adaptive thinking + display:"summarized" + output_config.effort
     const opus56Caps = inferModelCapabilities("claude-opus-5.6", "https://api.anthropic.com");

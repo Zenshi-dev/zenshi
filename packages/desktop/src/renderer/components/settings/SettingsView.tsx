@@ -697,6 +697,8 @@ export function SettingsView({
     baseUrl: string;
     model: string;
     apiKey: string;
+    authMode?: "auto" | "api-key" | "bearer" | "oauth";
+    headers?: Readonly<Record<string, string>>;
     contextWindow: string;
     tier: EndpointTier;
     billing: BillingMode;
@@ -707,6 +709,7 @@ export function SettingsView({
     baseUrl: "https://api.openai.com/v1",
     model: "",
     apiKey: "",
+    authMode: "auto",
     contextWindow: "",
     tier: "flagship",
     billing: "payg",
@@ -1205,6 +1208,10 @@ export function SettingsView({
           dialect: ep.dialect,
           baseUrl: ep.baseUrl,
           model: ep.model,
+          ...(ep.authMode ? { authMode: ep.authMode } : {}),
+          ...(ep.headers ? { headers: ep.headers } : {}),
+          billing: ep.billing,
+          ...(ep.proxyUrl ? { proxyUrl: ep.proxyUrl } : {}),
           ...(editingApiKey.trim()
             ? { apiKey: editingApiKey.trim() }
             : ep.apiKey
@@ -1259,7 +1266,12 @@ export function SettingsView({
       const res = await client.invoke("router.testEndpoint", {
         dialect: draftEndpoint.dialect,
         baseUrl: draftEndpoint.baseUrl.trim(),
-        model: draftEndpoint.model.trim() || "auto",
+        model: draftEndpoint.model.trim(),
+        ...(draftEndpoint.authMode && draftEndpoint.authMode !== "auto"
+          ? { authMode: draftEndpoint.authMode }
+          : {}),
+        ...(draftEndpoint.headers ? { headers: draftEndpoint.headers } : {}),
+        billing: draftEndpoint.billing,
         ...(draftEndpoint.apiKey.trim() ? { apiKey: draftEndpoint.apiKey.trim() } : {}),
       });
       setDraftProbeNotice({
@@ -1417,6 +1429,12 @@ export function SettingsView({
         model: modelId,
         ...(cleanKey ? { apiKey: cleanKey, apiKeyMasked: maskApiKey(cleanKey) } : {}),
         ...(nextEntries.length > 0 ? { apiKeyEntries: nextEntries } : {}),
+        ...(draftEndpoint.authMode && draftEndpoint.authMode !== "auto"
+          ? { authMode: draftEndpoint.authMode }
+          : {}),
+        ...(draftEndpoint.headers && Object.keys(draftEndpoint.headers).length > 0
+          ? { headers: draftEndpoint.headers }
+          : {}),
         hasApiKey: Boolean(cleanKey || nextEntries.some((e) => e.enabled !== false)),
         tier: draftEndpoint.tier,
         billing: draftEndpoint.billing,
@@ -3645,7 +3663,11 @@ export function SettingsView({
                     const res = await client.invoke("router.testEndpoint", {
                       dialect: grp.dialect,
                       baseUrl: effectiveUrl,
-                      model: firstEp.model || "auto",
+                      model: firstEp.model || "",
+                      ...(firstEp.authMode ? { authMode: firstEp.authMode } : {}),
+                      ...(firstEp.headers ? { headers: firstEp.headers } : {}),
+                      billing: firstEp.billing,
+                      ...(firstEp.proxyUrl ? { proxyUrl: firstEp.proxyUrl } : {}),
                       ...(apiKeyToTest ? { apiKey: apiKeyToTest } : {}),
                     });
                     const remoteModels = res.discoveredModels ?? [];
@@ -3908,6 +3930,33 @@ export function SettingsView({
                                     mono={true}
                                     className="w-full"
                                   />
+                                  {draftEndpoint.dialect === "anthropic-messages" ? (
+                                    <div className="mt-1.5 flex items-center gap-1.5">
+                                      <span className="text-[11px] text-zenshi-muted">
+                                        {locale.startsWith("zh") ? "鉴权头" : "Auth header"}
+                                      </span>
+                                      <select
+                                        value={draftEndpoint.authMode ?? "auto"}
+                                        onChange={(e) =>
+                                          setDraftEndpoint((p) => ({
+                                            ...p,
+                                            authMode: e.target.value as
+                                              | "auto"
+                                              | "api-key"
+                                              | "bearer"
+                                              | "oauth",
+                                          }))
+                                        }
+                                        aria-label={locale.startsWith("zh") ? "Anthropic 鉴权头" : "Anthropic auth header"}
+                                        className="h-6 rounded border border-zenshi-border bg-zenshi-card px-1.5 font-mono text-[11px] text-zenshi-fg"
+                                      >
+                                        <option value="auto">{locale.startsWith("zh") ? "自动" : "auto"}</option>
+                                        <option value="api-key">x-api-key</option>
+                                        <option value="bearer">Bearer</option>
+                                        <option value="oauth">OAuth</option>
+                                      </select>
+                                    </div>
+                                  ) : null}
                                 </div>
                                 <label className="block text-xs text-zenshi-fg-secondary">
                                   <span className="mb-1 block font-medium">
@@ -3922,17 +3971,29 @@ export function SettingsView({
                                       const curl = parseCurlProviderSnippet(pasted);
                                       if (curl) {
                                         e.preventDefault();
+                                        const lowerHeaders = Object.entries(curl.headers ?? {});
+                                        const hasBearer = lowerHeaders.some(
+                                          ([k, v]) =>
+                                            k.toLowerCase() === "authorization" &&
+                                            /^bearer\s+/i.test(v),
+                                        );
                                         setDraftEndpoint((p) => ({
                                           ...p,
                                           baseUrl: curl.baseUrl,
                                           dialect: curl.dialect,
                                           ...(curl.apiKey ? { apiKey: curl.apiKey } : {}),
                                           ...(curl.model ? { model: curl.model } : {}),
+                                          ...(curl.headers && Object.keys(curl.headers).length > 0
+                                            ? { headers: curl.headers }
+                                            : {}),
+                                          ...(curl.dialect === "anthropic-messages" && hasBearer
+                                            ? { authMode: "bearer" }
+                                            : {}),
                                         }));
                                         setSaveFeedback(
                                           locale.startsWith("zh")
-                                            ? "已从 cURL 自动识别地址、协议与密钥"
-                                            : "Parsed Base URL, dialect & key from cURL",
+                                            ? "已从 cURL 自动识别地址、协议、请求头与密钥"
+                                            : "Parsed Base URL, dialect, headers & key from cURL",
                                         );
                                       }
                                     }}
@@ -5329,6 +5390,7 @@ export function SettingsView({
                                           baseUrl: preset.baseUrl,
                                           model: preset.model,
                                           apiKey: "",
+                                          authMode: "auto",
                                           contextWindow: "",
                                           tier: preset.tier,
                                           billing: preset.billing,
@@ -6321,6 +6383,52 @@ export function SettingsView({
                         <span
                           className={`inline-block h-3.5 w-3.5 rounded-full bg-zenshi-bg transition-transform duration-150 motion-reduce:transition-none ${
                             (settings.appearance.autoCompact ?? true)
+                              ? "translate-x-4"
+                              : "translate-x-1"
+                          }`}
+                        />
+                      </button>
+                    </div>
+
+                    <div className="flex items-center justify-between gap-4 border-t border-zenshi-border pt-3">
+                      <div className="min-w-0">
+                        <div className="text-xs font-medium text-zenshi-fg">
+                          {isZhMem
+                            ? "跨对话共享蜂群与子代理视图"
+                            : "Share Swarm & Subagents across conversations"}
+                        </div>
+                        <div className="mt-0.5 text-[11px] text-zenshi-muted">
+                          {isZhMem
+                            ? "默认关闭：切换对话时仅显示当前对话关联的蜂群与子代理。"
+                            : "Off by default: switching conversations scopes Swarm and Subagents to the active chat."}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        role="switch"
+                        data-testid="share-agents-switch"
+                        aria-checked={settings.appearance.shareAgentsAcrossSessions === true}
+                        aria-label={
+                          isZhMem
+                            ? "跨对话共享蜂群与子代理视图"
+                            : "Share Swarm & Subagents across conversations"
+                        }
+                        onClick={() => {
+                          void updateAppearance({
+                            shareAgentsAcrossSessions: !(
+                              settings.appearance.shareAgentsAcrossSessions === true
+                            ),
+                          });
+                        }}
+                        className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors duration-150 motion-reduce:transition-none ${
+                          settings.appearance.shareAgentsAcrossSessions === true
+                            ? "bg-zenshi-fg"
+                            : "bg-[var(--zenshi-fill-muted)]"
+                        }`}
+                      >
+                        <span
+                          className={`inline-block h-3.5 w-3.5 rounded-full bg-zenshi-bg transition-transform duration-150 motion-reduce:transition-none ${
+                            settings.appearance.shareAgentsAcrossSessions === true
                               ? "translate-x-4"
                               : "translate-x-1"
                           }`}

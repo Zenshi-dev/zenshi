@@ -99,7 +99,7 @@ function analyzeRequestSignals(req: GenerationRequest): RequestSignalProfile {
     reasons.push(`tools:${toolCount}`);
   }
 
-  if (req.reasoningEffort === "high" || req.reasoningEffort === "max") {
+  if (req.reasoningEffort === "high" || req.reasoningEffort === "xhigh" || req.reasoningEffort === "max") {
     score += 4;
     reasons.push(`reasoning:${req.reasoningEffort}`);
   } else if (req.reasoningEffort === "medium") {
@@ -375,6 +375,7 @@ function matchesRoutingRule(
       case "high-reasoning":
         baseMatched =
           req.reasoningEffort === "high" ||
+          req.reasoningEffort === "xhigh" ||
           req.reasoningEffort === "max" ||
           signals.complexity.score >= 6;
         break;

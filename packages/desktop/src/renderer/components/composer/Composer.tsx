@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowRight,
+  ArrowUp,
   AtSign,
   BookOpen,
   Check,
@@ -1105,6 +1106,10 @@ export function Composer({
       if (hit) return hit.label || hit.model;
     }
     if (enabledEndpoints.length === 1) {
+      const activeGroup = routingGroups.find((g) => g.id === activeGroupId);
+      if (activeGroup?.strategy === "orchestrator") {
+        return activeGroup.label;
+      }
       return enabledEndpoints[0]!.label || enabledEndpoints[0]!.model;
     }
     return routingGroups.find((g) => g.id === activeGroupId)?.label ?? "Smart Auto-Router";
@@ -1128,6 +1133,8 @@ export function Composer({
         return t("composer.thinkMed");
       case "high":
         return t("composer.thinkHigh");
+      case "xhigh":
+        return isZhLocale ? "极高" : "XHigh";
       case "max":
         return t("composer.thinkMax");
     }
@@ -2110,38 +2117,6 @@ export function Composer({
                   ) : null}
                 </div>
 
-                {isStreaming ? (
-                  <div
-                    className="inline-flex h-7 items-center rounded-md bg-zenshi-surface px-1"
-                    role="group"
-                    aria-label="Mid-turn delivery mode"
-                  >
-                    <button
-                      type="button"
-                      aria-pressed={midTurnMode === "steer"}
-                      onClick={() => onMidTurnModeChange("steer")}
-                      className={`rounded-md px-2 py-0.5 text-[11px] font-medium transition-colors duration-150 ease-out motion-reduce:transition-none ${
-                        midTurnMode === "steer"
-                          ? "bg-zenshi-card text-zenshi-warning"
-                          : "text-zenshi-muted hover:text-zenshi-fg"
-                      }`}
-                    >
-                      {t("composer.steer")}
-                    </button>
-                    <button
-                      type="button"
-                      aria-pressed={midTurnMode === "followUp"}
-                      onClick={() => onMidTurnModeChange("followUp")}
-                      className={`rounded-md px-2 py-0.5 text-[11px] font-medium transition-colors duration-150 ease-out motion-reduce:transition-none ${
-                        midTurnMode === "followUp"
-                          ? "bg-zenshi-card text-zenshi-primary"
-                          : "text-zenshi-muted hover:text-zenshi-fg"
-                      }`}
-                    >
-                      {t("composer.followUp")}
-                    </button>
-                  </div>
-                ) : null}
               </div>
 
               {/* Right Cluster inside Card: Voice Mic + Send / Stop Action Button */}
@@ -2170,11 +2145,24 @@ export function Composer({
                       <button
                         type="button"
                         onClick={triggerSubmit}
-                        className="inline-flex h-7 items-center rounded-full bg-zenshi-surface px-2.5 text-xs font-medium text-zenshi-fg transition-colors duration-150 ease-out hover:bg-[var(--zenshi-press)] motion-reduce:transition-none"
+                        aria-label={
+                          isZhLocale
+                            ? midTurnMode === "steer"
+                              ? "立即发送"
+                              : "追加发送"
+                            : midTurnMode === "steer"
+                              ? "Send now"
+                              : "Queue message"
+                        }
+                        title={
+                          isZhLocale
+                            ? "Shift+点击可切换立即发送 / 结束后发送"
+                            : "Send follow-up while running"
+                        }
+                        className="inline-flex h-7 items-center gap-1 rounded-full bg-[var(--zenshi-fill-muted)] px-2.5 text-xs font-medium text-zenshi-fg transition-colors duration-150 ease-out hover:bg-[var(--zenshi-press)] motion-reduce:transition-none"
                       >
-                        <span>
-                          {midTurnMode === "steer" ? t("composer.steer") : t("composer.followUp")}
-                        </span>
+                        <ArrowUp className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>{isZhLocale ? "发送" : "Send"}</span>
                       </button>
                     ) : null}
                     <button

@@ -236,6 +236,10 @@ function buildEngineRouterPayload(routing: RoutingPoolConfig): {
       ...(apiKey !== undefined ? { apiKey } : {}),
       ...(cleanPoolKeys.length > 0 ? { apiKeys: cleanPoolKeys } : {}),
       ...(ep.keySelectionMode ? { keySelectionMode: ep.keySelectionMode } : {}),
+      ...(ep.authMode ? { authMode: ep.authMode } : {}),
+      ...(ep.maxConcurrency !== undefined ? { maxConcurrency: ep.maxConcurrency } : {}),
+      ...(ep.requestsPerMinute !== undefined ? { requestsPerMinute: ep.requestsPerMinute } : {}),
+      ...(ep.minIntervalMs !== undefined ? { minIntervalMs: ep.minIntervalMs } : {}),
       ...(ep.wireModel ? { wireModel: ep.wireModel } : {}),
       ...(ep.proxyUrl ? { proxyUrl: ep.proxyUrl } : {}),
       ...(ep.headers ? { headers: ep.headers } : {}),
@@ -785,6 +789,23 @@ class DesktopMainRuntime {
           group: rec.summary.groupId,
           sessionFile,
           reasoningEffort: rec.summary.reasoningEffort,
+          ...(rec.summary.subagentModel || fullSettings.routing.delegationEndpointId
+            ? {
+                subagentModel:
+                  rec.summary.subagentModel ||
+                  `model/${fullSettings.routing.delegationEndpointId}`,
+              }
+            : {}),
+          ...(rec.summary.swarmModel || fullSettings.routing.delegationEndpointId
+            ? {
+                swarmModel:
+                  rec.summary.swarmModel ||
+                  `model/${fullSettings.routing.delegationEndpointId}`,
+              }
+            : {}),
+          ...(rec.summary.subagentReasoningEffort
+            ? { subagentReasoningEffort: rec.summary.subagentReasoningEffort }
+            : {}),
           approvalPolicy: mapExecutionPolicyToApproval(effective.execution.policy),
           executionPolicy: effective.execution,
           disabledCapabilities: this.workspace.getDisabledPluginIds(),
@@ -803,6 +824,15 @@ class DesktopMainRuntime {
       );
       rec.remoteSessionId = created.sessionId;
       this.lastEnsureSessionError = null;
+      // Flush any steering/follow-up turns queued before the remote session existed.
+      if (rec.queuedTurns.length > 0) {
+        for (const qt of rec.queuedTurns) {
+          const rpcMethod = qt.mode === "steer" ? "session.steer" : "session.followUp";
+          await this.sidecar
+            .request(rpcMethod, { sessionId: rec.remoteSessionId, instruction: qt.text })
+            .catch(() => undefined);
+        }
+      }
       const mcpErrors = created.mcpStatus?.errors ?? {};
       const mcpErrorKeys = Object.keys(mcpErrors);
       if (mcpErrorKeys.length > 0) {
@@ -1323,7 +1353,11 @@ class DesktopMainRuntime {
       return;
     }
     if (method === "route:hop") {
-      this.emitEvent({ type: "route:hop", payload: params as RouteHopPayload });
+      const hp = params as RouteHopPayload;
+      this.emitEvent({
+        type: "route:hop",
+        payload: localSid ? { ...hp, sessionId: localSid } : hp,
+      });
       return;
     }
     if (method === "route:failover") {
@@ -1724,27 +1758,60 @@ class DesktopMainRuntime {
       }
 
       if (evType === "steering_injected") {
-        const instructions = Array.isArray(ev["instructions"]) ? ev["instructions"] : [];
-        if (instructions.length > 0) {
-          const consumedSet = new Set(
-            instructions.filter((x): x is string => typeof x === "string"),
-          );
+        const rawTexts = Array.isArray(ev["texts"])
+          ? ev["texts"].filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+          : [];
+        const singleText = typeof ev["text"] === "string" ? ev["text"].trim() : "";
+        const consumedList =
+          rawTexts.length > 0
+            ? rawTexts
+            : singleText
+              ? singleText.split(/\n\n+/).filter(Boolean)
+              : [];
+        if (consumedList.length > 0) {
+          const consumedSet = new Set(consumedList.map((s) => s.trim()));
           mappedSession.queuedTurns = mappedSession.queuedTurns.filter(
-            (q) => !(q.mode === "steer" && consumedSet.has(q.text)),
+            (q) => !(q.mode === "steer" && consumedSet.has(q.text.trim())),
           );
           this.emitEvent({
             type: "session:queue",
             payload: { sessionId, queuedTurns: [...mappedSession.queuedTurns] },
           });
+          // Echo injected steering instruction as a user message in the transcript so
+          // users see immediately that mid-turn guidance was delivered.
+          const echoedText = singleText || consumedList.join("\n\n");
+          const echoedMsg: ChatMessageItem = {
+            id: `msg-steer-${crypto.randomUUID().slice(0, 8)}`,
+            parentId: mappedSession.summary.leafId ?? null,
+            role: "user",
+            content: echoedText,
+            createdAt: Date.now(),
+          };
+          mappedSession.messages.push(echoedMsg);
+          mappedSession.summary = {
+            ...mappedSession.summary,
+            messageCount: mappedSession.messages.length,
+            updatedAt: echoedMsg.createdAt,
+          };
+          this.emitEvent({
+            type: "session:message",
+            payload: { sessionId, message: echoedMsg },
+          });
+          this.schedulePersistSessions();
         }
         return;
       }
 
       if (evType === "followup_started") {
-        const promptText = typeof ev["prompt"] === "string" ? ev["prompt"] : "";
+        const promptText =
+          typeof ev["text"] === "string"
+            ? ev["text"]
+            : typeof ev["prompt"] === "string"
+              ? ev["prompt"]
+              : "";
         if (promptText) {
           const qIdx = mappedSession.queuedTurns.findIndex(
-            (q) => q.mode === "followUp" && q.text === promptText,
+            (q) => q.mode === "followUp" && q.text.trim() === promptText.trim(),
           );
           if (qIdx >= 0) {
             mappedSession.queuedTurns.splice(qIdx, 1);
@@ -1943,6 +2010,7 @@ class DesktopMainRuntime {
         mappedSession.messages[msgIdx] = {
           ...activeMsg,
           content: `${activeMsg.content}${errLine}`,
+          segments: appendSegmentTextDelta(activeMsg.segments, activeMsg.id, errLine),
         };
         this.emitEvent({
           type: "session:delta",
@@ -2105,16 +2173,35 @@ class DesktopMainRuntime {
           this.workspace.getSettings().routing,
           item.summary.groupId || item.summary.model,
         );
+        const wasActiveAtShutdown =
+          item.summary.status === "working" || item.summary.status === "waiting";
+        const normalizedMessages = wasActiveAtShutdown
+          ? messages.map((msg) => {
+              if (!msg.toolCalls?.some((tc) => tc.status === "running")) return msg;
+              return {
+                ...msg,
+                toolCalls: msg.toolCalls.map((tc) =>
+                  tc.status === "running"
+                    ? {
+                        ...tc,
+                        status: "error" as const,
+                        output: tc.output || "Interrupted before completion.",
+                        durationMs:
+                          tc.durationMs ??
+                          (tc.startedAt ? Math.max(0, (item.summary.updatedAt || Date.now()) - tc.startedAt) : 0),
+                      }
+                    : tc,
+                ),
+              };
+            })
+          : messages;
         const normalizedSummary: SessionSummary = {
           ...item.summary,
           contextWindowTokens: resolvedContextWindow,
-          messageCount: messages.length,
-          status:
-            item.summary.status === "working" || item.summary.status === "waiting"
-              ? "idle"
-              : item.summary.status,
+          messageCount: normalizedMessages.length,
+          status: wasActiveAtShutdown ? "idle" : item.summary.status,
         };
-        for (const msg of messages) {
+        for (const msg of normalizedMessages) {
           if (msg.artifacts) {
             for (const art of msg.artifacts) {
               if (!this.artifacts.some((a) => a.id === art.id)) {
@@ -2133,7 +2220,7 @@ class DesktopMainRuntime {
         }
         this.sessions.set(normalizedSummary.id, {
           summary: normalizedSummary,
-          messages,
+          messages: normalizedMessages,
           queuedTurns: Array.isArray(item.queuedTurns) ? item.queuedTurns : [],
           branches:
             Array.isArray(item.branches) && item.branches.length > 0
@@ -2285,7 +2372,8 @@ class DesktopMainRuntime {
 
   private seedInitialSession(): void {
     const id = "sess-main";
-    const routing = this.workspace.getSettings().routing;
+    const fullSettings = this.workspace.getSettings();
+    const routing = fullSettings.routing;
     const groupId = routing.activeGroupId;
     const summary: SessionSummary = {
       id,
@@ -2294,7 +2382,7 @@ class DesktopMainRuntime {
       cwd: this.resolveScratchDir(),
       model: groupId,
       groupId,
-      reasoningEffort: "medium",
+      reasoningEffort: fullSettings.appearance.defaultReasoningEffort ?? "medium",
       status: "idle",
       unreadCount: 0,
       messageCount: 0,
@@ -3155,9 +3243,11 @@ class DesktopMainRuntime {
           ? this.workspace.listProjects().find((p) => p.id === params.projectId)
           : undefined;
         const cwd = params.cwd ?? project?.path ?? this.resolveScratchDir();
-        const routing = this.workspace.getSettings().routing;
+        const fullSettings = this.workspace.getSettings();
+        const routing = fullSettings.routing;
         const groupId = params.groupId ?? routing.activeGroupId;
-        const reasoningEffort: ReasoningEffort = params.reasoningEffort ?? "medium";
+        const reasoningEffort: ReasoningEffort =
+          params.reasoningEffort ?? fullSettings.appearance.defaultReasoningEffort ?? "medium";
         const id = `sess-${crypto.randomUUID().slice(0, 8)}`;
 
         const summary: SessionSummary = {
@@ -3346,9 +3436,58 @@ class DesktopMainRuntime {
               const isBackgroundSession = this.activeSessionId !== sessionId;
               const newerTurnRunning =
                 Boolean(rec.activeAssistantMsgId) && rec.activeAssistantMsgId !== assistantId;
+              const endStopReason =
+                typeof runSummary?.stopReason === "string" ? runSummary.stopReason : "end_turn";
+              const endedWithFailure =
+                !wasAborted &&
+                (endStopReason === "error" || endStopReason === "content_filter");
+              const endedTruncated = !wasAborted && endStopReason === "max_tokens";
+              // Reconcile any orphaned running tool call spinners when the turn settles.
+              if (!newerTurnRunning) {
+                for (let mi = 0; mi < rec.messages.length; mi++) {
+                  const msg = rec.messages[mi]!;
+                  if (!msg.toolCalls?.some((tc) => tc.status === "running")) continue;
+                  const nextTcs = msg.toolCalls.map((tc) => {
+                    if (tc.status !== "running") return tc;
+                    const fixed: ToolCallBlock = {
+                      ...tc,
+                      status: wasAborted || endedWithFailure ? "error" : "done",
+                      output: tc.output || (wasAborted ? "Aborted." : "Interrupted before tool completion."),
+                      durationMs:
+                        tc.durationMs ??
+                        (tc.startedAt ? Math.max(0, Date.now() - tc.startedAt) : 0),
+                    };
+                    this.emitEvent({
+                      type: "session:tool",
+                      payload: { sessionId, messageId: msg.id, toolCall: fixed },
+                    });
+                    return fixed;
+                  });
+                  rec.messages[mi] = { ...msg, toolCalls: nextTcs };
+                }
+              }
+              if (endedTruncated && mIdx !== -1) {
+                const curA = rec.messages[mIdx]!;
+                const truncNote = "\n\n> [!WARNING] Output reached max_tokens limit and was truncated.";
+                rec.messages[mIdx] = {
+                  ...curA,
+                  content: `${curA.content}${truncNote}`,
+                  segments: appendSegmentTextDelta(curA.segments, assistantId, truncNote),
+                };
+                this.emitEvent({
+                  type: "session:delta",
+                  payload: { sessionId, messageId: assistantId, delta: truncNote },
+                });
+              }
               rec.summary = {
                 ...rec.summary,
-                status: newerTurnRunning ? rec.summary.status : wasAborted ? "idle" : "done",
+                status: newerTurnRunning
+                  ? rec.summary.status
+                  : wasAborted
+                    ? "idle"
+                    : endedWithFailure
+                      ? "error"
+                      : "done",
                 leafId: assistantId,
                 unreadCount:
                   !wasAborted && isBackgroundSession ? rec.summary.unreadCount + 1 : 0,
@@ -3358,8 +3497,12 @@ class DesktopMainRuntime {
                 estimatedCostUsd: Number((rec.summary.estimatedCostUsd + costUsd).toFixed(6)),
                 updatedAt: Date.now(),
               };
-              if (!newerTurnRunning) {
+              if (!newerTurnRunning && rec.queuedTurns.length > 0) {
                 rec.queuedTurns = [];
+                this.emitEvent({
+                  type: "session:queue",
+                  payload: { sessionId, queuedTurns: [] },
+                });
               }
               this.schedulePersistSessions();
               this.emitEvent({
@@ -3391,6 +3534,27 @@ class DesktopMainRuntime {
                 const newerTurnRunning =
                   Boolean(rec.activeAssistantMsgId) && rec.activeAssistantMsgId !== assistantId;
                 if (!newerTurnRunning) {
+                  for (let mi = 0; mi < rec.messages.length; mi++) {
+                    const msg = rec.messages[mi]!;
+                    if (!msg.toolCalls?.some((tc) => tc.status === "running")) continue;
+                    const nextTcs = msg.toolCalls.map((tc) => {
+                      if (tc.status !== "running") return tc;
+                      const fixed: ToolCallBlock = {
+                        ...tc,
+                        status: "error",
+                        output: tc.output || "Aborted.",
+                        durationMs:
+                          tc.durationMs ??
+                          (tc.startedAt ? Math.max(0, Date.now() - tc.startedAt) : 0),
+                      };
+                      this.emitEvent({
+                        type: "session:tool",
+                        payload: { sessionId, messageId: msg.id, toolCall: fixed },
+                      });
+                      return fixed;
+                    });
+                    rec.messages[mi] = { ...msg, toolCalls: nextTcs };
+                  }
                   rec.summary = { ...rec.summary, status: "idle", updatedAt: Date.now() };
                 }
                 this.schedulePersistSessions();
@@ -3399,17 +3563,35 @@ class DesktopMainRuntime {
                 return;
               }
               const errText = err instanceof Error ? err.message : String(err);
+              const errLine = `\n\n> [!WARNING] ${errText}`;
               const errIdx = rec.messages.findIndex((m) => m.id === assistantId);
               if (errIdx !== -1) {
                 const cur = rec.messages[errIdx]!;
                 rec.messages[errIdx] = {
                   ...cur,
-                  content: cur.content ? `${cur.content}\n\nApp-Server error: ${errText}` : `App-Server error: ${errText}`,
+                  content: cur.content ? `${cur.content}${errLine}` : errLine.trim(),
+                  segments: appendSegmentTextDelta(
+                    cur.segments,
+                    assistantId,
+                    cur.content ? errLine : errLine.trim(),
+                  ),
+                  toolCalls: cur.toolCalls?.map((tc) =>
+                    tc.status === "running"
+                      ? {
+                          ...tc,
+                          status: "error" as const,
+                          output: tc.output || errText,
+                          durationMs:
+                            tc.durationMs ??
+                            (tc.startedAt ? Math.max(0, Date.now() - tc.startedAt) : 0),
+                        }
+                      : tc,
+                  ),
                 };
               }
               this.emitEvent({
                 type: "session:delta",
-                payload: { sessionId, messageId: assistantId, delta: `App-Server error: ${errText}` },
+                payload: { sessionId, messageId: assistantId, delta: errLine },
               });
               rec.summary = {
                 ...rec.summary,
@@ -3530,6 +3712,10 @@ class DesktopMainRuntime {
           createdAt: Date.now(),
         };
         rec.queuedTurns.push(item);
+        this.emitEvent({
+          type: "session:queue",
+          payload: { sessionId, queuedTurns: [...rec.queuedTurns] },
+        });
         if (this.sidecar.getStatus().state === "ready" && rec.remoteSessionId) {
           await this.sidecar
             .request("session.steer", { sessionId: rec.remoteSessionId, instruction })
@@ -3547,6 +3733,10 @@ class DesktopMainRuntime {
           createdAt: Date.now(),
         };
         rec.queuedTurns.push(item);
+        this.emitEvent({
+          type: "session:queue",
+          payload: { sessionId, queuedTurns: [...rec.queuedTurns] },
+        });
         if (this.sidecar.getStatus().state === "ready" && rec.remoteSessionId) {
           await this.sidecar
             .request("session.followUp", { sessionId: rec.remoteSessionId, instruction })
@@ -3634,6 +3824,26 @@ class DesktopMainRuntime {
           await this.sidecar
             .request("session.abort", { sessionId: rec.remoteSessionId })
             .catch(() => undefined);
+        }
+        for (let mi = 0; mi < rec.messages.length; mi++) {
+          const msg = rec.messages[mi]!;
+          if (!msg.toolCalls?.some((tc) => tc.status === "running")) continue;
+          const nextTcs = msg.toolCalls.map((tc) => {
+            if (tc.status !== "running") return tc;
+            const fixed: ToolCallBlock = {
+              ...tc,
+              status: "error",
+              output: tc.output || "Aborted.",
+              durationMs:
+                tc.durationMs ?? (tc.startedAt ? Math.max(0, Date.now() - tc.startedAt) : 0),
+            };
+            this.emitEvent({
+              type: "session:tool",
+              payload: { sessionId, messageId: msg.id, toolCall: fixed },
+            });
+            return fixed;
+          });
+          rec.messages[mi] = { ...msg, toolCalls: nextTcs };
         }
         rec.summary = { ...rec.summary, status: "idle", updatedAt: Date.now() };
         this.schedulePersistSessions();
@@ -3994,12 +4204,53 @@ class DesktopMainRuntime {
       "session.setReasoningEffort": async ({ sessionId, reasoningEffort }) => {
         const rec = this.getSessionOrThrow(sessionId);
         rec.summary = { ...rec.summary, reasoningEffort, updatedAt: Date.now() };
+        this.workspace.updateSettings({
+          appearance: {
+            ...this.workspace.getSettings().appearance,
+            defaultReasoningEffort: reasoningEffort,
+          },
+        });
         this.schedulePersistSessions();
         if (this.sidecar.getStatus().state === "ready" && rec.remoteSessionId) {
           await this.sidecar
             .request("session.setReasoningEffort", {
               sessionId: rec.remoteSessionId,
               reasoningEffort,
+            })
+            .catch(() => undefined);
+        }
+        this.emitEvent({ type: "session:updated", payload: { session: rec.summary } });
+        return rec.summary;
+      },
+
+      "session.setAgentModels": async ({
+        sessionId,
+        subagentModel,
+        swarmModel,
+        subagentReasoningEffort,
+      }) => {
+        const rec = this.getSessionOrThrow(sessionId);
+        rec.summary = {
+          ...rec.summary,
+          ...(subagentModel !== undefined
+            ? { subagentModel: subagentModel || undefined }
+            : {}),
+          ...(swarmModel !== undefined ? { swarmModel: swarmModel || undefined } : {}),
+          ...(subagentReasoningEffort !== undefined
+            ? { subagentReasoningEffort: subagentReasoningEffort || undefined }
+            : {}),
+          updatedAt: Date.now(),
+        };
+        this.schedulePersistSessions();
+        if (this.sidecar.getStatus().state === "ready" && rec.remoteSessionId) {
+          await this.sidecar
+            .request("session.setAgentModels", {
+              sessionId: rec.remoteSessionId,
+              ...(subagentModel !== undefined ? { subagentModel: subagentModel ?? "" } : {}),
+              ...(swarmModel !== undefined ? { swarmModel: swarmModel ?? "" } : {}),
+              ...(subagentReasoningEffort !== undefined
+                ? { subagentReasoningEffort: subagentReasoningEffort ?? "" }
+                : {}),
             })
             .catch(() => undefined);
         }

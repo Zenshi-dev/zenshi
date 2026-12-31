@@ -4,6 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import type { ReasoningEffort } from "@zenshi/ai";
 import {
   composeToolGuards,
   createLocalTrustGuard,
@@ -140,6 +141,10 @@ export interface OrchestrationToolsetOptions {
   readonly parentSessionId: string;
   readonly cwd: string;
   readonly getModel: () => string;
+  readonly getSubagentModel?: () => string | undefined;
+  readonly getSwarmModel?: () => string | undefined;
+  readonly getReasoningEffort?: () => ReasoningEffort | undefined;
+  readonly getSubagentReasoningEffort?: () => ReasoningEffort | undefined;
   readonly streamFn: StreamGeneratorFn;
   readonly searchTools: readonly CoreTool[];
   readonly baseGuard?: ToolGuard;
@@ -252,6 +257,7 @@ interface LazySwarmModule {
     readonly stateDir: string;
     readonly title?: string;
     readonly defaultModel?: string;
+    readonly maxConcurrentWorkers?: number;
     readonly workerExecutor?: (ctx: {
       readonly name: string;
       readonly brief: string;
@@ -436,6 +442,11 @@ export function createOrchestrationToolset(
             type: "string",
             description: "Optional model or routing group override (defaults to parent model).",
           },
+          reasoningEffort: {
+            type: "string",
+            enum: ["none", "low", "medium", "high", "xhigh", "max"],
+            description: "Optional reasoning effort override for this subagent.",
+          },
         },
         required: ["typeName", "role", "prompt"],
         additionalProperties: false,
@@ -450,7 +461,12 @@ export function createOrchestrationToolset(
       const requestedModel =
         typeof args["model"] === "string" && args["model"].trim().length > 0
           ? args["model"].trim()
-          : options.getModel();
+          : (options.getSubagentModel?.() || options.getModel());
+      const rawEffort = typeof args["reasoningEffort"] === "string" ? args["reasoningEffort"].trim() : "";
+      const validEfforts = new Set<ReasoningEffort>(["none", "low", "medium", "high", "xhigh", "max"]);
+      const requestedEffort: ReasoningEffort | undefined = validEfforts.has(rawEffort as ReasoningEffort)
+        ? (rawEffort as ReasoningEffort)
+        : (options.getSubagentReasoningEffort?.() ?? options.getReasoningEffort?.());
 
       if (!promptText) {
         return { content: "Subagent 'prompt' must be non-empty.", isError: true };
@@ -507,6 +523,7 @@ export function createOrchestrationToolset(
       const childAgent = new ZenshiAgent({
         cwd: ctx.cwd,
         model: requestedModel,
+        ...(requestedEffort !== undefined ? { reasoningEffort: requestedEffort } : {}),
         session: childSession,
         streamFn: options.streamFn,
         extraTools: options.searchTools,
@@ -940,12 +957,18 @@ export function createOrchestrationToolset(
           repoRoot: resolvedDir,
           stateDir,
           title: "Zenshi Swarm Colony",
-          defaultModel: options.getModel(),
+          defaultModel: options.getSwarmModel?.() || options.getModel(),
+          maxConcurrentWorkers: 3,
           workerExecutor: async (wctx) => {
             options.onSwarmUpdate?.(resolvedDir);
             const workerSubId = `swarm_${wctx.name}_${Date.now().toString(36)}`;
             const startedAt = Date.now();
-            const workerModel = wctx.model ?? options.getModel();
+            const workerModel =
+              wctx.model && wctx.model !== "inherit" && wctx.model !== "default"
+                ? wctx.model
+                : (options.getSwarmModel?.() || options.getModel());
+            const workerEffort =
+              options.getSubagentReasoningEffort?.() ?? options.getReasoningEffort?.();
             const workerTranscript: SubagentTranscriptItem[] = [
               {
                 id: `${workerSubId}_u0`,
@@ -986,6 +1009,7 @@ export function createOrchestrationToolset(
             const workerAgent = new ZenshiAgent({
               cwd: wctx.workspacePath,
               model: workerModel,
+              ...(workerEffort !== undefined ? { reasoningEffort: workerEffort } : {}),
               session: workerSession,
               streamFn: options.streamFn,
               extraTools: options.searchTools,

@@ -9,6 +9,7 @@ import { promisify } from "node:util";
 import {
   inferDesktopModelContextWindow,
   type AppIconId,
+  type BillingMode,
   type ContextMentionCandidate,
   DesktopEvent,
   DesktopSettings,
@@ -257,6 +258,7 @@ export function createDefaultSettings(): DesktopSettings {
       smoothCaret: true,
       streamChoreography: true,
       autoMemory: true,
+      shareAgentsAcrossSessions: false,
       appIcon: "portrait-light",
       conversationWidth: "760px",
       zoomLevel: 0,
@@ -2404,9 +2406,17 @@ export class WorkspaceService {
     readonly baseUrl: string;
     readonly model: string;
     readonly apiKey?: string;
+    readonly authMode?: "auto" | "api-key" | "bearer" | "oauth";
+    readonly headers?: Readonly<Record<string, string>>;
+    readonly billing?: BillingMode;
+    readonly proxyUrl?: string;
   }): Promise<EndpointTestResult> {
     const startedAt = Date.now();
-    const cleanBase = params.baseUrl.trim().replace(/\/+$/, "");
+    const rawBase = params.baseUrl.trim().replace(/\/+$/, "");
+    // Strip pasted full endpoint suffixes so probing /models or /messages never doubles paths.
+    const cleanBase = rawBase
+      .replace(/\/(?:chat\/completions|responses|messages|models)$/i, "")
+      .replace(/\/+$/, "");
     if (!cleanBase) {
       return {
         ok: false,
@@ -2437,23 +2447,36 @@ export class WorkspaceService {
               ? process.env["GEMINI_API_KEY"]
               : process.env["OPENAI_API_KEY"];
 
+    const effectiveAuthMode = params.authMode ?? storedMatch?.authMode ?? "auto";
+    const effectiveBilling = params.billing ?? storedMatch?.billing;
     let probeUrl = `${cleanBase}/models`;
-    const headers: Record<string, string> = { Accept: "application/json" };
+    const headers: Record<string, string> = {
+      Accept: "application/json",
+      ...(storedMatch?.headers ?? {}),
+      ...(params.headers ?? {}),
+    };
 
     if (params.dialect === "anthropic-messages") {
       probeUrl = cleanBase.endsWith("/v1") ? `${cleanBase}/models` : `${cleanBase}/v1/models`;
       headers["anthropic-version"] = "2023-06-01";
       if (key) {
-        if (key.startsWith("sk-ant-oat")) {
+        const useOAuth =
+          effectiveAuthMode === "oauth" ||
+          (effectiveAuthMode === "auto" &&
+            (key.startsWith("sk-ant-oat") || effectiveBilling === "subscription"));
+        const useBearer = effectiveAuthMode === "bearer";
+        if (useOAuth) {
           headers["Authorization"] = `Bearer ${key}`;
           headers["anthropic-beta"] = "oauth-2025-04-20";
+        } else if (useBearer) {
+          headers["Authorization"] = `Bearer ${key}`;
         } else {
           headers["x-api-key"] = key;
         }
       }
     } else if (params.dialect === "gemini") {
       const root = cleanBase.endsWith("/v1beta") ? cleanBase : `${cleanBase}/v1beta`;
-      if (key && key.startsWith("ya29.")) {
+      if (key && (key.startsWith("ya29.") || effectiveAuthMode === "bearer" || effectiveAuthMode === "oauth")) {
         probeUrl = `${root}/models`;
         headers["Authorization"] = `Bearer ${key}`;
       } else {
@@ -2599,14 +2622,19 @@ export class WorkspaceService {
         };
       }
 
-      // Relay fallback: many OpenAI/Anthropic/Responses relays omit GET /models (404/405).
-      // Probe actual inference endpoint with a 1-token ping when a model ID is supplied.
+      // Relay fallback: many OpenAI/Anthropic/Responses relays omit or restrict GET /models (400/403/404/405/501).
+      // Probe actual inference endpoint with a 1-token ping when a real model ID is supplied.
+      const cleanModel = params.model?.trim() ?? "";
       if (
-        (probeRes.status === 404 || probeRes.status === 405) &&
-        params.model &&
-        params.model.trim().length > 0
+        (probeRes.status === 400 ||
+          probeRes.status === 403 ||
+          probeRes.status === 404 ||
+          probeRes.status === 405 ||
+          probeRes.status === 501) &&
+        cleanModel.length > 0 &&
+        cleanModel.toLowerCase() !== "auto"
       ) {
-        const modelId = params.model.trim();
+        const modelId = cleanModel;
         let chatUrl = "";
         let chatBody = "";
         const postHeaders: Record<string, string> = {
@@ -3409,6 +3437,12 @@ export class WorkspaceService {
     return {
       active,
       goal,
+      cwd: root,
+      ...(typeof planRaw?.["sessionId"] === "string"
+        ? { sessionId: planRaw["sessionId"] }
+        : typeof membersRaw?.["sessionId"] === "string"
+          ? { sessionId: membersRaw["sessionId"] }
+          : {}),
       updatedAt: Date.now(),
       threads,
       members,

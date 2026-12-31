@@ -698,10 +698,11 @@ describe("Frontier Studio UI & Zero-Lag Topology Upgrades", () => {
       </I18nProvider>,
     );
 
-    expect(interleavedHtml).toContain('data-testid="semantic-exploration-group"');
-    expect(interleavedHtml).toContain("已读取 1 个文件 · 检索 1 处");
-    expect(interleavedHtml).toContain('data-testid="studio-file-diff-card"');
-    expect(interleavedHtml).not.toContain('data-testid="inline-diff-viewer"');
+    // Completed multi-step turns collapse intermediate thinking + tool segments into one summary row.
+    expect(interleavedHtml).toContain('data-testid="worked-summary-group"');
+    expect(interleavedHtml).toContain("已工作");
+    expect(interleavedHtml).toContain('aria-expanded="false"');
+    expect(interleavedHtml).toContain("已完成无损重构。");
     expect(interleavedHtml).toContain("本轮变更");
 
     const expandedDiffHtml = renderToStaticMarkup(
@@ -710,9 +711,9 @@ describe("Frontier Studio UI & Zero-Lag Topology Upgrades", () => {
       </I18nProvider>,
     );
     expect(expandedDiffHtml).toContain("展开 5 行未改动代码");
-    // Verify chronological order in rendered DOM: first text segment precedes studio-file-diff-card
-    expect(interleavedHtml.indexOf("我先读取两个核心文件")).toBeLessThan(
-      interleavedHtml.indexOf('data-testid="studio-file-diff-card"'),
+    // Summary row precedes final settled prose.
+    expect(interleavedHtml.indexOf('data-testid="worked-summary-group"')).toBeLessThan(
+      interleavedHtml.indexOf("已完成无损重构。"),
     );
 
     // Verify Compaction Timeline Divider, Inline Todo Checklist, and Borderless User Bubble

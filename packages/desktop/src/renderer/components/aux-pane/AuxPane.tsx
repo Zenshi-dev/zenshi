@@ -15,6 +15,7 @@ import {
   FileText,
   Globe,
   Layers,
+  Menu,
   MessageSquarePlus,
   MoreVertical,
   Network,
@@ -33,7 +34,9 @@ import type {
   BrowserSnapshotState,
   ExtensionSourceSnapshot,
   McpConnectionTestResult,
+  ModelEndpointConfig,
   PluginCatalogItem,
+  ReasoningEffort,
   ResolvedTheme,
   SubagentItem,
   SwarmOverviewSnapshot,
@@ -69,6 +72,15 @@ export interface AuxPaneProps {
   readonly activeCwd?: string;
   readonly swarm: SwarmOverviewSnapshot;
   readonly subagents: readonly SubagentItem[];
+  readonly endpoints?: readonly ModelEndpointConfig[];
+  readonly activeSubagentModel?: string;
+  readonly activeSwarmModel?: string;
+  readonly activeSubagentEffort?: ReasoningEffort;
+  readonly onUpdateAgentModels?: (next: {
+    readonly subagentModel?: string | null;
+    readonly swarmModel?: string | null;
+    readonly subagentReasoningEffort?: ReasoningEffort | null;
+  }) => void;
   readonly tasks?: readonly BackgroundTaskItem[];
   readonly backgroundTasks?: readonly BackgroundTaskItem[];
   readonly artifacts: readonly ArtifactSummary[];
@@ -206,6 +218,11 @@ export function AuxPane(props: AuxPaneProps) {
     activeCwd,
     swarm,
     subagents,
+    endpoints = [],
+    activeSubagentModel,
+    activeSwarmModel,
+    activeSubagentEffort,
+    onUpdateAgentModels,
     tasks,
     backgroundTasks,
     artifacts,
@@ -250,6 +267,8 @@ export function AuxPane(props: AuxPaneProps) {
   const [omniboxQuery, setOmniboxQuery] = useState("");
   const [pluginsSubmenuOpen, setPluginsSubmenuOpen] = useState(false);
   const [customizeMenuOpen, setCustomizeMenuOpen] = useState(false);
+  const [tabMenuOpen, setTabMenuOpen] = useState(false);
+  const tabMenuRef = useRef<HTMLDivElement | null>(null);
   const [enabledSections, setEnabledSections] = useState<{
     readonly artifacts: boolean;
     readonly subagents: boolean;
@@ -267,9 +286,16 @@ export function AuxPane(props: AuxPaneProps) {
   const customizeMenuRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
-    if (!pluginsSubmenuOpen && !customizeMenuOpen) return;
+    if (!pluginsSubmenuOpen && !customizeMenuOpen && !tabMenuOpen) return;
     const onDocDown = (ev: MouseEvent) => {
       const target = ev.target as Node;
+      if (
+        tabMenuOpen &&
+        tabMenuRef.current &&
+        !tabMenuRef.current.contains(target)
+      ) {
+        setTabMenuOpen(false);
+      }
       if (
         pluginsSubmenuOpen &&
         pluginsMenuRef.current &&
@@ -287,7 +313,7 @@ export function AuxPane(props: AuxPaneProps) {
     };
     document.addEventListener("mousedown", onDocDown);
     return () => document.removeEventListener("mousedown", onDocDown);
-  }, [pluginsSubmenuOpen, customizeMenuOpen]);
+  }, [pluginsSubmenuOpen, customizeMenuOpen, tabMenuOpen]);
   const [sideQuestionInput, setSideQuestionInput] = useState("");
   const [sideQuestionHistory, setSideQuestionHistory] = useState<
     readonly { readonly id: string; readonly q: string; readonly a: string }[]
@@ -948,10 +974,10 @@ export function AuxPane(props: AuxPaneProps) {
             </div>
           </div>
         ) : (
-          /* Active Sub-Surface View with Clean Single-Line Header */
+          /* Active Sub-Surface View with Clean Single-Line Header + Hamburger Menu */
           <>
-            <header className="flex h-10 shrink-0 items-center justify-between gap-1 border-b border-zenshi-border px-2">
-              <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
+            <header className="relative flex h-10 shrink-0 items-center justify-between gap-2 border-b border-zenshi-border px-2">
+              <div className="flex min-w-0 flex-1 items-center gap-1.5">
                 <button
                   type="button"
                   onClick={() => onTabChange("launcher")}
@@ -962,44 +988,86 @@ export function AuxPane(props: AuxPaneProps) {
                   <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
                 </button>
 
-                <div
-                  role="tablist"
-                  aria-label="Auxiliary pane surfaces"
-                  className="flex min-w-0 items-center gap-0.5 overflow-x-auto"
-                >
-                  {AUX_TABS.map((tab) => {
-                    const Icon = tab.icon;
-                    const isSelected = activeTab === tab.id;
-                    const count = badgeCounts[tab.id];
-                    const tabLabel = t(tab.labelKey);
-
+                <div ref={tabMenuRef} className="relative flex min-w-0 items-center gap-1">
+                  {(() => {
+                    const currentMeta = AUX_TABS.find((tb) => tb.id === activeTab);
+                    const CurrentIcon = currentMeta?.icon ?? Layers;
+                    const currentCount = currentMeta ? badgeCounts[currentMeta.id] : 0;
+                    const totalAlerts = Object.values(badgeCounts).reduce((a, b) => a + b, 0);
                     return (
-                      <button
-                        key={tab.id}
-                        role="tab"
-                        type="button"
-                        id={`zenshi-aux-tab-${tab.id}`}
-                        aria-selected={isSelected}
-                        aria-controls={`zenshi-aux-panel-${tab.id}`}
-                        tabIndex={isSelected ? 0 : -1}
-                        onClick={() => onTabChange(tab.id)}
-                        title={tabLabel}
-                        className={`inline-flex h-7 shrink-0 items-center gap-1 rounded-md px-2 text-xs transition-colors duration-150 motion-reduce:transition-none ${
-                          isSelected
-                            ? "bg-[var(--zenshi-fill-muted)] font-medium text-zenshi-fg"
-                            : "text-zenshi-muted hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg"
-                        }`}
-                      >
-                        <Icon className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                        <span>{tabLabel}</span>
-                        {count > 0 ? (
-                          <span className="font-mono text-[11px] tabular-nums text-zenshi-muted">
-                            {count}
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => setTabMenuOpen((v) => !v)}
+                          aria-haspopup="menu"
+                          aria-expanded={tabMenuOpen}
+                          data-testid="aux-tab-hamburger-trigger"
+                          className="inline-flex h-7 max-w-full items-center gap-1.5 rounded-md px-2 text-xs font-medium text-zenshi-fg transition-colors duration-150 hover:bg-[var(--zenshi-hover)] focus-visible:ring-2 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none"
+                        >
+                          <Menu className="h-3.5 w-3.5 shrink-0 text-zenshi-muted" aria-hidden="true" />
+                          <CurrentIcon className="h-3.5 w-3.5 shrink-0 text-zenshi-primary" aria-hidden="true" />
+                          <span className="truncate">
+                            {currentMeta ? t(currentMeta.labelKey) : t("aux.launcher")}
                           </span>
+                          {currentCount > 0 ? (
+                            <span className="font-mono text-[11px] tabular-nums text-zenshi-muted">
+                              {currentCount}
+                            </span>
+                          ) : totalAlerts > 0 ? (
+                            <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-zenshi-primary" aria-hidden="true" />
+                          ) : null}
+                        </button>
+                        {tabMenuOpen ? (
+                          <div
+                            role="menu"
+                            aria-label="Auxiliary pane surfaces"
+                            data-testid="aux-tab-hamburger-menu"
+                            className="zenshi-menu absolute left-0 top-full z-40 mt-1 w-52 rounded-xl border border-zenshi-border-strong bg-zenshi-card p-1"
+                            style={{ boxShadow: "var(--zenshi-shadow-md)" }}
+                          >
+                            {AUX_TABS.map((tab) => {
+                              const Icon = tab.icon;
+                              const isSelected = activeTab === tab.id;
+                              const count = badgeCounts[tab.id];
+                              const tabLabel = t(tab.labelKey);
+                              return (
+                                <button
+                                  key={tab.id}
+                                  role="menuitem"
+                                  type="button"
+                                  id={`zenshi-aux-tab-${tab.id}`}
+                                  onClick={() => {
+                                    onTabChange(tab.id);
+                                    setTabMenuOpen(false);
+                                  }}
+                                  className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors duration-150 motion-reduce:transition-none ${
+                                    isSelected
+                                      ? "bg-[var(--zenshi-fill-muted)] font-medium text-zenshi-fg"
+                                      : "text-zenshi-fg-secondary hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg"
+                                  }`}
+                                >
+                                  <span className="inline-flex min-w-0 items-center gap-2">
+                                    <Icon className="h-3.5 w-3.5 shrink-0 text-zenshi-muted" aria-hidden="true" />
+                                    <span className="truncate">{tabLabel}</span>
+                                  </span>
+                                  <span className="inline-flex shrink-0 items-center gap-1.5">
+                                    {count > 0 ? (
+                                      <span className="font-mono text-[11px] tabular-nums text-zenshi-muted">
+                                        {count}
+                                      </span>
+                                    ) : null}
+                                    {isSelected ? (
+                                      <Check className="h-3.5 w-3.5 text-zenshi-primary" aria-hidden="true" />
+                                    ) : null}
+                                  </span>
+                                </button>
+                              );
+                            })}
+                          </div>
                         ) : null}
-                      </button>
+                      </>
                     );
-                  })}
+                  })()}
                 </div>
               </div>
 
@@ -1232,10 +1300,27 @@ export function AuxPane(props: AuxPaneProps) {
 
               {activeTab === "editor" ? null : null}
               {activeTab === "swarm" ? (
-                <SwarmTab swarm={swarm} onRefresh={onRefreshSwarm} />
+                <SwarmTab
+                  swarm={swarm}
+                  endpoints={endpoints}
+                  activeSwarmModel={activeSwarmModel}
+                  onUpdateSwarmModel={
+                    onUpdateAgentModels
+                      ? (model) => onUpdateAgentModels({ swarmModel: model })
+                      : undefined
+                  }
+                  onRefresh={onRefreshSwarm}
+                />
               ) : null}
               {activeTab === "subagents" ? (
-                <SubagentsTab subagents={subagents} onOpenTranscript={transcriptHandler} />
+                <SubagentsTab
+                  subagents={subagents}
+                  endpoints={endpoints}
+                  activeSubagentModel={activeSubagentModel}
+                  activeSubagentEffort={activeSubagentEffort}
+                  onUpdateAgentModels={onUpdateAgentModels}
+                  onOpenTranscript={transcriptHandler}
+                />
               ) : null}
               {activeTab === "tasks" ? (
                 <TasksTab

@@ -26,6 +26,7 @@ import {
   X,
 } from "lucide-react";
 import type {
+  ModelEndpointConfig,
   SwarmBoardMessageItem,
   SwarmMemberItem,
   SwarmMemberState,
@@ -34,9 +35,13 @@ import type {
   SwarmScreenshotItem,
 } from "../../../shared/contracts.js";
 import { useI18n } from "../../lib/i18n.js";
+import { formatModelDisplayName } from "../../lib/model-display.js";
 
 export interface SwarmTabProps {
   readonly swarm: SwarmOverviewSnapshot;
+  readonly endpoints?: readonly ModelEndpointConfig[];
+  readonly activeSwarmModel?: string;
+  readonly onUpdateSwarmModel?: (model: string | null) => void;
   readonly onRefresh?: () => void;
 }
 
@@ -547,7 +552,7 @@ export function ZenshiSwarmUnitSprite({
   const bodyFill = isOffline
     ? "var(--zenshi-muted)"
     : isCoordinator
-      ? "var(--zenshi-primary)"
+      ? "var(--zenshi-warning)"
       : "var(--zenshi-mascot-body)";
   const hiFill = isOffline ? "var(--zenshi-border-strong)" : "var(--zenshi-mascot-highlight)";
   const shadeFill = isOffline ? "var(--zenshi-border)" : "var(--zenshi-mascot-shade)";
@@ -671,7 +676,13 @@ type BoardFilterMode = "all" | "done" | "stall";
 type SwarmSubView = "colony" | "topology" | "board" | "raw";
 type RawFileId = "members.json" | "board.jsonl" | "plan.json";
 
-export function SwarmTab({ swarm, onRefresh }: SwarmTabProps) {
+export function SwarmTab({
+  swarm,
+  endpoints = [],
+  activeSwarmModel,
+  onUpdateSwarmModel,
+  onRefresh,
+}: SwarmTabProps) {
   const { t, locale } = useI18n();
   const isZh = locale.startsWith("zh");
   const [subView, setSubView] = useState<SwarmSubView>("colony");
@@ -977,79 +988,118 @@ export function SwarmTab({ swarm, onRefresh }: SwarmTabProps) {
                   <p className="text-xs text-zenshi-muted">{t("swarm.noMembers")}</p>
                 </div>
               ) : (
-                <div className="divide-y divide-zenshi-border rounded-md border border-zenshi-border bg-[var(--zenshi-fill-subtle)]">
-                  {visibleMembers.map((member) => {
-                    const isSelected = selectedAgent === member.name;
-                    const isCoord =
-                      member.name.toLowerCase() === "coordinator" ||
-                      member.role.toLowerCase().includes("coordinator");
-                    return (
-                      <button
-                        key={member.name}
-                        type="button"
-                        onClick={() =>
-                          setSelectedAgent((prev) => (prev === member.name ? null : member.name))
-                        }
-                        className={`flex w-full items-center justify-between gap-2.5 px-2.5 py-2 text-left transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none ${
-                          isSelected ? "bg-[var(--zenshi-fill-muted)]" : "hover:bg-[var(--zenshi-hover)]"
-                        }`}
+                <div className="space-y-1.5">
+                  {onUpdateSwarmModel && endpoints.length > 0 ? (
+                    <div className="flex items-center justify-between gap-2 pb-0.5 text-[11px] text-zenshi-muted">
+                      <span>{isZh ? "当前会话蜂群模型" : "Session swarm model"}</span>
+                      <select
+                        value={activeSwarmModel ?? ""}
+                        onChange={(e) => onUpdateSwarmModel(e.target.value || null)}
+                        aria-label={isZh ? "切换当前会话蜂群模型" : "Switch session swarm model"}
+                        className="h-6 max-w-[180px] rounded-md border border-zenshi-border bg-zenshi-card px-1.5 font-mono text-[11px] text-zenshi-fg focus-visible:ring-2 focus-visible:ring-[var(--zenshi-focus-ring)]"
                       >
-                        <div className="flex min-w-0 flex-1 items-center gap-2">
-                          <div className="shrink-0">
-                            <ZenshiSwarmUnitSprite state={member.state} isCoordinator={isCoord} />
-                          </div>
-                          <div className="min-w-0 flex-1">
-                            <div className="flex flex-wrap items-center gap-1.5">
-                              <span
-                                className="inline-block h-2 w-2 shrink-0 rounded-full"
-                                style={{ backgroundColor: getMemberDotColor(member.state) }}
-                              />
-                              <span className="font-mono text-xs font-medium text-zenshi-fg">
-                                {member.name}
-                              </span>
-                              <span className="shrink-0 text-[11px] text-zenshi-muted">
-                                {stateLabel(member.state)}
-                              </span>
-                              {member.forkedFrom ? (
-                                <span className="font-mono text-[11px] text-zenshi-muted">
-                                  fork:@{member.forkedFrom}
-                                </span>
-                              ) : null}
-                              {member.channels?.map((ch) => (
+                        <option value="">{isZh ? "跟随主对话" : "Follow main"}</option>
+                        {endpoints
+                          .filter((ep) => ep.enabled)
+                          .map((ep) => (
+                            <option key={ep.id} value={`model/${ep.id}`}>
+                              {ep.model || ep.label}
+                            </option>
+                          ))}
+                      </select>
+                    </div>
+                  ) : null}
+                  <div className="divide-y divide-zenshi-border overflow-hidden rounded-md border border-zenshi-border bg-[var(--zenshi-fill-subtle)]">
+                    {visibleMembers.map((member) => {
+                      const isSelected = selectedAgent === member.name;
+                      const isCoord =
+                        member.name.toLowerCase() === "coordinator" ||
+                        member.role.toLowerCase().includes("coordinator");
+                      const readableModel = formatModelDisplayName(member.model, endpoints);
+                      return (
+                        <button
+                          key={member.name}
+                          type="button"
+                          onClick={() =>
+                            setSelectedAgent((prev) => (prev === member.name ? null : member.name))
+                          }
+                          className={`flex w-full items-center justify-between gap-2.5 px-2.5 py-2 text-left transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none ${
+                            isCoord
+                              ? "border-l-2 border-l-[var(--zenshi-warning)] bg-[var(--zenshi-fill-muted)]"
+                              : "border-l-2 border-l-transparent"
+                          } ${
+                            isSelected ? "bg-[var(--zenshi-fill-muted)]" : "hover:bg-[var(--zenshi-hover)]"
+                          }`}
+                        >
+                          <div className="flex min-w-0 flex-1 items-center gap-2">
+                            <div className="shrink-0">
+                              <ZenshiSwarmUnitSprite state={member.state} isCoordinator={isCoord} />
+                            </div>
+                            <div className="min-w-0 flex-1">
+                              <div className="flex flex-wrap items-center gap-1.5">
                                 <span
-                                  key={ch}
-                                  className="font-mono text-[11px] text-zenshi-primary"
-                                >
-                                  #{ch}
+                                  className="inline-block h-2 w-2 shrink-0 rounded-full"
+                                  style={{ backgroundColor: getMemberDotColor(member.state) }}
+                                />
+                                <span className="font-mono text-xs font-medium text-zenshi-fg">
+                                  {member.name}
                                 </span>
-                              ))}
-                            </div>
-                            <div
-                              className="mt-0.5 truncate text-[11px]"
-                              style={{
-                                color:
-                                  member.state === "working"
-                                    ? "var(--zenshi-primary)"
-                                    : "var(--zenshi-muted)",
-                              }}
-                            >
-                              {member.taskSummary || member.role}
+                                <span
+                                  className={`shrink-0 rounded px-1.5 py-0.5 text-[11px] font-medium ${
+                                    isCoord
+                                      ? "border border-zenshi-border-strong bg-zenshi-card text-zenshi-warning"
+                                      : "text-zenshi-muted"
+                                  }`}
+                                >
+                                  {isCoord ? (isZh ? "主控" : "Lead") : isZh ? "子代理" : "Worker"}
+                                </span>
+                                <span className="shrink-0 text-[11px] text-zenshi-muted">
+                                  {stateLabel(member.state)}
+                                </span>
+                                {member.forkedFrom ? (
+                                  <span className="font-mono text-[11px] text-zenshi-muted">
+                                    fork:@{member.forkedFrom}
+                                  </span>
+                                ) : null}
+                                {member.channels?.map((ch) => (
+                                  <span
+                                    key={ch}
+                                    className="font-mono text-[11px] text-zenshi-primary"
+                                  >
+                                    #{ch}
+                                  </span>
+                                ))}
+                              </div>
+                              <div
+                                className="mt-0.5 truncate text-[11px]"
+                                style={{
+                                  color:
+                                    member.state === "working"
+                                      ? "var(--zenshi-primary)"
+                                      : "var(--zenshi-muted)",
+                                }}
+                              >
+                                {member.taskSummary || member.role}
+                              </div>
                             </div>
                           </div>
-                        </div>
 
-                        <div className="flex shrink-0 flex-col items-end gap-0.5">
-                          <span className="inline-flex items-center gap-1 rounded border border-zenshi-border px-1.5 py-0.5 font-mono text-[11px] text-zenshi-muted">
-                            <GitBranch className="h-3 w-3" />
-                            <span>{member.branch ?? member.workspaceMode}</span>
-                          </span>
-                          <span className="font-mono text-[11px] text-zenshi-muted">
-                            {member.model}
-                          </span>
-                        </div>
-                      </button>
-                    );
-                  })}
+                          <div className="flex shrink-0 flex-col items-end gap-0.5">
+                            <span className="inline-flex items-center gap-1 rounded border border-zenshi-border px-1.5 py-0.5 font-mono text-[11px] text-zenshi-muted">
+                              <GitBranch className="h-3 w-3" />
+                              <span>{member.branch ?? member.workspaceMode}</span>
+                            </span>
+                            <span
+                              className="max-w-[128px] truncate font-mono text-[11px] text-zenshi-fg-secondary"
+                              title={member.model}
+                            >
+                              {readableModel}
+                            </span>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
                 </div>
               )}
             </section>

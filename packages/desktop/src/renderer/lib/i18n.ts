@@ -1095,7 +1095,7 @@ export const ZH_CN_MESSAGES: Readonly<Record<TranslationKey, string>> = Object.f
   "composer.thinkLow": "低",
   "composer.thinkMed": "中",
   "composer.thinkHigh": "高",
-  "composer.thinkMax": "极高",
+  "composer.thinkMax": "最大",
   "composer.contextTitle": "上下文窗口占用明细",
   "composer.contextSystem": "系统前缀与内核",
   "composer.contextTools": "工具 Schema ({count} 个)",

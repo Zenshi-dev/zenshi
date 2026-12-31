@@ -7,12 +7,25 @@ import {
   ExternalLink,
   Search,
 } from "lucide-react";
-import type { SubagentItem } from "../../../shared/contracts.js";
+import type {
+  ModelEndpointConfig,
+  ReasoningEffort,
+  SubagentItem,
+} from "../../../shared/contracts.js";
 import { useI18n } from "../../lib/i18n.js";
+import { formatModelDisplayName } from "../../lib/model-display.js";
 import { StatusRing } from "../chrome/TitleBar.js";
 
 export interface SubagentsTabProps {
   readonly subagents: readonly SubagentItem[];
+  readonly endpoints?: readonly ModelEndpointConfig[];
+  readonly activeSubagentModel?: string;
+  readonly activeSubagentEffort?: ReasoningEffort;
+  readonly onUpdateAgentModels?: (next: {
+    readonly subagentModel?: string | null;
+    readonly swarmModel?: string | null;
+    readonly subagentReasoningEffort?: ReasoningEffort | null;
+  }) => void;
   readonly onOpenTranscript?: (subagent: SubagentItem) => void;
 }
 
@@ -47,8 +60,16 @@ function getStatusColor(status: SubagentItem["status"]): string {
   }
 }
 
-export function SubagentsTab({ subagents, onOpenTranscript }: SubagentsTabProps) {
-  const { t } = useI18n();
+export function SubagentsTab({
+  subagents,
+  endpoints = [],
+  activeSubagentModel,
+  activeSubagentEffort,
+  onUpdateAgentModels,
+  onOpenTranscript,
+}: SubagentsTabProps) {
+  const { t, locale } = useI18n();
+  const isZh = locale.startsWith("zh");
   const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
   const [query, setQuery] = useState("");
   const [collapsedSessions, setCollapsedSessions] = useState<Readonly<Record<string, boolean>>>({});
@@ -128,6 +149,45 @@ export function SubagentsTab({ subagents, onOpenTranscript }: SubagentsTabProps)
             </div>
           </div>
         </div>
+
+        {/* Per-session Subagent Model & Reasoning Effort Quick Switch */}
+        {onUpdateAgentModels && endpoints.length > 0 ? (
+          <div className="mt-2.5 flex flex-wrap items-center gap-1.5 border-t border-zenshi-border pt-2 text-[11px] text-zenshi-muted">
+            <select
+              value={activeSubagentModel ?? ""}
+              onChange={(e) => onUpdateAgentModels({ subagentModel: e.target.value || null })}
+              aria-label={isZh ? "切换当前会话子代理模型" : "Switch session subagent model"}
+              className="h-6 min-w-0 flex-1 rounded-md border border-zenshi-border bg-zenshi-card px-1.5 font-mono text-[11px] text-zenshi-fg focus-visible:ring-2 focus-visible:ring-[var(--zenshi-focus-ring)]"
+            >
+              <option value="">{isZh ? "子代理模型：跟随主对话" : "Model: Follow main"}</option>
+              {endpoints
+                .filter((ep) => ep.enabled)
+                .map((ep) => (
+                  <option key={ep.id} value={`model/${ep.id}`}>
+                    {ep.model || ep.label}
+                  </option>
+                ))}
+            </select>
+            <select
+              value={activeSubagentEffort ?? ""}
+              onChange={(e) =>
+                onUpdateAgentModels({
+                  subagentReasoningEffort: (e.target.value || null) as ReasoningEffort | null,
+                })
+              }
+              aria-label={isZh ? "子代理推理档位" : "Subagent reasoning effort"}
+              className="h-6 rounded-md border border-zenshi-border bg-zenshi-card px-1.5 text-[11px] text-zenshi-fg focus-visible:ring-2 focus-visible:ring-[var(--zenshi-focus-ring)]"
+            >
+              <option value="">{isZh ? "档位：跟随主对话" : "Effort: Inherit"}</option>
+              <option value="none">{isZh ? "关闭" : "Off"}</option>
+              <option value="low">{isZh ? "低" : "Low"}</option>
+              <option value="medium">{isZh ? "中" : "Medium"}</option>
+              <option value="high">{isZh ? "高" : "High"}</option>
+              <option value="xhigh">{isZh ? "极高" : "XHigh"}</option>
+              <option value="max">{isZh ? "最大" : "Max"}</option>
+            </select>
+          </div>
+        ) : null}
 
         {/* Search & Status Filter */}
         <div className="mt-3 flex items-center gap-2">
@@ -230,7 +290,10 @@ export function SubagentsTab({ subagents, onOpenTranscript }: SubagentsTabProps)
                                   </span>
                                 </div>
                                 <div className="mt-0.5 truncate text-[11px] text-zenshi-muted">
-                                  {sub.role} · <span className="font-mono">{sub.model}</span>
+                                  {sub.role} ·{" "}
+                                  <span className="font-mono text-zenshi-fg-secondary" title={sub.model}>
+                                    {formatModelDisplayName(sub.model, endpoints)}
+                                  </span>
                                 </div>
                               </div>
 

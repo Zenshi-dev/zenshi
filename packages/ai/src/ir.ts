@@ -12,7 +12,7 @@ export type ProtocolDialect =
   | "anthropic-messages"
   | "gemini";
 
-export type ReasoningEffort = "none" | "low" | "medium" | "high" | "max";
+export type ReasoningEffort = "none" | "low" | "medium" | "high" | "xhigh" | "max";
 
 export type MessageRole = "system" | "user" | "assistant" | "tool";
 

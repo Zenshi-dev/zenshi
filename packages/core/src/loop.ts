@@ -90,7 +90,7 @@ export type AgentEvent =
       readonly name: string;
       readonly reason: string;
     }
-  | { readonly type: "steering_injected"; readonly text: string }
+  | { readonly type: "steering_injected"; readonly text: string; readonly texts?: readonly string[] }
   | { readonly type: "followup_started"; readonly text: string }
   | {
       readonly type: "compaction_start";
@@ -1073,6 +1073,16 @@ export async function* runAgentLoop(
     }
 
     if (turnError || turnStopReason === "error" || turnStopReason === "cancelled") {
+      if (!turnError && turnStopReason === "error") {
+        yield {
+          type: "error",
+          error: {
+            code: "UPSTREAM_STREAM_ERROR",
+            message: "Model turn ended unexpectedly with stopReason=error.",
+            retryable: true,
+          },
+        };
+      }
       yield {
         type: "turn_end",
         turnIndex,
@@ -1279,64 +1289,78 @@ export async function* runAgentLoop(
         }
       }
 
-      // Phase 2: Concurrent execution across the prepared batch via Promise.all
-      const outcomes = await Promise.all(
-        preparedBatch.map(async (slot) => {
-          const startedAt = Date.now();
-          if (slot.immediateError || !slot.tool) {
-            return {
-              slot,
-              result: slot.immediateError ?? { content: "Tool unavailable.", isError: true },
-              durationMs: 0,
-            };
-          }
-
-          let result: ToolResult;
-          try {
-            const extraCtx = config.toolContextProvider?.({
-              id: slot.tc.id,
-              name: slot.tc.name,
-              args: slot.effectiveArgs,
-            });
-            result = await slot.tool.execute(slot.effectiveArgs, {
-              ...(extraCtx ?? {}),
-              cwd,
-              ...(config.signal !== undefined ? { signal: config.signal } : {}),
-              ...(config.outputBudget !== undefined ? { outputBudget: config.outputBudget } : {}),
-              ...(config.onToolOutputDelta !== undefined
-                ? {
-                    onOutputDelta: (chunk: string, stream: "stdout" | "stderr") => {
-                      config.onToolOutputDelta?.({
-                        type: "tool_output_delta",
-                        id: slot.tc.id,
-                        name: slot.tc.name,
-                        chunk,
-                        stream,
-                      });
-                    },
-                  }
-                : {}),
-            });
-          } catch (err) {
-            const msg = err instanceof Error ? err.message : String(err);
-            result = { content: `Tool "${slot.tc.name}" threw error: ${msg}`, isError: true };
-          }
-
-          const durationMs = Date.now() - startedAt;
-          if (toolGuard.afterToolCall) {
-            try {
-              const modifiedResult = await toolGuard.afterToolCall({
-                ...slot.hookCtx,
-                result,
-                durationMs,
-              });
-              if (modifiedResult) result = modifiedResult;
-            } catch {
-              // Preserve tool result if after-hook fails
+      // Phase 2: Bounded concurrent execution across the prepared batch (caps parallel bursts)
+      const MAX_PARALLEL_TOOL_CONCURRENCY = 4;
+      const outcomes = new Array<{
+        readonly slot: PreparedToolSlot;
+        readonly result: ToolResult;
+        readonly durationMs: number;
+      }>(preparedBatch.length);
+      let nextSlotIdx = 0;
+      const workerCount = Math.min(MAX_PARALLEL_TOOL_CONCURRENCY, preparedBatch.length);
+      await Promise.all(
+        Array.from({ length: workerCount }, async () => {
+          while (true) {
+            const idx = nextSlotIdx++;
+            if (idx >= preparedBatch.length) return;
+            const slot = preparedBatch[idx]!;
+            const startedAt = Date.now();
+            if (slot.immediateError || !slot.tool) {
+              outcomes[idx] = {
+                slot,
+                result: slot.immediateError ?? { content: "Tool unavailable.", isError: true },
+                durationMs: 0,
+              };
+              continue;
             }
-          }
 
-          return { slot, result, durationMs };
+            let result: ToolResult;
+            try {
+              const extraCtx = config.toolContextProvider?.({
+                id: slot.tc.id,
+                name: slot.tc.name,
+                args: slot.effectiveArgs,
+              });
+              result = await slot.tool.execute(slot.effectiveArgs, {
+                ...(extraCtx ?? {}),
+                cwd,
+                ...(config.signal !== undefined ? { signal: config.signal } : {}),
+                ...(config.outputBudget !== undefined ? { outputBudget: config.outputBudget } : {}),
+                ...(config.onToolOutputDelta !== undefined
+                  ? {
+                      onOutputDelta: (chunk: string, stream: "stdout" | "stderr") => {
+                        config.onToolOutputDelta?.({
+                          type: "tool_output_delta",
+                          id: slot.tc.id,
+                          name: slot.tc.name,
+                          chunk,
+                          stream,
+                        });
+                      },
+                    }
+                  : {}),
+              });
+            } catch (err) {
+              const msg = err instanceof Error ? err.message : String(err);
+              result = { content: `Tool "${slot.tc.name}" threw error: ${msg}`, isError: true };
+            }
+
+            const durationMs = Date.now() - startedAt;
+            if (toolGuard.afterToolCall) {
+              try {
+                const modifiedResult = await toolGuard.afterToolCall({
+                  ...slot.hookCtx,
+                  result,
+                  durationMs,
+                });
+                if (modifiedResult) result = modifiedResult;
+              } catch {
+                // Preserve tool result if after-hook fails
+              }
+            }
+
+            outcomes[idx] = { slot, result, durationMs };
+          }
         }),
       );
 
@@ -1419,7 +1443,7 @@ export async function* runAgentLoop(
           role: "user",
           content: [{ type: "text", text: merged }],
         });
-        yield { type: "steering_injected", text: merged };
+        yield { type: "steering_injected", text: merged, texts: [...steered] };
         continue outerLoop;
       }
     }
@@ -1471,6 +1495,22 @@ export async function* runAgentLoop(
     }
 
     break outerLoop;
+  }
+
+  if (
+    totalTurns >= maxTurns &&
+    !config.signal?.aborted &&
+    lastStopReason === "tool_use"
+  ) {
+    lastStopReason = "error";
+    yield {
+      type: "error",
+      error: {
+        code: "MAX_TURNS_EXCEEDED",
+        message: `Stopped after reaching maximum turn limit (${maxTurns} turns). Send a follow-up message to continue.`,
+        retryable: false,
+      },
+    };
   }
 
   await session.flush();

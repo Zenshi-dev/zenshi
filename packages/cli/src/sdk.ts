@@ -1052,6 +1052,9 @@ export interface CreateAgentSessionOptions {
   readonly maxOutputTokens?: number;
   readonly temperature?: number;
   readonly reasoningEffort?: ReasoningEffort;
+  readonly subagentModel?: string;
+  readonly swarmModel?: string;
+  readonly subagentReasoningEffort?: ReasoningEffort;
   readonly contextWindow?: number;
   readonly reserveTokens?: number;
   readonly keepRecentTokens?: number;
@@ -1100,6 +1103,9 @@ export interface AgentSessionHandle {
   ): Promise<void>;
   listGroups(): readonly RoutingGroup[];
   setGroup(groupId: string): Promise<void>;
+  setSubagentModel(model: string | undefined): void;
+  setSwarmModel(model: string | undefined): void;
+  setSubagentReasoningEffort(effort: ReasoningEffort | undefined): void;
   reconfigureRouter(config: {
     readonly endpoints: readonly ModelEndpoint[];
     readonly groups: readonly RoutingGroup[];
@@ -1950,6 +1956,9 @@ export async function createAgentSession(
     });
 
   let currentModelLabel = activeModel;
+  let currentSubagentModel = options.subagentModel?.trim() || undefined;
+  let currentSwarmModel = options.swarmModel?.trim() || undefined;
+  let currentSubagentReasoningEffort: ReasoningEffort | undefined = options.subagentReasoningEffort;
 
   // 1. Filesystem Checkpoints + `/plan` physical read-only turn lock + optional Lifecycle Hooks
   const checkpoints = new FileCheckpointManager(cwd);
@@ -2661,6 +2670,10 @@ export async function createAgentSession(
       parentSessionId: sessionId,
       cwd,
       getModel: () => currentModelLabel,
+      getSubagentModel: () => currentSubagentModel,
+      getSwarmModel: () => currentSwarmModel,
+      getReasoningEffort: () => agentRef?.reasoningEffort,
+      getSubagentReasoningEffort: () => currentSubagentReasoningEffort,
       streamFn: dynamicStreamFn,
       searchTools: [...loadedSearchTools, ...loadedWebTools],
       baseGuard: effectiveGuard,
@@ -4279,6 +4292,15 @@ export async function createAgentSession(
       }
     },
     setVerifyOnStop: (enabled) => goalManager.setVerifyOnStop(enabled),
+    setSubagentModel: (model) => {
+      currentSubagentModel = model?.trim() || undefined;
+    },
+    setSwarmModel: (model) => {
+      currentSwarmModel = model?.trim() || undefined;
+    },
+    setSubagentReasoningEffort: (effort) => {
+      currentSubagentReasoningEffort = effort;
+    },
     handleLoopCommand: (args) => proactiveLoop.handleCommand(args),
     listBackgroundTasks: () => (orchestrationHandle ? orchestrationHandle.listBackgroundTasks() : []),
     sendBackgroundTaskInput: (taskId, input) =>

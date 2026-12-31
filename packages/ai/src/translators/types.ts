@@ -159,6 +159,8 @@ export function reasoningEffortToBudgetTokens(
       return 8192;
     case "high":
       return 16384;
+    case "xhigh":
+      return 24576;
     case "max":
       return 32768;
     case "none":

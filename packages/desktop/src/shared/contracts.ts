@@ -180,7 +180,7 @@ export type RoutingStrategy =
   | "weighted"
   | "manual";
 
-export type ReasoningEffort = "none" | "low" | "medium" | "high" | "max";
+export type ReasoningEffort = "none" | "low" | "medium" | "high" | "xhigh" | "max";
 export type EndpointTier = "fast" | "standard" | "flagship" | "reasoning";
 export type BillingMode = "free" | "subscription" | "payg" | "local";
 export type EndpointHealthStatus = "healthy" | "degraded" | "cooldown" | "disabled";
@@ -214,6 +214,10 @@ export interface ModelEndpointConfig {
   readonly apiKeys?: readonly string[];
   readonly apiKeyEntries?: readonly ProviderKeyEntry[];
   readonly keySelectionMode?: "round-robin" | "sticky-primary";
+  readonly authMode?: "auto" | "api-key" | "bearer" | "oauth";
+  readonly maxConcurrency?: number;
+  readonly requestsPerMinute?: number;
+  readonly minIntervalMs?: number;
   readonly apiKeyMasked?: string;
   readonly hasApiKey?: boolean;
   readonly wireModel?: string;
@@ -333,6 +337,10 @@ export interface RouteHopPayload {
   readonly fromNode: string;
   readonly toNode: string;
   readonly reason: string;
+  readonly attempt?: number;
+  readonly maxAttempts?: number;
+  readonly statusCode?: number;
+  readonly retryDelayMs?: number;
   readonly decisionSteps?: readonly string[];
   readonly timestamp: number;
 }
@@ -1140,6 +1148,9 @@ export interface SessionSummary {
   readonly model: string;
   readonly groupId: string;
   readonly reasoningEffort: ReasoningEffort;
+  readonly subagentModel?: string;
+  readonly swarmModel?: string;
+  readonly subagentReasoningEffort?: ReasoningEffort;
   readonly status: ThreadStatus;
   readonly pinned?: boolean;
   readonly archived?: boolean;
@@ -1302,6 +1313,8 @@ export interface SwarmBoardMessageItem {
 export interface SwarmOverviewSnapshot {
   readonly active: boolean;
   readonly goal: string;
+  readonly cwd?: string;
+  readonly sessionId?: string;
   readonly updatedAt: number;
   readonly threads: readonly SwarmPlanThreadItem[];
   readonly members: readonly SwarmMemberItem[];
@@ -1657,6 +1670,8 @@ export interface AppearanceSettings {
   readonly streamChoreography?: boolean;
   readonly autoMemory?: boolean;
   readonly autoCompact?: boolean;
+  readonly shareAgentsAcrossSessions?: boolean;
+  readonly defaultReasoningEffort?: ReasoningEffort;
   readonly soundCues?: boolean;
   readonly quickEntryHotkey?: string;
   readonly displayName?: string;
@@ -2158,6 +2173,15 @@ export interface DesktopRpcMap {
     readonly params: { readonly sessionId: string; readonly reasoningEffort: ReasoningEffort };
     readonly result: SessionSummary;
   };
+  "session.setAgentModels": {
+    readonly params: {
+      readonly sessionId: string;
+      readonly subagentModel?: string | null;
+      readonly swarmModel?: string | null;
+      readonly subagentReasoningEffort?: ReasoningEffort | null;
+    };
+    readonly result: SessionSummary;
+  };
   "session.togglePin": {
     readonly params: { readonly sessionId: string; readonly pinned?: boolean };
     readonly result: SessionSummary;
@@ -2308,6 +2332,10 @@ export interface DesktopRpcMap {
       readonly baseUrl: string;
       readonly model: string;
       readonly apiKey?: string;
+      readonly authMode?: "auto" | "api-key" | "bearer" | "oauth";
+      readonly headers?: Readonly<Record<string, string>>;
+      readonly billing?: BillingMode;
+      readonly proxyUrl?: string;
     };
     readonly result: EndpointTestResult;
   };

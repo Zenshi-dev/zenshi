@@ -1,4 +1,5 @@
 import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   AlertTriangle,
   ArrowDown,
@@ -79,9 +80,20 @@ export interface ChatCanvasProps {
   readonly streamChoreography?: boolean;
   readonly reducedMotion?: boolean;
   readonly mascotActive?: boolean;
+  readonly reconnectingNotice?: {
+    readonly attempt: number;
+    readonly maxAttempts: number;
+    readonly statusCode?: number;
+    readonly retryDelayMs?: number;
+  } | null;
   readonly onQuoteSelection?: (excerpt: string) => void;
   readonly onAskBtwSelection?: (excerpt: string) => void;
 }
+
+// Persist manual expand/collapse choices across conversation switches so a collapsed
+// failed command never springs back open when revisiting a session.
+const toolExpandOverrides = new Map<string, boolean>();
+const workSummaryExpandOverrides = new Map<string, boolean>();
 
 const CodeBlockView = memo(function CodeBlockView({
   code,
@@ -92,7 +104,7 @@ const CodeBlockView = memo(function CodeBlockView({
   readonly language?: string;
   readonly showStreamingCaret?: boolean;
 }) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const [copied, setCopied] = useState(false);
   const [folded, setFolded] = useState(false);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -1393,7 +1405,13 @@ const StudioFileDiffCard = memo(function StudioFileDiffCard({
 }) {
   const { t, locale } = useI18n();
   const isZh = locale.startsWith("zh");
-  const [expanded, setExpanded] = useState(toolCall.status === "error");
+  const overrideKey = `diff:${toolCall.id}`;
+  const [expanded, setExpanded] = useState<boolean>(() =>
+    toolExpandOverrides.has(overrideKey)
+      ? Boolean(toolExpandOverrides.get(overrideKey))
+      : toolCall.status === "error",
+  );
+  const prevStatusRef = useRef(toolCall.status);
   const [copiedPatch, setCopiedPatch] = useState(false);
   const copyPatchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const { verb, target } = useMemo(() => formatToolCallHeading(toolCall), [toolCall]);
@@ -1408,10 +1426,16 @@ const StudioFileDiffCard = memo(function StudioFileDiffCard({
   }, []);
 
   useEffect(() => {
-    if (toolCall.status === "error") {
+    const prev = prevStatusRef.current;
+    prevStatusRef.current = toolCall.status;
+    if (
+      prev !== "error" &&
+      toolCall.status === "error" &&
+      !toolExpandOverrides.has(overrideKey)
+    ) {
       setExpanded(true);
     }
-  }, [toolCall.status]);
+  }, [toolCall.status, overrideKey]);
 
   return (
     <div
@@ -1419,7 +1443,13 @@ const StudioFileDiffCard = memo(function StudioFileDiffCard({
       className="my-1 overflow-hidden rounded-xl border border-zenshi-border bg-zenshi-card"
     >
       <div
-        onClick={() => setExpanded((v) => !v)}
+        onClick={() =>
+          setExpanded((v) => {
+            const next = !v;
+            toolExpandOverrides.set(overrideKey, next);
+            return next;
+          })
+        }
         className={`flex cursor-pointer items-center justify-between gap-2 bg-[var(--zenshi-fill-subtle)] px-3 py-1.5 text-xs transition-colors duration-150 hover:bg-[var(--zenshi-hover)] motion-reduce:transition-none ${
           expanded ? "border-b border-zenshi-border" : ""
         }`}
@@ -1554,7 +1584,12 @@ function ExplorationGroupBar({
   const isZh = locale.startsWith("zh");
   const hasError = calls.some((c) => c.status === "error");
   const running = calls.find((c) => c.status === "running");
-  const [open, setOpen] = useState(hasError);
+  const groupOverrideKey = `exp:${calls[0]?.id ?? "group"}`;
+  const [open, setOpen] = useState<boolean>(() =>
+    toolExpandOverrides.has(groupOverrideKey)
+      ? Boolean(toolExpandOverrides.get(groupOverrideKey))
+      : false,
+  );
 
   const fileChips = useMemo(() => {
     const seen = new Set<string>();
@@ -1588,7 +1623,13 @@ function ExplorationGroupBar({
       <div className="flex flex-wrap items-center gap-1.5 py-0.5 text-xs">
         <button
           type="button"
-          onClick={() => setOpen((v) => !v)}
+          onClick={() =>
+            setOpen((v) => {
+              const next = !v;
+              toolExpandOverrides.set(groupOverrideKey, next);
+              return next;
+            })
+          }
           aria-expanded={open}
           className="group/exp -ml-1.5 inline-flex min-h-7 items-center gap-1.5 rounded-md px-1.5 text-left text-zenshi-muted transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg motion-reduce:transition-none"
         >
@@ -1651,9 +1692,11 @@ function ExplorationGroupBar({
 
 function ToolCallsSection({
   toolCalls,
+  sessionWorking = false,
   onOpenWorkspaceFile,
 }: {
   readonly toolCalls: readonly ToolCallBlock[];
+  readonly sessionWorking?: boolean;
   readonly onOpenWorkspaceFile?: (filePath: string, line?: number) => void;
 }) {
   const runs = useMemo(() => {
@@ -1707,6 +1750,7 @@ function ToolCallsSection({
           <ToolCallCard
             key={run.call.id}
             toolCall={run.call}
+            sessionWorking={sessionWorking}
             {...(onOpenWorkspaceFile ? { onOpenWorkspaceFile } : {})}
           />
         );
@@ -1972,7 +2016,7 @@ const ConsolidatedStepsHeaderAndCard = memo(function ConsolidatedStepsHeaderAndC
 }) {
   const { locale } = useI18n();
   const isZh = locale.startsWith("zh");
-  const [planOpen, setPlanOpen] = useState(true);
+  const [planOpen, setPlanOpen] = useState(false);
 
   const skippedCount = plan.steps.filter((s) => s.status === "skipped").length;
   const failedCount = plan.steps.filter((s) => s.status === "failed").length;
@@ -2141,7 +2185,7 @@ const InlineTodoChecklistCard = memo(function InlineTodoChecklistCard({
 }) {
   const { locale } = useI18n();
   const isZh = locale.startsWith("zh");
-  const [open, setOpen] = useState(true);
+  const [open, setOpen] = useState(false);
   const completedCount = payload.todos.filter((t) => t.status === "completed").length;
   const activeItem = payload.todos.find((t) => t.status === "in_progress");
   const headerLabel =
@@ -2313,15 +2357,23 @@ const CompactionStepRow = memo(function CompactionStepRow({
 
 const ToolCallCard = memo(function ToolCallCard({
   toolCall,
+  sessionWorking = false,
   onOpenWorkspaceFile,
 }: {
   readonly toolCall: ToolCallBlock;
+  readonly sessionWorking?: boolean;
   readonly onOpenWorkspaceFile?: (filePath: string, line?: number) => void;
 }) {
   const { locale } = useI18n();
   const isZh = locale.startsWith("zh");
-  // Default collapsed during and after execution; auto-expand only on error.
-  const [expanded, setExpanded] = useState(toolCall.status === "error");
+  const overrideKey = `tool:${toolCall.id}`;
+  // Default collapsed during and after execution; honor user's collapse choice across session switches.
+  const [expanded, setExpanded] = useState<boolean>(() =>
+    toolExpandOverrides.has(overrideKey)
+      ? Boolean(toolExpandOverrides.get(overrideKey))
+      : toolCall.status === "error",
+  );
+  const prevStatusRef = useRef(toolCall.status);
   const [showFullOutput, setShowFullOutput] = useState(false);
   const [showAllParams, setShowAllParams] = useState(false);
   const outputPreRef = useRef<HTMLPreElement | null>(null);
@@ -2355,18 +2407,24 @@ const ToolCallCard = memo(function ToolCallCard({
   }, [lowerToolName, toolCall.argsJson]);
 
   useEffect(() => {
-    if (toolCall.status === "error") {
+    const prev = prevStatusRef.current;
+    prevStatusRef.current = toolCall.status;
+    if (
+      prev !== "error" &&
+      toolCall.status === "error" &&
+      !toolExpandOverrides.has(overrideKey)
+    ) {
       setExpanded(true);
     }
-  }, [toolCall.status]);
+  }, [toolCall.status, overrideKey]);
 
   useEffect(() => {
-    if (toolCall.status !== "running") return;
+    if (toolCall.status !== "running" || !sessionWorking) return;
     const timer = setInterval(() => {
       setLiveMs(Math.max(0, Date.now() - toolCall.startedAt));
     }, 500);
     return () => clearInterval(timer);
-  }, [toolCall.status, toolCall.startedAt]);
+  }, [toolCall.status, toolCall.startedAt, sessionWorking]);
 
   useEffect(() => {
     if (expanded && toolCall.status === "running" && outputPreRef.current) {
@@ -2447,8 +2505,13 @@ const ToolCallCard = memo(function ToolCallCard({
     );
   }
 
-  const isRunning = toolCall.status === "running";
-  const humanVerb = formatHumanToolVerb(verb, isRunning, isZh);
+  const isRunning = toolCall.status === "running" && sessionWorking;
+  const isInterrupted = toolCall.status === "running" && !sessionWorking;
+  const humanVerb = isInterrupted
+    ? isZh
+      ? "已中断"
+      : "Interrupted"
+    : formatHumanToolVerb(verb, isRunning, isZh);
 
   const durationLabel =
     !isRunning && toolCall.durationMs !== undefined
@@ -2457,7 +2520,11 @@ const ToolCallCard = memo(function ToolCallCard({
         : `${toolCall.durationMs}ms`
       : isRunning && liveMs >= 2000
         ? `${Math.round(liveMs / 1000)}s`
-        : null;
+        : isInterrupted
+          ? isZh
+            ? "已停止"
+            : "stopped"
+          : null;
 
   const outputLines = useMemo(
     () => (toolCall.output ? toolCall.output.split(/\r?\n/) : []),
@@ -2475,11 +2542,17 @@ const ToolCallCard = memo(function ToolCallCard({
       <div className="group/tool -ml-1.5 flex min-h-7 w-full items-center justify-between gap-2 rounded-md px-1.5 py-0.5 text-xs transition-colors duration-150 ease-out hover:bg-[var(--zenshi-hover)] motion-reduce:transition-none">
         <button
           type="button"
-          onClick={() => setExpanded((v) => !v)}
+          onClick={() =>
+            setExpanded((v) => {
+              const next = !v;
+              toolExpandOverrides.set(overrideKey, next);
+              return next;
+            })
+          }
           aria-expanded={expanded}
           className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
         >
-          {toolCall.status === "error" ? (
+          {toolCall.status === "error" || isInterrupted ? (
             <span aria-hidden="true" className="h-2 w-2 shrink-0 rounded-full bg-zenshi-danger" />
           ) : null}
 
@@ -2615,7 +2688,7 @@ function ArtifactCard({
   readonly artifact: ArtifactSummary;
   readonly onOpen: (artifact: ArtifactSummary) => void;
 }) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const Icon =
     artifact.kind === "html"
       ? Globe
@@ -2806,7 +2879,7 @@ function PendingQuestionCard({
     answers: Readonly<Record<string, readonly string[]>>,
   ) => void;
 }) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const [selected, setSelected] = useState<Record<string, string[]>>(() => {
     const init: Record<string, string[]> = {};
     for (const q of item.questions) {
@@ -3021,6 +3094,10 @@ const ChatMessageRow = memo(function ChatMessageRow({
   const [editDraft, setEditDraft] = useState(msg.content);
   const [userPromptExpanded, setUserPromptExpanded] = useState(false);
   const [userPromptNeedsClamp, setUserPromptNeedsClamp] = useState(false);
+  const workSummaryKey = `work:${msg.id}`;
+  const [workSummaryExpanded, setWorkSummaryExpanded] = useState<boolean>(() =>
+    Boolean(workSummaryExpandOverrides.get(workSummaryKey)),
+  );
   const userTextRef = useRef<HTMLParagraphElement | null>(null);
   const streamProseRef = useRef<HTMLDivElement | null>(null);
   const prevStreamLenRef = useRef<number>(msg.content.length);
@@ -3362,6 +3439,79 @@ const ChatMessageRow = memo(function ChatMessageRow({
                   )
                 : msg.thinkingDurationMs ?? 1000;
 
+            const renderSegment = (seg: ChatTurnSegment, segIdx: number) => {
+              const isTailSeg = segIdx === resolvedSegments.length - 1;
+              if (seg.kind === "thinking") {
+                const segIsLive =
+                  isActiveStreaming && isTailSeg && seg.durationMs === undefined;
+                return (
+                  <ThinkingDisclosure
+                    key={seg.id}
+                    thinking={seg.thinking ?? ""}
+                    isLive={segIsLive}
+                    startedAt={seg.startedAt ?? msg.createdAt}
+                    phaseHint={segIdx > 0 ? "post-tool" : "initial"}
+                    {...(seg.durationMs !== undefined ? { thinkingDurationMs: seg.durationMs } : {})}
+                  />
+                );
+              }
+              if (seg.kind === "compaction") {
+                return <CompactionStepRow key={seg.id} compaction={seg} />;
+              }
+              if (seg.kind === "tools") {
+                const calls = (Array.isArray(seg.toolCallIds) ? seg.toolCallIds : [])
+                  .map((id) => toolById.get(id))
+                  .filter((c): c is ToolCallBlock => Boolean(c));
+                if (calls.length === 0) return null;
+                return (
+                  <ToolCallsSection
+                    key={seg.id}
+                    toolCalls={calls}
+                    sessionWorking={isActiveStreaming}
+                    {...(onOpenWorkspaceFile ? { onOpenWorkspaceFile } : {})}
+                  />
+                );
+              }
+              return seg.content ? (
+                <MarkdownBody
+                  key={seg.id}
+                  content={seg.content}
+                  messageId={`${msg.id}-${segIdx}`}
+                  resolvedTheme={resolvedTheme}
+                  showStreamingCaret={isActiveStreaming && isTailSeg && !reducedMotion}
+                  onOpenArtifact={onOpenArtifact}
+                  {...(onOpenWorkspaceFile ? { onOpenWorkspaceFile } : {})}
+                  {...(onOpenExternalUrl ? { onOpenExternalUrl } : {})}
+                  {...(onReadWorkspaceFile ? { onReadWorkspaceFile } : {})}
+                />
+              ) : null;
+            };
+
+            // Collapse completed multi-step intermediate work into one summary row.
+            const hasTrailingText =
+              resolvedSegments.length > 0 &&
+              resolvedSegments[resolvedSegments.length - 1]?.kind === "text";
+            const splitIdx = hasTrailingText ? resolvedSegments.length - 1 : resolvedSegments.length;
+            const workSegments = resolvedSegments.slice(0, splitIdx);
+            const trailingTextSeg = hasTrailingText ? resolvedSegments[resolvedSegments.length - 1] : null;
+            const workToolCalls = (msg.toolCalls ?? []).filter((tc) => !isStepOrFocusToolName(tc.name));
+            const workStepCount = workSegments.reduce((acc, s) => {
+              if (s.kind === "tools") return acc + (Array.isArray(s.toolCallIds) ? s.toolCallIds.length : 0);
+              if (s.kind === "thinking" || s.kind === "compaction") return acc + 1;
+              return acc;
+            }, 0);
+            const workErrorCount = workToolCalls.filter((tc) => tc.status === "error").length;
+            const shouldGroupWork =
+              !isActiveStreaming &&
+              workSegments.length >= 2 &&
+              workStepCount >= 2;
+            const workDurationLabel =
+              totalTurnDurationMs >= 60_000
+                ? `${Math.floor(totalTurnDurationMs / 60_000)}m ${Math.round((totalTurnDurationMs % 60_000) / 1000)}s`
+                : totalTurnDurationMs >= 1000
+                  ? `${(totalTurnDurationMs / 1000).toFixed(1)}s`
+                  : `${totalTurnDurationMs}ms`;
+
             return (
               <>
                 {consolidatedPlan ? (
@@ -3381,52 +3531,50 @@ const ChatMessageRow = memo(function ChatMessageRow({
                   />
                 ) : null}
 
-                {resolvedSegments.map((seg, segIdx) => {
-                  const isTailSeg = segIdx === resolvedSegments.length - 1;
-                  if (seg.kind === "thinking") {
-                    const segIsLive =
-                      isActiveStreaming && isTailSeg && seg.durationMs === undefined;
-                    return (
-                      <ThinkingDisclosure
-                        key={seg.id}
-                        thinking={seg.thinking ?? ""}
-                        isLive={segIsLive}
-                        startedAt={seg.startedAt ?? msg.createdAt}
-                        phaseHint={segIdx > 0 ? "post-tool" : "initial"}
-                        {...(seg.durationMs !== undefined ? { thinkingDurationMs: seg.durationMs } : {})}
-                      />
-                    );
-                  }
-                  if (seg.kind === "compaction") {
-                    return <CompactionStepRow key={seg.id} compaction={seg} />;
-                  }
-                  if (seg.kind === "tools") {
-                    const calls = (Array.isArray(seg.toolCallIds) ? seg.toolCallIds : [])
-                      .map((id) => toolById.get(id))
-                      .filter((c): c is ToolCallBlock => Boolean(c));
-                    if (calls.length === 0) return null;
-                    return (
-                      <ToolCallsSection
-                        key={seg.id}
-                        toolCalls={calls}
-                        {...(onOpenWorkspaceFile ? { onOpenWorkspaceFile } : {})}
-                      />
-                    );
-                  }
-                  return seg.content ? (
-                    <MarkdownBody
-                      key={seg.id}
-                      content={seg.content}
-                      messageId={`${msg.id}-${segIdx}`}
-                      resolvedTheme={resolvedTheme}
-                      showStreamingCaret={isActiveStreaming && isTailSeg && !reducedMotion}
-                      onOpenArtifact={onOpenArtifact}
-                      {...(onOpenWorkspaceFile ? { onOpenWorkspaceFile } : {})}
-                      {...(onOpenExternalUrl ? { onOpenExternalUrl } : {})}
-                      {...(onReadWorkspaceFile ? { onReadWorkspaceFile } : {})}
-                    />
-                  ) : null;
-                })}
+                {shouldGroupWork ? (
+                  <div className="my-1" data-testid="worked-summary-group">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setWorkSummaryExpanded((prev) => {
+                          const next = !prev;
+                          workSummaryExpandOverrides.set(workSummaryKey, next);
+                          return next;
+                        })
+                      }
+                      aria-expanded={workSummaryExpanded}
+                      className="inline-flex h-7 items-center gap-1.5 rounded-md px-2 text-xs text-zenshi-muted transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg motion-reduce:transition-none"
+                    >
+                      {workErrorCount > 0 ? (
+                        <span aria-hidden="true" className="h-2 w-2 shrink-0 rounded-full bg-zenshi-danger" />
+                      ) : null}
+                      <span className="tabular-nums font-medium text-zenshi-fg-secondary">
+                        {isZh
+                          ? `已工作 ${workDurationLabel} · ${workStepCount} 步`
+                          : `Worked for ${workDurationLabel} · ${workStepCount} steps`}
+                      </span>
+                      {workErrorCount > 0 ? (
+                        <span className="text-[11px] text-zenshi-danger tabular-nums">
+                          {isZh ? `${workErrorCount} 异常` : `${workErrorCount} error${workErrorCount > 1 ? "s" : ""}`}
+                        </span>
+                      ) : null}
+                      {workSummaryExpanded ? (
+                        <ChevronDown className="h-3.5 w-3.5 shrink-0 opacity-75" aria-hidden="true" />
+                      ) : (
+                        <ChevronRight className="h-3.5 w-3.5 shrink-0 opacity-75" aria-hidden="true" />
+                      )}
+                    </button>
+                    {workSummaryExpanded ? (
+                      <div className="ml-2 mt-1 space-y-1.5 border-l border-zenshi-border pl-3">
+                        {workSegments.map((seg, i) => renderSegment(seg, i))}
+                      </div>
+                    ) : null}
+                  </div>
+                ) : (
+                  workSegments.map((seg, i) => renderSegment(seg, i))
+                )}
+
+                {trailingTextSeg ? renderSegment(trailingTextSeg, resolvedSegments.length - 1) : null}
 
                 {waitingPostToolThinking ? (
                   <ThinkingDisclosure
@@ -3584,10 +3732,11 @@ export function ChatCanvas({
   streamChoreography = true,
   reducedMotion = false,
   mascotActive = true,
+  reconnectingNotice = null,
   onQuoteSelection,
   onAskBtwSelection,
 }: ChatCanvasProps) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const lastSessionIdRef = useRef<string | null>(null);
   const stickToBottomRef = useRef(true);
@@ -4052,6 +4201,20 @@ export function ChatCanvas({
             ))}
           </div>
 
+          {reconnectingNotice && session?.summary.status === "working" ? (
+            <div
+              data-testid="reconnecting-status-banner"
+              className="mt-3 inline-flex items-center gap-2 rounded-md border border-zenshi-border bg-[var(--zenshi-fill-subtle)] px-3 py-1.5 text-xs text-zenshi-muted"
+            >
+              <span className="h-2 w-2 shrink-0 animate-pulse rounded-full bg-zenshi-warning" aria-hidden="true" />
+              <span className="tabular-nums">
+                {locale.startsWith("zh")
+                  ? `正在重新连接…（第 ${reconnectingNotice.attempt}/${reconnectingNotice.maxAttempts} 次重试${reconnectingNotice.statusCode ? `，HTTP ${reconnectingNotice.statusCode}` : ""}）`
+                  : `Reconnecting… (attempt ${reconnectingNotice.attempt}/${reconnectingNotice.maxAttempts}${reconnectingNotice.statusCode ? `, HTTP ${reconnectingNotice.statusCode}` : ""})`}
+              </span>
+            </div>
+          ) : null}
+
           {/* Bidirectional Human-in-the-Loop Tool Approvals */}
           {pendingApprovals.length > 0 && onRespondApproval ? (
             <div className="mt-4 space-y-2">
@@ -4165,54 +4328,57 @@ export function ChatCanvas({
         </div>
       ) : null}
 
-      {/* Sent Attachment Lightbox / Text Inspector */}
-      {inspectedAttachment ? (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-label={inspectedAttachment.name}
-          data-state="open"
-          onClick={() => setInspectedAttachment(null)}
-          className="zenshi-scrim fixed inset-0 z-50 flex items-center justify-center p-6"
-          style={{ backgroundColor: "var(--zenshi-scrim)" }}
-        >
-          <div
-            data-state="open"
-            onClick={(e) => e.stopPropagation()}
-            className="zenshi-dialog max-h-[82vh] w-full max-w-2xl overflow-hidden rounded-2xl border border-zenshi-border-strong bg-zenshi-card p-4"
-            style={{ boxShadow: "var(--zenshi-shadow-md)" }}
-          >
-            <div className="mb-3 flex items-center justify-between gap-2">
-              <span className="truncate font-mono text-xs font-medium text-zenshi-fg">
-                {inspectedAttachment.name}
-              </span>
-              <button
-                type="button"
-                onClick={() => setInspectedAttachment(null)}
-                aria-label={t("common.cancel")}
-                className="inline-flex h-7 w-7 items-center justify-center rounded-md text-zenshi-muted hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg"
+      {/* Sent Attachment Lightbox / Text Inspector (portaled to body so Composer never overlaps) */}
+      {inspectedAttachment && typeof document !== "undefined"
+        ? createPortal(
+            <div
+              role="dialog"
+              aria-modal="true"
+              aria-label={inspectedAttachment.name}
+              data-state="open"
+              onClick={() => setInspectedAttachment(null)}
+              className="zenshi-scrim fixed inset-0 z-[120] flex items-center justify-center p-6"
+              style={{ backgroundColor: "var(--zenshi-scrim)" }}
+            >
+              <div
+                data-state="open"
+                onClick={(e) => e.stopPropagation()}
+                className="zenshi-dialog max-h-[82vh] w-full max-w-2xl overflow-hidden rounded-2xl border border-zenshi-border-strong bg-zenshi-card p-4"
+                style={{ boxShadow: "var(--zenshi-shadow-md)" }}
               >
-                <X className="h-4 w-4" aria-hidden="true" />
-              </button>
-            </div>
-            {inspectedAttachment.previewDataUrl ? (
-              <div className="flex max-h-[68vh] items-center justify-center overflow-auto rounded-md bg-zenshi-surface p-2">
-                <img
-                  src={inspectedAttachment.previewDataUrl}
-                  alt={inspectedAttachment.name}
-                  className="max-h-[64vh] max-w-full object-contain"
-                />
+                <div className="mb-3 flex items-center justify-between gap-2">
+                  <span className="truncate font-mono text-xs font-medium text-zenshi-fg">
+                    {inspectedAttachment.name}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setInspectedAttachment(null)}
+                    aria-label={t("common.cancel")}
+                    className="inline-flex h-7 w-7 items-center justify-center rounded-md text-zenshi-muted hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg"
+                  >
+                    <X className="h-4 w-4" aria-hidden="true" />
+                  </button>
+                </div>
+                {inspectedAttachment.previewDataUrl ? (
+                  <div className="flex max-h-[68vh] items-center justify-center overflow-auto rounded-md bg-zenshi-surface p-2">
+                    <img
+                      src={inspectedAttachment.previewDataUrl}
+                      alt={inspectedAttachment.name}
+                      className="max-h-[64vh] max-w-full object-contain"
+                    />
+                  </div>
+                ) : (
+                  <pre className="max-h-[66vh] overflow-auto rounded-md border border-zenshi-border bg-zenshi-surface p-3 font-mono text-xs text-zenshi-fg-secondary">
+                    {inspectedAttachment.textContent ??
+                      inspectedAttachment.path ??
+                      inspectedAttachment.name}
+                  </pre>
+                )}
               </div>
-            ) : (
-              <pre className="max-h-[66vh] overflow-auto rounded-md border border-zenshi-border bg-zenshi-surface p-3 font-mono text-xs text-zenshi-fg-secondary">
-                {inspectedAttachment.textContent ??
-                  inspectedAttachment.path ??
-                  inspectedAttachment.name}
-              </pre>
-            )}
-          </div>
-        </div>
-      ) : null}
+            </div>,
+            document.body,
+          )
+        : null}
     </div>
   );
 }

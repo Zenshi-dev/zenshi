@@ -73,6 +73,9 @@ interface MutableKeyHealthState {
 
 interface MutableEndpointState {
   activeRequests: number;
+  dispatchInflight: number;
+  dispatchWaiters: Array<() => void>;
+  recentDispatchTimes: number[];
   totalRequests: number;
   totalSuccesses: number;
   totalFailures: number;
@@ -232,6 +235,9 @@ export class AccountPool {
       const now = this.clock();
       this.states.set(endpoint.id, {
         activeRequests: 0,
+        dispatchInflight: 0,
+        dispatchWaiters: [],
+        recentDispatchTimes: [],
         totalRequests: 0,
         totalSuccesses: 0,
         totalFailures: 0,
@@ -1305,11 +1311,120 @@ export class AccountPool {
     }
   }
 
+  /**
+   * Acquire an abort-aware per-endpoint concurrency / RPM pacing slot before
+   * dispatching an upstream HTTP request. Returns a release callback, or `null`
+   * when aborted while waiting. Zero overhead when no limits are configured.
+   */
+  async acquireDispatchSlot(
+    endpointId: string,
+    signal?: AbortSignal,
+  ): Promise<(() => void) | null> {
+    const ep = this.endpoints.get(endpointId);
+    const maxConcurrency =
+      ep?.maxConcurrency !== undefined && ep.maxConcurrency > 0
+        ? Math.floor(ep.maxConcurrency)
+        : 0;
+    const rpmLimit =
+      ep?.requestsPerMinute !== undefined && ep.requestsPerMinute > 0
+        ? Math.floor(ep.requestsPerMinute)
+        : 0;
+    const minIntervalMs =
+      ep?.minIntervalMs !== undefined && ep.minIntervalMs > 0
+        ? Math.floor(ep.minIntervalMs)
+        : rpmLimit > 0
+          ? Math.ceil(60_000 / rpmLimit)
+          : 0;
+
+    if (maxConcurrency === 0 && rpmLimit === 0 && minIntervalMs === 0) {
+      return () => undefined;
+    }
+
+    const state = this.getOrCreateState(endpointId);
+    const waitAbortable = (ms: number): Promise<boolean> => {
+      if (ms <= 0) return Promise.resolve(!signal?.aborted);
+      if (signal?.aborted) return Promise.resolve(false);
+      return new Promise<boolean>((resolve) => {
+        const onAbort = (): void => {
+          clearTimeout(timer);
+          resolve(false);
+        };
+        const timer = setTimeout(() => {
+          signal?.removeEventListener("abort", onAbort);
+          resolve(true);
+        }, ms);
+        signal?.addEventListener("abort", onAbort, { once: true });
+      });
+    };
+
+    while (true) {
+      if (signal?.aborted) return null;
+
+      if (maxConcurrency > 0 && state.dispatchInflight >= maxConcurrency) {
+        const gotSlot = await new Promise<boolean>((resolve) => {
+          const wake = (): void => {
+            signal?.removeEventListener("abort", onAbort);
+            resolve(true);
+          };
+          const onAbort = (): void => {
+            const idx = state.dispatchWaiters.indexOf(wake);
+            if (idx >= 0) state.dispatchWaiters.splice(idx, 1);
+            resolve(false);
+          };
+          state.dispatchWaiters.push(wake);
+          signal?.addEventListener("abort", onAbort, { once: true });
+        });
+        if (!gotSlot) return null;
+        continue;
+      }
+
+      const now = this.clock();
+      let delayMs = 0;
+      if (rpmLimit > 0) {
+        const cutoff = now - 60_000;
+        while (state.recentDispatchTimes.length > 0 && state.recentDispatchTimes[0]! <= cutoff) {
+          state.recentDispatchTimes.shift();
+        }
+        if (state.recentDispatchTimes.length >= rpmLimit) {
+          delayMs = Math.max(delayMs, state.recentDispatchTimes[0]! + 60_000 - now + 15);
+        }
+      }
+      if (minIntervalMs > 0 && state.recentDispatchTimes.length > 0) {
+        const lastAt = state.recentDispatchTimes[state.recentDispatchTimes.length - 1]!;
+        if (now - lastAt < minIntervalMs) {
+          delayMs = Math.max(delayMs, lastAt + minIntervalMs - now);
+        }
+      }
+
+      if (delayMs > 0) {
+        const ok = await waitAbortable(delayMs);
+        if (!ok) return null;
+        continue;
+      }
+
+      state.dispatchInflight += 1;
+      if (rpmLimit > 0 || minIntervalMs > 0) {
+        state.recentDispatchTimes.push(this.clock());
+      }
+      let released = false;
+      return () => {
+        if (released) return;
+        released = true;
+        state.dispatchInflight = Math.max(0, state.dispatchInflight - 1);
+        const nextWaiter = state.dispatchWaiters.shift();
+        if (nextWaiter) nextWaiter();
+      };
+    }
+  }
+
   private getOrCreateState(endpointId: string, now: number = this.clock()): MutableEndpointState {
     let state = this.states.get(endpointId);
     if (!state) {
       state = {
         activeRequests: 0,
+        dispatchInflight: 0,
+        dispatchWaiters: [],
+        recentDispatchTimes: [],
         totalRequests: 0,
         totalSuccesses: 0,
         totalFailures: 0,

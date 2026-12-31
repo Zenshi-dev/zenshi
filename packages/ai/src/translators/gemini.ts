@@ -456,6 +456,18 @@ export const geminiTranslator: ProtocolTranslator = {
       yield { type: "usage", usage: latestUsage };
     }
 
+    if (finishReason === undefined) {
+      yield {
+        type: "error",
+        error: {
+          code: "STREAM_TRUNCATED",
+          message: "Upstream gemini stream ended unexpectedly before finishReason",
+          retryable: true,
+        },
+      };
+      return;
+    }
+
     yield {
       type: "done",
       stopReason: mapGeminiFinishReason(finishReason, sawToolCalls),

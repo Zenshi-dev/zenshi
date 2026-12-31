@@ -527,9 +527,8 @@ describe("TerminalsTab ANSI parsing & AuxPane width clamping", () => {
         }),
       ),
     );
+    expect(zhAuxMarkup).toContain("aux-tab-hamburger-trigger");
     expect(zhAuxMarkup).toContain("Swarm");
-    expect(zhAuxMarkup).toContain("子智能体");
-    expect(zhAuxMarkup).toContain("浏览器");
     expect(zhAuxMarkup).toContain("总览");
 
     const launcherMarkup = renderToStaticMarkup(

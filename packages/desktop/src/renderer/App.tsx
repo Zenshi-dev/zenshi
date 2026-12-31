@@ -200,6 +200,19 @@ export function App({ client: injectedClient }: AppProps = {}) {
   const [checkpointsBySession, setCheckpointsBySession] = useState<
     Readonly<Record<string, readonly DesktopCheckpointItem[]>>
   >({});
+  const [reconnectingBySession, setReconnectingBySession] = useState<
+    Readonly<
+      Record<
+        string,
+        {
+          readonly attempt: number;
+          readonly maxAttempts: number;
+          readonly statusCode?: number;
+          readonly retryDelayMs?: number;
+        }
+      >
+    >
+  >({});
 
   // Adaptive 60fps requestAnimationFrame streaming token pacer + thinking stopwatch + real-time live tok/s meter
   const pendingDeltasRef = useRef<
@@ -440,6 +453,9 @@ export function App({ client: injectedClient }: AppProps = {}) {
       setSettings(boot.settings);
       if (boot.settings.appearance.midTurnDefault) {
         setMidTurnMode(boot.settings.appearance.midTurnDefault);
+      }
+      if (boot.settings.appearance.defaultReasoningEffort) {
+        setIdleReasoningEffort(boot.settings.appearance.defaultReasoningEffort);
       }
       setPlugins(boot.plugins);
       setSlashCommands(
@@ -820,6 +836,12 @@ export function App({ client: injectedClient }: AppProps = {}) {
         };
         setActiveSession(applyDone);
         setSplitSession(applyDone);
+        setReconnectingBySession((prev) => {
+          if (!(sessionId in prev)) return prev;
+          const next = { ...prev };
+          delete next[sessionId];
+          return next;
+        });
       }),
       client.on("session:queue", ({ sessionId, queuedTurns }) => {
         setActiveSession((prev) =>
@@ -902,6 +924,26 @@ export function App({ client: injectedClient }: AppProps = {}) {
           ...prev.slice(0, 99),
         ]);
       }),
+      client.on("route:hop", (payload) => {
+        if (payload.reqId.startsWith("sim-")) return;
+        const sid = payload.sessionId ?? activeSessionIdRef.current;
+        if (
+          sid &&
+          payload.reason.startsWith("transient_retry_") &&
+          typeof payload.attempt === "number" &&
+          typeof payload.maxAttempts === "number"
+        ) {
+          setReconnectingBySession((prev) => ({
+            ...prev,
+            [sid]: {
+              attempt: payload.attempt!,
+              maxAttempts: payload.maxAttempts!,
+              ...(payload.statusCode !== undefined ? { statusCode: payload.statusCode } : {}),
+              ...(payload.retryDelayMs !== undefined ? { retryDelayMs: payload.retryDelayMs } : {}),
+            },
+          }));
+        }
+      }),
       client.on("route:failover", (payload) => {
         setRouteTraces((prev) =>
           prev.map((r) =>
@@ -928,6 +970,14 @@ export function App({ client: injectedClient }: AppProps = {}) {
             };
           });
           const outTok = payload.usage?.outputTokens ?? 0;
+          if (outTok > 0 && matchedSourceId) {
+            setReconnectingBySession((prev) => {
+              if (!(matchedSourceId! in prev)) return prev;
+              const next = { ...prev };
+              delete next[matchedSourceId!];
+              return next;
+            });
+          }
           const genSec = Math.max(
             0.05,
             ((payload.durationMs ?? 0) - (payload.ttftMs ?? 0)) / 1000,
@@ -1434,6 +1484,12 @@ export function App({ client: injectedClient }: AppProps = {}) {
             ? detail.summary.projectId
             : null;
           setActiveProjectId(matchingProj);
+          if (detail.summary.cwd) {
+            void client
+              .invoke("swarm.getOverview", { cwd: detail.summary.cwd })
+              .then(setSwarm)
+              .catch(() => undefined);
+          }
         })
         .catch((err: unknown) => {
           showNotice(err instanceof Error ? err.message : tApp("notice.loadSessionFailed"));
@@ -1534,6 +1590,7 @@ export function App({ client: injectedClient }: AppProps = {}) {
           .invoke("session.create", {
             ...(activeProject ? { projectId: activeProject.id, cwd: activeProject.path } : {}),
             ...(settings ? { groupId: settings.routing.activeGroupId } : {}),
+            reasoningEffort: idleReasoningEffort,
           })
           .then((detail) => {
             setSessions((prev) => mergeSessionSummary(prev, detail.summary));
@@ -1666,6 +1723,7 @@ export function App({ client: injectedClient }: AppProps = {}) {
         .invoke("session.create", {
           ...(targetProject ? { projectId: targetProject.id, cwd: targetProject.path } : {}),
           ...(settings ? { groupId: settings.routing.activeGroupId } : {}),
+          reasoningEffort: idleReasoningEffort,
         })
         .then((detail) => {
           setActiveSession(detail);
@@ -1925,6 +1983,7 @@ export function App({ client: injectedClient }: AppProps = {}) {
       if (!targetSession) {
         targetSession = await client.invoke("session.create", {
           ...(activeProject ? { projectId: activeProject.id, cwd: activeProject.path } : {}),
+          reasoningEffort: idleReasoningEffort,
         });
         activeSessionRef.current = targetSession;
         setActiveSession(targetSession);
@@ -2180,15 +2239,61 @@ export function App({ client: injectedClient }: AppProps = {}) {
   const activeDraft = getThreadDraft(threadDrafts, activeSessionId);
   const threadDraftIds = useMemo(() => getDraftSessionIds(threadDrafts), [threadDrafts]);
 
+  const shareAgentsAcrossSessions = settings?.appearance.shareAgentsAcrossSessions === true;
+
+  const visibleSubagents = useMemo(() => {
+    if (shareAgentsAcrossSessions) return subagents;
+    if (!activeSessionId) return [];
+    return subagents.filter((s) => s.parentSessionId === activeSessionId);
+  }, [shareAgentsAcrossSessions, subagents, activeSessionId]);
+
+  const visibleSwarm = useMemo<SwarmOverviewSnapshot>(() => {
+    if (!swarm) {
+      return {
+        active: false,
+        goal: "",
+        updatedAt: 0,
+        threads: [],
+        members: [],
+        messages: [],
+        screenshots: [],
+      };
+    }
+    if (shareAgentsAcrossSessions) return swarm;
+    const activeCwd = activeSession?.summary.cwd;
+    const matchesSession =
+      !swarm.sessionId || !activeSessionId || swarm.sessionId === activeSessionId;
+    const matchesCwd =
+      !swarm.cwd || !activeCwd || swarm.cwd.toLowerCase() === activeCwd.toLowerCase();
+    if (matchesSession && matchesCwd) return swarm;
+    return {
+      active: false,
+      goal: "",
+      updatedAt: 0,
+      threads: [],
+      members: [],
+      messages: [],
+      screenshots: [],
+    };
+  }, [shareAgentsAcrossSessions, swarm, activeSession?.summary.cwd, activeSessionId]);
+
   const activeAgentCount = useMemo(() => {
     const workingSessions = sessions.filter((s) => s.status === "working").length;
-    const workingSwarm =
-      workingSessions > 0
-        ? (swarm?.members.filter((m) => m.state === "working").length ?? 0)
-        : 0;
-    const runningSubagents = subagents.filter((s) => s.status === "running").length;
-    return workingSessions + workingSwarm + runningSubagents;
-  }, [sessions, swarm, subagents]);
+    const runningSubagents = visibleSubagents.filter((s) => s.status === "running").length;
+    const runningSubagentNames = new Set(
+      visibleSubagents.filter((s) => s.status === "running").map((s) => s.name.replace(/^@/, "")),
+    );
+    const distinctWorkingSwarmWorkers = visibleSwarm.members.filter(
+      (m) =>
+        m.state === "working" &&
+        m.name.toLowerCase() !== "coordinator" &&
+        !runningSubagentNames.has(m.name),
+    ).length;
+    // Avoid double-counting the coordinator session and swarm workers mirrored into subagents.
+    const childCount = runningSubagents + distinctWorkingSwarmWorkers;
+    if (childCount > 0) return childCount;
+    return workingSessions;
+  }, [sessions, visibleSubagents, visibleSwarm]);
 
   const activeGroupId =
     activeSession?.summary.groupId ?? settings?.routing.activeGroupId ?? "";
@@ -2496,7 +2601,7 @@ export function App({ client: injectedClient }: AppProps = {}) {
           setCommandPaletteOpen(true);
         }}
         onClickActiveAgents={() => {
-          const runningSub = subagents.find((s) => s.status === "running");
+          const runningSub = visibleSubagents.find((s) => s.status === "running");
           if (runningSub) {
             if (runningSub.parentSessionId && runningSub.parentSessionId !== activeSessionId) {
               setActiveSection("chat");
@@ -2506,7 +2611,7 @@ export function App({ client: injectedClient }: AppProps = {}) {
             return;
           }
           const hasWorkingSwarm = Boolean(
-            swarm?.members.some((m) => m.state === "working"),
+            visibleSwarm.members.some((m) => m.state === "working"),
           );
           if (hasWorkingSwarm) {
             handleOpenAuxTab("swarm");
@@ -2783,6 +2888,9 @@ export function App({ client: injectedClient }: AppProps = {}) {
                 streamChoreography={settings.appearance.streamChoreography ?? true}
                 reducedMotion={settings.appearance.reducedMotion}
                 mascotActive={(settings.appearance.mascotStyle ?? "obsidian") !== "off"}
+                reconnectingNotice={
+                  activeSessionId ? (reconnectingBySession[activeSessionId] ?? null) : null
+                }
                 onQuoteSelection={(excerpt) => {
                   const quoted = excerpt
                     .split(/\r?\n/)
@@ -3056,7 +3164,28 @@ export function App({ client: injectedClient }: AppProps = {}) {
                 }}
                 onChangeReasoningEffort={(reasoningEffort: ReasoningEffort) => {
                   setIdleReasoningEffort(reasoningEffort);
-                  if (!activeSessionId) return;
+                  setSettings((prev) =>
+                    prev
+                      ? {
+                          ...prev,
+                          appearance: { ...prev.appearance, defaultReasoningEffort: reasoningEffort },
+                        }
+                      : prev,
+                  );
+                  if (!activeSessionId) {
+                    void client
+                      .invoke("settings.update", {
+                        patch: {
+                          appearance: {
+                            ...(settings?.appearance ?? { theme: "system" }),
+                            defaultReasoningEffort: reasoningEffort,
+                          },
+                        },
+                      })
+                      .then((updated) => setSettings(updated))
+                      .catch(() => {});
+                    return;
+                  }
                   void client
                     .invoke("session.setReasoningEffort", {
                       sessionId: activeSessionId,
@@ -3266,8 +3395,30 @@ export function App({ client: injectedClient }: AppProps = {}) {
             widthPx={auxPaneWidth}
             onWidthChange={setAuxPaneWidth}
             resolvedTheme={windowInfo.resolvedTheme}
-            swarm={swarm}
-            subagents={subagents}
+            swarm={visibleSwarm}
+            subagents={visibleSubagents}
+            endpoints={settings?.routing.endpoints ?? []}
+            activeSubagentModel={activeSession?.summary.subagentModel}
+            activeSwarmModel={activeSession?.summary.swarmModel}
+            activeSubagentEffort={activeSession?.summary.subagentReasoningEffort}
+            onUpdateAgentModels={
+              activeSessionId
+                ? (next) => {
+                    void client
+                      .invoke("session.setAgentModels", {
+                        sessionId: activeSessionId,
+                        ...next,
+                      })
+                      .then((summary) => {
+                        setSessions((prev) => mergeSessionSummary(prev, summary));
+                        setActiveSession((prev) =>
+                          prev && prev.summary.id === summary.id ? { ...prev, summary } : prev,
+                        );
+                      })
+                      .catch(() => {});
+                  }
+                : undefined
+            }
             tasks={backgroundTasks}
             artifacts={artifacts}
             selectedArtifactId={selectedArtifactId}

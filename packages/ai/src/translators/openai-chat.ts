@@ -282,14 +282,12 @@ function parseInboundToolChoice(raw: unknown): ToolChoice | undefined {
 }
 
 function parseReasoningEffort(raw: unknown): ReasoningEffort | undefined {
-  if (raw === "xhigh") {
-    return "max";
-  }
   if (
     raw === "none" ||
     raw === "low" ||
     raw === "medium" ||
     raw === "high" ||
+    raw === "xhigh" ||
     raw === "max"
   ) {
     return raw;
@@ -432,10 +430,20 @@ export const openaiChatTranslator: ProtocolTranslator = {
 
   encodeRequest(req: GenerationRequest, ctx: EndpointAuthContext): OutboundHttpRequest {
     const url = resolveApiUrl(ctx.baseUrl, "/v1", "/chat/completions");
+    const useCompatFallback = ctx.headers?.["x-zenshi-compat-fallback"] === "1";
+    const cleanedCustomHeaders: Record<string, string> = {};
+    if (ctx.headers) {
+      for (const [hk, hv] of Object.entries(ctx.headers)) {
+        const lower = hk.toLowerCase();
+        if (lower !== "x-zenshi-auth-mode" && lower !== "x-zenshi-compat-fallback") {
+          cleanedCustomHeaders[hk] = hv;
+        }
+      }
+    }
     const headers: Record<string, string> = {
       "content-type": "application/json",
       accept: "text/event-stream",
-      ...ctx.headers,
+      ...cleanedCustomHeaders,
     };
     if (ctx.apiKey) {
       headers.authorization = `Bearer ${ctx.apiKey}`;
@@ -449,7 +457,7 @@ export const openaiChatTranslator: ProtocolTranslator = {
       stream,
     };
 
-    if (stream) {
+    if (stream && !useCompatFallback) {
       body.stream_options = { include_usage: true };
     }
     if (req.tools && req.tools.length > 0) {
@@ -467,10 +475,11 @@ export const openaiChatTranslator: ProtocolTranslator = {
       body.tool_choice = encodeToolChoice(req.toolChoice);
     }
     if (req.maxOutputTokens !== undefined) {
-      body[caps.openaiMaxTokensField] = req.maxOutputTokens;
+      body[useCompatFallback ? "max_tokens" : caps.openaiMaxTokensField] = req.maxOutputTokens;
     }
     const hasActiveEffort = Boolean(req.reasoningEffort && req.reasoningEffort !== "none");
-    const sendingReasoningEffort = hasActiveEffort && caps.openaiSupportsReasoningEffort;
+    const sendingReasoningEffort =
+      !useCompatFallback && hasActiveEffort && caps.openaiSupportsReasoningEffort;
     const isStrictReasoningOnlyTemp =
       hasActiveEffort && /(?:^|\/)(?:o1|o3|o4|gpt-[5-9])/i.test(ctx.model);
     if (
@@ -485,35 +494,38 @@ export const openaiChatTranslator: ProtocolTranslator = {
     if (req.stopSequences && req.stopSequences.length > 0) {
       body.stop = [...req.stopSequences];
     }
-    if (caps.openaiThinkingFormat === "deepseek") {
+    if (!useCompatFallback && caps.openaiThinkingFormat === "deepseek") {
       if (hasActiveEffort && req.reasoningEffort) {
         body.thinking = { type: "enabled" };
         const isAzure = /azure\.com|services\.ai\.azure/i.test(ctx.baseUrl);
         if (req.reasoningEffort === "low" && caps.deepseekSupportsLowEffort) {
           body.reasoning_effort = "low";
-        } else if (req.reasoningEffort === "max" && !isAzure) {
-          body.reasoning_effort = "max";
+        } else if (
+          (req.reasoningEffort === "max" || req.reasoningEffort === "xhigh") &&
+          !isAzure
+        ) {
+          body.reasoning_effort = req.reasoningEffort;
         } else {
           body.reasoning_effort = "high";
         }
       } else if (req.reasoningEffort === "none") {
         body.thinking = { type: "disabled" };
       }
-    } else if (caps.openaiThinkingFormat === "zai") {
+    } else if (!useCompatFallback && caps.openaiThinkingFormat === "zai") {
       if (hasActiveEffort) {
         body.thinking = { type: "enabled", clear_thinking: false };
       } else if (req.reasoningEffort === "none") {
         body.thinking = { type: "disabled" };
       }
-    } else if (caps.openaiThinkingFormat === "qwen") {
+    } else if (!useCompatFallback && caps.openaiThinkingFormat === "qwen") {
       if (req.reasoningEffort !== undefined) {
         body.enable_thinking = hasActiveEffort;
       }
-    } else if (caps.openaiThinkingFormat === "openrouter") {
+    } else if (!useCompatFallback && caps.openaiThinkingFormat === "openrouter") {
       if (hasActiveEffort && req.reasoningEffort) {
         body.reasoning = {
           effort:
-            req.reasoningEffort === "max"
+            req.reasoningEffort === "max" || req.reasoningEffort === "xhigh"
               ? (caps.openaiSupportsXHighEffort ? "xhigh" : "high")
               : req.reasoningEffort,
         };
@@ -522,7 +534,7 @@ export const openaiChatTranslator: ProtocolTranslator = {
       }
     } else if (sendingReasoningEffort && req.reasoningEffort) {
       body.reasoning_effort =
-        req.reasoningEffort === "max"
+        req.reasoningEffort === "max" || req.reasoningEffort === "xhigh"
           ? (caps.openaiSupportsXHighEffort ? "xhigh" : "high")
           : req.reasoningEffort;
     }
@@ -530,7 +542,7 @@ export const openaiChatTranslator: ProtocolTranslator = {
       /(?:api\.mistral\.ai|api\.groq\.com|api\.together\.xyz|api\.fireworks\.ai|api\.perplexity\.ai|openrouter\.ai|api\.cohere\.ai)/i.test(
         ctx.baseUrl,
       );
-    if (req.enablePromptCache !== false && !isStrictNoPromptCacheKeyHost) {
+    if (!useCompatFallback && req.enablePromptCache !== false && !isStrictNoPromptCacheKeyHost) {
       const explicitKey = req.promptCacheKey?.trim();
       if (explicitKey) {
         body.prompt_cache_key = Array.from(explicitKey).slice(0, 64).join("");
@@ -556,6 +568,7 @@ export const openaiChatTranslator: ProtocolTranslator = {
     let finishReason: string | undefined;
     let finalUsage: TokenUsage | undefined;
     let sawToolCalls = false;
+    let sawDoneSentinel = false;
     let emittedError = false;
     let sawExplicitReasoningField = false;
     const thinkSplitter = createThinkTagStreamSplitter();
@@ -566,6 +579,7 @@ export const openaiChatTranslator: ProtocolTranslator = {
         continue;
       }
       if (payloadText === "[DONE]") {
+        sawDoneSentinel = true;
         break;
       }
 
@@ -712,6 +726,21 @@ export const openaiChatTranslator: ProtocolTranslator = {
       if (!tc.closed) {
         yield closeActiveToolCall(idx, tc);
       }
+    }
+
+    if (finishReason === undefined && !sawDoneSentinel) {
+      if (finalUsage) {
+        yield { type: "usage", usage: finalUsage };
+      }
+      yield {
+        type: "error",
+        error: {
+          code: "STREAM_TRUNCATED",
+          message: "Upstream chat stream ended unexpectedly before finish_reason",
+          retryable: true,
+        },
+      };
+      return;
     }
 
     const stopReason =

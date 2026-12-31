@@ -57,6 +57,8 @@ export interface SwarmRuntimeOptions {
   readonly availableModels?: readonly string[];
   readonly branchPrefix?: string;
   readonly workerExecutor?: WorkerExecutor;
+  /** Maximum concurrently executing swarm workers (default: 3 to prevent upstream RPM 429 bursts). */
+  readonly maxConcurrentWorkers?: number;
   readonly boardPollIntervalMs?: number;
 }
 
@@ -110,6 +112,9 @@ export class SwarmRuntime {
 
   private readonly defaultModel: string;
   private readonly defaultExecutor?: WorkerExecutor;
+  private readonly maxConcurrentWorkers: number;
+  private activeWorkerSlots = 0;
+  private readonly workerWaitQueue: Array<() => void> = [];
   private readonly workspaces = new Map<string, ProvisionedWorkspace>();
   private readonly runningWorkers = new Map<string, RunningWorkerHandle>();
   private readonly doneWaiters = new Set<() => void>();
@@ -122,6 +127,10 @@ export class SwarmRuntime {
     this.defaultModel = options.defaultModel ?? "default";
     this.availableModels = options.availableModels ?? [this.defaultModel];
     this.defaultExecutor = options.workerExecutor;
+    this.maxConcurrentWorkers = Math.max(
+      1,
+      Math.floor(options.maxConcurrentWorkers ?? 3),
+    );
 
     this.board = new SwarmBoard({
       filePath: path.join(this.stateDir, "board.jsonl"),
@@ -307,8 +316,45 @@ export class SwarmRuntime {
         }),
     };
 
+    const acquireWorkerSlot = async (): Promise<boolean> => {
+      if (controller.signal.aborted) return false;
+      if (this.activeWorkerSlots < this.maxConcurrentWorkers) {
+        this.activeWorkerSlots += 1;
+        return true;
+      }
+      return new Promise<boolean>((resolve) => {
+        const onWake = (): void => {
+          controller.signal.removeEventListener("abort", onAbort);
+          if (controller.signal.aborted) {
+            const next = this.workerWaitQueue.shift();
+            if (next) next();
+            resolve(false);
+            return;
+          }
+          this.activeWorkerSlots += 1;
+          resolve(true);
+        };
+        const onAbort = (): void => {
+          const idx = this.workerWaitQueue.indexOf(onWake);
+          if (idx >= 0) this.workerWaitQueue.splice(idx, 1);
+          resolve(false);
+        };
+        this.workerWaitQueue.push(onWake);
+        controller.signal.addEventListener("abort", onAbort, { once: true });
+      });
+    };
+
+    const releaseWorkerSlot = (): void => {
+      this.activeWorkerSlots = Math.max(0, this.activeWorkerSlots - 1);
+      const next = this.workerWaitQueue.shift();
+      if (next) next();
+    };
+
     const completion = (async () => {
+      let acquired = false;
       try {
+        acquired = await acquireWorkerSlot();
+        if (!acquired || controller.signal.aborted) return;
         await executor(ctx);
       } catch (err) {
         if (!controller.signal.aborted) {
@@ -322,6 +368,9 @@ export class SwarmRuntime {
             .catch(() => undefined);
         }
       } finally {
+        if (acquired) {
+          releaseWorkerSlot();
+        }
         this.runningWorkers.delete(record.name);
         const current = await this.roster.getMember(record.name).catch(() => undefined);
         if (current && current.state !== "killed") {

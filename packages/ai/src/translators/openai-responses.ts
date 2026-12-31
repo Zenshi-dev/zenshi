@@ -176,14 +176,12 @@ function finalizeFnCall(fn: ActiveFnCall, overrideArgs?: string): StreamEvent {
 }
 
 function parseReasoningEffort(raw: unknown): ReasoningEffort | undefined {
-  if (raw === "xhigh") {
-    return "max";
-  }
   if (
     raw === "none" ||
     raw === "low" ||
     raw === "medium" ||
     raw === "high" ||
+    raw === "xhigh" ||
     raw === "max"
   ) {
     return raw;
@@ -242,7 +240,7 @@ export const openaiResponsesTranslator: ProtocolTranslator = {
     if (req.reasoningEffort && req.reasoningEffort !== "none") {
       const caps = inferModelCapabilities(ctx.model, ctx.baseUrl, "openai-responses");
       const wireEffort =
-        req.reasoningEffort === "max"
+        req.reasoningEffort === "max" || req.reasoningEffort === "xhigh"
           ? (caps.openaiSupportsXHighEffort ? "xhigh" : "high")
           : req.reasoningEffort;
       body.reasoning = {
@@ -568,12 +566,16 @@ export const openaiResponsesTranslator: ProtocolTranslator = {
           yield finalizeFnCall(fn);
         }
       }
+      if (finalUsage) {
+        yield { type: "usage", usage: finalUsage };
+      }
       yield {
-        type: "done",
-        stopReason: sawToolCalls ? "tool_use" : "end_turn",
-        ...(finalUsage ? { usage: finalUsage } : {}),
-        ...(responseId ? { responseId } : {}),
-        ...(model ? { model } : {}),
+        type: "error",
+        error: {
+          code: "STREAM_TRUNCATED",
+          message: "Upstream responses stream ended unexpectedly before response.completed",
+          retryable: true,
+        },
       };
     }
   },

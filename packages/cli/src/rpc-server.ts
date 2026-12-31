@@ -295,13 +295,24 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
           params["approvalPolicy"] === "always-proceed"
             ? params["approvalPolicy"]
             : undefined;
-        const reasoningEffort =
-          params["reasoningEffort"] === "none" ||
-          params["reasoningEffort"] === "low" ||
-          params["reasoningEffort"] === "medium" ||
-          params["reasoningEffort"] === "high" ||
-          params["reasoningEffort"] === "max"
-            ? (params["reasoningEffort"] as ReasoningEffort)
+        const parseEffort = (raw: unknown): ReasoningEffort | undefined =>
+          raw === "none" ||
+          raw === "low" ||
+          raw === "medium" ||
+          raw === "high" ||
+          raw === "xhigh" ||
+          raw === "max"
+            ? (raw as ReasoningEffort)
+            : undefined;
+        const reasoningEffort = parseEffort(params["reasoningEffort"]);
+        const subagentReasoningEffort = parseEffort(params["subagentReasoningEffort"]);
+        const subagentModel =
+          typeof params["subagentModel"] === "string" && params["subagentModel"].trim().length > 0
+            ? params["subagentModel"].trim()
+            : undefined;
+        const swarmModel =
+          typeof params["swarmModel"] === "string" && params["swarmModel"].trim().length > 0
+            ? params["swarmModel"].trim()
             : undefined;
         const paramEndpoints = Array.isArray(params["endpoints"])
           ? (params["endpoints"] as readonly ModelEndpoint[])
@@ -402,6 +413,9 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
             ? { extensionsDir: params["extensionsDir"] }
             : {}),
           ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
+          ...(subagentModel !== undefined ? { subagentModel } : {}),
+          ...(swarmModel !== undefined ? { swarmModel } : {}),
+          ...(subagentReasoningEffort !== undefined ? { subagentReasoningEffort } : {}),
           ...(disabledCapabilities !== undefined ? { disabledCapabilities } : {}),
           ...(localPluginDirs !== undefined ? { localPluginDirs } : {}),
           ...(webOptionsParam !== undefined ? { webOptions: webOptionsParam } : {}),
@@ -940,13 +954,14 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
           effortRaw === "low" ||
           effortRaw === "medium" ||
           effortRaw === "high" ||
+          effortRaw === "xhigh" ||
           effortRaw === "max"
             ? effortRaw
             : undefined;
         if (!effort) {
           throw Object.assign(
             new Error(
-              "session.setReasoningEffort requires 'reasoningEffort' (none|low|medium|high|max).",
+              "session.setReasoningEffort requires 'reasoningEffort' (none|low|medium|high|xhigh|max).",
             ),
             { rpcCode: ERR_INVALID_PARAMS },
           );
@@ -958,6 +973,27 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
           sessionId: handle.sessionId,
           reasoningEffort: handle.agent.reasoningEffort,
         };
+      }
+
+      case "session.setAgentModels": {
+        const handle = resolveSession(params);
+        if ("subagentModel" in params) {
+          const val = typeof params["subagentModel"] === "string" ? params["subagentModel"].trim() : "";
+          handle.setSubagentModel(val || undefined);
+        }
+        if ("swarmModel" in params) {
+          const val = typeof params["swarmModel"] === "string" ? params["swarmModel"].trim() : "";
+          handle.setSwarmModel(val || undefined);
+        }
+        if ("subagentReasoningEffort" in params) {
+          const er = params["subagentReasoningEffort"];
+          const effort: ReasoningEffort | undefined =
+            er === "none" || er === "low" || er === "medium" || er === "high" || er === "xhigh" || er === "max"
+              ? er
+              : undefined;
+          handle.setSubagentReasoningEffort(effort);
+        }
+        return { ok: true, sessionId: handle.sessionId };
       }
 
       case "router.configure": {

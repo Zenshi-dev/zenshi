@@ -81,6 +81,14 @@ export interface ModelEndpoint {
   readonly apiKeys?: readonly string[];
   /** Key selection policy when `apiKeys` contains multiple keys. Default: `"round-robin"`. */
   readonly keySelectionMode?: "round-robin" | "sticky-primary";
+  /** Explicit upstream auth header policy (`auto` infers from key prefix/billing). */
+  readonly authMode?: "auto" | "api-key" | "bearer" | "oauth";
+  /** Optional maximum concurrent inflight requests allowed on this endpoint. */
+  readonly maxConcurrency?: number;
+  /** Optional soft requests-per-minute pacing limit for this endpoint. */
+  readonly requestsPerMinute?: number;
+  /** Optional minimum spacing in milliseconds between consecutive requests to this endpoint. */
+  readonly minIntervalMs?: number;
   /** Optional per-endpoint HTTP/HTTPS proxy URL or `"direct"` to bypass environment proxies. */
   readonly proxyUrl?: string;
   readonly headers?: Readonly<Record<string, string>>;

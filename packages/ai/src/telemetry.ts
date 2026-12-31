@@ -21,6 +21,10 @@ export interface RouteHopEvent {
   readonly fromNode: string;
   readonly toNode: string;
   readonly reason: string;
+  readonly attempt?: number;
+  readonly maxAttempts?: number;
+  readonly statusCode?: number;
+  readonly retryDelayMs?: number;
   readonly decisionSteps?: readonly string[];
   readonly timestamp: number;
 }

@@ -36,6 +36,7 @@ import {
 import {
   I18nProvider,
   parseLocaleArg,
+  preloadExtraLocales,
   SUPPORTED_LOCALES,
   translateMessage,
 } from "../src/renderer/lib/i18n.js";
@@ -772,7 +773,8 @@ describe("TerminalsTab ANSI parsing & AuxPane width clamping", () => {
     expect(onboardingMarkup).not.toContain("零外部遥测");
   });
 
-  it("supports all 30 international locale packs with clean-room translations and BCP-47 alias resolution", () => {
+  it("supports all 30 international locale packs with clean-room translations and BCP-47 alias resolution", async () => {
+    await preloadExtraLocales();
     expect(SUPPORTED_LOCALES).toHaveLength(30);
     expect(parseLocaleArg("zh")).toBe("zh-CN");
     expect(parseLocaleArg("zh-Hant")).toBe("zh-TW");

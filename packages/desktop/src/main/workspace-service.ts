@@ -1908,6 +1908,21 @@ export class WorkspaceService {
     const existing = this.settings.projectOverrides[override.projectId];
     const mergedOverride: ProjectSettingsOverride = {
       projectId: override.projectId,
+      ...(override.customName !== undefined
+        ? { customName: override.customName }
+        : existing?.customName !== undefined
+          ? { customName: existing.customName }
+          : {}),
+      ...(override.trusted !== undefined
+        ? { trusted: override.trusted }
+        : existing?.trusted !== undefined
+          ? { trusted: existing.trusted }
+          : {}),
+      ...(override.extraFolders !== undefined
+        ? { extraFolders: override.extraFolders }
+        : existing?.extraFolders !== undefined
+          ? { extraFolders: existing.extraFolders }
+          : {}),
       ...(override.execution || existing?.execution
         ? {
             execution: {
@@ -4144,6 +4159,34 @@ export class WorkspaceService {
           }
         }
 
+        const iconUrlRaw =
+          typeof r["iconUrl"] === "string"
+            ? r["iconUrl"].trim()
+            : typeof r["icon"] === "string"
+              ? r["icon"].trim()
+              : "";
+        const iconUrl =
+          /^https:\/\/[^\s]+$/i.test(iconUrlRaw) ||
+          /^data:image\/(?:png|jpeg|webp|svg\+xml);base64,[A-Za-z0-9+/=]{1,48000}$/i.test(iconUrlRaw)
+            ? iconUrlRaw
+            : undefined;
+        const iconEmoji =
+          typeof r["iconEmoji"] === "string" && r["iconEmoji"].trim().length > 0 && r["iconEmoji"].trim().length <= 4
+            ? r["iconEmoji"].trim()
+            : !iconUrl && iconUrlRaw.length > 0 && iconUrlRaw.length <= 4 && !iconUrlRaw.includes("/")
+              ? iconUrlRaw
+              : undefined;
+        const stars = typeof r["stars"] === "number" && Number.isFinite(r["stars"]) ? r["stars"] : undefined;
+        const likes = typeof r["likes"] === "number" && Number.isFinite(r["likes"]) ? r["likes"] : undefined;
+        const userCount =
+          typeof r["userCount"] === "number" && Number.isFinite(r["userCount"])
+            ? r["userCount"]
+            : undefined;
+        const weeklyInstalls =
+          typeof r["weeklyInstalls"] === "number" && Number.isFinite(r["weeklyInstalls"])
+            ? r["weeklyInstalls"]
+            : undefined;
+
         validItems.push({
           id,
           name,
@@ -4156,6 +4199,12 @@ export class WorkspaceService {
           author,
           ...(repository ? { repository } : {}),
           ...(homepage ? { homepage } : {}),
+          ...(iconUrl ? { iconUrl } : {}),
+          ...(iconEmoji ? { iconEmoji } : {}),
+          ...(stars !== undefined ? { stars } : {}),
+          ...(likes !== undefined ? { likes } : {}),
+          ...(userCount !== undefined ? { userCount } : {}),
+          ...(weeklyInstalls !== undefined ? { weeklyInstalls } : {}),
           ...(Array.isArray(r["capabilities"])
             ? { capabilities: r["capabilities"].filter((c): c is string => typeof c === "string") }
             : {}),
@@ -4269,11 +4318,15 @@ export class WorkspaceService {
           typeof r["description"] === "string" && r["description"].trim()
             ? r["description"].trim()
             : `Community GitHub repository (${fullName})`;
-        const ownerObj = r["owner"] as { login?: unknown } | undefined;
+        const ownerObj = r["owner"] as { login?: unknown; avatar_url?: unknown } | undefined;
         const author =
           ownerObj && typeof ownerObj.login === "string" && ownerObj.login.trim()
             ? ownerObj.login.trim()
             : fullName.split("/")[0] || "community";
+        const ownerAvatar =
+          ownerObj && typeof ownerObj.avatar_url === "string" && ownerObj.avatar_url.startsWith("https://")
+            ? ownerObj.avatar_url
+            : undefined;
         const topics = Array.isArray(r["topics"])
           ? r["topics"].filter((t): t is string => typeof t === "string").map((t) => t.toLowerCase())
           : [];
@@ -4299,7 +4352,8 @@ export class WorkspaceService {
           author,
           repository: htmlUrl,
           homepage,
-          ...(stars !== undefined ? { stars } : {}),
+          ...(ownerAvatar ? { iconUrl: ownerAvatar } : {}),
+          ...(stars !== undefined ? { stars, likes: stars } : {}),
           capabilities: topics.slice(0, 4),
           installSpec: { sourceKind: "github", spec: fullName },
           installSource: "github-topic",
@@ -4727,6 +4781,53 @@ export class WorkspaceService {
     return this.listPlugins().find((p) => p.id === id) ?? null;
   }
 
+  private resolveLocalPluginIcon(
+    baseDir: string,
+    manifest: Record<string, unknown>,
+  ): { readonly iconUrl?: string; readonly iconEmoji?: string } {
+    const rawIcon =
+      typeof manifest["iconUrl"] === "string"
+        ? manifest["iconUrl"].trim()
+        : typeof manifest["icon"] === "string"
+          ? manifest["icon"].trim()
+          : "";
+    if (/^https:\/\/[^\s]+$/i.test(rawIcon)) {
+      return { iconUrl: rawIcon };
+    }
+    if (/^data:image\/(?:png|jpeg|webp|svg\+xml);base64,[A-Za-z0-9+/=]{1,48000}$/i.test(rawIcon)) {
+      return { iconUrl: rawIcon };
+    }
+    if (rawIcon.length > 0 && rawIcon.length <= 4 && !rawIcon.includes("/") && !rawIcon.includes("\\") && !rawIcon.includes(".")) {
+      return { iconEmoji: rawIcon };
+    }
+    const candidates = rawIcon
+      ? [rawIcon, "icon.svg", "icon.png", "icon.webp"]
+      : ["icon.svg", "icon.png", "icon.webp"];
+    for (const rel of candidates) {
+      const full = path.resolve(baseDir, rel);
+      if (!full.startsWith(path.resolve(baseDir)) || !fs.existsSync(full)) continue;
+      try {
+        const st = fs.statSync(full);
+        if (!st.isFile() || st.size === 0 || st.size > 32 * 1024) continue;
+        const ext = path.extname(full).toLowerCase();
+        const mime =
+          ext === ".svg"
+            ? "image/svg+xml"
+            : ext === ".png"
+              ? "image/png"
+              : ext === ".webp"
+                ? "image/webp"
+                : null;
+        if (!mime) continue;
+        const b64 = fs.readFileSync(full).toString("base64");
+        return { iconUrl: `data:${mime};base64,${b64}` };
+      } catch {
+        // Ignore unreadable icon asset
+      }
+    }
+    return {};
+  }
+
   installLocalPlugin(
     pluginPath: string,
     kind?: "plugin" | "skill" | "mcp",
@@ -4847,6 +4948,8 @@ export class WorkspaceService {
     let pluginVersion = "0.1.0";
     let pluginDesc = resolved;
     let pluginAuthor = "local";
+    let pluginIconUrl: string | undefined;
+    let pluginIconEmoji: string | undefined;
 
     if (stat.isDirectory()) {
       const manifestPath = fs.existsSync(path.join(resolved, "plugin.json"))
@@ -4870,6 +4973,9 @@ export class WorkspaceService {
       if (typeof manifest["author"] === "string" && manifest["author"].trim()) {
         pluginAuthor = manifest["author"].trim();
       }
+      const resolvedIcon = this.resolveLocalPluginIcon(resolved, manifest);
+      pluginIconUrl = resolvedIcon.iconUrl;
+      pluginIconEmoji = resolvedIcon.iconEmoji;
     } else if (!/\.(?:js|mjs|cjs|ts)$/i.test(resolved)) {
       throw new Error(`Unsupported plugin file extension: ${resolved}`);
     }
@@ -4891,6 +4997,8 @@ export class WorkspaceService {
       description: pluginDesc,
       category: "plugin",
       author: pluginAuthor,
+      ...(pluginIconUrl ? { iconUrl: pluginIconUrl } : {}),
+      ...(pluginIconEmoji ? { iconEmoji: pluginIconEmoji } : {}),
       installed: true,
       enabled: true,
       verifiedSignature: false,

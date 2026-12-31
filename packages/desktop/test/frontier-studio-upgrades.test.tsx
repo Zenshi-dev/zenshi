@@ -29,7 +29,7 @@ import {
 import { RouteGraphCanvas } from "../src/renderer/components/route-graph/RouteGraphCanvas.js";
 import { SettingsView } from "../src/renderer/components/settings/SettingsView.js";
 import { PluginsView } from "../src/renderer/components/sidebar/PluginsView.js";
-import { I18nProvider, translateMessage } from "../src/renderer/lib/i18n.js";
+import { I18nProvider, preloadExtraLocales, translateMessage } from "../src/renderer/lib/i18n.js";
 import {
   computeStudioThemeCssVars,
   computeWcagContrastRatio,
@@ -210,7 +210,8 @@ describe("Frontier Studio UI & Zero-Lag Topology Upgrades", () => {
     expect(titleHtml).toContain('data-testid="workbench-titlebar"');
   });
 
-  it("renames permission preset 极速 -> 完全 and provides 18-preset Dual-Mode Theme Engine + Daltonized accessibility", () => {
+  it("renames permission preset 极速 -> 完全 and provides 18-preset Dual-Mode Theme Engine + Daltonized accessibility", async () => {
+    await preloadExtraLocales();
     expect(translateMessage("zh-CN", "composer.permTurbo")).toBe("完全");
     expect(translateMessage("zh-TW", "composer.permTurbo")).toBe("完全");
     expect(translateMessage("zh-CN", "settings.perm.sandboxBypassed")).toContain("完全");
@@ -924,5 +925,92 @@ describe("Frontier Studio UI & Zero-Lag Topology Upgrades", () => {
     expect(gateHtml).toContain('data-testid="onboarding-logo"');
     expect(gateHtml).not.toContain("onboarding-intro-halo");
     expect(gateHtml).not.toContain("onboarding-halo-arc");
+  });
+
+  it("renders Project Management view, About Zenshi GitHub Star card, and Marketplace leaderboards/custom icons", () => {
+    const settings = createDefaultSettings();
+    const projectHtml = renderToStaticMarkup(
+      <I18nProvider mode="zh-CN">
+        <SettingsView
+          open={true}
+          modal={false}
+          settings={settings}
+          activeTab="project"
+          projects={[
+            {
+              id: "proj-1",
+              name: "Zenshi",
+              path: "D:\\Zenshi",
+              gitBranch: "oss-release",
+              dirtyCount: 0,
+              worktrees: [],
+            },
+          ]}
+          plugins={[
+            {
+              id: "sk.demo",
+              name: "demo-skill",
+              version: "1.0.0",
+              description: "Reusable coding skill",
+              category: "skill",
+              author: "Zenshi",
+              installed: true,
+              enabled: true,
+              verifiedSignature: true,
+              source: "builtin",
+            },
+          ]}
+        />
+      </I18nProvider>,
+    );
+    expect(projectHtml).toContain('data-testid="settings-project-view"');
+    expect(projectHtml).toContain('data-testid="project-token-budget-card"');
+    expect(projectHtml).toContain("不受信任");
+    expect(projectHtml).toContain("添加文件夹");
+    expect(projectHtml).toContain("20,000");
+
+    const aboutHtml = renderToStaticMarkup(
+      <I18nProvider mode="zh-CN">
+        <SettingsView open={true} modal={false} settings={settings} activeTab="about-app" />
+      </I18nProvider>,
+    );
+    expect(aboutHtml).toContain('data-testid="settings-about-app-view"');
+    expect(aboutHtml).toContain('data-testid="about-github-star-card"');
+    expect(aboutHtml).toContain("github.com/koko2376/zenshi");
+    expect(aboutHtml).toContain("点个 Star");
+
+    const marketHtml = renderToStaticMarkup(
+      <I18nProvider mode="zh-CN">
+        <PluginsView
+          plugins={[
+            {
+              id: "ext.custom-icon",
+              name: "Custom Icon Plugin",
+              version: "1.0.0",
+              description: "Demo custom icon",
+              category: "plugin",
+              shelf: "featured",
+              author: "Community",
+              iconEmoji: "⚡",
+              stars: 120,
+              userCount: 540,
+              installed: false,
+              enabled: false,
+              verifiedSignature: false,
+              source: "registry",
+            },
+          ]}
+          onTogglePlugin={async () => {}}
+          onInstallLocal={async () => {}}
+        />
+      </I18nProvider>,
+    );
+    expect(marketHtml).toContain('data-testid="marketplace-sort-bar"');
+    expect(marketHtml).toContain("最热榜");
+    expect(marketHtml).toContain("点赞最多");
+    expect(marketHtml).toContain("使用人数最多");
+    expect(marketHtml).toContain("已审核");
+    expect(marketHtml).toContain("未审核");
+    expect(marketHtml).toContain("⚡");
   });
 });

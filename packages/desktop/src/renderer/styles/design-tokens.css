@@ -751,7 +751,7 @@ h3 {
 
 @keyframes onboardingIntroRise {
   from {
-    transform: translate(var(--intro-dx, 0px), var(--intro-dy, 0px)) scale(var(--intro-scale-from, 2.25));
+    transform: translate(var(--intro-dx, 0px), var(--intro-dy, 0px));
   }
 }
 
@@ -811,7 +811,7 @@ h3 {
 }
 
 .onboarding-shell[data-motion="up-exit"] :is(.entrance-title, .entrance-auth-panel, .entrance-body, .entrance-footer) {
-  animation: onboardingContentExit 320ms cubic-bezier(0.11, 0, 0.5, 0) both;
+  animation: onboardingContentExit 350ms cubic-bezier(0.11, 0, 0.5, 0) both;
 }
 
 .onboarding-shell[data-motion="up-exit"] .entrance-auth-panel {
@@ -820,11 +820,12 @@ h3 {
 
 .onboarding-shell[data-motion="up-exit"] .entrance-footer {
   animation-delay: 80ms;
+  animation-duration: 300ms;
 }
 
 .onboarding-shell[data-motion="up-enter"] .entrance-step {
   --intro-content-dy: 12px;
-  animation: onboardingContentEnter 640ms cubic-bezier(0.5, 1, 0.89, 1) calc(var(--entrance-step, 0) * 140ms) both;
+  animation: onboardingContentEnter 800ms cubic-bezier(0.5, 1, 0.89, 1) calc(var(--entrance-step, 0) * 300ms) both;
 }
 
 /* Live Thinking Pulse Star, Smooth Collapsible Drawer, Scroll Fade & Streaming Caret */

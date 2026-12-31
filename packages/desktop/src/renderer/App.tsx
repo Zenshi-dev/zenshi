@@ -2719,7 +2719,64 @@ export function App({ client: injectedClient }: AppProps = {}) {
         onGoBack={handleGoBack}
         onGoForward={handleGoForward}
         onNewConversation={() => handleNewConversation()}
+        onOpenFolder={() => {
+          void handlePickProjectFolder();
+        }}
         onOpenSettings={() => handleOpenSettings("general")}
+        onOpenAbout={() => handleOpenSettings("about-app")}
+        appVersion={updaterState?.currentVersion ?? "0.1.4"}
+        onZoomIn={() => {
+          void client.window
+            .zoomIn()
+            .then((next) => {
+              setSettings((prev) =>
+                prev ? { ...prev, appearance: { ...prev.appearance, zoomLevel: next } } : prev,
+              );
+              return client.invoke("settings.update", {
+                patch: { appearance: { ...settings.appearance, zoomLevel: next } },
+              });
+            })
+            .catch(() => {});
+        }}
+        onZoomOut={() => {
+          void client.window
+            .zoomOut()
+            .then((next) => {
+              setSettings((prev) =>
+                prev ? { ...prev, appearance: { ...prev.appearance, zoomLevel: next } } : prev,
+              );
+              return client.invoke("settings.update", {
+                patch: { appearance: { ...settings.appearance, zoomLevel: next } },
+              });
+            })
+            .catch(() => {});
+        }}
+        onZoomReset={() => {
+          void client.window
+            .resetZoom()
+            .then((next) => {
+              setSettings((prev) =>
+                prev ? { ...prev, appearance: { ...prev.appearance, zoomLevel: next } } : prev,
+              );
+              return client.invoke("settings.update", {
+                patch: { appearance: { ...settings.appearance, zoomLevel: next } },
+              });
+            })
+            .catch(() => {});
+        }}
+        onCheckUpdates={() => {
+          void client
+            .invoke("updater.check", { channel: updaterState?.channel ?? "stable" })
+            .then((next) => {
+              setUpdaterState(next);
+              showNotice(
+                next.status === "available" && next.availableRelease
+                  ? `发现新版本 v${next.availableRelease.version}`
+                  : `当前已是最新版本 v${next.currentVersion}`,
+              );
+            })
+            .catch(() => showNotice("检查更新失败，请稍后重试"));
+        }}
         onSelectAppIcon={handleSelectAppIcon}
         onToggleSidebar={() => setSidebarOpen((v) => !v)}
         onToggleAuxPane={() =>

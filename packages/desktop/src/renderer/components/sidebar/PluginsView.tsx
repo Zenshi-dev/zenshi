@@ -7,9 +7,11 @@ import {
   ChevronDown,
   Cpu,
   FileCode2,
+  Flame,
   FolderOpen,
   FolderPlus,
   GitBranch,
+  Heart,
   Link2,
   Package,
   PanelRight,
@@ -82,6 +84,35 @@ function CategoryGlyph({
   }
 }
 
+function PluginIconBadge({
+  item,
+  className = "h-4 w-4",
+}: {
+  readonly item: PluginCatalogItem;
+  readonly className?: string;
+}) {
+  const [imgFailed, setImgFailed] = useState(false);
+  if (item.iconUrl && !imgFailed) {
+    return (
+      <img
+        src={item.iconUrl}
+        alt=""
+        aria-hidden="true"
+        onError={() => setImgFailed(true)}
+        className="h-6 w-6 rounded-md object-contain"
+      />
+    );
+  }
+  if (item.iconEmoji) {
+    return (
+      <span aria-hidden="true" className="text-base leading-none">
+        {item.iconEmoji}
+      </span>
+    );
+  }
+  return <CategoryGlyph category={item.category} className={className} />;
+}
+
 function formatCompactUsers(count: number): string {
   if (count >= 1000) return `${(count / 1000).toFixed(1)}k`;
   return String(count);
@@ -124,6 +155,10 @@ export function PluginsView({
   const [query, setQuery] = useState("");
   const [installedStateFilter, setInstalledStateFilter] = useState<"all" | "enabled" | "disabled">(
     "all",
+  );
+  const [reviewFilter, setReviewFilter] = useState<"all" | "verified" | "unverified">("all");
+  const [marketplaceSort, setMarketplaceSort] = useState<"default" | "hot" | "likes" | "users">(
+    "default",
   );
   const [categoryFilter, setCategoryFilter] = useState<PluginMarketplaceShelf | null>(null);
   const [filterMenuOpen, setFilterMenuOpen] = useState(false);
@@ -240,14 +275,26 @@ export function PluginsView({
 
   const normalizedQuery = query.trim().toLowerCase();
 
-  // Marketplace items: show registry entries (plus installed registry entries with active switch!)
+  // Marketplace items: show registry entries with review status & leaderboard sorting
   const marketplaceEntries = useMemo(() => {
-    return plugins.filter((item) => {
+    const list = plugins.filter((item) => {
       if (item.source !== "registry" && item.shelf !== "featured") return false;
       if (categoryFilter && item.shelf !== categoryFilter) return false;
+      if (reviewFilter === "verified" && !item.verifiedSignature) return false;
+      if (reviewFilter === "unverified" && item.verifiedSignature) return false;
       return matchesSearch(item, normalizedQuery);
     });
-  }, [plugins, categoryFilter, normalizedQuery]);
+    if (marketplaceSort === "default") return list;
+    const scoreOf = (item: PluginCatalogItem): number => {
+      const likes = item.likes ?? item.stars ?? Math.round((item.userCount ?? 0) * 0.12);
+      const users = item.userCount ?? 0;
+      const weekly = item.weeklyInstalls ?? Math.round(users * 0.18 + likes * 2);
+      if (marketplaceSort === "likes") return likes;
+      if (marketplaceSort === "users") return users;
+      return weekly + likes * 3 + Math.round(users * 0.1);
+    };
+    return [...list].sort((a, b) => scoreOf(b) - scoreOf(a));
+  }, [plugins, categoryFilter, reviewFilter, marketplaceSort, normalizedQuery]);
 
   // Installed items grouped into 4 clean stacked sections on ONE page
   const installedGroups = useMemo(() => {
@@ -792,6 +839,7 @@ export function PluginsView({
   const renderPluginCard = (
     item: PluginCatalogItem,
     mode: "browse" | "installed" | "dev-links",
+    rankIndex?: number,
   ) => {
     const showSwitch = mode !== "browse" || item.installed;
     const sourceBadge = item.developmentLink
@@ -821,8 +869,13 @@ export function PluginsView({
           }}
           className="flex min-w-0 flex-1 items-start gap-3 py-0.5 text-left"
         >
-          <div className="mt-0.5 flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-zenshi-border bg-[var(--zenshi-fill-subtle)]">
-            <CategoryGlyph category={item.category} className="h-4 w-4" />
+          <div className="relative mt-0.5 flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-zenshi-border bg-[var(--zenshi-fill-subtle)]">
+            <PluginIconBadge item={item} className="h-4 w-4" />
+            {rankIndex !== undefined ? (
+              <span className="absolute -top-1.5 -left-1.5 inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-zenshi-fg px-1 font-mono text-[11px] font-semibold tabular-nums text-zenshi-bg">
+                {rankIndex + 1}
+              </span>
+            ) : null}
           </div>
 
           <div className="flex min-w-0 flex-1 flex-col gap-1 pr-1">
@@ -847,6 +900,10 @@ export function PluginsView({
                   className="h-3.5 w-3.5 shrink-0 text-zenshi-success"
                   aria-label={t("plugins.verified")}
                 />
+              ) : mode === "browse" ? (
+                <span className="rounded-md bg-[var(--zenshi-warning-soft)] px-1.5 py-0.5 text-[11px] font-medium text-zenshi-warning">
+                  {isZh ? "未审核" : "Unverified"}
+                </span>
               ) : null}
 
               {item.installed && !item.enabled ? (
@@ -855,12 +912,13 @@ export function PluginsView({
                 </span>
               ) : null}
 
-              {mode === "browse" && item.stars !== undefined ? (
+              {mode === "browse" && (item.likes ?? item.stars) !== undefined ? (
                 <span className="inline-flex items-center gap-0.5 text-[11px] tabular-nums text-zenshi-muted">
                   <Star className="h-3 w-3" aria-hidden="true" />
-                  <span>{formatCompactUsers(item.stars)}</span>
+                  <span>{formatCompactUsers(item.likes ?? item.stars ?? 0)}</span>
                 </span>
-              ) : mode === "browse" && item.userCount ? (
+              ) : null}
+              {mode === "browse" && item.userCount ? (
                 <span className="inline-flex items-center gap-0.5 text-[11px] tabular-nums text-zenshi-muted">
                   <Users className="h-3 w-3" aria-hidden="true" />
                   <span>{formatCompactUsers(item.userCount)}</span>
@@ -970,7 +1028,12 @@ export function PluginsView({
   const activeShelfMeta = categoryFilter
     ? shelfDefinitions.find((s) => s.id === categoryFilter)
     : null;
-  const isFilteringBrowse = Boolean(normalizedQuery || categoryFilter);
+  const isFilteringBrowse = Boolean(
+    normalizedQuery ||
+      categoryFilter ||
+      reviewFilter !== "all" ||
+      marketplaceSort !== "default",
+  );
 
   return (
     <section
@@ -1149,6 +1212,70 @@ export function PluginsView({
                     className="absolute top-full right-0 z-30 mt-1.5 w-56 rounded-xl border border-zenshi-border-strong bg-zenshi-card py-1.5 text-xs"
                     style={{ boxShadow: "var(--zenshi-shadow-md)" }}
                   >
+                    <div className="px-3 py-1 text-[11px] font-medium text-zenshi-muted">
+                      {isZh ? "审核状态" : "Review Status"}
+                    </div>
+                    <div className="flex items-center gap-1 px-2.5 pb-1.5">
+                      {(
+                        [
+                          { id: "all", zh: "全部", en: "All" },
+                          { id: "verified", zh: "已审核", en: "Verified" },
+                          { id: "unverified", zh: "未审核", en: "Unverified" },
+                        ] as const
+                      ).map((rv) => (
+                        <button
+                          key={rv.id}
+                          type="button"
+                          data-testid={`marketplace-review-${rv.id}`}
+                          onClick={() => setReviewFilter(rv.id)}
+                          className={`h-7 flex-1 rounded-md px-1.5 text-[11px] font-medium transition-colors ${
+                            reviewFilter === rv.id
+                              ? "bg-[var(--zenshi-fill-muted)] text-zenshi-fg"
+                              : "text-zenshi-muted hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg"
+                          }`}
+                        >
+                          {isZh ? rv.zh : rv.en}
+                        </button>
+                      ))}
+                    </div>
+
+                    <div className="my-1 border-t border-zenshi-border" />
+                    <div className="px-3 py-1 text-[11px] font-medium text-zenshi-muted">
+                      {isZh ? "榜单排序" : "Leaderboard"}
+                    </div>
+                    {(
+                      [
+                        { id: "default", zh: "默认货架", en: "Featured Shelves", Icon: Blocks },
+                        { id: "hot", zh: "最热榜", en: "Trending / Hot", Icon: Flame },
+                        { id: "likes", zh: "点赞最多", en: "Most Liked", Icon: Heart },
+                        { id: "users", zh: "使用人数最多", en: "Most Used", Icon: Users },
+                      ] as const
+                    ).map((opt) => {
+                      const SortIcon = opt.Icon;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          role="menuitem"
+                          data-testid={`marketplace-sort-${opt.id}`}
+                          onClick={() => {
+                            setMarketplaceSort(opt.id);
+                            setFilterMenuOpen(false);
+                          }}
+                          className="flex h-8 w-full items-center justify-between px-3 text-left text-zenshi-fg transition-colors duration-150 hover:bg-[var(--zenshi-hover)] motion-reduce:transition-none"
+                        >
+                          <span className="inline-flex items-center gap-2">
+                            <SortIcon className="h-3.5 w-3.5 text-zenshi-muted" aria-hidden="true" />
+                            <span>{isZh ? opt.zh : opt.en}</span>
+                          </span>
+                          {marketplaceSort === opt.id ? (
+                            <Check className="h-3.5 w-3.5 text-zenshi-primary" aria-hidden="true" />
+                          ) : null}
+                        </button>
+                      );
+                    })}
+
+                    <div className="my-1 border-t border-zenshi-border" />
                     <div className="px-3 py-1 text-[11px] font-medium text-zenshi-muted">
                       {t("plugins.categoryLabel")}
                     </div>
@@ -1736,15 +1863,72 @@ export function PluginsView({
       {/* Main Content Area */}
       <div className="mx-auto w-full max-w-4xl px-4 pt-2 pb-16 sm:px-8">
         {topTab === "browse" ? (
-          /* TAB 1: Marketplace (`插件市场`) — Curated Shelves or 2-Column Search Grid */
-          isFilteringBrowse ? (
+          /* TAB 1: Marketplace (`插件市场`) — Quick Leaderboard & Review Strip + Curated Shelves or Ranked Grid */
+          <div className="space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2 px-1">
+              <div className="inline-flex flex-wrap items-center gap-1" data-testid="marketplace-sort-bar">
+                {(
+                  [
+                    { id: "default", zh: "全部货架", en: "Shelves", Icon: Blocks },
+                    { id: "hot", zh: "最热榜", en: "Trending", Icon: Flame },
+                    { id: "likes", zh: "点赞最多", en: "Most Liked", Icon: Heart },
+                    { id: "users", zh: "使用人数最多", en: "Most Used", Icon: Users },
+                  ] as const
+                ).map((s) => {
+                  const SIcon = s.Icon;
+                  const active = marketplaceSort === s.id;
+                  return (
+                    <button
+                      key={s.id}
+                      type="button"
+                      onClick={() => setMarketplaceSort(s.id)}
+                      className={`inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-xs transition-colors duration-150 motion-reduce:transition-none ${
+                        active
+                          ? "bg-[var(--zenshi-fill-muted)] font-medium text-zenshi-fg"
+                          : "text-zenshi-muted hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg"
+                      }`}
+                    >
+                      <SIcon className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>{isZh ? s.zh : s.en}</span>
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="inline-flex items-center gap-0.5 rounded-md border border-zenshi-border bg-[var(--zenshi-fill-subtle)] p-0.5 text-xs">
+                {(
+                  [
+                    { id: "all", zh: "全部", en: "All" },
+                    { id: "verified", zh: "已审核", en: "Verified" },
+                    { id: "unverified", zh: "未审核", en: "Unverified" },
+                  ] as const
+                ).map((rv) => (
+                  <button
+                    key={rv.id}
+                    type="button"
+                    onClick={() => setReviewFilter(rv.id)}
+                    className={`h-6 rounded-md px-2 text-[11px] font-medium transition-colors duration-150 motion-reduce:transition-none ${
+                      reviewFilter === rv.id
+                        ? "bg-zenshi-card text-zenshi-fg"
+                        : "text-zenshi-muted hover:text-zenshi-fg"
+                    }`}
+                  >
+                    {isZh ? rv.zh : rv.en}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+          {isFilteringBrowse ? (
             marketplaceEntries.length === 0 ? (
               <div className="px-3 py-12 text-[13px] text-zenshi-muted">
                 {t("plugins.empty")}
               </div>
             ) : (
               <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                {marketplaceEntries.map((item) => renderPluginCard(item, "browse"))}
+                {marketplaceEntries.map((item, idx) =>
+                  renderPluginCard(item, "browse", marketplaceSort !== "default" ? idx : undefined),
+                )}
               </div>
             )
           ) : (
@@ -1781,7 +1965,8 @@ export function PluginsView({
                 );
               })}
             </div>
-          )
+          )}
+          </div>
         ) : topTab === "dev-links" ? (
           /* TAB 3: Development Links (`开发链接`) — Zero-Copy Live Hot-Reload Extensions */
           <div data-testid="customizations-dev-links" className="flex flex-col gap-3">

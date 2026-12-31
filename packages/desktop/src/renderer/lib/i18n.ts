@@ -1,12 +1,37 @@
-import { createContext, createElement, useContext, useMemo, type ReactNode } from "react";
+import {
+  createContext,
+  createElement,
+  useContext,
+  useEffect,
+  useMemo,
+  useState,
+  type ReactNode,
+} from "react";
 import type { LocaleMode, ResolvedLocale } from "../../shared/contracts.js";
 import {
-  EXTRA_LOCALE_MESSAGES,
   SUPPORTED_LOCALES,
   type SupportedLocaleDescriptor,
-} from "./locales-30.js";
+} from "./supported-locales.js";
 
 export { SUPPORTED_LOCALES, type SupportedLocaleDescriptor };
+
+type ExtraLocaleMap = Readonly<
+  Record<Exclude<ResolvedLocale, "en-US" | "zh-CN">, Readonly<Record<string, string>>>
+>;
+
+let extraLocalesCache: ExtraLocaleMap | null = null;
+let extraLocalesPromise: Promise<ExtraLocaleMap> | null = null;
+
+export function preloadExtraLocales(): Promise<ExtraLocaleMap> {
+  if (extraLocalesCache) return Promise.resolve(extraLocalesCache);
+  if (!extraLocalesPromise) {
+    extraLocalesPromise = import("./locales-30.js").then((mod) => {
+      extraLocalesCache = mod.EXTRA_LOCALE_MESSAGES;
+      return extraLocalesCache;
+    });
+  }
+  return extraLocalesPromise;
+}
 
 /**
  * Clean-room master UI dictionary (`en-US`, `zh-CN`, plus 28 international
@@ -1851,7 +1876,7 @@ export function translateMessage(
   } else if (locale === "en-US") {
     raw = EN_US_MESSAGES[key] ?? key;
   } else {
-    const extraTable = EXTRA_LOCALE_MESSAGES[locale];
+    const extraTable = extraLocalesCache?.[locale];
     raw = extraTable?.[key] ?? EN_US_MESSAGES[key] ?? key;
   }
   if (!vars) return raw;
@@ -1885,6 +1910,19 @@ export function I18nProvider({
   readonly children: ReactNode;
 }) {
   const locale = resolveLocale(mode);
+  const [extraPackRev, setExtraPackRev] = useState(0);
+
+  useEffect(() => {
+    if (locale === "en-US" || locale === "zh-CN" || extraLocalesCache) return;
+    let active = true;
+    void preloadExtraLocales().then(() => {
+      if (active) setExtraPackRev((v) => v + 1);
+    });
+    return () => {
+      active = false;
+    };
+  }, [locale]);
+
   const value = useMemo<I18nContextValue>(
     () => ({
       mode,
@@ -1892,7 +1930,7 @@ export function I18nProvider({
       isZh: locale === "zh-CN" || locale === "zh-TW",
       t: (key, vars) => translateMessage(locale, key, vars),
     }),
-    [mode, locale],
+    [mode, locale, extraPackRev],
   );
   return createElement(I18nContext.Provider, { value }, children);
 }

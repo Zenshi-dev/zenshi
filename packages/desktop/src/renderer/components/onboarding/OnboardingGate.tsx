@@ -766,7 +766,7 @@ export function OnboardingGate({
       setTimeout(() => {
         setStep(nextStep);
         setTransitioningStep(false);
-      }, 180);
+      }, dir === "up" ? 350 : 200);
     },
     [prefersReduced],
   );
@@ -807,7 +807,7 @@ export function OnboardingGate({
     setErrorMessage(null);
     try {
       setExiting(true);
-      await new Promise((r) => setTimeout(r, 220));
+      await new Promise((r) => setTimeout(r, 380));
       await onRegister({
         username: cleanUser,
         password,
@@ -886,7 +886,7 @@ export function OnboardingGate({
     setSubmitting(true);
     try {
       setExiting(true);
-      await new Promise((r) => setTimeout(r, 200));
+      await new Promise((r) => setTimeout(r, 380));
       await onLogin({
         username: cleanUser,
         password,

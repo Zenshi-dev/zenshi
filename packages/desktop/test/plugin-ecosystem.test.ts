@@ -97,4 +97,26 @@ describe("GitHub topic discovery and smart plugin install", () => {
       }),
     ).rejects.toThrow(/trust/i);
   });
+
+  it("extracts custom SVG/emoji icons from local plugin manifests", () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "zenshi-icon-data-"));
+    const wsDir = fs.mkdtempSync(path.join(os.tmpdir(), "zenshi-icon-ws-"));
+    const pluginDir = fs.mkdtempSync(path.join(os.tmpdir(), "zenshi-icon-plug-"));
+    tmpDirs.push(dataDir, wsDir, pluginDir);
+
+    fs.writeFileSync(
+      path.join(pluginDir, "icon.svg"),
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/></svg>',
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(pluginDir, "plugin.json"),
+      JSON.stringify({ name: "icon-demo", version: "1.0.0", description: "Custom icon plugin" }),
+      "utf8",
+    );
+
+    const svc = new WorkspaceService({ dataDir, defaultWorkspacePath: wsDir });
+    const installed = svc.installLocalPlugin(pluginDir, "plugin");
+    expect(installed.iconUrl).toMatch(/^data:image\/svg\+xml;base64,/);
+  });
 });

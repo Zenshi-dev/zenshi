@@ -88,8 +88,15 @@ export interface TitleBarProps {
   readonly onGoBack?: () => void;
   readonly onGoForward?: () => void;
   readonly onNewConversation?: () => void;
+  readonly onOpenFolder?: () => void;
   readonly onOpenSettings?: () => void;
+  readonly onOpenAbout?: () => void;
   readonly onSelectAppIcon?: (iconId: AppIconId) => void;
+  readonly appVersion?: string;
+  readonly onZoomIn?: () => void;
+  readonly onZoomOut?: () => void;
+  readonly onZoomReset?: () => void;
+  readonly onCheckUpdates?: () => void;
   readonly onToggleSidebar: () => void;
   readonly onToggleAuxPane: () => void;
   readonly onToggleTheme: () => void;
@@ -249,8 +256,15 @@ export function TitleBar({
   onGoBack,
   onGoForward,
   onNewConversation,
+  onOpenFolder,
   onOpenSettings,
+  onOpenAbout,
   onSelectAppIcon,
+  appVersion,
+  onZoomIn,
+  onZoomOut,
+  onZoomReset,
+  onCheckUpdates,
   onToggleSidebar,
   onToggleAuxPane,
   onToggleTheme,
@@ -272,6 +286,7 @@ export function TitleBar({
 }: TitleBarProps) {
   const { t, locale, mode } = useI18n();
   const [brandMenuOpen, setBrandMenuOpen] = useState(false);
+  const [brandSubmenu, setBrandSubmenu] = useState<"file" | "zoom" | null>(null);
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const [activeSubmenu, setActiveSubmenu] = useState<null | "split" | "copy" | "fork" | "plugins">(null);
   const [isWakingMascot, setIsWakingMascot] = useState(false);
@@ -341,6 +356,10 @@ export function TitleBar({
     }
     return undefined;
   }, [activeCelestialVariant]);
+
+  useEffect(() => {
+    if (!brandMenuOpen) setBrandSubmenu(null);
+  }, [brandMenuOpen]);
 
   useEffect(() => {
     if (!moreMenuOpen) setActiveSubmenu(null);
@@ -416,6 +435,9 @@ export function TitleBar({
       : [{ id: "swarm", name: "Swarm", enabled: true }];
   void onSelectSurfacePalette;
   void onTriggerLiquidWave;
+  void onSelectAppIcon;
+  void APP_ICON_CATALOG;
+  const resolvedAppVersion = appVersion ?? updaterState?.currentVersion ?? "0.1.4";
 
   const filteredLocales = SUPPORTED_LOCALES.filter((item) => {
     const q = langFilter.trim().toLowerCase();
@@ -452,73 +474,190 @@ export function TitleBar({
             <div
               role="menu"
               aria-label="Zenshi menu"
-              className="absolute top-full left-0 z-50 mt-1 w-56 rounded-xl border border-zenshi-border-strong bg-zenshi-card py-1.5 text-xs"
+              data-testid="brand-app-menu"
+              className="absolute top-full left-0 z-50 mt-1 w-48 rounded-xl border border-zenshi-border-strong bg-zenshi-card p-1 text-xs"
               style={{ boxShadow: "var(--zenshi-shadow-md)" }}
             >
-              {onNewConversation ? (
+              {/* 文件 > */}
+              <div
+                className="relative"
+                onMouseEnter={() => setBrandSubmenu("file")}
+              >
                 <button
                   type="button"
                   role="menuitem"
-                  onClick={() => {
-                    setBrandMenuOpen(false);
-                    onNewConversation();
-                  }}
-                  className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-zenshi-fg transition-colors duration-150 hover:bg-[var(--zenshi-hover)] motion-reduce:transition-none"
+                  aria-haspopup="menu"
+                  aria-expanded={brandSubmenu === "file"}
+                  onClick={() => setBrandSubmenu((v) => (v === "file" ? null : "file"))}
+                  className="flex h-8 w-full items-center justify-between rounded-md px-2.5 text-left text-zenshi-fg transition-colors duration-150 hover:bg-[var(--zenshi-hover)] motion-reduce:transition-none"
                 >
-                  <Plus className="h-3.5 w-3.5 text-zenshi-muted" aria-hidden="true" />
-                  <span>{t("sidebar.newConversation")}</span>
+                  <span>{isZh ? "文件" : "File"}</span>
+                  <ChevronRight className="h-3.5 w-3.5 text-zenshi-muted" aria-hidden="true" />
                 </button>
-              ) : null}
-
-              {onSelectAppIcon ? (
-                <div className="my-1 border-y border-zenshi-border px-3 py-2">
-                  <div className="mb-1.5 text-[11px] font-medium text-zenshi-muted">
-                    {t("settings.appIcon.label")}
+                {brandSubmenu === "file" ? (
+                  <div
+                    role="menu"
+                    className="absolute top-0 left-full z-50 ml-1 w-44 rounded-md border border-zenshi-border-strong bg-zenshi-card p-1 text-xs"
+                    style={{ boxShadow: "var(--zenshi-shadow-md)" }}
+                  >
+                    {onNewConversation ? (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setBrandMenuOpen(false);
+                          onNewConversation();
+                        }}
+                        className="flex h-8 w-full items-center gap-2 rounded-md px-2.5 text-left text-zenshi-fg transition-colors duration-150 hover:bg-[var(--zenshi-hover)] motion-reduce:transition-none"
+                      >
+                        <Plus className="h-3.5 w-3.5 text-zenshi-muted" aria-hidden="true" />
+                        <span>{t("sidebar.newConversation")}</span>
+                      </button>
+                    ) : null}
+                    {onOpenFolder ? (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setBrandMenuOpen(false);
+                          onOpenFolder();
+                        }}
+                        className="flex h-8 w-full items-center gap-2 rounded-md px-2.5 text-left text-zenshi-fg transition-colors duration-150 hover:bg-[var(--zenshi-hover)] motion-reduce:transition-none"
+                      >
+                        <span>{isZh ? "打开文件夹…" : "Open Folder…"}</span>
+                      </button>
+                    ) : null}
+                    {onOpenSettings ? (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setBrandMenuOpen(false);
+                          onOpenSettings();
+                        }}
+                        className="flex h-8 w-full items-center gap-2 rounded-md px-2.5 text-left text-zenshi-fg transition-colors duration-150 hover:bg-[var(--zenshi-hover)] motion-reduce:transition-none"
+                      >
+                        <Settings className="h-3.5 w-3.5 text-zenshi-muted" aria-hidden="true" />
+                        <span>{t("sidebar.settings")}</span>
+                      </button>
+                    ) : null}
+                    <div className="my-1 border-t border-zenshi-border" />
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setBrandMenuOpen(false);
+                        onClose();
+                      }}
+                      className="flex h-8 w-full items-center gap-2 rounded-md px-2.5 text-left text-zenshi-fg-secondary transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg motion-reduce:transition-none"
+                    >
+                      <span>{isZh ? "关闭窗口" : "Close Window"}</span>
+                    </button>
                   </div>
-                  <div className="flex items-center gap-2">
-                    {APP_ICON_CATALOG.map((item) => {
-                      const active = item.id === appIcon;
-                      return (
-                        <button
-                          key={item.id}
-                          type="button"
-                          onClick={() => {
-                            onSelectAppIcon(item.id);
-                            setBrandMenuOpen(false);
-                          }}
-                          aria-label={t(item.labelKey)}
-                          title={t(item.labelKey)}
-                          className={`inline-flex h-8 w-8 items-center justify-center rounded-md border transition-colors duration-150 motion-reduce:transition-none ${
-                            active
-                              ? "border-zenshi-border-strong bg-[var(--zenshi-fill-muted)]"
-                              : "border-zenshi-border hover:bg-[var(--zenshi-hover)]"
-                          }`}
-                        >
-                          <img
-                            src={item.dataUrl}
-                            alt=""
-                            aria-hidden="true"
-                            className="h-5 w-5 object-contain"
-                          />
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-              ) : null}
+                ) : null}
+              </div>
 
-              {onOpenSettings ? (
+              {/* 缩放 > */}
+              <div
+                className="relative"
+                onMouseEnter={() => setBrandSubmenu("zoom")}
+              >
                 <button
                   type="button"
                   role="menuitem"
+                  aria-haspopup="menu"
+                  aria-expanded={brandSubmenu === "zoom"}
+                  onClick={() => setBrandSubmenu((v) => (v === "zoom" ? null : "zoom"))}
+                  className="flex h-8 w-full items-center justify-between rounded-md px-2.5 text-left text-zenshi-fg transition-colors duration-150 hover:bg-[var(--zenshi-hover)] motion-reduce:transition-none"
+                >
+                  <span>{isZh ? "缩放" : "Zoom"}</span>
+                  <ChevronRight className="h-3.5 w-3.5 text-zenshi-muted" aria-hidden="true" />
+                </button>
+                {brandSubmenu === "zoom" ? (
+                  <div
+                    role="menu"
+                    className="absolute top-0 left-full z-50 ml-1 w-44 rounded-md border border-zenshi-border-strong bg-zenshi-card p-1 text-xs"
+                    style={{ boxShadow: "var(--zenshi-shadow-md)" }}
+                  >
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setBrandMenuOpen(false);
+                        onZoomIn?.();
+                      }}
+                      className="flex h-8 w-full items-center justify-between rounded-md px-2.5 text-left text-zenshi-fg transition-colors duration-150 hover:bg-[var(--zenshi-hover)] motion-reduce:transition-none"
+                    >
+                      <span>{isZh ? "放大" : "Zoom In"}</span>
+                      <span className="font-mono text-[11px] text-zenshi-muted">Ctrl+=</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setBrandMenuOpen(false);
+                        onZoomOut?.();
+                      }}
+                      className="flex h-8 w-full items-center justify-between rounded-md px-2.5 text-left text-zenshi-fg transition-colors duration-150 hover:bg-[var(--zenshi-hover)] motion-reduce:transition-none"
+                    >
+                      <span>{isZh ? "缩小" : "Zoom Out"}</span>
+                      <span className="font-mono text-[11px] text-zenshi-muted">Ctrl+-</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setBrandMenuOpen(false);
+                        onZoomReset?.();
+                      }}
+                      className="flex h-8 w-full items-center justify-between rounded-md px-2.5 text-left text-zenshi-fg transition-colors duration-150 hover:bg-[var(--zenshi-hover)] motion-reduce:transition-none"
+                    >
+                      <span>{isZh ? "实际大小" : "Actual Size"}</span>
+                      <span className="font-mono text-[11px] text-zenshi-muted">Ctrl+0</span>
+                    </button>
+                  </div>
+                ) : null}
+              </div>
+
+              <div className="my-1 border-t border-zenshi-border" />
+
+              {/* 版本 x.y.z */}
+              <div
+                onMouseEnter={() => setBrandSubmenu(null)}
+                className="flex h-7 items-center px-2.5 font-mono text-[11px] tabular-nums text-zenshi-muted"
+              >
+                {isZh ? `版本 ${resolvedAppVersion}` : `Version ${resolvedAppVersion}`}
+              </div>
+
+              {/* 检查更新 */}
+              <button
+                type="button"
+                role="menuitem"
+                data-testid="brand-menu-check-updates"
+                onMouseEnter={() => setBrandSubmenu(null)}
+                onClick={() => {
+                  setBrandMenuOpen(false);
+                  onCheckUpdates?.();
+                }}
+                className="flex h-8 w-full items-center rounded-md px-2.5 text-left text-zenshi-fg transition-colors duration-150 hover:bg-[var(--zenshi-hover)] motion-reduce:transition-none"
+              >
+                <span>{t("settings.checkUpdates")}</span>
+              </button>
+
+              {/* 关于 Zenshi */}
+              {onOpenAbout ? (
+                <button
+                  type="button"
+                  role="menuitem"
+                  data-testid="brand-menu-about"
+                  onMouseEnter={() => setBrandSubmenu(null)}
                   onClick={() => {
                     setBrandMenuOpen(false);
-                    onOpenSettings();
+                    onOpenAbout();
                   }}
-                  className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-zenshi-fg-secondary transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg motion-reduce:transition-none"
+                  className="flex h-8 w-full items-center rounded-md px-2.5 text-left text-zenshi-fg transition-colors duration-150 hover:bg-[var(--zenshi-hover)] motion-reduce:transition-none"
                 >
-                  <Settings className="h-3.5 w-3.5 text-zenshi-muted" aria-hidden="true" />
-                  <span>{t("sidebar.settings")}</span>
+                  <span>{isZh ? "关于 Zenshi" : "About Zenshi"}</span>
                 </button>
               ) : null}
             </div>

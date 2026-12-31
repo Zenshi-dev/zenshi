@@ -108,7 +108,9 @@ export type SettingsTabId =
   | "notifications"
   | "browser"
   | "plugins-registry"
-  | "about";
+  | "project"
+  | "about"
+  | "about-app";
 
 export interface WindowInfo {
   readonly platform: string;
@@ -1490,7 +1492,11 @@ export interface PluginCatalogItem {
   readonly repository?: string;
   readonly homepage?: string;
   readonly packageName?: string;
+  readonly iconUrl?: string;
+  readonly iconEmoji?: string;
   readonly stars?: number;
+  readonly likes?: number;
+  readonly weeklyInstalls?: number;
   readonly publishedVersion?: string;
   readonly developmentLink?: boolean;
   readonly installSource?: string;
@@ -1713,6 +1719,9 @@ export interface PluginRegistrySettings {
 
 export interface ProjectSettingsOverride {
   readonly projectId: string;
+  readonly customName?: string;
+  readonly trusted?: boolean;
+  readonly extraFolders?: readonly string[];
   readonly execution?: Partial<ExecutionSettings>;
   readonly activeRoutingGroupId?: string;
   readonly reasoningEffort?: ReasoningEffort;

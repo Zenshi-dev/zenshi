@@ -5231,16 +5231,20 @@ class DesktopMainRuntime {
     const fileName =
       kind === "tray"
         ? `${safeId}-tray.png`
-        : kind === "window" && process.platform === "win32"
-          ? `${safeId}.ico`
-          : `${safeId}.png`;
+        : kind === "dock" && process.platform === "darwin"
+          ? `${safeId}-mac.png`
+          : kind === "window" && process.platform === "win32"
+            ? `${safeId}.ico`
+            : `${safeId}.png`;
 
     const fallbackName =
       kind === "tray"
         ? "tray.png"
-        : kind === "window" && process.platform === "win32"
-          ? "icon.ico"
-          : "icon.png";
+        : kind === "dock" && process.platform === "darwin"
+          ? "icon-mac.png"
+          : kind === "window" && process.platform === "win32"
+            ? "icon.ico"
+            : "icon.png";
 
     const candidates = [
       path.join(process.resourcesPath ?? "", "icons", fileName),

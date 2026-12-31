@@ -63,10 +63,12 @@ function assertValidMultiFrameIco(ico: Buffer): void {
 describe("Canonical Zenshi 3-variant app & tray icons", () => {
   it("generates valid PNG signatures and exact pixel dimensions for default icon.png, icon-256.png, and tray.png", () => {
     const icon512 = fs.readFileSync(path.join(BUILD_DIR, "icon.png"));
+    const iconMac1024 = fs.readFileSync(path.join(BUILD_DIR, "icon-mac.png"));
     const icon256 = fs.readFileSync(path.join(BUILD_DIR, "icon-256.png"));
     const tray32 = fs.readFileSync(path.join(BUILD_DIR, "tray.png"));
 
     expect(readPngDimensions(icon512)).toEqual({ width: 512, height: 512 });
+    expect(readPngDimensions(iconMac1024)).toEqual({ width: 1024, height: 1024 });
     expect(readPngDimensions(icon256)).toEqual({ width: 256, height: 256 });
     expect(readPngDimensions(tray32)).toEqual({ width: 32, height: 32 });
 
@@ -83,11 +85,13 @@ describe("Canonical Zenshi 3-variant app & tray icons", () => {
     for (const id of EXPECTED_ICON_IDS) {
       const master512 = fs.readFileSync(path.join(MASTERS_DIR, `${id}.png`));
       const variant256 = fs.readFileSync(path.join(ICONS_DIR, `${id}.png`));
+      const variantMac512 = fs.readFileSync(path.join(ICONS_DIR, `${id}-mac.png`));
       const variantTray = fs.readFileSync(path.join(ICONS_DIR, `${id}-tray.png`));
       const variantIco = fs.readFileSync(path.join(ICONS_DIR, `${id}.ico`));
 
       expect(readPngDimensions(master512)).toEqual({ width: 512, height: 512 });
       expect(readPngDimensions(variant256)).toEqual({ width: 256, height: 256 });
+      expect(readPngDimensions(variantMac512)).toEqual({ width: 512, height: 512 });
       expect(readPngDimensions(variantTray)).toEqual({ width: 32, height: 32 });
       assertValidMultiFrameIco(variantIco);
 

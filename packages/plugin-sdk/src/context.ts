@@ -80,6 +80,7 @@ export type PluginHookEvent =
   | "tool:after"
   | "context:transform"
   | "request:beforeSend"
+  | "request:afterError"
   | "config:changed"
   | "providers:updated"
   | "plugin:reload"
@@ -195,6 +196,39 @@ export interface RequestBeforeSendHookData {
   readonly attempt: number;
 }
 
+export interface RequestAfterErrorHookData {
+  readonly providerId: string;
+  readonly endpointId: string;
+  readonly groupId: string;
+  readonly model: string;
+  readonly protocol: string;
+  readonly statusCode?: number;
+  readonly errorCode: string;
+  readonly message: string;
+  readonly retryable: boolean;
+  readonly attempt: number;
+  readonly maxRetries: number | null;
+  readonly sessionId?: string;
+}
+
+export interface PluginSessionCompactOptions {
+  readonly customInstructions?: string;
+  readonly reason?: "manual" | "auto" | "overflow";
+}
+
+export interface PluginSessionCompactResult {
+  readonly compacted: boolean;
+  readonly summary?: string;
+  readonly tokensBefore?: number;
+  readonly tokensAfter?: number;
+  readonly reason?: string;
+}
+
+export interface PluginSessionFacade {
+  /** Trigger host-guarded session compaction with re-entrancy protection and timeout isolation. */
+  compact(options?: PluginSessionCompactOptions): Promise<PluginSessionCompactResult>;
+}
+
 export interface PluginHookPayload {
   readonly event: string;
   readonly data: Readonly<Record<string, unknown>>;
@@ -211,6 +245,12 @@ export interface PluginHookResult {
   readonly headers?: Readonly<Record<string, string>>;
   /** Optional target URL override returned directly by `request:beforeSend` hooks. */
   readonly url?: string;
+  /** Optional retry control decision returned by `request:afterError` hooks. */
+  readonly action?: "retry" | "abort" | "default";
+  /** Optional backoff delay override in ms returned by `request:afterError` hooks (clamped to 0..60000). */
+  readonly delayMs?: number;
+  /** Optional request to run guarded session compaction before retrying from `request:afterError`. */
+  readonly compactFirst?: boolean;
 }
 
 export type PluginHookHandler = (
@@ -244,6 +284,7 @@ export interface PluginContext {
   readonly storage: PluginStorage;
   readonly providers: PluginProvidersFacade;
   readonly config: PluginConfigFacade;
+  readonly session: PluginSessionFacade;
   readonly invalidated: boolean;
   onDispose(fn: DisposeFn): Disposable;
   provide<T>(seam: SeamToken<T>, impl: T): Disposable;

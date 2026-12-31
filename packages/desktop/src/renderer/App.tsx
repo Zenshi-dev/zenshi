@@ -240,8 +240,10 @@ export function App({ client: injectedClient }: AppProps = {}) {
         {
           readonly attempt: number;
           readonly maxAttempts: number;
+          readonly infinite?: boolean;
           readonly statusCode?: number;
           readonly retryDelayMs?: number;
+          readonly receivedAt: number;
         }
       >
     >
@@ -995,15 +997,17 @@ export function App({ client: injectedClient }: AppProps = {}) {
           sid &&
           payload.reason.startsWith("transient_retry_") &&
           typeof payload.attempt === "number" &&
-          typeof payload.maxAttempts === "number"
+          (typeof payload.maxAttempts === "number" || payload.infinite === true)
         ) {
           setReconnectingBySession((prev) => ({
             ...prev,
             [sid]: {
               attempt: payload.attempt!,
-              maxAttempts: payload.maxAttempts!,
+              maxAttempts: payload.maxAttempts ?? 0,
+              ...(payload.infinite ? { infinite: true } : {}),
               ...(payload.statusCode !== undefined ? { statusCode: payload.statusCode } : {}),
               ...(payload.retryDelayMs !== undefined ? { retryDelayMs: payload.retryDelayMs } : {}),
+              receivedAt: Date.now(),
             },
           }));
         }

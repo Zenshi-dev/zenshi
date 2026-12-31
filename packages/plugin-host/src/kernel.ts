@@ -36,6 +36,9 @@ import {
   type PluginProvidersChangeListener,
   type PluginProvidersFacade,
   type PluginRoutingGroupInfo,
+  type PluginSessionCompactOptions,
+  type PluginSessionCompactResult,
+  type PluginSessionFacade,
   type PluginSettingsPageDefinition,
   type PluginSettingsPageSnapshot,
   type PluginStorage,
@@ -99,6 +102,10 @@ export interface MicroSeamKernelOptions {
   readonly initialProviders?: readonly PluginProviderInfo[];
   /** Optional initial routing groups exposed via `ctx.providers.listGroups()`. */
   readonly initialGroups?: readonly PluginRoutingGroupInfo[];
+  /** Optional host-guarded session compaction handler exposed via `ctx.session.compact()`. */
+  readonly compactSession?: (
+    options?: PluginSessionCompactOptions,
+  ) => Promise<PluginSessionCompactResult>;
   readonly onDeprecation?: (notice: DeprecationNotice) => void;
   readonly onLog?: (entry: KernelLogEntry) => void;
 }
@@ -260,6 +267,11 @@ export class MicroSeamKernel {
   private readonly providerListeners = new Set<PluginProvidersChangeListener>();
   private providers: readonly PluginProviderInfo[] = [];
   private routingGroups: readonly PluginRoutingGroupInfo[] = [];
+  private sessionCompactor?: (
+    options?: PluginSessionCompactOptions,
+  ) => Promise<PluginSessionCompactResult>;
+  private compactionInFlight = false;
+  private lastPluginCompactionAt = 0;
   private readonly storageDir?: string;
   private readonly deprecations: DeprecationNotice[] = [];
   private readonly logs: KernelLogEntry[] = [];
@@ -282,6 +294,9 @@ export class MicroSeamKernel {
     }
     if (options.initialGroups) {
       this.routingGroups = [...options.initialGroups];
+    }
+    if (options.compactSession) {
+      this.sessionCompactor = options.compactSession;
     }
     if (options.onDeprecation) {
       this.onDeprecation = options.onDeprecation;
@@ -516,6 +531,55 @@ export class MicroSeamKernel {
     return this.settingsPages.get(pluginId);
   }
 
+  setSessionCompactor(
+    compactor: (
+      options?: PluginSessionCompactOptions,
+    ) => Promise<PluginSessionCompactResult>,
+  ): void {
+    this.sessionCompactor = compactor;
+  }
+
+  private async runGuardedSessionCompaction(
+    pluginId: string,
+    compactOpts?: PluginSessionCompactOptions,
+  ): Promise<PluginSessionCompactResult> {
+    if (!this.sessionCompactor) {
+      return { compacted: false, reason: "Session compaction is unavailable in this host." };
+    }
+    if (this.compactionInFlight) {
+      return { compacted: false, reason: "Session compaction already in progress." };
+    }
+    const now = Date.now();
+    if (compactOpts?.reason !== "overflow" && now - this.lastPluginCompactionAt < 5_000) {
+      return { compacted: false, reason: "Compaction rate-limited (5s cooldown)." };
+    }
+    this.compactionInFlight = true;
+    try {
+      const guarded = await executeGuarded(
+        pluginId,
+        "session.compact",
+        async () => await this.sessionCompactor!(compactOpts),
+        {
+          timeoutMs: 30_000,
+          failurePolicy: "fail-open",
+          quarantine: this.quarantine,
+        },
+      );
+      if (!guarded.ok) {
+        return {
+          compacted: false,
+          reason: guarded.error.message,
+        };
+      }
+      if (guarded.value.compacted) {
+        this.lastPluginCompactionAt = Date.now();
+      }
+      return guarded.value;
+    } finally {
+      this.compactionInFlight = false;
+    }
+  }
+
   private recordDeprecation(notice: DeprecationNotice): void {
     this.deprecations.push(notice);
     this.onDeprecation?.(notice);
@@ -668,6 +732,12 @@ export class MicroSeamKernel {
               this.configListeners.delete(pluginId);
             }
           });
+        },
+      }),
+      session: Object.freeze<PluginSessionFacade>({
+        compact: async (compactOpts?: PluginSessionCompactOptions): Promise<PluginSessionCompactResult> => {
+          assertActive();
+          return await this.runGuardedSessionCompaction(pluginId, compactOpts);
         },
       }),
       get invalidated(): boolean {

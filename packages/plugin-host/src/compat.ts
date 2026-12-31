@@ -503,6 +503,7 @@ export function createV1CompatAdapter(
     storage: inner.storage,
     providers: inner.providers,
     config: inner.config,
+    session: inner.session,
     get invalidated(): boolean {
       return inner.invalidated;
     },

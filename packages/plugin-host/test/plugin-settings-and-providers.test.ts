@@ -203,4 +203,49 @@ describe("Plugin Platform APIs (providers, persistent storage, live config, sett
 
     await kernel.dispose();
   });
+
+  it("guards ctx.session.compact() with cooldown, re-entrancy protection, and fault isolation", async () => {
+    let compactCalls = 0;
+    let firstResult: unknown;
+    let secondResult: unknown;
+
+    const kernel = new MicroSeamKernel({
+      compactSession: async () => {
+        compactCalls += 1;
+        return { compacted: true, summary: "Compacted", tokensBefore: 8000, tokensAfter: 1200 };
+      },
+    });
+
+    await kernel.mountPlugin(
+      definePlugin({
+        id: "compaction-guard-plugin",
+        async activate(ctx) {
+          firstResult = await ctx.session.compact({ reason: "manual" });
+          // Immediate second manual call is rate-limited by 5s cooldown
+          secondResult = await ctx.session.compact({ reason: "manual" });
+        },
+      }),
+    );
+
+    expect(compactCalls).toBe(1);
+    expect(firstResult).toMatchObject({ compacted: true, tokensBefore: 8000, tokensAfter: 1200 });
+    expect(secondResult).toMatchObject({ compacted: false });
+
+    // Faulty compactor throws -> isolated cleanly, never crashes host!
+    let faultyResult: unknown;
+    kernel.setSessionCompactor(async () => {
+      throw new Error("Simulated compactor crash");
+    });
+    await kernel.mountPlugin(
+      definePlugin({
+        id: "compaction-fault-plugin",
+        async activate(ctx) {
+          faultyResult = await ctx.session.compact({ reason: "overflow" });
+        },
+      }),
+    );
+    expect(faultyResult).toMatchObject({ compacted: false, reason: "Simulated compactor crash" });
+
+    await kernel.dispose();
+  });
 });

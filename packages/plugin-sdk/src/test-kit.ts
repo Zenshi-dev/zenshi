@@ -20,6 +20,9 @@ import type {
   PluginProvidersChangeListener,
   PluginProvidersFacade,
   PluginRoutingGroupInfo,
+  PluginSessionCompactOptions,
+  PluginSessionCompactResult,
+  PluginSessionFacade,
   PluginSettingsPageDefinition,
   PluginSettingsPageSnapshot,
   PluginStorage,
@@ -54,6 +57,9 @@ export interface MockPluginHostOptions {
   readonly initialConfig?: Readonly<Record<string, Readonly<Record<string, unknown>>>>;
   readonly initialProviders?: readonly PluginProviderInfo[];
   readonly initialGroups?: readonly PluginRoutingGroupInfo[];
+  readonly onCompactSession?: (
+    options?: PluginSessionCompactOptions,
+  ) => Promise<PluginSessionCompactResult>;
 }
 
 export interface MountMockPluginOptions {
@@ -371,6 +377,15 @@ export function createMockPluginHost(options: MockPluginHostOptions = {}): MockP
             return scope.onDispose(() => {
               set?.delete(wrapped);
             });
+          },
+        }),
+        session: Object.freeze<PluginSessionFacade>({
+          async compact(compactOpts?: PluginSessionCompactOptions): Promise<PluginSessionCompactResult> {
+            assertValid();
+            if (options.onCompactSession) {
+              return await options.onCompactSession(compactOpts);
+            }
+            return { compacted: false, reason: "Session compaction unavailable in mock host." };
           },
         }),
         get invalidated(): boolean {

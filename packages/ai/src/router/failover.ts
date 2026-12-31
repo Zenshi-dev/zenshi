@@ -31,9 +31,13 @@ import {
   resolveEndpointRuntimeAuth,
 } from "./subscription-auth.js";
 import { resolveEndpointFetch } from "./transport.js";
-import type { ModelEndpoint } from "./types.js";
+import type {
+  ModelEndpoint,
+  RetryPolicyConfig,
+  RetryableErrorCategory,
+} from "./types.js";
 
-export const ZENSHI_CLIENT_USER_AGENT = "Zenshi/0.1.10";
+export const ZENSHI_CLIENT_USER_AGENT = "Zenshi/0.1.11";
 export const ZENSHI_CLIENT_TITLE = "Zenshi";
 export const ZENSHI_CLIENT_REFERER = "https://github.com/koko2376/zenshi";
 
@@ -62,6 +66,33 @@ export interface BeforeSendRequestResult {
 export type BeforeSendRequestHook = (
   ctx: BeforeSendRequestContext,
 ) => Promise<BeforeSendRequestResult | void> | BeforeSendRequestResult | void;
+
+export interface AfterRequestErrorContext {
+  readonly providerId: string;
+  readonly endpointId: string;
+  readonly groupId: string;
+  readonly model: string;
+  readonly protocol: ModelEndpoint["dialect"];
+  readonly statusCode?: number;
+  readonly errorCode: string;
+  readonly message: string;
+  readonly retryable: boolean;
+  readonly attempt: number;
+  readonly maxRetries: number | null;
+  readonly sessionId?: string;
+  readonly signal?: AbortSignal;
+}
+
+export interface AfterRequestErrorResult {
+  readonly action?: "retry" | "abort" | "default";
+  readonly delayMs?: number;
+  readonly compactFirst?: boolean;
+  readonly reason?: string;
+}
+
+export type AfterRequestErrorHook = (
+  ctx: AfterRequestErrorContext,
+) => Promise<AfterRequestErrorResult | void> | AfterRequestErrorResult | void;
 
 function applyDefaultClientIdentityHeaders(
   headers: Readonly<Record<string, string>>,
@@ -101,10 +132,14 @@ export interface FailoverExecutionOptions {
   readonly adaptiveReasoningTtft?: boolean;
   /** Bounded pre-commit retries for transient 429/5xx/network/TTFT faults after distinct candidates are tried (default: 0 when unset). */
   readonly maxTransientRetries?: number;
+  /** Optional user-configurable retry policy supporting off, limited custom count, or infinite retries. */
+  readonly retryPolicy?: RetryPolicyConfig;
   readonly defaultRequestTimeoutMs?: number;
   readonly cacheAffinityKey?: string;
   readonly cacheAffinityTtlMs?: number;
   readonly onBeforeSendRequest?: BeforeSendRequestHook;
+  readonly onAfterRequestError?: AfterRequestErrorHook;
+  readonly onCompactBeforeRetry?: () => Promise<boolean>;
   readonly signal?: AbortSignal;
 }
 
@@ -136,33 +171,62 @@ function resolveEffectiveTtftTimeoutMs(
   }
 }
 
-function isTransientSameNodeRetryable(error: StreamErrorInfo): boolean {
-  if (!error.retryable) return false;
-  return (
+const DEFAULT_RETRYABLE_CATEGORIES: ReadonlySet<RetryableErrorCategory> = new Set([
+  "rate-limit",
+  "server-error",
+  "timeout",
+  "network",
+  "empty-response",
+]);
+
+function classifyRetryErrorCategory(error: StreamErrorInfo): RetryableErrorCategory | null {
+  if (error.code === "RATE_LIMITED" || error.statusCode === 429) return "rate-limit";
+  if (error.code === "QUOTA_EXHAUSTED" || error.statusCode === 402) return "quota";
+  if (
     error.code === "UPSTREAM_SERVER_ERROR" ||
-    error.code === "RATE_LIMITED" ||
-    error.code === "NETWORK_ERROR" ||
-    error.code === "TTFT_TIMEOUT" ||
-    error.code === "REQUEST_TIMEOUT" ||
-    error.code === "STREAM_TRUNCATED" ||
-    error.code === "SERVER_OVERLOADED"
-  );
+    error.code === "SERVER_OVERLOADED" ||
+    (error.statusCode !== undefined && error.statusCode >= 500)
+  ) {
+    return "server-error";
+  }
+  if (error.code === "TTFT_TIMEOUT" || error.code === "REQUEST_TIMEOUT") return "timeout";
+  if (error.code === "STREAM_TRUNCATED") return "empty-response";
+  if (error.code === "NETWORK_ERROR") return "network";
+  return null;
+}
+
+function isTransientSameNodeRetryable(
+  error: StreamErrorInfo,
+  allowedCategories?: ReadonlySet<RetryableErrorCategory>,
+): boolean {
+  const category = classifyRetryErrorCategory(error);
+  if (!category) return false;
+  if (allowedCategories) {
+    return allowedCategories.has(category);
+  }
+  if (!error.retryable) return false;
+  return DEFAULT_RETRYABLE_CATEGORIES.has(category);
 }
 
 function computeJitteredRetryDelayMs(
   retryNumber: number,
   error: StreamErrorInfo,
+  policy?: RetryPolicyConfig,
 ): { readonly waitMs: number; readonly shouldBail: boolean } {
+  const isInfinite = policy?.mode === "infinite";
   const isRateLimit = error.code === "RATE_LIMITED" || error.statusCode === 429;
-  const maxWaitMs = isRateLimit ? 15_000 : 8_000;
+  const baseUnitMs = Math.max(100, Math.min(10_000, policy?.baseDelayMs ?? 1_000));
+  const defaultCapMs = isInfinite ? 30_000 : isRateLimit ? 15_000 : 8_000;
+  const maxWaitMs = Math.max(baseUnitMs, Math.min(60_000, policy?.maxDelayMs ?? defaultCapMs));
   if (error.retryAfterMs !== undefined && Number.isFinite(error.retryAfterMs) && error.retryAfterMs >= 0) {
-    if (error.retryAfterMs > maxWaitMs) {
+    if (!isInfinite && error.retryAfterMs > maxWaitMs) {
       return { waitMs: error.retryAfterMs, shouldBail: true };
     }
     const jitter = Math.floor(Math.random() * 250);
     return { waitMs: Math.min(maxWaitMs, Math.round(error.retryAfterMs) + jitter), shouldBail: false };
   }
-  const baseMs = Math.min(maxWaitMs, 1_000 * 2 ** Math.max(0, retryNumber - 1));
+  const expShift = Math.min(10, Math.max(0, retryNumber - 1));
+  const baseMs = Math.min(maxWaitMs, baseUnitMs * 2 ** expShift);
   const jitter = Math.floor(baseMs * (0.1 + Math.random() * 0.25));
   return { waitMs: Math.min(maxWaitMs, baseMs + jitter), shouldBail: false };
 }
@@ -466,8 +530,24 @@ export async function* executeWithFailover(
     candidates.length,
     Math.max(1, options.maxAttempts ?? candidates.length),
   );
-  const maxTransientRetries = Math.max(0, options.maxTransientRetries ?? 2);
-  const maxRateLimitRetries = Math.max(maxTransientRetries, 3);
+  const retryPolicy = options.retryPolicy;
+  const isInfiniteRetry = retryPolicy?.mode === "infinite";
+  const maxTransientRetries =
+    retryPolicy?.mode === "off"
+      ? 0
+      : retryPolicy?.mode === "limited"
+        ? Math.max(0, Math.min(99, Math.floor(retryPolicy.maxRetries ?? 3)))
+        : Math.max(0, options.maxTransientRetries ?? 2);
+  const maxRateLimitRetries =
+    retryPolicy?.mode === "off"
+      ? 0
+      : retryPolicy?.mode === "limited"
+        ? maxTransientRetries
+        : Math.max(maxTransientRetries, 3);
+  const allowedRetryCategories =
+    retryPolicy?.retryableCategories && retryPolicy.retryableCategories.length > 0
+      ? new Set<RetryableErrorCategory>(retryPolicy.retryableCategories)
+      : undefined;
 
   if (candidates.length === 0) {
     const message = `No available endpoints for route "${groupId}"`;
@@ -482,6 +562,10 @@ export async function* executeWithFailover(
   const orderedCandidates = candidates.slice(0, distinctAttempts);
   let transientRetriesUsed = 0;
   let rateRetriesUsed = 0;
+  let pluginForcedRetriesUsed = 0;
+  let compactionsUsedThisReq = 0;
+  const MAX_PLUGIN_FORCED_RETRIES = 3;
+  const MAX_COMPACTIONS_PER_REQ = 2;
   const triedKeysByEndpoint = new Map<string, Set<string>>();
   const compatFallbackUsed = new Set<string>();
 
@@ -1024,22 +1108,119 @@ export async function* executeWithFailover(
         continue;
       }
 
+      let pluginAfterErrorAction: "retry" | "abort" | "default" = "default";
+      let pluginRetryDelayOverrideMs: number | undefined;
+      let pluginCompactFirst = false;
+      let pluginAbortReason: string | undefined;
+
+      if (!hasCommittedOutput && !callerSignal?.aborted && options.onAfterRequestError) {
+        try {
+          const hookRes = await options.onAfterRequestError({
+            providerId: endpoint.id,
+            endpointId: endpoint.id,
+            groupId,
+            model: resolveWireModel(endpoint),
+            protocol: endpoint.dialect,
+            ...(attemptError.statusCode !== undefined
+              ? { statusCode: attemptError.statusCode }
+              : {}),
+            errorCode: attemptError.code,
+            message: attemptError.message,
+            retryable: attemptError.retryable,
+            attempt: attemptIdx + 1,
+            maxRetries: isInfiniteRetry ? null : maxTransientRetries,
+            ...(request.metadata?.["sessionId"]
+              ? { sessionId: request.metadata["sessionId"] }
+              : {}),
+            ...(callerSignal ? { signal: callerSignal } : {}),
+          });
+          if (hookRes) {
+            if (hookRes.action === "retry" || hookRes.action === "abort" || hookRes.action === "default") {
+              pluginAfterErrorAction = hookRes.action;
+            }
+            if (typeof hookRes.delayMs === "number" && Number.isFinite(hookRes.delayMs)) {
+              pluginRetryDelayOverrideMs = Math.max(0, Math.min(60_000, Math.round(hookRes.delayMs)));
+            }
+            if (hookRes.compactFirst === true) {
+              pluginCompactFirst = true;
+            }
+            if (typeof hookRes.reason === "string" && hookRes.reason.trim().length > 0) {
+              pluginAbortReason = hookRes.reason.trim();
+            }
+          }
+        } catch {
+          // Guarded: faulty afterError plugin never disrupts host failover.
+        }
+      }
+
+      if (pluginAfterErrorAction === "abort") {
+        const abortedErr: StreamErrorInfo = pluginAbortReason
+          ? { ...attemptError, retryable: false, message: `${attemptError.message} (${pluginAbortReason})` }
+          : { ...attemptError, retryable: false };
+        telemetry.emit("route:error", {
+          reqId,
+          error: abortedErr.message,
+          timestamp: pool.now(),
+        });
+        yield { type: "error", error: abortedErr };
+        return;
+      }
+
       const isRateLimitErr =
         attemptError.code === "RATE_LIMITED" || attemptError.statusCode === 429;
-      const canRetryTransient = isRateLimitErr
-        ? rateRetriesUsed < maxRateLimitRetries
-        : transientRetriesUsed < maxTransientRetries;
+      const canRetryPluginForced =
+        pluginAfterErrorAction === "retry" &&
+        (isInfiniteRetry || pluginForcedRetriesUsed < MAX_PLUGIN_FORCED_RETRIES);
+      const canRetryByPolicy =
+        isInfiniteRetry
+          ? isTransientSameNodeRetryable(attemptError, allowedRetryCategories)
+          : (isRateLimitErr
+              ? rateRetriesUsed < maxRateLimitRetries
+              : transientRetriesUsed < maxTransientRetries) &&
+            isTransientSameNodeRetryable(attemptError, allowedRetryCategories);
 
       if (
         !hasCommittedOutput &&
-        canRetryTransient &&
-        isTransientSameNodeRetryable(attemptError) &&
+        (canRetryPluginForced || canRetryByPolicy) &&
         !callerSignal?.aborted
       ) {
-        const retryNumber = isRateLimitErr ? rateRetriesUsed + 1 : transientRetriesUsed + 1;
-        const retryBudget = isRateLimitErr ? maxRateLimitRetries : maxTransientRetries;
-        const { waitMs, shouldBail } = computeJitteredRetryDelayMs(retryNumber, attemptError);
+        if (
+          pluginCompactFirst &&
+          options.onCompactBeforeRetry &&
+          compactionsUsedThisReq < MAX_COMPACTIONS_PER_REQ
+        ) {
+          compactionsUsedThisReq += 1;
+          try {
+            await options.onCompactBeforeRetry();
+          } catch {
+            // Compaction failure is non-fatal; continue retry safely.
+          }
+        }
+
+        const retryNumber = isInfiniteRetry
+          ? transientRetriesUsed + rateRetriesUsed + 1
+          : isRateLimitErr
+            ? rateRetriesUsed + 1
+            : transientRetriesUsed + 1;
+        const retryBudget = isInfiniteRetry
+          ? 0
+          : canRetryPluginForced && !canRetryByPolicy
+            ? MAX_PLUGIN_FORCED_RETRIES
+            : isRateLimitErr
+              ? maxRateLimitRetries
+              : maxTransientRetries;
+        const computed = computeJitteredRetryDelayMs(retryNumber, attemptError, retryPolicy);
+        const waitMs =
+          pluginRetryDelayOverrideMs !== undefined ? pluginRetryDelayOverrideMs : computed.waitMs;
+        const shouldBail =
+          pluginRetryDelayOverrideMs !== undefined || canRetryPluginForced
+            ? false
+            : computed.shouldBail;
+
         if (!shouldBail) {
+          if (canRetryPluginForced && !canRetryByPolicy) {
+            pluginForcedRetriesUsed += 1;
+          }
           if (isRateLimitErr) {
             rateRetriesUsed += 1;
           } else {
@@ -1053,6 +1234,7 @@ export async function* executeWithFailover(
             reason: `transient_retry_${retryNumber}:${attemptError.code}`,
             attempt: retryNumber,
             maxAttempts: retryBudget,
+            ...(isInfiniteRetry ? { infinite: true } : {}),
             ...(attemptError.statusCode !== undefined
               ? { statusCode: attemptError.statusCode }
               : {}),

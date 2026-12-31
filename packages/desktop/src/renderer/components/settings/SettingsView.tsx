@@ -6461,6 +6461,229 @@ export function SettingsView({
                             className="h-8 w-24 rounded-md border border-zenshi-border-strong bg-zenshi-bg px-2.5 text-right font-mono text-xs tabular-nums text-zenshi-fg"
                           />
                         </div>
+
+                        {/* Automatic Retry & Infinite Reconnect Policy */}
+                        {(() => {
+                          const isZh = locale.startsWith("zh");
+                          const policy = settings.routing.retryPolicy ?? {
+                            mode: "limited" as const,
+                            maxRetries: 3,
+                            baseDelayMs: 800,
+                            maxDelayMs: 30_000,
+                            retryableCategories: [
+                              "rate-limit" as const,
+                              "server-error" as const,
+                              "timeout" as const,
+                              "network" as const,
+                              "empty-response" as const,
+                            ],
+                          };
+                          const activeMode = policy.mode;
+                          const currentMaxRetries = policy.maxRetries ?? 3;
+                          const defaultRetryCats: readonly NonNullable<
+                            NonNullable<RoutingPoolConfig["retryPolicy"]>["retryableCategories"]
+                          >[number][] = [
+                            "rate-limit",
+                            "server-error",
+                            "timeout",
+                            "network",
+                            "empty-response",
+                          ];
+                          const activeCats = new Set(
+                            policy.retryableCategories ?? defaultRetryCats,
+                          );
+                          const updateRetryPolicy = (
+                            patch: Partial<NonNullable<RoutingPoolConfig["retryPolicy"]>>,
+                          ) => {
+                            const nextRouting = { ...latestSettingsRef.current.routing };
+                            const nextPolicy = {
+                              mode: activeMode,
+                              maxRetries: currentMaxRetries,
+                              baseDelayMs: policy.baseDelayMs ?? 800,
+                              maxDelayMs: policy.maxDelayMs ?? 30_000,
+                              retryableCategories: Array.from(activeCats),
+                              ...patch,
+                            };
+                            void commitRouting({
+                              ...nextRouting,
+                              retryPolicy: nextPolicy,
+                            });
+                          };
+                          const categories = [
+                            { id: "rate-limit" as const, zh: "限流 429", en: "Rate limit 429" },
+                            { id: "server-error" as const, zh: "服务端 5xx", en: "Server 5xx" },
+                            { id: "timeout" as const, zh: "请求超时", en: "Timeout" },
+                            { id: "network" as const, zh: "网络波动", en: "Network" },
+                            { id: "empty-response" as const, zh: "空响应/断流", en: "Empty stream" },
+                            { id: "quota" as const, zh: "配额耗尽", en: "Quota" },
+                          ];
+                          return (
+                            <div className="space-y-3.5 px-4 py-4">
+                              <div className="flex flex-wrap items-center justify-between gap-4">
+                                <div className="min-w-0 flex-1">
+                                  <div className="text-sm font-medium text-zenshi-fg">
+                                    {isZh ? "请求失败自动重试" : "Automatic Request Retry"}
+                                  </div>
+                                  <p className="mt-0.5 max-w-[65ch] text-xs text-zenshi-muted">
+                                    {isZh
+                                      ? "遇到 429 限流、5xx 或网络抖动时自动指数退避重连；无限重试模式支持随时一键中止。"
+                                      : "Retry transient 429, 5xx, or network errors with exponential backoff. Infinite mode stays cancelable at any time."}
+                                  </p>
+                                </div>
+                                <div
+                                  role="radiogroup"
+                                  aria-label={isZh ? "重试模式" : "Retry mode"}
+                                  className="inline-flex items-center rounded-md bg-[var(--zenshi-fill-subtle)] p-0.5"
+                                >
+                                  {(
+                                    [
+                                      { id: "off" as const, zh: "关闭", en: "Off" },
+                                      { id: "limited" as const, zh: "有限次", en: "Limited" },
+                                      { id: "infinite" as const, zh: "无限 ∞", en: "Infinite ∞" },
+                                    ] as const
+                                  ).map((opt) => {
+                                    const selected = activeMode === opt.id;
+                                    return (
+                                      <button
+                                        key={opt.id}
+                                        type="button"
+                                        role="radio"
+                                        aria-checked={selected}
+                                        data-testid={`retry-mode-${opt.id}`}
+                                        onClick={() => updateRetryPolicy({ mode: opt.id })}
+                                        className={`inline-flex h-7 items-center rounded-md px-2.5 text-xs transition-colors duration-150 motion-reduce:transition-none ${
+                                          selected
+                                            ? "bg-zenshi-card font-medium text-zenshi-fg shadow-xs"
+                                            : "text-zenshi-muted hover:text-zenshi-fg"
+                                        }`}
+                                      >
+                                        {isZh ? opt.zh : opt.en}
+                                      </button>
+                                    );
+                                  })}
+                                </div>
+                              </div>
+
+                              {activeMode === "limited" ? (
+                                <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                                  <span className="text-xs text-zenshi-fg-secondary">
+                                    {isZh ? "最大重试次数" : "Max retry attempts"}
+                                  </span>
+                                  <div className="flex items-center gap-1.5">
+                                    {[2, 3, 5, 10].map((preset) => (
+                                      <button
+                                        key={preset}
+                                        type="button"
+                                        onClick={() => updateRetryPolicy({ maxRetries: preset })}
+                                        className={`inline-flex h-7 min-w-[28px] items-center justify-center rounded-md px-2 font-mono text-xs tabular-nums transition-colors duration-150 motion-reduce:transition-none ${
+                                          currentMaxRetries === preset
+                                            ? "bg-zenshi-fg font-medium text-zenshi-bg"
+                                            : "bg-[var(--zenshi-fill-subtle)] text-zenshi-fg-secondary hover:text-zenshi-fg"
+                                        }`}
+                                      >
+                                        {preset}
+                                      </button>
+                                    ))}
+                                    <input
+                                      type="number"
+                                      min={1}
+                                      max={99}
+                                      data-testid="retry-max-attempts-input"
+                                      value={currentMaxRetries}
+                                      onChange={(e) => {
+                                        const v = Number(e.target.value);
+                                        if (Number.isFinite(v) && v >= 1) {
+                                          updateRetryPolicy({
+                                            maxRetries: Math.min(99, Math.floor(v)),
+                                          });
+                                        }
+                                      }}
+                                      aria-label={isZh ? "自定义最大重试次数" : "Custom max retries"}
+                                      className="h-7 w-16 rounded-md border border-zenshi-border-strong bg-zenshi-bg px-2 text-right font-mono text-xs tabular-nums text-zenshi-fg focus:border-zenshi-fg focus:outline-none focus-visible:ring-2 focus-visible:ring-zenshi-primary/40"
+                                    />
+                                  </div>
+                                </div>
+                              ) : null}
+
+                              {activeMode !== "off" ? (
+                                <details className="pt-1">
+                                  <summary className="cursor-pointer select-none text-xs text-zenshi-muted transition-colors duration-150 hover:text-zenshi-fg motion-reduce:transition-none">
+                                    {isZh ? "高级条件与退避间隔" : "Advanced error filters & backoff"}
+                                  </summary>
+                                  <div className="mt-3 space-y-3">
+                                    <div className="flex flex-wrap gap-1.5">
+                                      {categories.map((cat) => {
+                                        const enabled = activeCats.has(cat.id);
+                                        return (
+                                          <button
+                                            key={cat.id}
+                                            type="button"
+                                            aria-pressed={enabled}
+                                            onClick={() => {
+                                              const next = new Set(activeCats);
+                                              if (enabled && next.size > 1) next.delete(cat.id);
+                                              else next.add(cat.id);
+                                              updateRetryPolicy({
+                                                retryableCategories: Array.from(next),
+                                              });
+                                            }}
+                                            className={`inline-flex h-7 items-center rounded-md px-2.5 text-xs transition-colors duration-150 motion-reduce:transition-none ${
+                                              enabled
+                                                ? "bg-[var(--zenshi-fill-muted)] font-medium text-zenshi-fg"
+                                                : "bg-[var(--zenshi-fill-subtle)] text-zenshi-muted hover:text-zenshi-fg"
+                                            }`}
+                                          >
+                                            {isZh ? cat.zh : cat.en}
+                                          </button>
+                                        );
+                                      })}
+                                    </div>
+                                    <div className="flex flex-wrap items-center gap-4 text-xs text-zenshi-fg-secondary">
+                                      <label className="inline-flex items-center gap-2">
+                                        <span>{isZh ? "初始退避 (ms)" : "Base delay (ms)"}</span>
+                                        <input
+                                          type="number"
+                                          min={100}
+                                          max={10000}
+                                          step={100}
+                                          defaultValue={policy.baseDelayMs ?? 800}
+                                          onBlur={(e) => {
+                                            const v = Number(e.target.value);
+                                            if (Number.isFinite(v) && v >= 100) {
+                                              updateRetryPolicy({
+                                                baseDelayMs: Math.min(10000, Math.floor(v)),
+                                              });
+                                            }
+                                          }}
+                                          className="h-7 w-20 rounded-md border border-zenshi-border-strong bg-zenshi-bg px-2 text-right font-mono text-xs tabular-nums text-zenshi-fg focus:border-zenshi-fg focus:outline-none focus-visible:ring-2 focus-visible:ring-zenshi-primary/40"
+                                        />
+                                      </label>
+                                      <label className="inline-flex items-center gap-2">
+                                        <span>{isZh ? "最大退避 (ms)" : "Max backoff (ms)"}</span>
+                                        <input
+                                          type="number"
+                                          min={1000}
+                                          max={60000}
+                                          step={1000}
+                                          defaultValue={policy.maxDelayMs ?? 30000}
+                                          onBlur={(e) => {
+                                            const v = Number(e.target.value);
+                                            if (Number.isFinite(v) && v >= 1000) {
+                                              updateRetryPolicy({
+                                                maxDelayMs: Math.min(60000, Math.floor(v)),
+                                              });
+                                            }
+                                          }}
+                                          className="h-7 w-24 rounded-md border border-zenshi-border-strong bg-zenshi-bg px-2 text-right font-mono text-xs tabular-nums text-zenshi-fg focus:border-zenshi-fg focus:outline-none focus-visible:ring-2 focus-visible:ring-zenshi-primary/40"
+                                        />
+                                      </label>
+                                    </div>
+                                  </div>
+                                </details>
+                              ) : null}
+                            </div>
+                          );
+                        })()}
                       </div>
                     ) : null}
 

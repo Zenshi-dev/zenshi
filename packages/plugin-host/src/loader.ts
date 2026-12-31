@@ -11,6 +11,8 @@
 import type {
   PluginProviderInfo,
   PluginRoutingGroupInfo,
+  PluginSessionCompactOptions,
+  PluginSessionCompactResult,
   PluginSettingsPageSnapshot,
   ZenshiPluginManifest,
   PluginModuleExport,
@@ -108,6 +110,14 @@ export class ZenshiPluginHost {
     patch: Readonly<Record<string, unknown>>,
   ): Promise<Readonly<Record<string, unknown>>> {
     return await this.kernel.setPluginConfig(pluginId, patch);
+  }
+
+  setSessionCompactor(
+    compactor: (
+      options?: PluginSessionCompactOptions,
+    ) => Promise<PluginSessionCompactResult>,
+  ): void {
+    this.kernel.setSessionCompactor(compactor);
   }
 
   private isDisabledByPatch(pluginId: string): boolean {

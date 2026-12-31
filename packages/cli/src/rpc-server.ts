@@ -1,6 +1,12 @@
 import { StringDecoder } from "node:string_decoder";
 import type { Readable, Writable } from "node:stream";
-import { SecretMasker, type ModelEndpoint, type ReasoningEffort, type RoutingGroup } from "@zenshi/ai";
+import {
+  SecretMasker,
+  type ModelEndpoint,
+  type ReasoningEffort,
+  type RetryPolicyConfig,
+  type RoutingGroup,
+} from "@zenshi/ai";
 import { buildSessionContext } from "@zenshi/session";
 import {
   createAgentSession,
@@ -115,6 +121,8 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
   let sharedActiveGroupId: string | undefined = options.defaultSessionOptions?.group;
   let sharedAuxiliaryEndpointId: string | undefined =
     options.defaultSessionOptions?.auxiliaryEndpointId;
+  let sharedRetryPolicy: RetryPolicyConfig | undefined =
+    options.defaultSessionOptions?.retryPolicy;
   let sharedSecretMasker: SecretMasker | undefined = options.defaultSessionOptions?.secretMasker;
   let sharedLocalPluginDirs: readonly string[] | undefined =
     options.defaultSessionOptions?.localPluginDirs;
@@ -414,6 +422,11 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
           ...(paramEndpoints !== undefined ? { endpoints: paramEndpoints } : {}),
           ...(paramGroups !== undefined ? { groups: paramGroups } : {}),
           ...(sharedActiveGroupId !== undefined ? { group: sharedActiveGroupId } : {}),
+          ...(params["retryPolicy"] && typeof params["retryPolicy"] === "object"
+            ? { retryPolicy: params["retryPolicy"] as RetryPolicyConfig }
+            : sharedRetryPolicy !== undefined
+              ? { retryPolicy: sharedRetryPolicy }
+              : {}),
           ...(typeof params["auxiliaryEndpointId"] === "string" &&
           params["auxiliaryEndpointId"].trim().length > 0
             ? { auxiliaryEndpointId: params["auxiliaryEndpointId"].trim() }
@@ -1068,6 +1081,13 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
               : "";
           sharedAuxiliaryEndpointId = rawAux || undefined;
         }
+        const retryPolicyUpdated = "retryPolicy" in params;
+        if (retryPolicyUpdated) {
+          sharedRetryPolicy =
+            params["retryPolicy"] && typeof params["retryPolicy"] === "object"
+              ? (params["retryPolicy"] as RetryPolicyConfig)
+              : undefined;
+        }
 
         sharedEndpoints = endpoints;
         sharedGroups = groups;
@@ -1085,6 +1105,7 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
             groups,
             ...(activeGroupId !== undefined ? { activeGroupId } : {}),
             ...(auxiliaryUpdated ? { auxiliaryEndpointId: sharedAuxiliaryEndpointId ?? null } : {}),
+            ...(retryPolicyUpdated ? { retryPolicy: sharedRetryPolicy ?? null } : {}),
             ...(secretMaskingUpdated ? { secretMasker: sharedSecretMasker ?? null } : {}),
           });
           bindTelemetry(managed);

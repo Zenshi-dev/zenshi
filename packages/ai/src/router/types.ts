@@ -9,6 +9,29 @@ export type EndpointTier = "fast" | "balanced" | "flagship";
 
 export type BillingMode = "local" | "free" | "subscription" | "included" | "payg";
 
+export type RetryPolicyMode = "off" | "limited" | "infinite";
+
+export type RetryableErrorCategory =
+  | "rate-limit"
+  | "server-error"
+  | "timeout"
+  | "network"
+  | "empty-response"
+  | "quota";
+
+export interface RetryPolicyConfig {
+  /** `"off"` disables same-node retries; `"limited"` retries up to `maxRetries`; `"infinite"` retries until success or abort. */
+  readonly mode: RetryPolicyMode;
+  /** Maximum same-node retries when `mode === "limited"` (default 3, range 1..99). */
+  readonly maxRetries?: number;
+  /** Initial exponential backoff delay in milliseconds (default 800). */
+  readonly baseDelayMs?: number;
+  /** Maximum exponential backoff cap in milliseconds (default 30000). */
+  readonly maxDelayMs?: number;
+  /** Eligible error categories for automatic retry. */
+  readonly retryableCategories?: readonly RetryableErrorCategory[];
+}
+
 export type RoutingStrategy =
   | "smart"
   | "orchestrator"

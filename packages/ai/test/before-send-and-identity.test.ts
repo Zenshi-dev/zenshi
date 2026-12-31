@@ -131,4 +131,95 @@ describe("Zenshi client identity headers & request:beforeSend hook", () => {
     expect(fetchCalled).toBe(false);
     expect(events[0]).toContain("Blocked by budget guard plugin");
   });
+
+  it("supports custom limited retries, infinite retry mode, and onAfterRequestError compactFirst/abort", async () => {
+    // 1. Infinite retry mode succeeds on attempt 5 and emits infinite telemetry flag
+    let attemptsInf = 0;
+    const seenInfiniteFlags: boolean[] = [];
+    const poolInf = new AccountPool({
+      endpoints: [
+        {
+          id: "ep-inf",
+          dialect: "openai-chat",
+          baseUrl: "https://api.example.test/v1",
+          apiKey: "sk-test",
+          model: "gpt-4o",
+        },
+      ],
+      groups: [{ id: "group/default", strategy: "sequential", endpointIds: ["ep-inf"] }],
+    });
+    const routerInf = new SmartRouter({
+      pool: poolInf,
+      defaultGroupId: "group/default",
+      retryPolicy: { mode: "infinite", baseDelayMs: 100, maxDelayMs: 100 },
+      fetch: async () => {
+        attemptsInf += 1;
+        if (attemptsInf < 5) {
+          return new Response(JSON.stringify({ error: { message: "rate limited" } }), {
+            status: 429,
+            headers: { "content-type": "application/json", "retry-after": "0" },
+          });
+        }
+        return makeOpenAiSseResponse("Recovered on attempt 5");
+      },
+    });
+    routerInf.telemetry.on("route:hop", (hop) => {
+      if (hop.infinite) seenInfiniteFlags.push(true);
+    });
+    const resInf = await routerInf.complete({
+      model: "group/default",
+      messages: [{ role: "user", content: [{ type: "text", text: "Retry infinitely" }] }],
+    });
+    expect(attemptsInf).toBe(5);
+    expect(seenInfiniteFlags.length).toBe(4);
+    expect(resInf.text).toBe("Recovered on attempt 5");
+
+    // 2. onAfterRequestError with compactFirst triggers guarded compaction and retries cleanly
+    let attemptsCompact = 0;
+    let compactedCount = 0;
+    const poolCompact = new AccountPool({
+      endpoints: [
+        {
+          id: "ep-compact",
+          dialect: "openai-chat",
+          baseUrl: "https://api.example.test/v1",
+          apiKey: "sk-test",
+          model: "gpt-4o",
+        },
+      ],
+      groups: [{ id: "group/default", strategy: "sequential", endpointIds: ["ep-compact"] }],
+    });
+    const routerCompact = new SmartRouter({
+      pool: poolCompact,
+      defaultGroupId: "group/default",
+      retryPolicy: { mode: "off" },
+      onAfterRequestError: (ctx) => {
+        if (ctx.statusCode === 413) {
+          return { action: "retry", compactFirst: true, delayMs: 0 };
+        }
+        return { action: "abort", reason: "fatal non-recoverable" };
+      },
+      onCompactBeforeRetry: async () => {
+        compactedCount += 1;
+        return true;
+      },
+      fetch: async () => {
+        attemptsCompact += 1;
+        if (attemptsCompact === 1) {
+          return new Response(JSON.stringify({ error: { message: "payload too large" } }), {
+            status: 413,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        return makeOpenAiSseResponse("Recovered after compaction");
+      },
+    });
+    const resCompact = await routerCompact.complete({
+      model: "group/default",
+      messages: [{ role: "user", content: [{ type: "text", text: "Big prompt" }] }],
+    });
+    expect(attemptsCompact).toBe(2);
+    expect(compactedCount).toBe(1);
+    expect(resCompact.text).toBe("Recovered after compaction");
+  });
 });

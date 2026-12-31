@@ -444,6 +444,7 @@ export const HorizonAuraCanvas = memo(function HorizonAuraCanvas({
 }: HorizonAuraCanvasProps) {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const redrawAndWakeRef = useRef<(() => void) | null>(null);
   const stateRef = useRef<{
     phase: HorizonAuraPhase;
     effectivePhase: HorizonAuraPhase;
@@ -482,17 +483,33 @@ export const HorizonAuraCanvas = memo(function HorizonAuraCanvas({
     const canvas = canvasRef.current;
     if (!host || !canvas || typeof window === "undefined") return;
 
-    const rawGl = canvas.getContext("webgl2", {
-      alpha: true,
-      premultipliedAlpha: true,
-      antialias: false,
-      preserveDrawingBuffer: false,
-      failIfMajorPerformanceCaveat: true,
-    });
-    const gl = rawGl && !isSoftwareWebGLRenderer(rawGl) ? rawGl : null;
-    if (rawGl && !gl) {
-      rawGl.getExtension("WEBGL_lose_context")?.loseContext();
+    // Probe hardware WebGL2 on a throwaway 1x1 canvas first so the visible canvas
+    // stays pristine for Canvas2D fallback on software renderers (avoiding lost-context white boxes).
+    let hardwareWebGL2Available = false;
+    try {
+      const probe = document.createElement("canvas");
+      probe.width = 1;
+      probe.height = 1;
+      const probeGl = probe.getContext("webgl2", {
+        failIfMajorPerformanceCaveat: true,
+      });
+      if (probeGl) {
+        hardwareWebGL2Available = !isSoftwareWebGLRenderer(probeGl);
+        probeGl.getExtension("WEBGL_lose_context")?.loseContext();
+      }
+    } catch {
+      hardwareWebGL2Available = false;
     }
+
+    const gl = hardwareWebGL2Available
+      ? canvas.getContext("webgl2", {
+          alpha: true,
+          premultipliedAlpha: true,
+          antialias: false,
+          preserveDrawingBuffer: false,
+          failIfMajorPerformanceCaveat: true,
+        })
+      : null;
 
     let prog: WebGLProgram | null = null;
     let ctx2d: CanvasRenderingContext2D | null = null;
@@ -669,11 +686,23 @@ export const HorizonAuraCanvas = memo(function HorizonAuraCanvas({
 
     const handleWake = () => {
       if (disposed) return;
+      const d = resize();
+      drawFrame(performance.now(), d);
       if (!isPaused()) {
         lastNowMs = performance.now();
         scheduleNext();
       }
     };
+    redrawAndWakeRef.current = handleWake;
+
+    const handleContextLost = (ev: Event) => {
+      ev.preventDefault();
+      if (rafId) {
+        window.cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+    };
+    canvas.addEventListener("webglcontextlost", handleContextLost);
 
     const dpr0 = resize();
     drawFrame(performance.now(), dpr0);
@@ -697,18 +726,23 @@ export const HorizonAuraCanvas = memo(function HorizonAuraCanvas({
 
     return () => {
       disposed = true;
+      redrawAndWakeRef.current = null;
       if (rafId) window.cancelAnimationFrame(rafId);
+      canvas.removeEventListener("webglcontextlost", handleContextLost);
       if (typeof window !== "undefined") {
         window.removeEventListener("focus", handleWake);
         document.removeEventListener("visibilitychange", handleWake);
       }
       ro?.disconnect();
-      if (gl) {
-        if (prog) gl.deleteProgram(prog);
-        gl.getExtension("WEBGL_lose_context")?.loseContext();
+      if (gl && prog && !gl.isContextLost()) {
+        gl.deleteProgram(prog);
       }
     };
-  }, [reducedMotion]);
+  }, []);
+
+  useEffect(() => {
+    redrawAndWakeRef.current?.();
+  }, [reducedMotion, resolvedTheme, surfacePalette, phase]);
 
   return (
     <div

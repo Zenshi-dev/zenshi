@@ -764,6 +764,7 @@ class DesktopMainRuntime {
         groups: payload.groups,
         activeGroupId: payload.activeGroupId,
         auxiliaryEndpointId: routingCfg.auxiliaryEndpointId ?? "",
+        retryPolicy: routingCfg.retryPolicy ?? null,
         secretMaskingEnabled: Boolean(routingCfg.secretMaskingEnabled),
       });
       this.routerConfigured = true;
@@ -828,6 +829,9 @@ class DesktopMainRuntime {
           secretMaskingEnabled: Boolean(fullSettings.routing.secretMaskingEnabled),
           ...(fullSettings.routing.auxiliaryEndpointId
             ? { auxiliaryEndpointId: fullSettings.routing.auxiliaryEndpointId }
+            : {}),
+          ...(fullSettings.routing.retryPolicy
+            ? { retryPolicy: fullSettings.routing.retryPolicy }
             : {}),
           autoMemory: fullSettings.appearance.autoMemory !== false,
           autoCompact: fullSettings.appearance.autoCompact !== false,

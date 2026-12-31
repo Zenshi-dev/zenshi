@@ -310,6 +310,24 @@ export interface SubscriptionAccountStatus {
   readonly lastWarmupAt?: number;
 }
 
+export type RetryPolicyMode = "off" | "limited" | "infinite";
+
+export type RetryableErrorCategory =
+  | "rate-limit"
+  | "server-error"
+  | "timeout"
+  | "network"
+  | "empty-response"
+  | "quota";
+
+export interface RetryPolicyConfig {
+  readonly mode: RetryPolicyMode;
+  readonly maxRetries?: number;
+  readonly baseDelayMs?: number;
+  readonly maxDelayMs?: number;
+  readonly retryableCategories?: readonly RetryableErrorCategory[];
+}
+
 export interface RoutingPoolConfig {
   readonly activeGroupId: string;
   readonly groups: readonly RoutingGroupConfig[];
@@ -322,6 +340,7 @@ export interface RoutingPoolConfig {
   readonly cacheAffinityEnabled?: boolean;
   readonly cacheAffinityTtlSec?: number;
   readonly maxParallelWorkers?: number;
+  readonly retryPolicy?: RetryPolicyConfig;
   readonly rules?: readonly RoutingConditionRule[];
 }
 
@@ -342,6 +361,7 @@ export interface RouteHopPayload {
   readonly reason: string;
   readonly attempt?: number;
   readonly maxAttempts?: number;
+  readonly infinite?: boolean;
   readonly statusCode?: number;
   readonly retryDelayMs?: number;
   readonly decisionSteps?: readonly string[];

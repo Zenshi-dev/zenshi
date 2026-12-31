@@ -8,10 +8,12 @@ import {
   inferModelCapabilities,
   RouteTelemetryBus,
   SmartRouter,
+  type AfterRequestErrorHook,
   type BeforeSendRequestHook,
   type ModelEndpoint,
   type ProtocolDialect,
   type ReasoningEffort,
+  type RetryPolicyConfig,
   type RoutingGroup,
   type SecretMasker,
 } from "@zenshi/ai";
@@ -362,7 +364,8 @@ interface LoadedPluginHostAdapter {
       | "turn:before"
       | "turn:after"
       | "context:transform"
-      | "request:beforeSend",
+      | "request:beforeSend"
+      | "request:afterError",
     data: Readonly<Record<string, unknown>>,
     signal?: AbortSignal,
   ): Promise<{
@@ -376,7 +379,23 @@ interface LoadedPluginHostAdapter {
     readonly body?: unknown;
     readonly headers?: Readonly<Record<string, string>>;
     readonly url?: string;
+    readonly action?: "retry" | "abort" | "default";
+    readonly delayMs?: number;
+    readonly compactFirst?: boolean;
+    readonly reason?: string;
   }>;
+  setSessionCompactor(
+    compactor: (opts?: {
+      readonly customInstructions?: string;
+      readonly reason?: "manual" | "auto" | "overflow";
+    }) => Promise<{
+      readonly compacted: boolean;
+      readonly summary?: string;
+      readonly tokensBefore?: number;
+      readonly tokensAfter?: number;
+      readonly reason?: string;
+    }>,
+  ): void;
   updateProviders(
     endpoints: readonly ModelEndpoint[],
     groups: readonly RoutingGroup[],
@@ -895,7 +914,8 @@ async function loadOptionalLocalPlugins(
                   | "turn:before"
                   | "turn:after"
                   | "context:transform"
-                  | "request:beforeSend",
+                  | "request:beforeSend"
+                  | "request:afterError",
                 data: Readonly<Record<string, unknown>>,
                 signal?: AbortSignal,
               ): Promise<{
@@ -909,6 +929,9 @@ async function loadOptionalLocalPlugins(
                   body?: unknown;
                   headers?: Readonly<Record<string, string>>;
                   url?: string;
+                  action?: "retry" | "abort" | "default";
+                  delayMs?: number;
+                  compactFirst?: boolean;
                 }[];
               }>;
               updateProviders?(
@@ -921,6 +944,18 @@ async function loadOptionalLocalPlugins(
                 pluginId: string,
                 patch: Readonly<Record<string, unknown>>,
               ): Promise<Readonly<Record<string, unknown>>>;
+              setSessionCompactor?(
+                compactor: (opts?: {
+                  readonly customInstructions?: string;
+                  readonly reason?: "manual" | "auto" | "overflow";
+                }) => Promise<{
+                  readonly compacted: boolean;
+                  readonly summary?: string;
+                  readonly tokensBefore?: number;
+                  readonly tokensAfter?: number;
+                  readonly reason?: string;
+                }>,
+              ): void;
             };
             loadLocalPlugins(): Promise<unknown>;
             reloadAll(): Promise<unknown>;
@@ -1013,6 +1048,10 @@ async function loadOptionalLocalPlugins(
               let body: unknown = undefined;
               let mergedHeaders: Record<string, string> | undefined;
               let url: string | undefined;
+              let action: "retry" | "abort" | "default" | undefined;
+              let delayMs: number | undefined;
+              let compactFirst: boolean | undefined;
+              let reason: string | undefined;
               const contextSnippets: string[] = [];
               for (const item of report.results) {
                 const payloadObj = item.data ?? item.patch;
@@ -1053,6 +1092,31 @@ async function loadOptionalLocalPlugins(
                 if (nextUrl !== undefined) {
                   url = nextUrl;
                 }
+                const nextAction =
+                  item.action ??
+                  (payloadObj?.["action"] === "retry" ||
+                  payloadObj?.["action"] === "abort" ||
+                  payloadObj?.["action"] === "default"
+                    ? (payloadObj["action"] as "retry" | "abort" | "default")
+                    : undefined);
+                if (nextAction !== undefined) {
+                  action = nextAction;
+                }
+                const nextDelay =
+                  typeof item.delayMs === "number"
+                    ? item.delayMs
+                    : typeof payloadObj?.["delayMs"] === "number"
+                      ? (payloadObj["delayMs"] as number)
+                      : undefined;
+                if (nextDelay !== undefined) {
+                  delayMs = nextDelay;
+                }
+                if (item.compactFirst === true || payloadObj?.["compactFirst"] === true) {
+                  compactFirst = true;
+                }
+                if (typeof item.reason === "string" && item.reason.trim().length > 0) {
+                  reason = item.reason.trim();
+                }
               }
               return {
                 cancelled: report.cancelled,
@@ -1064,10 +1128,17 @@ async function loadOptionalLocalPlugins(
                 ...(body !== undefined ? { body } : {}),
                 ...(mergedHeaders ? { headers: mergedHeaders } : {}),
                 ...(url !== undefined ? { url } : {}),
+                ...(action !== undefined ? { action } : {}),
+                ...(delayMs !== undefined ? { delayMs } : {}),
+                ...(compactFirst !== undefined ? { compactFirst } : {}),
+                ...(reason !== undefined ? { reason } : {}),
                 ...(contextSnippets.length > 0
                   ? { additionalContext: contextSnippets.join("\n") }
                   : {}),
               };
+            },
+            setSessionCompactor: (compactor) => {
+              host.kernel.setSessionCompactor?.(compactor);
             },
             updateProviders: async (endpoints, groups) => {
               const snap = buildPluginProvidersSnapshot(endpoints, groups);
@@ -1298,6 +1369,8 @@ export interface CreateAgentSessionOptions {
   readonly autoCompact?: boolean;
   readonly compactionSummarizer?: CompactionSummarizer;
   readonly secretMasker?: SecretMasker;
+  /** Optional retry policy (off / limited custom count / infinite). */
+  readonly retryPolicy?: RetryPolicyConfig;
   readonly fetch?: typeof globalThis.fetch;
 }
 
@@ -1348,6 +1421,7 @@ export interface AgentSessionHandle {
     readonly groups: readonly RoutingGroup[];
     readonly activeGroupId?: string;
     readonly auxiliaryEndpointId?: string | null;
+    readonly retryPolicy?: RetryPolicyConfig | null;
     readonly secretMasker?: SecretMasker | null;
   }): Promise<void>;
   getRouterHealth(): readonly import("@zenshi/ai").EndpointHealthSnapshot[];
@@ -1407,6 +1481,8 @@ function inferDefaultRouter(
   options: CreateAgentSessionOptions,
   sharedTelemetry?: RouteTelemetryBus,
   onBeforeSendRequest?: BeforeSendRequestHook,
+  onAfterRequestError?: AfterRequestErrorHook,
+  onCompactBeforeRetry?: () => Promise<boolean>,
 ): {
   readonly router: SmartRouter;
   readonly pool?: AccountPool;
@@ -1441,9 +1517,12 @@ function inferDefaultRouter(
       pool,
       telemetry,
       defaultGroupId: groups[0]?.id,
+      ...(options.retryPolicy !== undefined ? { retryPolicy: options.retryPolicy } : {}),
       ...(options.secretMasker !== undefined ? { secretMasker: options.secretMasker } : {}),
       ...(options.fetch !== undefined ? { fetch: options.fetch } : {}),
       ...(onBeforeSendRequest !== undefined ? { onBeforeSendRequest } : {}),
+      ...(onAfterRequestError !== undefined ? { onAfterRequestError } : {}),
+      ...(onCompactBeforeRetry !== undefined ? { onCompactBeforeRetry } : {}),
     });
     return {
       router,
@@ -1516,9 +1595,12 @@ function inferDefaultRouter(
     pool,
     telemetry,
     defaultGroupId: groupId,
+    ...(options.retryPolicy !== undefined ? { retryPolicy: options.retryPolicy } : {}),
     ...(options.secretMasker !== undefined ? { secretMasker: options.secretMasker } : {}),
     ...(options.fetch !== undefined ? { fetch: options.fetch } : {}),
     ...(onBeforeSendRequest !== undefined ? { onBeforeSendRequest } : {}),
+    ...(onAfterRequestError !== undefined ? { onAfterRequestError } : {}),
+    ...(onCompactBeforeRetry !== undefined ? { onCompactBeforeRetry } : {}),
   });
 
   return { router, pool, telemetry, defaultModel: options.group ?? groupId };
@@ -2181,6 +2263,14 @@ export async function createAgentSession(
   let activeModel: string;
 
   let pluginHostHandle: LoadedPluginHostAdapter | null = null;
+  let activeRetryPolicy: RetryPolicyConfig | undefined = options.retryPolicy;
+  let agentCompactorRef:
+    | ((opts?: {
+        readonly customInstructions?: string;
+        readonly allowFullCompaction?: boolean;
+      }) => Promise<CompactionEntry | null>)
+    | null = null;
+
   const dispatchBeforeSendRequest: BeforeSendRequestHook = async (ctx) => {
     if (!pluginHostHandle) return undefined;
     const res = await pluginHostHandle
@@ -2210,10 +2300,57 @@ export async function createAgentSession(
     };
   };
 
+  const dispatchAfterRequestError: AfterRequestErrorHook = async (ctx) => {
+    if (!pluginHostHandle) return undefined;
+    const res = await pluginHostHandle
+      .emitPluginHook(
+        "request:afterError",
+        {
+          providerId: ctx.providerId,
+          endpointId: ctx.endpointId,
+          groupId: ctx.groupId,
+          model: ctx.model,
+          protocol: ctx.protocol,
+          ...(ctx.statusCode !== undefined ? { statusCode: ctx.statusCode } : {}),
+          errorCode: ctx.errorCode,
+          message: ctx.message,
+          retryable: ctx.retryable,
+          attempt: ctx.attempt,
+          maxRetries: ctx.maxRetries,
+          sessionId: ctx.sessionId ?? sessionId,
+        },
+        ctx.signal,
+      )
+      .catch(() => undefined);
+    if (!res) return undefined;
+    return {
+      ...(res.action !== undefined ? { action: res.action } : {}),
+      ...(res.delayMs !== undefined ? { delayMs: res.delayMs } : {}),
+      ...(res.compactFirst !== undefined ? { compactFirst: res.compactFirst } : {}),
+      ...(res.reason !== undefined ? { reason: res.reason } : {}),
+    };
+  };
+
+  const compactBeforeRetry = async (): Promise<boolean> => {
+    if (!agentCompactorRef) return false;
+    try {
+      const entry = await agentCompactorRef({ allowFullCompaction: true });
+      return entry !== null;
+    } catch {
+      return false;
+    }
+  };
+
   if (options.streamFn && !options.router && !options.endpoints) {
     activeModel = options.group ?? options.model ?? "custom";
   } else {
-    const built = inferDefaultRouter(options, undefined, dispatchBeforeSendRequest);
+    const built = inferDefaultRouter(
+      options,
+      undefined,
+      dispatchBeforeSendRequest,
+      dispatchAfterRequestError,
+      compactBeforeRetry,
+    );
     activeRouter = built.router;
     sharedTelemetry = built.telemetry;
     activeModel = built.defaultModel;
@@ -3788,6 +3925,24 @@ export async function createAgentSession(
     onStopGate: handleStopGate,
   });
   agentRef = agent;
+  agentCompactorRef = (opts) => agent.compact(opts);
+  if (pluginHostHandle) {
+    pluginHostHandle.setSessionCompactor(async (opts) => {
+      const entry = await agent.compact({
+        ...(opts?.customInstructions ? { customInstructions: opts.customInstructions } : {}),
+        ...(opts?.reason === "overflow" ? { allowFullCompaction: true } : {}),
+      });
+      if (!entry) {
+        return { compacted: false, reason: "Nothing eligible to compact." };
+      }
+      return {
+        compacted: true,
+        summary: entry.summary,
+        tokensBefore: entry.tokensBefore,
+        ...(entry.tokensAfter !== undefined ? { tokensAfter: entry.tokensAfter } : {}),
+      };
+    });
+  }
 
   if (activeExecutionPolicy?.policy === "plan" || modelPlanModeActive) {
     agent.activateTools(["enter_plan_mode", "exit_plan_mode"]);
@@ -4732,10 +4887,14 @@ export async function createAgentSession(
       groups,
       activeGroupId,
       auxiliaryEndpointId,
+      retryPolicy,
       secretMasker,
     }) => {
       if (auxiliaryEndpointId !== undefined) {
         activeAuxiliaryEndpointId = auxiliaryEndpointId?.trim() || undefined;
+      }
+      if (retryPolicy !== undefined) {
+        activeRetryPolicy = retryPolicy ?? undefined;
       }
       if (secretMasker !== undefined) {
         activeSecretMasker = secretMasker ?? undefined;
@@ -4752,9 +4911,12 @@ export async function createAgentSession(
         pool,
         telemetry,
         defaultGroupId: targetGroup,
+        ...(activeRetryPolicy !== undefined ? { retryPolicy: activeRetryPolicy } : {}),
         ...(activeSecretMasker !== undefined ? { secretMasker: activeSecretMasker } : {}),
         ...(options.fetch !== undefined ? { fetch: options.fetch } : {}),
         onBeforeSendRequest: dispatchBeforeSendRequest,
+        onAfterRequestError: dispatchAfterRequestError,
+        onCompactBeforeRetry: compactBeforeRetry,
       });
       if (activeGroupId && activeGroupId !== agent.model) {
         currentModelLabel = activeGroupId;

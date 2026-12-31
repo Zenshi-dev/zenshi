@@ -21,6 +21,7 @@ import {
   Layers,
   Paperclip,
   Pencil,
+  RefreshCw,
   RotateCcw,
   ShieldAlert,
   Terminal,
@@ -114,8 +115,10 @@ export interface ChatCanvasProps {
   readonly reconnectingNotice?: {
     readonly attempt: number;
     readonly maxAttempts: number;
+    readonly infinite?: boolean;
     readonly statusCode?: number;
     readonly retryDelayMs?: number;
+    readonly receivedAt?: number;
   } | null;
   readonly onQuoteSelection?: (excerpt: string) => void;
   readonly onAskBtwSelection?: (excerpt: string) => void;
@@ -125,6 +128,79 @@ export interface ChatCanvasProps {
 // failed command never springs back open when revisiting a session.
 const toolExpandOverrides = new Map<string, boolean>();
 const workSummaryExpandOverrides = new Map<string, boolean>();
+
+const ReconnectingStatusLine = memo(function ReconnectingStatusLine({
+  notice,
+  reducedMotion = false,
+}: {
+  readonly notice: {
+    readonly attempt: number;
+    readonly maxAttempts: number;
+    readonly infinite?: boolean;
+    readonly statusCode?: number;
+    readonly retryDelayMs?: number;
+    readonly receivedAt?: number;
+  };
+  readonly reducedMotion?: boolean;
+}) {
+  const { locale } = useI18n();
+  const isZh = locale.startsWith("zh");
+  const computeRemainingSec = (): number => {
+    if (!notice.retryDelayMs || notice.retryDelayMs <= 0) return 0;
+    const elapsed = Math.max(0, Date.now() - (notice.receivedAt ?? Date.now()));
+    return Math.max(0, Math.ceil((notice.retryDelayMs - elapsed) / 1000));
+  };
+  const [remainingSec, setRemainingSec] = useState<number>(computeRemainingSec);
+
+  useEffect(() => {
+    setRemainingSec(computeRemainingSec());
+    if (!notice.retryDelayMs || notice.retryDelayMs <= 0) return;
+    const id = window.setInterval(() => {
+      setRemainingSec(computeRemainingSec());
+    }, 500);
+    return () => window.clearInterval(id);
+  }, [notice.attempt, notice.retryDelayMs, notice.receivedAt]);
+
+  const isInfinite = notice.infinite === true || notice.maxAttempts <= 0;
+  const attemptLabel = isInfinite
+    ? isZh
+      ? `第 ${notice.attempt} 次 (∞)`
+      : `#${notice.attempt} (∞)`
+    : isZh
+      ? `第 ${notice.attempt}/${notice.maxAttempts} 次`
+      : `${notice.attempt}/${notice.maxAttempts}`;
+  const reasonPart = notice.statusCode ? `HTTP ${notice.statusCode}` : null;
+  const timingPart =
+    remainingSec > 0
+      ? isZh
+        ? `${remainingSec}s 后重试`
+        : `retrying in ${remainingSec}s`
+      : isZh
+        ? "正在重连"
+        : "reconnecting";
+
+  return (
+    <div
+      data-testid="reconnecting-status-banner"
+      role="status"
+      aria-live="polite"
+      className="mt-2.5 flex items-center gap-2 text-[13px] leading-5 text-zenshi-muted"
+    >
+      <RefreshCw
+        className={`h-3.5 w-3.5 shrink-0 text-zenshi-muted ${
+          reducedMotion ? "" : "animate-spin"
+        }`}
+        aria-hidden="true"
+      />
+      <span className="truncate tabular-nums">
+        {isZh ? "服务繁忙" : "Service busy"}
+        {reasonPart ? ` · ${reasonPart}` : ""}
+        {` · ${timingPart}`}
+        {` · ${attemptLabel}`}
+      </span>
+    </div>
+  );
+});
 
 const CodeBlockView = memo(function CodeBlockView({
   code,
@@ -4624,24 +4700,10 @@ export const ChatCanvas = memo(function ChatCanvas({
           </div>
 
           {reconnectingNotice && session?.summary.status === "working" ? (
-            <div
-              data-testid="reconnecting-status-banner"
-              className="mt-3 inline-flex items-center gap-2 rounded-md border border-zenshi-border bg-[var(--zenshi-fill-subtle)] px-3 py-1.5 text-xs text-zenshi-muted"
-            >
-              <span className="h-2 w-2 shrink-0 animate-pulse rounded-full bg-zenshi-warning" aria-hidden="true" />
-              <span className="tabular-nums">
-                {reconnectingNotice.statusCode
-                  ? t("chat.reconnectingWithCode", {
-                      attempt: reconnectingNotice.attempt,
-                      maxAttempts: reconnectingNotice.maxAttempts,
-                      statusCode: reconnectingNotice.statusCode,
-                    })
-                  : t("chat.reconnecting", {
-                      attempt: reconnectingNotice.attempt,
-                      maxAttempts: reconnectingNotice.maxAttempts,
-                    })}
-              </span>
-            </div>
+            <ReconnectingStatusLine
+              notice={reconnectingNotice}
+              reducedMotion={reducedMotion}
+            />
           ) : null}
 
           {/* Bidirectional Human-in-the-Loop Tool Approvals */}

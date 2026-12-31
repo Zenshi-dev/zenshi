@@ -15,12 +15,18 @@ import { restoreStreamEvents, type SecretMasker } from "../privacy/secret-masker
 import { RouteTelemetryBus } from "../telemetry.js";
 import {
   executeWithFailover,
+  type AfterRequestErrorHook,
   type BeforeSendRequestHook,
 } from "./failover.js";
 import { AccountPool } from "./pool.js";
 import { StrategyPlanner } from "./strategies.js";
 import { createLocalAwareFetch } from "./transport.js";
-import type { ModelEndpoint, RoutePlanResult, RoutingGroup } from "./types.js";
+import type {
+  ModelEndpoint,
+  RetryPolicyConfig,
+  RoutePlanResult,
+  RoutingGroup,
+} from "./types.js";
 
 export interface SmartRouterOptions {
   readonly pool: AccountPool;
@@ -33,12 +39,18 @@ export interface SmartRouterOptions {
   readonly defaultRequestTimeoutMs?: number;
   /** Maximum pre-commit transient retries on 429 / 5xx / overload / network blips when no healthy backup remains (default: 2). */
   readonly maxTransientRetries?: number;
+  /** Optional user-configurable retry policy (off / limited custom count / infinite). */
+  readonly retryPolicy?: RetryPolicyConfig;
   /** Opt-in session secret masker applied outbound and restored inbound. */
   readonly secretMasker?: SecretMasker;
   /** Injectable `fetch` implementation (defaults to global Node 24 native `fetch`). */
   readonly fetch?: typeof globalThis.fetch;
   /** Optional unified pre-send hook fired after provider selection & protocol encoding on every attempt. */
   readonly onBeforeSendRequest?: BeforeSendRequestHook;
+  /** Optional post-error hook allowing plugins to advise retry/abort/compact-before-retry. */
+  readonly onAfterRequestError?: AfterRequestErrorHook;
+  /** Optional host-guarded compaction callback invoked when an after-error hook requests `compactFirst`. */
+  readonly onCompactBeforeRetry?: () => Promise<boolean>;
 }
 
 export interface RouterStreamOptions {
@@ -65,10 +77,13 @@ export class SmartRouter {
   private readonly hasExplicitTtftTimeout: boolean;
   private readonly defaultRequestTimeoutMs?: number;
   private readonly maxTransientRetries: number;
+  private readonly retryPolicy?: RetryPolicyConfig;
   private readonly secretMasker?: SecretMasker;
   private readonly fetchImpl: typeof globalThis.fetch;
   private readonly hasCustomFetch: boolean;
   private readonly onBeforeSendRequest?: BeforeSendRequestHook;
+  private readonly onAfterRequestError?: AfterRequestErrorHook;
+  private readonly onCompactBeforeRetry?: () => Promise<boolean>;
 
   constructor(options: SmartRouterOptions) {
     this.pool = options.pool;
@@ -78,10 +93,13 @@ export class SmartRouter {
     this.defaultTtftTimeoutMs = options.defaultTtftTimeoutMs ?? 45_000;
     this.defaultRequestTimeoutMs = options.defaultRequestTimeoutMs;
     this.maxTransientRetries = options.maxTransientRetries ?? 2;
+    this.retryPolicy = options.retryPolicy;
     this.secretMasker = options.secretMasker;
     this.hasCustomFetch = options.fetch !== undefined;
     this.fetchImpl = options.fetch ?? createLocalAwareFetch();
     this.onBeforeSendRequest = options.onBeforeSendRequest;
+    this.onAfterRequestError = options.onAfterRequestError;
+    this.onCompactBeforeRetry = options.onCompactBeforeRetry;
   }
 
   /** List all configured routing groups. */
@@ -135,6 +153,7 @@ export class SmartRouter {
       defaultTtftTimeoutMs: this.defaultTtftTimeoutMs,
       adaptiveReasoningTtft: !this.hasExplicitTtftTimeout,
       maxTransientRetries: this.maxTransientRetries,
+      ...(this.retryPolicy !== undefined ? { retryPolicy: this.retryPolicy } : {}),
       ...(affinityKey ? { cacheAffinityKey: affinityKey } : {}),
       ...(resolution.cacheAffinityTtlMs !== undefined
         ? { cacheAffinityTtlMs: resolution.cacheAffinityTtlMs }
@@ -144,6 +163,12 @@ export class SmartRouter {
         : {}),
       ...(this.onBeforeSendRequest !== undefined
         ? { onBeforeSendRequest: this.onBeforeSendRequest }
+        : {}),
+      ...(this.onAfterRequestError !== undefined
+        ? { onAfterRequestError: this.onAfterRequestError }
+        : {}),
+      ...(this.onCompactBeforeRetry !== undefined
+        ? { onCompactBeforeRetry: this.onCompactBeforeRetry }
         : {}),
       ...(options?.signal !== undefined ? { signal: options.signal } : {}),
     });

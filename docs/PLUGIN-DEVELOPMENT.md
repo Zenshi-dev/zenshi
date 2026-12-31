@@ -245,6 +245,8 @@ Plugins targeting Zenshi `v0.1.9+` have first-class access to 5 host APIs on `Pl
 | `ctx.config` | Disk-backed live plugin configuration (`~/.zenshi/plugin-storage/config/<pluginId>.json`) with `get()`, `set()`, and real-time `ctx.config.onChange((next, prev) => ...)` notifications (plus `config:changed` hook). |
 | `ctx.registerSettingsPage(page)` | Register a standalone plugin settings page rendered inside **Plugins → [Plugin] → Settings**. Supports declarative fields (`boolean`, `string`, `number`, `select`, `multi-select`, and searchable per-provider `provider-table`) or a custom sandboxed `html` page with `window.zenshiPlugin`. |
 | `ctx.registerHook("request:beforeSend", fn)` | Inspect or rewrite final wire `body`, `headers`, or `url` (or return `{ cancel: true, reason }`) after provider selection and protocol encoding on every request attempt and failover hop. |
+| `ctx.registerHook("request:afterError", fn)` | Inspect upstream request failures and return `{ action: "retry" \| "abort" \| "default", delayMs?, compactFirst?, reason? }` under host retry safety caps. |
+| `ctx.session.compact(opts?)` | Trigger host-guarded session compaction with re-entrancy locking, 5s manual cooldown, 30s timeout, and fault quarantine so plugins cannot hang or crash the host. |
 
 ### Complete Example: Per-Provider Request Customization
 

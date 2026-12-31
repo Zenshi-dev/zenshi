@@ -61,7 +61,7 @@ function makeSampleSession(): SessionDetail {
 describe("Conversation Revert UX & Modal", () => {
   it("renders the clean [time] [Copy] [Undo2] action bar with 撤销到此处 tooltip on user messages", () => {
     const html = renderToStaticMarkup(
-      <I18nProvider locale="zh-CN">
+      <I18nProvider mode="zh-CN">
         <ChatCanvas
           session={makeSampleSession()}
           userName="Tester"
@@ -82,6 +82,26 @@ describe("Conversation Revert UX & Modal", () => {
     expect(html).toContain('data-testid="user-message-undo-btn"');
     expect(html).toContain("撤销到此处");
     expect(html).toContain("复制消息");
+
+    const enHtml = renderToStaticMarkup(
+      <I18nProvider mode="en-US">
+        <ChatCanvas
+          session={makeSampleSession()}
+          userName="Tester"
+          conversationWidth="medium"
+          savedScrollTop={0}
+          onScrollPositionChange={() => {}}
+          onForkMessage={() => {}}
+          onRevertMessage={() => {}}
+          onOpenArtifact={() => {}}
+          onCancelQueued={() => {}}
+          onReorderQueued={() => {}}
+          onQuickPrompt={() => {}}
+        />
+      </I18nProvider>,
+    );
+    expect(enHtml).toContain("Undo to this point");
+    expect(enHtml).toContain("Copy Message");
   });
 
   it("renders Confirm Undo modal with workspace toggle, file badges, View Diff, and conversation-only dimming", () => {

@@ -47,10 +47,11 @@ const ALLOWED_PERMISSIVE = new Set([
   "PUBLIC-DOMAIN",
 ]);
 
-/** Weak file-level copyleft licenses allowed with explicit notice annotation. */
+/** Weak file-level copyleft and font licenses allowed with explicit notice annotation. */
 const ALLOWED_WEAK_COPYLEFT = new Set([
   "MPL-2.0",
   "MPL-2.0-NO-COPYLEFT-EXCEPTION",
+  "OFL-1.1",
 ]);
 
 /** Strong copyleft, source-available, or non-commercial licenses blocked for Apache-2.0. */

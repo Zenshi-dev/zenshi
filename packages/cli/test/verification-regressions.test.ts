@@ -126,7 +126,7 @@ describe("Verification regressions: Swarm add, deferred tools, plan bash lock, h
     await handle.close();
   });
 
-  it("keeps initial active toolset at 11 core tools (including update_steps & update_focus), dynamically activates deferred tools via tool_search, and preserves frozen prefixHash", async () => {
+  it("keeps initial active toolset at 12 core tools (including update_steps, update_focus & memory), dynamically activates deferred tools via tool_search, and preserves frozen prefixHash", async () => {
     const cwd = makeWorkDir("zenshi-defer-reg-");
     const homeDir = makeWorkDir("zenshi-defer-home-");
     const seenToolCounts: number[] = [];
@@ -166,21 +166,22 @@ describe("Verification regressions: Swarm add, deferred tools, plan bash lock, h
     });
 
     const before = handle.getContextBreakdown();
-    expect(before.toolCount).toBe(11);
-    expect(before.deferredToolCount).toBeGreaterThanOrEqual(18);
+    expect(before.toolCount).toBe(12);
+    expect(before.deferredToolCount).toBeGreaterThanOrEqual(17);
     const hashBefore = before.prefixHash;
 
     await handle.prompt("Find the tool for editing ipynb cells");
 
-    expect(seenToolCounts[0]).toBe(11);
+    expect(seenToolCounts[0]).toBe(12);
     expect(seenToolLists[0]).toContain("update_steps");
     expect(seenToolLists[0]).toContain("update_focus");
+    expect(seenToolLists[0]).toContain("memory");
     expect(seenToolLists[0]).not.toContain("notebook_edit");
     expect(seenToolLists[1]).toContain("notebook_edit");
 
     const after = handle.getContextBreakdown();
     expect(after.prefixHash).toBe(hashBefore);
-    expect(after.toolCount).toBeGreaterThan(11);
+    expect(after.toolCount).toBeGreaterThan(12);
 
     // Verify local diagnostic slash commands execute with 0 LLM turns
     const mcpDiag = await handle.prompt("/mcp");

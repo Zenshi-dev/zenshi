@@ -1875,6 +1875,7 @@ export interface DesktopBootstrapPayload {
   readonly auth?: LocalAuthStatus;
   readonly userName?: string;
   readonly osUserName?: string;
+  readonly osHostName?: string;
   readonly projects: readonly ProjectWorkspace[];
   readonly sessions: readonly SessionSummary[];
   readonly activeSession: SessionDetail | null;

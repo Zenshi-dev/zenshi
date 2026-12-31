@@ -175,6 +175,7 @@ export function App({ client: injectedClient }: AppProps = {}) {
   const [authStatus, setAuthStatus] = useState<LocalAuthStatus | null>(null);
   const [userName, setUserName] = useState<string>("");
   const [osUserName, setOsUserName] = useState<string>("");
+  const [osHostName, setOsHostName] = useState<string>("");
   const [projects, setProjects] = useState<readonly ProjectWorkspace[]>([]);
   const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
   const [sessions, setSessions] = useState<readonly SessionSummary[]>([]);
@@ -195,8 +196,15 @@ export function App({ client: injectedClient }: AppProps = {}) {
       userName,
       authStatus?.currentUser?.username ?? "",
       osUserName,
+      osHostName,
     ],
-    [settings?.appearance.displayName, userName, authStatus?.currentUser?.username, osUserName],
+    [
+      settings?.appearance.displayName,
+      userName,
+      authStatus?.currentUser?.username,
+      osUserName,
+      osHostName,
+    ],
   );
   const [plugins, setPlugins] = useState<readonly PluginCatalogItem[]>([]);
   const [slashCommands, setSlashCommands] = useState<readonly SlashCommandItem[]>(
@@ -458,6 +466,9 @@ export function App({ client: injectedClient }: AppProps = {}) {
       );
       if (boot.osUserName) {
         setOsUserName(boot.osUserName);
+      }
+      if (boot.osHostName) {
+        setOsHostName(boot.osHostName);
       }
       setProjects(boot.projects);
       const savedProjectId = boot.activeSession?.summary.projectId || null;

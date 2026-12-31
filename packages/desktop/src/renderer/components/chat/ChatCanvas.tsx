@@ -141,6 +141,13 @@ const CodeBlockView = memo(function CodeBlockView({
   const [folded, setFolded] = useState(false);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lines = useMemo(() => code.replace(/\n$/, "").split("\n"), [code]);
+  const isPlainListingLang =
+    !language?.trim() ||
+    /^(?:text|txt|plain|plaintext|log|tree|list|output|stdout)$/i.test(language.trim());
+  const blurWholeListingLines = useMemo(() => {
+    if (!streamerMode || !isPlainListingLang) return false;
+    return lines.some((l) => splitLocalBlurSegments(l, true, streamerTerms).some((s) => s.kind === "blur"));
+  }, [streamerMode, isPlainListingLang, lines, streamerTerms]);
   const canFold = lines.length >= 36;
   const visibleLines = folded && canFold ? lines.slice(0, 12) : lines;
 
@@ -208,14 +215,21 @@ const CodeBlockView = memo(function CodeBlockView({
         <code>
           {visibleLines.map((line, idx) => {
             const isTailLine = showStreamingCaret && idx === visibleLines.length - 1;
-            const blurSegments = streamerMode
-              ? splitLocalBlurSegments(line, true, streamerTerms)
-              : null;
+            const blurWholeLine =
+              blurWholeListingLines && line.trim().length > 0 && /^[^\r\n]+?\s+-\s+.+$/.test(line);
+            const blurSegments =
+              streamerMode && !blurWholeLine
+                ? splitLocalBlurSegments(line, true, streamerTerms)
+                : null;
             const hasBlur =
               blurSegments !== null && blurSegments.some((s) => s.kind === "blur");
             return (
               <div key={idx} className="whitespace-pre">
-                {hasBlur && blurSegments
+                {blurWholeLine ? (
+                  <span className="zenshi-streamer-blur" data-testid="streamer-blur-span">
+                    {line}
+                  </span>
+                ) : hasBlur && blurSegments
                   ? blurSegments.map((seg, sIdx) =>
                       seg.kind === "blur" ? (
                         <span

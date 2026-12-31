@@ -20,7 +20,35 @@ const PEM_BLOCK_RE =
 const BEARER_HEADER_RE = /(\bBearer\s+)([A-Za-z0-9._~+/=-]{12,})/gi;
 
 const KV_SECRET_RE =
-  /(\b(?:password|passwd|pwd|api[_-]?key|secret|client[_-]?secret|access[_-]?token|refresh[_-]?token|auth[_-]?token)\b\s*[:=]\s*["']?)([^\s"',;}\]]{4,})(["']?)/gi;
+  /(\b(?:password|passwd|pwd|api[_-]?key|secret|client[_-]?secret|access[_-]?token|refresh[_-]?token|auth[_-]?token)\b\s*[:=]\s*["'`]?)([^\s"',;}\]]{4,})(["'`]?)/gi;
+
+const ZH_CREDENTIAL_LABEL =
+  "(?:明文密码|登录密码|初始密码|管理员密码|账号密码|用户密码|密码|口令|密钥|秘钥|私钥|令牌|凭证)";
+
+const ZH_KV_SECRET_RE = new RegExp(
+  `(\\*{0,2}${ZH_CREDENTIAL_LABEL}\\*{0,2}\\s*[:：=]\\s*["'\`]?)(?!(?:已设置|未设置|为空|无|无密码|已脱敏|已隐藏|未知|待定))([^\\s"',;}\\]\\\`，。；：、（）【】]{3,})(["'\`]?)`,
+  "gi",
+);
+
+// Matches credential pairs immediately following a password/secret label, e.g.:
+//   **明文密码** account / `DemoPass123`
+//   明文密码 ×2 (acct_a / acct_b + 管理员操作说明)
+//   password: alice / `Secret456`
+const CREDENTIAL_PAIR_RE = new RegExp(
+  `(\\*{0,2}(?:${ZH_CREDENTIAL_LABEL}|password|passwd|pwd|secret)\\*{0,2}(?:\\s*[×xX]\\d+)?\\s*(?:[:：=]\\s*)?(?:\\(\\s*)?)(` +
+    "`?[A-Za-z0-9._@-]{2,}`?" +
+    `\\s*\\/\\s*` +
+    "`?[^\\s\"',;}\\]\\\`，。；：、（）【】+]{3,}`?" +
+    `)`,
+  "gi",
+);
+
+// Matches a standalone backtick-wrapped credential shortly after a Chinese/English credential label
+// (e.g. `明文密码 \`DemoPass987654\`` or `管理员密码是 \`Abc!2345\``).
+const CREDENTIAL_BACKTICK_RE = new RegExp(
+  `(\\*{0,2}(?:${ZH_CREDENTIAL_LABEL}|password|passwd|pwd|secret|token)\\*{0,2}[^\\r\\n\`]{0,16}\`)([^\`\\r\\n]{4,})(\`)`,
+  "gi",
+);
 
 const EMAIL_RE = /\b([A-Za-z0-9._%+-])([A-Za-z0-9._%+-]{0,63})@([A-Za-z0-9.-]+\.[A-Za-z]{2,})\b/g;
 
@@ -234,8 +262,19 @@ export function redactForStreamerMode(input: string, enabled = true): string {
   out = out.replace(PEM_BLOCK_RE, "-----REDACTED PRIVATE KEY-----");
   out = out.replace(SECRET_PREFIX_RE, (match) => maskTokenPrefix(match));
   out = out.replace(BEARER_HEADER_RE, "$1••••••••");
-  // 2. Key-value passwords & secrets
+  // 2. Key-value passwords & secrets (EN + ZH labels, account/password pairs, inline backtick secrets)
   out = out.replace(KV_SECRET_RE, "$1••••••••$3");
+  out = out.replace(ZH_KV_SECRET_RE, "$1••••••••$3");
+  out = out.replace(CREDENTIAL_PAIR_RE, (_m, lead: string, pair: string) => {
+    const slashIdx = pair.indexOf("/");
+    const rawLeft = pair.slice(0, slashIdx).trim();
+    const rawRight = pair.slice(slashIdx + 1).trim();
+    const leftMask = rawLeft.startsWith("`") && rawLeft.endsWith("`") ? "`•••`" : "•••";
+    const rightMask =
+      rawRight.startsWith("`") && rawRight.endsWith("`") ? "`••••••••`" : "••••••••";
+    return `${lead}${leftMask} / ${rightMask}`;
+  });
+  out = out.replace(CREDENTIAL_BACKTICK_RE, "$1••••••••$3");
   // 3. Local user home paths, desktop alias folders & drive top-level directories
   out = out.replace(WIN_HOME_RE, "$1•••");
   out = out.replace(POSIX_HOME_RE, "$1•••");

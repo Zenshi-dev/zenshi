@@ -81,4 +81,28 @@ describe("streamer-redact privacy masking", () => {
     expect(shouldBlurInlineCode(".doc/.xlsx")).toBe(false);
     expect(shouldBlurInlineCode("(1)")).toBe(false);
   });
+
+  it("redacts Chinese credential labels, account/password pairs, and backtick secrets while keeping status labels readable", () => {
+    const sample = [
+      "**明文密码** ×2 (acct_a / acct_b + 管理员操作说明)",
+      "**明文密码** demoacct / `DemoPass987654`，文件里自己写着“请勿公开分享”",
+      "登录密码：MySecret#2026",
+      "口令=xyz98765",
+      "管理员密码是 `TopSecret42`",
+      "密码：已设置",
+      "密码为空",
+    ].join("\n");
+
+    const masked = redactForStreamerMode(sample, true);
+    expect(masked).not.toContain("acct_a");
+    expect(masked).not.toContain("acct_b");
+    expect(masked).not.toContain("demoacct");
+    expect(masked).not.toContain("DemoPass987654");
+    expect(masked).not.toContain("MySecret#2026");
+    expect(masked).not.toContain("xyz98765");
+    expect(masked).not.toContain("TopSecret42");
+    expect(masked).toContain("×2");
+    expect(masked).toContain("密码：已设置");
+    expect(masked).toContain("密码为空");
+  });
 });

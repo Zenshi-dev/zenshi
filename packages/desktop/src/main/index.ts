@@ -2747,16 +2747,23 @@ class DesktopMainRuntime {
           ""
         ).trim();
         let osUserName = "";
+        let osHostName = "";
         try {
           osUserName = os.userInfo().username || path.basename(os.homedir());
         } catch {
           osUserName = path.basename(os.homedir());
+        }
+        try {
+          osHostName = os.hostname() || "";
+        } catch {
+          osHostName = "";
         }
 
         return {
           auth,
           ...(configuredName ? { userName: configuredName } : {}),
           ...(osUserName ? { osUserName } : {}),
+          ...(osHostName ? { osHostName } : {}),
           projects,
           sessions: [...this.sessions.values()].map((s) => s.summary),
           activeSession: activeRec ? this.toSessionDetail(activeRec) : null,

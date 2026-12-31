@@ -1665,12 +1665,10 @@ body.zenshi-liquid-emerging main {
   background: linear-gradient(
     to bottom,
     var(--zenshi-card) 0%,
-    color-mix(in srgb, var(--zenshi-card) 74%, transparent) 44%,
+    color-mix(in srgb, var(--zenshi-card) 86%, transparent) 32%,
+    color-mix(in srgb, var(--zenshi-card) 38%, transparent) 68%,
     transparent 100%
   );
-  backdrop-filter: blur(10px);
-  mask-image: linear-gradient(to bottom, #000000 0%, rgb(0 0 0 / 0.78) 44%, transparent 100%);
-  -webkit-mask-image: linear-gradient(to bottom, #000000 0%, rgb(0 0 0 / 0.78) 44%, transparent 100%);
 }
 
 .zenshi-heatmap-cell {

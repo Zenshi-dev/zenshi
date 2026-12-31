@@ -3,7 +3,6 @@ import {
   FileText,
   FolderOpen,
   Pencil,
-  Play,
   Plus,
   Search,
   Sparkles,
@@ -502,9 +501,9 @@ export function SkillsSettingsTab({
                         onClick={() => onTryInChat(`/${item.name} `)}
                         title={isZh ? "在对话中试用" : "Try in chat"}
                         aria-label={isZh ? `试用 ${item.name}` : `Try ${item.name}`}
-                        className="inline-flex h-7 w-7 items-center justify-center rounded-md text-zenshi-muted hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg"
+                        className="inline-flex h-7 items-center rounded-md border border-zenshi-border bg-zenshi-card px-2 text-[11px] font-medium text-zenshi-fg-secondary transition-colors hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg"
                       >
-                        <Play className="h-3.5 w-3.5" aria-hidden="true" />
+                        {isZh ? "试用" : "Try"}
                       </button>
                     ) : null}
                     {item.source !== "builtin" ? (

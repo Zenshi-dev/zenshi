@@ -4,6 +4,7 @@ import {
   Archive,
   ArchiveRestore,
   Blocks,
+  Check,
   ChevronDown,
   ChevronRight,
   CircleStop,
@@ -93,6 +94,62 @@ export interface SidebarProps {
   readonly onOpenSettingsTab: (tab: SettingsTabId) => void;
 }
 
+type SidebarGroupMode = "status" | "project" | "none";
+type SidebarSortMode = "updated" | "prompt" | "manual";
+type SidebarFilterMode = "all" | "project" | "unread" | "working" | "waiting";
+
+interface SidebarViewPrefs {
+  readonly groupBy: SidebarGroupMode;
+  readonly sortBy: SidebarSortMode;
+  readonly pinnedSortBy: SidebarSortMode;
+  readonly filterMode: SidebarFilterMode;
+  readonly archivedOnly: boolean;
+  readonly showEmpty: boolean;
+  readonly showTimestamps: boolean;
+}
+
+const SIDEBAR_PREFS_KEY = "zenshi.sidebar.viewPrefs.v1";
+const DEFAULT_SIDEBAR_PREFS: SidebarViewPrefs = {
+  groupBy: "status",
+  sortBy: "updated",
+  pinnedSortBy: "manual",
+  filterMode: "all",
+  archivedOnly: false,
+  showEmpty: false,
+  showTimestamps: true,
+};
+
+function loadSidebarPrefs(): SidebarViewPrefs {
+  if (typeof window === "undefined") return DEFAULT_SIDEBAR_PREFS;
+  try {
+    const raw = window.localStorage.getItem(SIDEBAR_PREFS_KEY);
+    if (!raw) return DEFAULT_SIDEBAR_PREFS;
+    const parsed = JSON.parse(raw) as Partial<SidebarViewPrefs>;
+    return {
+      groupBy:
+        parsed.groupBy === "project" || parsed.groupBy === "none" ? parsed.groupBy : "status",
+      sortBy:
+        parsed.sortBy === "prompt" || parsed.sortBy === "manual" ? parsed.sortBy : "updated",
+      pinnedSortBy:
+        parsed.pinnedSortBy === "updated" || parsed.pinnedSortBy === "prompt"
+          ? parsed.pinnedSortBy
+          : "manual",
+      filterMode:
+        parsed.filterMode === "project" ||
+        parsed.filterMode === "unread" ||
+        parsed.filterMode === "working" ||
+        parsed.filterMode === "waiting"
+          ? parsed.filterMode
+          : "all",
+      archivedOnly: Boolean(parsed.archivedOnly),
+      showEmpty: Boolean(parsed.showEmpty),
+      showTimestamps: parsed.showTimestamps !== false,
+    };
+  } catch {
+    return DEFAULT_SIDEBAR_PREFS;
+  }
+}
+
 function formatRelativeTime(timestamp: number): string {
   const diffSec = Math.max(0, Math.floor((Date.now() - timestamp) / 1000));
   if (diffSec < 60) return "1m";
@@ -135,10 +192,28 @@ export function Sidebar({
 }: SidebarProps) {
   const { t, locale } = useI18n();
   const isZh = locale.startsWith("zh");
-  const [filterByProject, setFilterByProject] = useState(false);
+  const [viewPrefs, setViewPrefs] = useState<SidebarViewPrefs>(loadSidebarPrefs);
+  const [pinnedMenuOpen, setPinnedMenuOpen] = useState(false);
+  const [filterMenuOpen, setFilterMenuOpen] = useState(false);
+  const [filterSubmenu, setFilterSubmenu] = useState<"group" | "sort" | "filter" | null>(null);
+  const [advancedOpen, setAdvancedOpen] = useState(false);
+  const pinnedMenuRef = useRef<HTMLDivElement | null>(null);
+  const filterMenuRef = useRef<HTMLDivElement | null>(null);
   const [collapsedBuckets, setCollapsedBuckets] = useState<Readonly<Record<string, boolean>>>({
     archived: true,
   });
+
+  const updateViewPrefs = (patch: Partial<SidebarViewPrefs>) => {
+    setViewPrefs((prev) => {
+      const next: SidebarViewPrefs = { ...prev, ...patch };
+      try {
+        window.localStorage.setItem(SIDEBAR_PREFS_KEY, JSON.stringify(next));
+      } catch {
+        // Ignore storage quota errors
+      }
+      return next;
+    });
+  };
   const [confirmDeleteSessionId, setConfirmDeleteSessionId] = useState<string | null>(null);
   const [editingSessionId, setEditingSessionId] = useState<string | null>(null);
   const [editingTitle, setEditingTitle] = useState<string>("");
@@ -186,49 +261,117 @@ export function Sidebar({
     };
   }, [contextMenu]);
 
-  const visibleSessions = useMemo(() => {
-    const base =
-      filterByProject && activeProjectId
-        ? sessions.filter((s) => s.projectId === activeProjectId)
-        : [...sessions];
-    const meaningful = base.filter(
-      (s) =>
-        s.messageCount > 0 ||
-        Boolean(s.pinned) ||
-        Boolean(s.archived) ||
-        threadDraftIds?.has(s.id),
-    );
-    return [...meaningful].sort((a, b) => b.updatedAt - a.updatedAt);
-  }, [sessions, filterByProject, activeProjectId, threadDraftIds]);
-
-  const { needsInputList, pinnedList, workingList, idleList, archivedList } = useMemo(() => {
-    const needsInput: SessionSummary[] = [];
-    const pinned: SessionSummary[] = [];
-    const working: SessionSummary[] = [];
-    const idle: SessionSummary[] = [];
-    const archived: SessionSummary[] = [];
-
-    for (const s of visibleSessions) {
-      if (s.archived) {
-        archived.push(s);
-      } else if (s.status === "waiting") {
-        needsInput.push(s);
-      } else if (s.pinned) {
-        pinned.push(s);
-      } else if (s.status === "working") {
-        working.push(s);
-      } else {
-        idle.push(s);
+  useEffect(() => {
+    if (!pinnedMenuOpen && !filterMenuOpen) return;
+    const handleOutside = (ev: PointerEvent) => {
+      const target = ev.target as Node;
+      if (pinnedMenuOpen && pinnedMenuRef.current && !pinnedMenuRef.current.contains(target)) {
+        setPinnedMenuOpen(false);
       }
-    }
-    return {
-      needsInputList: needsInput,
-      pinnedList: pinned,
-      workingList: working,
-      idleList: idle,
-      archivedList: archived,
+      if (filterMenuOpen && filterMenuRef.current && !filterMenuRef.current.contains(target)) {
+        setFilterMenuOpen(false);
+        setFilterSubmenu(null);
+      }
     };
-  }, [visibleSessions]);
+    const handleKey = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") {
+        setPinnedMenuOpen(false);
+        setFilterMenuOpen(false);
+        setFilterSubmenu(null);
+      }
+    };
+    window.addEventListener("pointerdown", handleOutside);
+    window.addEventListener("keydown", handleKey);
+    return () => {
+      window.removeEventListener("pointerdown", handleOutside);
+      window.removeEventListener("keydown", handleKey);
+    };
+  }, [pinnedMenuOpen, filterMenuOpen]);
+
+  const sortSessions = (list: readonly SessionSummary[], mode: SidebarSortMode): SessionSummary[] => {
+    const copy = [...list];
+    if (mode === "manual") return copy;
+    if (mode === "prompt") {
+      return copy.sort((a, b) => b.updatedAt - a.updatedAt);
+    }
+    return copy.sort((a, b) => b.updatedAt - a.updatedAt);
+  };
+
+  const visibleSessions = useMemo(() => {
+    const filtered = sessions.filter((s) => {
+      if (viewPrefs.archivedOnly) {
+        if (!s.archived) return false;
+      } else if (!viewPrefs.showEmpty) {
+        const keep =
+          s.messageCount > 0 ||
+          Boolean(s.pinned) ||
+          Boolean(s.archived) ||
+          threadDraftIds?.has(s.id);
+        if (!keep) return false;
+      }
+      if (viewPrefs.filterMode === "project" && activeProjectId && s.projectId !== activeProjectId) {
+        return false;
+      }
+      if (viewPrefs.filterMode === "unread" && !(s.unreadCount > 0)) return false;
+      if (viewPrefs.filterMode === "working" && s.status !== "working") return false;
+      if (viewPrefs.filterMode === "waiting" && s.status !== "waiting") return false;
+      return true;
+    });
+    return sortSessions(filtered, viewPrefs.sortBy);
+  }, [sessions, viewPrefs, activeProjectId, threadDraftIds]);
+
+  const { needsInputList, pinnedList, workingList, idleList, archivedList, projectGroups } =
+    useMemo(() => {
+      const needsInput: SessionSummary[] = [];
+      const pinned: SessionSummary[] = [];
+      const working: SessionSummary[] = [];
+      const idle: SessionSummary[] = [];
+      const archived: SessionSummary[] = [];
+      const byProject = new Map<string, SessionSummary[]>();
+      const projectNameById = new Map<string, string>();
+      for (const p of projects) {
+        projectNameById.set(p.id, p.name);
+      }
+
+      for (const s of visibleSessions) {
+        const pKey = s.projectId ?? "__none__";
+        const bucket = byProject.get(pKey) ?? [];
+        bucket.push(s);
+        byProject.set(pKey, bucket);
+
+        if (s.archived) {
+          archived.push(s);
+        } else if (s.status === "waiting") {
+          needsInput.push(s);
+        } else if (s.pinned) {
+          pinned.push(s);
+        } else if (s.status === "working") {
+          working.push(s);
+        } else {
+          idle.push(s);
+        }
+      }
+
+      const groups = Array.from(byProject.entries()).map(([id, items]) => ({
+        id,
+        label:
+          id === "__none__"
+            ? isZh
+              ? "未分配项目"
+              : "No Project"
+            : (projectNameById.get(id) ?? id),
+        items,
+      }));
+
+      return {
+        needsInputList: needsInput,
+        pinnedList: sortSessions(pinned, viewPrefs.pinnedSortBy),
+        workingList: working,
+        idleList: idle,
+        archivedList: archived,
+        projectGroups: groups,
+      };
+    }, [visibleSessions, projects, isZh, viewPrefs.pinnedSortBy]);
 
   if (!open) return null;
 
@@ -368,11 +511,11 @@ export function Sidebar({
               className="h-2 w-2 shrink-0 rounded-full bg-zenshi-primary"
               aria-label={`${session.unreadCount} unread`}
             />
-          ) : (
+          ) : viewPrefs.showTimestamps ? (
             <span className="tabular-nums text-xs text-zenshi-muted">
               {formatRelativeTime(session.updatedAt)}
             </span>
-          )}
+          ) : null}
         </span>
 
         <div className="zenshi-row-actions pointer-events-none absolute inset-y-0 right-0 flex items-center gap-0.5 rounded-r-lg pr-1.5 pl-6 opacity-0 transition-opacity duration-150 group-focus-within/thread:pointer-events-auto group-focus-within/thread:opacity-100 group-hover/thread:pointer-events-auto group-hover/thread:opacity-100 motion-reduce:transition-none">
@@ -435,27 +578,337 @@ export function Sidebar({
     );
   };
 
-  const renderFilterToggle = () =>
-    activeProjectId ? (
+  const sortModeLabel = (mode: SidebarSortMode) =>
+    mode === "prompt"
+      ? isZh
+        ? "最近提示词"
+        : "Last Prompt"
+      : mode === "manual"
+        ? isZh
+          ? "手动排序"
+          : "Manual"
+        : isZh
+          ? "最近更新"
+          : "Last Updated";
+
+  const groupModeLabel = (mode: SidebarGroupMode) =>
+    mode === "project"
+      ? isZh
+        ? "项目"
+        : "Project"
+      : mode === "none"
+        ? isZh
+          ? "无"
+          : "None"
+        : isZh
+          ? "状态"
+          : "Status";
+
+  const filterModeLabel = (mode: SidebarFilterMode) =>
+    mode === "project"
+      ? isZh
+        ? "当前项目"
+        : "Current Project"
+      : mode === "unread"
+        ? isZh
+          ? "未读"
+          : "Unread"
+        : mode === "working"
+          ? isZh
+            ? "运行中"
+            : "Working"
+          : mode === "waiting"
+            ? isZh
+              ? "需要确认"
+              : "Needs Input"
+            : isZh
+              ? "全部"
+              : "All";
+
+  const hasActiveFilter =
+    viewPrefs.groupBy !== "status" ||
+    viewPrefs.sortBy !== "updated" ||
+    viewPrefs.filterMode !== "all" ||
+    viewPrefs.archivedOnly;
+
+  const renderPinnedSortMenu = () => (
+    <div ref={pinnedMenuRef} className="relative">
       <button
         type="button"
-        onClick={() => setFilterByProject((v) => !v)}
-        aria-pressed={filterByProject}
-        aria-label={
-          filterByProject ? t("sidebar.filterAllProjects") : t("sidebar.filterCurrentProject")
-        }
-        title={
-          filterByProject ? t("sidebar.filterAllProjects") : t("sidebar.filterCurrentProject")
-        }
+        data-testid="sidebar-pinned-sort-trigger"
+        aria-label={isZh ? "已固定排序方式" : "Pinned sort options"}
+        aria-expanded={pinnedMenuOpen}
+        onClick={(e) => {
+          e.stopPropagation();
+          setFilterMenuOpen(false);
+          setPinnedMenuOpen((v) => !v);
+        }}
         className={`inline-flex h-7 w-7 items-center justify-center rounded-md transition-colors duration-150 motion-reduce:transition-none ${
-          filterByProject
+          pinnedMenuOpen
+            ? "bg-[var(--zenshi-fill-muted)] text-zenshi-fg"
+            : "text-zenshi-muted opacity-0 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg group-hover/sec:opacity-100 focus-visible:opacity-100"
+        }`}
+      >
+        <MoreVertical className="h-3.5 w-3.5" aria-hidden="true" />
+      </button>
+      {pinnedMenuOpen ? (
+        <div
+          role="menu"
+          data-testid="sidebar-pinned-sort-menu"
+          className="absolute top-full right-0 z-50 mt-1 w-40 rounded-lg border border-zenshi-border-strong bg-zenshi-card p-1 text-xs"
+          style={{ boxShadow: "var(--zenshi-shadow-md)" }}
+        >
+          <div className="px-2.5 py-1.5 text-[11px] font-medium text-zenshi-muted">
+            {isZh ? "排序方式" : "Sort by"}
+          </div>
+          {(["updated", "prompt", "manual"] as const).map((mode) => (
+            <button
+              key={mode}
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                updateViewPrefs({ pinnedSortBy: mode });
+                setPinnedMenuOpen(false);
+              }}
+              className="flex h-8 w-full items-center justify-between rounded-md px-2.5 text-left text-zenshi-fg transition-colors hover:bg-[var(--zenshi-hover)]"
+            >
+              <span>{sortModeLabel(mode)}</span>
+              {viewPrefs.pinnedSortBy === mode ? (
+                <Check className="h-3.5 w-3.5 text-zenshi-fg" aria-hidden="true" />
+              ) : null}
+            </button>
+          ))}
+        </div>
+      ) : null}
+    </div>
+  );
+
+  const renderFilterToggle = () => (
+    <div ref={filterMenuRef} className="relative">
+      <button
+        type="button"
+        data-testid="sidebar-filter-menu-trigger"
+        aria-label={isZh ? "会话分组、排序与筛选" : "Group, sort, and filter conversations"}
+        aria-expanded={filterMenuOpen}
+        title={isZh ? "视图选项" : "View options"}
+        onClick={(e) => {
+          e.stopPropagation();
+          setPinnedMenuOpen(false);
+          setFilterMenuOpen((v) => {
+            if (v) setFilterSubmenu(null);
+            return !v;
+          });
+        }}
+        className={`inline-flex h-7 w-7 items-center justify-center rounded-md transition-colors duration-150 motion-reduce:transition-none ${
+          hasActiveFilter || filterMenuOpen
             ? "bg-[var(--zenshi-fill-muted)] text-zenshi-fg"
             : "text-zenshi-muted hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg"
         }`}
       >
         <SlidersHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
       </button>
-    ) : null;
+
+      {filterMenuOpen ? (
+        <div
+          role="menu"
+          data-testid="sidebar-filter-menu"
+          className="absolute top-full right-0 z-50 mt-1 w-56 rounded-lg border border-zenshi-border-strong bg-zenshi-card p-0.5 text-xs"
+          style={{ boxShadow: "var(--zenshi-shadow-md)" }}
+        >
+          {/* 分组方式 › */}
+          <div className="relative">
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => setFilterSubmenu((s) => (s === "group" ? null : "group"))}
+              className="flex h-8 w-full items-center justify-between rounded-lg px-2.5 text-left text-zenshi-fg hover:bg-[var(--zenshi-hover)]"
+            >
+              <span>{isZh ? "分组方式" : "Group by"}</span>
+              <span className="inline-flex items-center gap-1 text-zenshi-muted">
+                <span>{groupModeLabel(viewPrefs.groupBy)}</span>
+                <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
+              </span>
+            </button>
+            {filterSubmenu === "group" ? (
+              <div className="ml-2 space-y-0.5 border-l border-zenshi-border py-0.5 pl-2">
+                {(["status", "project", "none"] as const).map((mode) => (
+                  <button
+                    key={mode}
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      updateViewPrefs({ groupBy: mode });
+                      setFilterSubmenu(null);
+                    }}
+                    className="flex h-7 w-full items-center justify-between rounded-lg px-2 text-left text-zenshi-fg-secondary hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg"
+                  >
+                    <span>{groupModeLabel(mode)}</span>
+                    {viewPrefs.groupBy === mode ? (
+                      <Check className="h-3.5 w-3.5 text-zenshi-fg" aria-hidden="true" />
+                    ) : null}
+                  </button>
+                ))}
+              </div>
+            ) : null}
+          </div>
+
+          {/* 排序方式 › */}
+          <div className="relative">
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => setFilterSubmenu((s) => (s === "sort" ? null : "sort"))}
+              className="flex h-8 w-full items-center justify-between rounded-lg px-2.5 text-left text-zenshi-fg hover:bg-[var(--zenshi-hover)]"
+            >
+              <span>{isZh ? "排序方式" : "Sort by"}</span>
+              <span className="inline-flex items-center gap-1 text-zenshi-muted">
+                <span>{sortModeLabel(viewPrefs.sortBy)}</span>
+                <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
+              </span>
+            </button>
+            {filterSubmenu === "sort" ? (
+              <div className="ml-2 space-y-0.5 border-l border-zenshi-border py-0.5 pl-2">
+                {(["updated", "prompt", "manual"] as const).map((mode) => (
+                  <button
+                    key={mode}
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      updateViewPrefs({ sortBy: mode });
+                      setFilterSubmenu(null);
+                    }}
+                    className="flex h-7 w-full items-center justify-between rounded-lg px-2 text-left text-zenshi-fg-secondary hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg"
+                  >
+                    <span>{sortModeLabel(mode)}</span>
+                    {viewPrefs.sortBy === mode ? (
+                      <Check className="h-3.5 w-3.5 text-zenshi-fg" aria-hidden="true" />
+                    ) : null}
+                  </button>
+                ))}
+              </div>
+            ) : null}
+          </div>
+
+          {/* 筛选条件 › */}
+          <div className="relative">
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => setFilterSubmenu((s) => (s === "filter" ? null : "filter"))}
+              className="flex h-8 w-full items-center justify-between rounded-lg px-2.5 text-left text-zenshi-fg hover:bg-[var(--zenshi-hover)]"
+            >
+              <span>{isZh ? "筛选条件" : "Filter"}</span>
+              <span className="inline-flex items-center gap-1 text-zenshi-muted">
+                <span>{viewPrefs.filterMode === "all" ? "" : filterModeLabel(viewPrefs.filterMode)}</span>
+                <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
+              </span>
+            </button>
+            {filterSubmenu === "filter" ? (
+              <div className="ml-2 space-y-0.5 border-l border-zenshi-border py-0.5 pl-2">
+                {(["all", "project", "unread", "working", "waiting"] as const).map((mode) => (
+                  <button
+                    key={mode}
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      updateViewPrefs({ filterMode: mode });
+                      setFilterSubmenu(null);
+                    }}
+                    className="flex h-7 w-full items-center justify-between rounded-lg px-2 text-left text-zenshi-fg-secondary hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg"
+                  >
+                    <span>{filterModeLabel(mode)}</span>
+                    {viewPrefs.filterMode === mode ? (
+                      <Check className="h-3.5 w-3.5 text-zenshi-fg" aria-hidden="true" />
+                    ) : null}
+                  </button>
+                ))}
+              </div>
+            ) : null}
+          </div>
+
+          {/* 仅限已归档 */}
+          <div className="flex h-8 w-full items-center justify-between rounded-md px-2.5 text-zenshi-fg">
+            <span>{isZh ? "仅限已归档" : "Archived only"}</span>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={viewPrefs.archivedOnly}
+              aria-label={isZh ? "仅限已归档" : "Archived only"}
+              onClick={() => updateViewPrefs({ archivedOnly: !viewPrefs.archivedOnly })}
+              className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors ${
+                viewPrefs.archivedOnly ? "bg-zenshi-primary" : "bg-[var(--zenshi-switch-off-bg)]"
+              }`}
+            >
+              <span
+                className={`inline-block h-3.5 w-3.5 rounded-full bg-zenshi-card transition-transform ${
+                  viewPrefs.archivedOnly ? "translate-x-4" : "translate-x-1"
+                }`}
+              />
+            </button>
+          </div>
+
+          <div className="my-1 border-t border-zenshi-border" />
+
+          {/* 高级 ⌄ */}
+          <button
+            type="button"
+            aria-expanded={advancedOpen}
+            onClick={() => setAdvancedOpen((v) => !v)}
+            className="flex h-8 w-full items-center justify-between rounded-lg px-2.5 text-left text-zenshi-fg hover:bg-[var(--zenshi-hover)]"
+          >
+            <span>{isZh ? "高级" : "Advanced"}</span>
+            {advancedOpen ? (
+              <ChevronDown className="h-3.5 w-3.5 text-zenshi-muted" aria-hidden="true" />
+            ) : (
+              <ChevronRight className="h-3.5 w-3.5 text-zenshi-muted" aria-hidden="true" />
+            )}
+          </button>
+          {advancedOpen ? (
+            <div className="space-y-0.5 px-2.5 py-1">
+              <div className="flex h-7 items-center justify-between text-zenshi-fg-secondary">
+                <span>{isZh ? "显示空会话" : "Show empty"}</span>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={viewPrefs.showEmpty}
+                  aria-label={isZh ? "显示空会话" : "Show empty"}
+                  onClick={() => updateViewPrefs({ showEmpty: !viewPrefs.showEmpty })}
+                  className={`relative inline-flex h-4 w-7 shrink-0 items-center rounded-full transition-colors ${
+                    viewPrefs.showEmpty ? "bg-zenshi-primary" : "bg-[var(--zenshi-switch-off-bg)]"
+                  }`}
+                >
+                  <span
+                    className={`inline-block h-3 w-3 rounded-full bg-zenshi-card transition-transform ${
+                      viewPrefs.showEmpty ? "translate-x-3.5" : "translate-x-0.5"
+                    }`}
+                  />
+                </button>
+              </div>
+              <div className="flex h-7 items-center justify-between text-zenshi-fg-secondary">
+                <span>{isZh ? "显示时间" : "Show time"}</span>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={viewPrefs.showTimestamps}
+                  aria-label={isZh ? "显示时间" : "Show time"}
+                  onClick={() => updateViewPrefs({ showTimestamps: !viewPrefs.showTimestamps })}
+                  className={`relative inline-flex h-4 w-7 shrink-0 items-center rounded-full transition-colors ${
+                    viewPrefs.showTimestamps ? "bg-zenshi-primary" : "bg-[var(--zenshi-switch-off-bg)]"
+                  }`}
+                >
+                  <span
+                    className={`inline-block h-3 w-3 rounded-full bg-zenshi-card transition-transform ${
+                      viewPrefs.showTimestamps ? "translate-x-3.5" : "translate-x-0.5"
+                    }`}
+                  />
+                </button>
+              </div>
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+    </div>
+  );
 
   const firstVisibleBucket: "needsInput" | "pinned" | "working" | "idle" | null =
     needsInputList.length > 0
@@ -542,8 +995,55 @@ export function Sidebar({
         </nav>
       </div>
 
-      {/* Middle Scrollable Conversation Feed: Needs Input / Pinned / Working / Idle */}
+      {/* Middle Scrollable Conversation Feed */}
       <div className="flex min-h-0 flex-1 flex-col space-y-3.5 overflow-y-auto px-2.5 pt-2 pb-2">
+        {viewPrefs.archivedOnly ? (
+          <div className="space-y-0.5">
+            <div className="group/sec flex h-8 items-center justify-between px-2 text-xs font-normal text-zenshi-muted">
+              <span>{isZh ? "仅限已归档" : "Archived"}</span>
+              {renderFilterToggle()}
+            </div>
+            {archivedList.length > 0 ? (
+              archivedList.map(renderSessionRow)
+            ) : (
+              <div className="px-2 py-4 text-center text-xs text-zenshi-muted">
+                {isZh ? "暂无已归档会话" : "No archived conversations"}
+              </div>
+            )}
+          </div>
+        ) : viewPrefs.groupBy === "project" ? (
+          projectGroups.length > 0 ? (
+            projectGroups.map((grp, idx) => (
+              <div key={grp.id} className="space-y-0.5">
+                <div className="group/sec flex h-8 items-center justify-between px-2 text-xs font-normal text-zenshi-muted">
+                  <span className="truncate">{grp.label}</span>
+                  {idx === 0 ? renderFilterToggle() : null}
+                </div>
+                {grp.items.filter((s) => !s.archived).map(renderSessionRow)}
+              </div>
+            ))
+          ) : (
+            <div className="flex h-8 items-center justify-between px-2 text-xs text-zenshi-muted">
+              <span>{isZh ? "会话" : "Conversations"}</span>
+              {renderFilterToggle()}
+            </div>
+          )
+        ) : viewPrefs.groupBy === "none" ? (
+          <div className="space-y-0.5">
+            <div className="group/sec flex h-8 items-center justify-between px-2 text-xs font-normal text-zenshi-muted">
+              <span>{isZh ? "全部会话" : "All conversations"}</span>
+              {renderFilterToggle()}
+            </div>
+            {visibleSessions.filter((s) => !s.archived).map(renderSessionRow)}
+          </div>
+        ) : (
+          <>
+        {!firstVisibleBucket ? (
+          <div className="flex h-8 items-center justify-between px-2 text-xs text-zenshi-muted">
+            <span>{isZh ? "会话" : "Conversations"}</span>
+            {renderFilterToggle()}
+          </div>
+        ) : null}
         {needsInputList.length > 0 ? (
           <div className="space-y-0.5">
             <div className="group/sec flex h-8 items-center justify-between px-2 text-xs font-medium text-zenshi-warning">
@@ -589,7 +1089,10 @@ export function Sidebar({
                   <ChevronDown className="h-3.5 w-3.5 shrink-0 opacity-0 transition-opacity duration-150 group-hover/sec:opacity-75 motion-reduce:transition-none" aria-hidden="true" />
                 )}
               </button>
-              {firstVisibleBucket === "pinned" ? renderFilterToggle() : null}
+              <div className="flex items-center gap-0.5">
+                {renderPinnedSortMenu()}
+                {firstVisibleBucket === "pinned" ? renderFilterToggle() : null}
+              </div>
             </div>
             {!collapsedBuckets["pinned"] ? pinnedList.map(renderSessionRow) : null}
           </div>
@@ -668,6 +1171,8 @@ export function Sidebar({
             {!collapsedBuckets["archived"] ? archivedList.map(renderSessionRow) : null}
           </div>
         ) : null}
+          </>
+        )}
       </div>
 
       {/* Non-Clipped Floating Conversation Context Menu (`side="bottom" align="start"`) */}

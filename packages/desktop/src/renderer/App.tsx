@@ -2912,7 +2912,7 @@ export function App({ client: injectedClient }: AppProps = {}) {
               <div
                 aria-hidden="true"
                 data-testid="conversation-top-fade"
-                className="zenshi-scroll-top-fade pointer-events-none absolute inset-x-0 top-0 z-20 h-11"
+                className="zenshi-scroll-top-fade pointer-events-none absolute inset-x-0 top-0 z-20 h-8"
               />
               {findBarOpen ? (
                 <div

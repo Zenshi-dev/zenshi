@@ -197,9 +197,11 @@ export function App({ client: injectedClient }: AppProps = {}) {
       authStatus?.currentUser?.username ?? "",
       osUserName,
       osHostName,
+      ...(settings?.appearance.streamerCustomTerms ?? []),
     ],
     [
       settings?.appearance.displayName,
+      settings?.appearance.streamerCustomTerms,
       userName,
       authStatus?.currentUser?.username,
       osUserName,
@@ -3046,6 +3048,7 @@ export function App({ client: injectedClient }: AppProps = {}) {
                 mascotActive={(settings.appearance.mascotStyle ?? "obsidian") !== "off"}
                 streamerMode={settings.appearance.streamerMode === true}
                 streamerTerms={streamerTerms}
+                streamerBlurOutputs={settings.appearance.streamerBlurOutputs === true}
                 reconnectingNotice={
                   activeSessionId ? (reconnectingBySession[activeSessionId] ?? null) : null
                 }

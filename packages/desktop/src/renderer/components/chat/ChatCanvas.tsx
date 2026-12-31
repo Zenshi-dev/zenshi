@@ -108,6 +108,7 @@ export interface ChatCanvasProps {
   readonly mascotActive?: boolean;
   readonly streamerMode?: boolean;
   readonly streamerTerms?: readonly string[];
+  readonly streamerBlurOutputs?: boolean;
   readonly reconnectingNotice?: {
     readonly attempt: number;
     readonly maxAttempts: number;
@@ -129,12 +130,14 @@ const CodeBlockView = memo(function CodeBlockView({
   showStreamingCaret = false,
   streamerMode = false,
   streamerTerms,
+  streamerBlurOutputs = false,
 }: {
   readonly code: string;
   readonly language?: string;
   readonly showStreamingCaret?: boolean;
   readonly streamerMode?: boolean;
   readonly streamerTerms?: readonly string[];
+  readonly streamerBlurOutputs?: boolean;
 }) {
   const { t, locale } = useI18n();
   const [copied, setCopied] = useState(false);
@@ -211,7 +214,12 @@ const CodeBlockView = memo(function CodeBlockView({
           </button>
         </div>
       </div>
-      <pre className="overflow-x-auto px-3 py-2 font-mono text-xs leading-relaxed">
+      <pre
+        className={`overflow-x-auto px-3 py-2 font-mono text-xs leading-relaxed ${
+          streamerMode && streamerBlurOutputs ? "zenshi-streamer-blur !block" : ""
+        }`}
+        data-testid={streamerMode && streamerBlurOutputs ? "streamer-blur-block" : undefined}
+      >
         <code>
           {visibleLines.map((line, idx) => {
             const isTailLine = showStreamingCaret && idx === visibleLines.length - 1;
@@ -831,6 +839,7 @@ const MarkdownBody = memo(function MarkdownBody({
   showStreamingCaret = false,
   streamerMode = false,
   streamerTerms,
+  streamerBlurOutputs = false,
   onOpenArtifact,
   onOpenWorkspaceFile,
   onOpenExternalUrl,
@@ -842,6 +851,7 @@ const MarkdownBody = memo(function MarkdownBody({
   readonly showStreamingCaret?: boolean;
   readonly streamerMode?: boolean;
   readonly streamerTerms?: readonly string[];
+  readonly streamerBlurOutputs?: boolean;
   readonly onOpenArtifact: (artifact: ArtifactSummary) => void;
   readonly onOpenWorkspaceFile?: (filePath: string, line?: number) => void;
   readonly onOpenExternalUrl?: (url: string) => void;
@@ -883,6 +893,7 @@ const MarkdownBody = memo(function MarkdownBody({
                 language={block.language}
                 showStreamingCaret={showStreamingCaret && isLastBlock}
                 streamerMode={streamerMode}
+                streamerBlurOutputs={streamerBlurOutputs}
                 {...(streamerTerms ? { streamerTerms } : {})}
               />
             );
@@ -1875,6 +1886,7 @@ function ToolCallsSection({
   sessionWorking = false,
   streamerMode = false,
   streamerTerms,
+  streamerBlurOutputs = false,
   onOpenWorkspaceFile,
   onOpenAuxTab,
 }: {
@@ -1882,6 +1894,7 @@ function ToolCallsSection({
   readonly sessionWorking?: boolean;
   readonly streamerMode?: boolean;
   readonly streamerTerms?: readonly string[];
+  readonly streamerBlurOutputs?: boolean;
   readonly onOpenWorkspaceFile?: (filePath: string, line?: number) => void;
   readonly onOpenAuxTab?: (tab: "subagents" | "swarm") => void;
 }) {
@@ -1938,6 +1951,7 @@ function ToolCallsSection({
             toolCall={run.call}
             sessionWorking={sessionWorking}
             streamerMode={streamerMode}
+            streamerBlurOutputs={streamerBlurOutputs}
             {...(streamerTerms ? { streamerTerms } : {})}
             {...(onOpenWorkspaceFile ? { onOpenWorkspaceFile } : {})}
             {...(onOpenAuxTab ? { onOpenAuxTab } : {})}
@@ -2549,6 +2563,7 @@ const ToolCallCard = memo(function ToolCallCard({
   sessionWorking = false,
   streamerMode = false,
   streamerTerms,
+  streamerBlurOutputs = false,
   onOpenWorkspaceFile,
   onOpenAuxTab,
 }: {
@@ -2556,6 +2571,7 @@ const ToolCallCard = memo(function ToolCallCard({
   readonly sessionWorking?: boolean;
   readonly streamerMode?: boolean;
   readonly streamerTerms?: readonly string[];
+  readonly streamerBlurOutputs?: boolean;
   readonly onOpenWorkspaceFile?: (filePath: string, line?: number) => void;
   readonly onOpenAuxTab?: (tab: "subagents" | "swarm") => void;
 }) {
@@ -2709,12 +2725,19 @@ const ToolCallCard = memo(function ToolCallCard({
               </div>
             ) : null}
             {toolCall.output ? (
-              <pre className="max-h-40 overflow-auto rounded-md bg-zenshi-bg px-2.5 py-1.5 font-mono text-[11px] text-zenshi-fg-secondary">
-                {renderStreamerBlurText(
-                  redactForStreamerMode(toolCall.output, streamerMode),
-                  streamerMode,
-                  streamerTerms,
-                )}
+              <pre
+                className={`max-h-40 overflow-auto rounded-md bg-zenshi-bg px-2.5 py-1.5 font-mono text-[11px] text-zenshi-fg-secondary ${
+                  streamerMode && streamerBlurOutputs ? "zenshi-streamer-blur !block" : ""
+                }`}
+                data-testid={streamerMode && streamerBlurOutputs ? "streamer-blur-block" : undefined}
+              >
+                {streamerMode && streamerBlurOutputs
+                  ? redactForStreamerMode(toolCall.output, true)
+                  : renderStreamerBlurText(
+                      redactForStreamerMode(toolCall.output, streamerMode),
+                      streamerMode,
+                      streamerTerms,
+                    )}
               </pre>
             ) : null}
           </div>
@@ -2919,9 +2942,16 @@ const ToolCallCard = memo(function ToolCallCard({
               {redactedOutput ? (
                 <pre
                   ref={outputPreRef}
-                  className="max-h-56 overflow-auto rounded-md bg-zenshi-surface px-2.5 py-2 font-mono text-[11px] text-zenshi-fg-secondary"
+                  className={`max-h-56 overflow-auto rounded-md bg-zenshi-surface px-2.5 py-2 font-mono text-[11px] text-zenshi-fg-secondary ${
+                    streamerMode && streamerBlurOutputs ? "zenshi-streamer-blur !block" : ""
+                  }`}
+                  data-testid={
+                    streamerMode && streamerBlurOutputs ? "streamer-blur-block" : undefined
+                  }
                 >
-                  {renderStreamerBlurText(redactedOutput, streamerMode, streamerTerms)}
+                  {streamerMode && streamerBlurOutputs
+                    ? redactedOutput
+                    : renderStreamerBlurText(redactedOutput, streamerMode, streamerTerms)}
                 </pre>
               ) : null}
             </>
@@ -3322,6 +3352,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
   reducedMotion = false,
   streamerMode = false,
   streamerTerms,
+  streamerBlurOutputs = false,
 }: {
   readonly msg: ChatMessageItem;
   readonly isActiveStreaming: boolean;
@@ -3343,6 +3374,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
   readonly reducedMotion?: boolean;
   readonly streamerMode?: boolean;
   readonly streamerTerms?: readonly string[];
+  readonly streamerBlurOutputs?: boolean;
 }) {
   const { t, locale } = useI18n();
   const isZh = locale.startsWith("zh");
@@ -3732,6 +3764,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
                     toolCalls={calls}
                     sessionWorking={isActiveStreaming}
                     streamerMode={streamerMode}
+                    streamerBlurOutputs={streamerBlurOutputs}
                     {...(streamerTerms ? { streamerTerms } : {})}
                     {...(onOpenWorkspaceFile ? { onOpenWorkspaceFile } : {})}
                     {...(onOpenAuxTab ? { onOpenAuxTab } : {})}
@@ -3745,6 +3778,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
                   messageId={`${msg.id}-${segIdx}`}
                   resolvedTheme={resolvedTheme}
                   streamerMode={streamerMode}
+                  streamerBlurOutputs={streamerBlurOutputs}
                   {...(streamerTerms ? { streamerTerms } : {})}
                   showStreamingCaret={isActiveStreaming && isTailSeg && !reducedMotion}
                   onOpenArtifact={onOpenArtifact}
@@ -4005,6 +4039,7 @@ export function ChatCanvas({
   mascotActive = true,
   streamerMode = false,
   streamerTerms,
+  streamerBlurOutputs = false,
   reconnectingNotice = null,
   onQuoteSelection,
   onAskBtwSelection,
@@ -4472,6 +4507,7 @@ export function ChatCanvas({
                 streamChoreography={streamChoreography}
                 reducedMotion={reducedMotion}
                 streamerMode={streamerMode}
+                streamerBlurOutputs={streamerBlurOutputs}
                 {...(streamerTerms ? { streamerTerms } : {})}
               />
             ))}

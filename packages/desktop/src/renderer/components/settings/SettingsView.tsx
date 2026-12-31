@@ -2992,6 +2992,67 @@ export function SettingsView({
                     void updateAppearance({ streamerMode: next });
                   }}
                 />
+                {settings.appearance.streamerMode === true ? (
+                  <div className="space-y-3 rounded-md border border-zenshi-border bg-[var(--zenshi-fill-subtle)] px-3 py-2.5">
+                    <SwitchRow
+                      label={locale.startsWith("zh") ? "整块输出模糊" : "Blur entire output blocks"}
+                      description={
+                        locale.startsWith("zh")
+                          ? "开启后，主播模式下将代码块与工具输出整块模糊，鼠标悬停可临时查看。"
+                          : "Blurs entire code blocks and tool outputs while Streamer Mode is active; hover to reveal."
+                      }
+                      checked={settings.appearance.streamerBlurOutputs === true}
+                      onChange={(next) => {
+                        void updateAppearance({ streamerBlurOutputs: next });
+                      }}
+                    />
+                    <div className="space-y-1.5 border-t border-zenshi-border pt-2.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <label
+                          htmlFor="zenshi-streamer-custom-terms"
+                          className="text-xs font-medium text-zenshi-fg"
+                        >
+                          {locale.startsWith("zh") ? "自定义脱敏词表" : "Custom redaction terms"}
+                        </label>
+                        {(settings.appearance.streamerCustomTerms?.length ?? 0) > 0 ? (
+                          <span className="tabular-nums text-[11px] text-zenshi-muted">
+                            {locale.startsWith("zh")
+                              ? `已配置 ${settings.appearance.streamerCustomTerms!.length} 项`
+                              : `${settings.appearance.streamerCustomTerms!.length} configured`}
+                          </span>
+                        ) : null}
+                      </div>
+                      <p className="max-w-[65ch] text-[11px] leading-relaxed text-zenshi-muted">
+                        {locale.startsWith("zh")
+                          ? "用换行或逗号分隔（仅存本机），主播模式下会自动模糊姓名、公司名或内部代号。"
+                          : "Separated by newlines or commas (stored locally). Blurs names, clients, or internal codenames."}
+                      </p>
+                      <textarea
+                        id="zenshi-streamer-custom-terms"
+                        data-testid="streamer-custom-terms-input"
+                        rows={2}
+                        defaultValue={(settings.appearance.streamerCustomTerms ?? []).join("\n")}
+                        placeholder={
+                          locale.startsWith("zh")
+                            ? "例如：客户名称，项目代号"
+                            : "e.g. ClientName, ProjectCodename"
+                        }
+                        onBlur={(e) => {
+                          const parsed = Array.from(
+                            new Set(
+                              e.currentTarget.value
+                                .split(/[\r\n,;，；]+/)
+                                .map((s) => s.trim())
+                                .filter((s) => s.length >= 2),
+                            ),
+                          );
+                          void updateAppearance({ streamerCustomTerms: parsed });
+                        }}
+                        className="w-full resize-y rounded-md border border-zenshi-border bg-zenshi-bg px-2.5 py-1.5 font-mono text-xs text-zenshi-fg placeholder:text-zenshi-muted focus:border-zenshi-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zenshi-primary/40"
+                      />
+                    </div>
+                  </div>
+                ) : null}
                 <SwitchRow
                   label={t("settings.smoothCaret")}
                   checked={settings.appearance.smoothCaret ?? true}

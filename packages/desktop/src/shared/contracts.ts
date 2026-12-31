@@ -1678,6 +1678,8 @@ export interface AppearanceSettings {
   readonly autoCompact?: boolean;
   readonly shareAgentsAcrossSessions?: boolean;
   readonly streamerMode?: boolean;
+  readonly streamerCustomTerms?: readonly string[];
+  readonly streamerBlurOutputs?: boolean;
   readonly defaultReasoningEffort?: ReasoningEffort;
   readonly soundCues?: boolean;
   readonly quickEntryHotkey?: string;

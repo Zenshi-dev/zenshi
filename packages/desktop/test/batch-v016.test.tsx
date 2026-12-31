@@ -408,6 +408,66 @@ describe("v0.1.6 batch fixes (#1–#11)", () => {
     );
   });
 
+  it("streamer mode: supports custom redaction terms and whole-block output blur", () => {
+    const html = renderToStaticMarkup(
+      createElement(
+        I18nProvider,
+        { mode: "zh-CN" },
+        createElement(ChatCanvas, {
+          conversationWidth: "regular",
+          savedScrollTop: 0,
+          resolvedTheme: "light",
+          session: {
+            summary: {
+              id: "s-streamer-opts",
+              projectId: "p-1",
+              title: "Streamer Options",
+              model: "test-model",
+              status: "idle",
+              createdAt: Date.now(),
+              updatedAt: Date.now(),
+              messageCount: 1,
+              tokenCount: 10,
+              branchCount: 1,
+            },
+            branches: [],
+            pendingApprovals: [],
+            pendingQuestions: [],
+            queuedTurns: [],
+            messages: [
+              {
+                id: "a-opt-1",
+                role: "assistant",
+                content: "Review ProjectPhoenix\n```ts\nconst ok = true;\n```",
+                createdAt: Date.now(),
+                segments: [
+                  {
+                    id: "seg-opt-1",
+                    kind: "text",
+                    content: "Review ProjectPhoenix\n```ts\nconst ok = true;\n```",
+                  },
+                ],
+              },
+            ],
+          },
+          onScrollPositionChange: () => {},
+          onForkMessage: () => {},
+          onOpenArtifact: () => {},
+          onCancelQueued: () => {},
+          onReorderQueued: () => {},
+          onQuickPrompt: () => {},
+          streamerMode: true,
+          streamerTerms: ["ProjectPhoenix"],
+          streamerBlurOutputs: true,
+        }),
+      ),
+    );
+    expect(html).toContain(
+      'Review <span class="zenshi-streamer-blur" data-testid="streamer-blur-span">ProjectPhoenix</span>',
+    );
+    expect(html).toContain('data-testid="streamer-blur-block"');
+  });
+
   it("horizon aura: mounts always-on WebGL2/2D canvas host in idle, running, and long-task-complete phases", () => {
     const idleHtml = renderToStaticMarkup(
       createElement(HorizonAuraCanvas, {

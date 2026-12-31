@@ -125,6 +125,16 @@ export interface GenerationRequest {
   readonly stopSequences?: readonly string[];
   readonly reasoningEffort?: ReasoningEffort;
   readonly reasoningBudgetTokens?: number;
+  /**
+   * Enable protocol-adaptive persistent/continuous reasoning:
+   * - OpenAI Responses API: omits `reasoning.effort`, sets `background: true`,
+   *   `reasoning.experimental.persistent`, and injects the hosted `clock` tool.
+   * - DeepSeek / Chat / Anthropic / Gemini: maximizes thinking depth and preserves
+   *   interleaved multi-turn reasoning traces (`reasoning_content` passback).
+   */
+  readonly persistentReasoning?: boolean;
+  /** Optional deadline string for OpenAI Responses persistent reasoning (default `"24h"`). */
+  readonly persistentReasoningDeadline?: string;
   /** Enable automatic prompt prefix cache breakpoints where supported. Default: true. */
   readonly enablePromptCache?: boolean;
   /** Optional deterministic sticky prompt cache key (clamped to 64 chars on wire). */

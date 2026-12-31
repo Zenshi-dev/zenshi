@@ -103,6 +103,7 @@ export interface ZenshiAgentOptions {
   readonly maxOutputTokens?: number;
   readonly temperature?: number;
   readonly reasoningEffort?: ReasoningEffort;
+  readonly persistentReasoning?: boolean;
   readonly contextWindow?: number;
   readonly reserveTokens?: number;
   readonly keepRecentTokens?: number;
@@ -165,6 +166,7 @@ export class ZenshiAgent {
   readonly #maxOutputTokens?: number;
   readonly #temperature?: number;
   #reasoningEffort?: ReasoningEffort;
+  #persistentReasoning: boolean;
   #contextWindow?: number;
   readonly #reserveTokens?: number;
   readonly #keepRecentTokens?: number;
@@ -218,6 +220,7 @@ export class ZenshiAgent {
     this.#maxOutputTokens = options.maxOutputTokens;
     this.#temperature = options.temperature;
     this.#reasoningEffort = options.reasoningEffort;
+    this.#persistentReasoning = Boolean(options.persistentReasoning);
     this.#contextWindow = options.contextWindow;
     this.#reserveTokens = options.reserveTokens;
     this.#keepRecentTokens = options.keepRecentTokens;
@@ -269,6 +272,16 @@ export class ZenshiAgent {
   /** Update reasoning effort level dynamically between or during turns. */
   setReasoningEffort(effort: ReasoningEffort | undefined): void {
     this.#reasoningEffort = effort;
+  }
+
+  /** Whether persistent/continuous reasoning mode is active for subsequent turns. */
+  get persistentReasoning(): boolean {
+    return this.#persistentReasoning;
+  }
+
+  /** Enable or disable persistent/continuous reasoning dynamically. */
+  setPersistentReasoning(enabled: boolean): void {
+    this.#persistentReasoning = enabled;
   }
 
   /** Frozen stable system prefix snapshot (byte-identical across turns). */
@@ -554,6 +567,7 @@ export class ZenshiAgent {
         ...(this.#maxOutputTokens !== undefined ? { maxOutputTokens: this.#maxOutputTokens } : {}),
         ...(this.#temperature !== undefined ? { temperature: this.#temperature } : {}),
         ...(this.#reasoningEffort !== undefined ? { reasoningEffort: this.#reasoningEffort } : {}),
+        ...(this.#persistentReasoning ? { persistentReasoning: true } : {}),
         ...(this.#contextWindow !== undefined ? { contextWindow: this.#contextWindow } : {}),
         ...(this.#reserveTokens !== undefined ? { reserveTokens: this.#reserveTokens } : {}),
         ...(this.#keepRecentTokens !== undefined ? { keepRecentTokens: this.#keepRecentTokens } : {}),

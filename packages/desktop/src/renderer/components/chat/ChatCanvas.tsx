@@ -2243,7 +2243,7 @@ const ConsolidatedStepsHeaderAndCard = memo(function ConsolidatedStepsHeaderAndC
 
   return (
     <div className="my-1.5" data-testid="step-plan-wrapper">
-      <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-xs text-zenshi-muted">
+      <div className="flex min-w-0 flex-wrap items-center gap-2 text-sm font-normal text-zenshi-muted">
         {leadingControl ? (
           leadingControl
         ) : isRunning && plan.focus ? (
@@ -2270,9 +2270,13 @@ const ConsolidatedStepsHeaderAndCard = memo(function ConsolidatedStepsHeaderAndC
             data-testid="step-plan-chip"
             aria-expanded={planOpen}
             onClick={() => setPlanOpen((v) => !v)}
-            className="inline-flex h-6 shrink-0 items-center gap-1.5 rounded-md px-1.5 tabular-nums text-zenshi-muted transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg motion-reduce:transition-none"
+            className={`inline-flex min-h-8 shrink-0 items-center gap-1.5 rounded-md pl-1 pr-1.5 text-sm font-normal tabular-nums transition-colors duration-150 hover:bg-[var(--zenshi-hover)] motion-reduce:transition-none ${
+              planOpen
+                ? "text-zenshi-fg-secondary"
+                : "text-zenshi-muted hover:text-zenshi-fg-secondary"
+            }`}
           >
-            <svg viewBox="0 0 14 14" className="h-3 w-3 shrink-0" aria-hidden="true">
+            <svg viewBox="0 0 14 14" className="h-3.5 w-3.5 shrink-0" aria-hidden="true">
               <circle cx="7" cy="7" r="4.5" fill="none" stroke="currentColor" strokeOpacity="0.25" strokeWidth="2" />
               <circle
                 cx="7"
@@ -2287,11 +2291,6 @@ const ConsolidatedStepsHeaderAndCard = memo(function ConsolidatedStepsHeaderAndC
               />
             </svg>
             <span>{progressText}</span>
-            {planOpen ? (
-              <ChevronDown className="h-3 w-3 opacity-70" aria-hidden="true" />
-            ) : (
-              <ChevronRight className="h-3 w-3 opacity-70" aria-hidden="true" />
-            )}
           </button>
         ) : null}
       </div>
@@ -3832,25 +3831,25 @@ const ChatMessageRow = memo(function ChatMessageRow({
                   })
                 }
                 aria-expanded={workSummaryExpanded}
-                className="inline-flex h-7 items-center gap-1.5 rounded-md px-2 text-xs text-zenshi-muted transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg motion-reduce:transition-none"
+                className="-ml-1.5 inline-flex min-h-8 items-center gap-1 rounded-md px-1.5 text-sm font-normal text-zenshi-muted transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg-secondary motion-reduce:transition-none"
               >
                 {workErrorCount > 0 ? (
                   <span aria-hidden="true" className="h-2 w-2 shrink-0 rounded-full bg-zenshi-danger" />
                 ) : null}
-                <span className="tabular-nums font-medium text-zenshi-fg-secondary">
+                <span className="tabular-nums">
                   {isZh
-                    ? `已工作 ${workDurationLabel} · ${workStepCount} 步`
-                    : `Worked for ${workDurationLabel} · ${workStepCount} steps`}
+                    ? `已工作 ${workDurationLabel}`
+                    : `Worked for ${workDurationLabel}`}
                 </span>
                 {workErrorCount > 0 ? (
-                  <span className="text-[11px] text-zenshi-danger tabular-nums">
+                  <span className="text-xs text-zenshi-danger tabular-nums">
                     {isZh ? `${workErrorCount} 异常` : `${workErrorCount} error${workErrorCount > 1 ? "s" : ""}`}
                   </span>
                 ) : null}
                 {workSummaryExpanded ? (
-                  <ChevronDown className="h-3.5 w-3.5 shrink-0 opacity-75" aria-hidden="true" />
+                  <ChevronDown className="h-3.5 w-3.5 shrink-0 opacity-70" aria-hidden="true" />
                 ) : (
-                  <ChevronRight className="h-3.5 w-3.5 shrink-0 opacity-75" aria-hidden="true" />
+                  <ChevronRight className="h-3.5 w-3.5 shrink-0 opacity-70" aria-hidden="true" />
                 )}
               </button>
             ) : null;

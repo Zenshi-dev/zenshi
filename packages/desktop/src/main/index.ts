@@ -789,6 +789,7 @@ class DesktopMainRuntime {
           group: rec.summary.groupId,
           sessionFile,
           reasoningEffort: rec.summary.reasoningEffort,
+          ...(rec.summary.persistentReasoning ? { persistentReasoning: true } : {}),
           ...(rec.summary.subagentModel || fullSettings.routing.delegationEndpointId
             ? {
                 subagentModel:
@@ -2387,6 +2388,9 @@ class DesktopMainRuntime {
       model: groupId,
       groupId,
       reasoningEffort: fullSettings.appearance.defaultReasoningEffort ?? "medium",
+      ...(fullSettings.appearance.defaultPersistentReasoning
+        ? { persistentReasoning: true }
+        : {}),
       status: "idle",
       unreadCount: 0,
       messageCount: 0,
@@ -3266,6 +3270,8 @@ class DesktopMainRuntime {
         const groupId = params.groupId ?? routing.activeGroupId;
         const reasoningEffort: ReasoningEffort =
           params.reasoningEffort ?? fullSettings.appearance.defaultReasoningEffort ?? "medium";
+        const persistentReasoning =
+          params.persistentReasoning ?? fullSettings.appearance.defaultPersistentReasoning ?? false;
         const id = `sess-${crypto.randomUUID().slice(0, 8)}`;
 
         const summary: SessionSummary = {
@@ -3276,6 +3282,7 @@ class DesktopMainRuntime {
           model: groupId,
           groupId,
           reasoningEffort,
+          ...(persistentReasoning ? { persistentReasoning: true } : {}),
           status: "idle",
           unreadCount: 0,
           messageCount: 0,
@@ -4258,13 +4265,27 @@ class DesktopMainRuntime {
         return rec.summary;
       },
 
-      "session.setReasoningEffort": async ({ sessionId, reasoningEffort }) => {
+      "session.setReasoningEffort": async ({
+        sessionId,
+        reasoningEffort,
+        persistentReasoning,
+      }) => {
         const rec = this.getSessionOrThrow(sessionId);
-        rec.summary = { ...rec.summary, reasoningEffort, updatedAt: Date.now() };
+        const nextPersistent =
+          persistentReasoning !== undefined
+            ? persistentReasoning
+            : Boolean(rec.summary.persistentReasoning);
+        rec.summary = {
+          ...rec.summary,
+          reasoningEffort,
+          persistentReasoning: nextPersistent,
+          updatedAt: Date.now(),
+        };
         this.workspace.updateSettings({
           appearance: {
             ...this.workspace.getSettings().appearance,
             defaultReasoningEffort: reasoningEffort,
+            defaultPersistentReasoning: nextPersistent,
           },
         });
         this.schedulePersistSessions();
@@ -4273,6 +4294,7 @@ class DesktopMainRuntime {
             .request("session.setReasoningEffort", {
               sessionId: rec.remoteSessionId,
               reasoningEffort,
+              persistentReasoning: nextPersistent,
             })
             .catch(() => undefined);
         }

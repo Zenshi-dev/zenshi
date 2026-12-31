@@ -18,6 +18,7 @@ import {
   type GenerationRequest,
   type JsonSchema,
   type Message,
+  type ReasoningEffort,
   type StopReason,
   type StreamEvent,
   type TokenUsage,
@@ -285,10 +286,13 @@ export const geminiTranslator: ProtocolTranslator = {
     }
 
     const caps = inferModelCapabilities(ctx.model, ctx.baseUrl, "gemini");
+    const effectiveEffort: ReasoningEffort | undefined = req.persistentReasoning
+      ? "max"
+      : req.reasoningEffort;
     const generationConfig: Record<string, unknown> = {};
     if (req.maxOutputTokens !== undefined) {
       generationConfig.maxOutputTokens = req.maxOutputTokens;
-    } else if (caps.geminiThinkingMode !== "none" && req.reasoningEffort !== "none") {
+    } else if (caps.geminiThinkingMode !== "none" && effectiveEffort !== "none") {
       generationConfig.maxOutputTokens = caps.defaultMaxOutputTokens;
     }
     if (req.temperature !== undefined && !caps.geminiDeprecatedSampling) {
@@ -306,13 +310,13 @@ export const geminiTranslator: ProtocolTranslator = {
         thinkingBudget: Math.floor(req.reasoningBudgetTokens),
       };
     } else if (caps.geminiThinkingMode === "level") {
-      const level = toGeminiThinkingLevel(req.reasoningEffort);
+      const level = toGeminiThinkingLevel(effectiveEffort);
       if (level) {
         generationConfig.thinkingConfig = {
           includeThoughts: true,
           thinkingLevel: level,
         };
-      } else if (req.reasoningEffort === "none") {
+      } else if (effectiveEffort === "none") {
         generationConfig.thinkingConfig = {
           includeThoughts: false,
           thinkingLevel: caps.geminiSupportsMinimalLevel ? "MINIMAL" : "LOW",
@@ -321,7 +325,7 @@ export const geminiTranslator: ProtocolTranslator = {
     } else if (caps.geminiThinkingMode === "budget") {
       const thinkingBudget = resolveGemini25ThinkingBudget(
         ctx.model,
-        req.reasoningEffort,
+        effectiveEffort,
         req.reasoningBudgetTokens,
       );
       if (thinkingBudget !== undefined) {

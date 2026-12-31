@@ -3,6 +3,7 @@ import {
   BarChart3,
   Check,
   ChevronRight,
+  Infinity as InfinityIcon,
   Lock,
   RefreshCw,
   Search,
@@ -103,25 +104,17 @@ function formatCtxTag(tokens: number): string {
   return `${Math.round(tokens / 1_000)}K`;
 }
 
-function detentTargetIndex(
-  currentIndex: number,
-  ptrPct: number,
-  count: number,
-): number {
-  if (count <= 1) return 0;
-  const p = Math.min(1, Math.max(0, ptrPct));
-  const step = 1 / (count - 1);
-  let idx = Math.min(count - 1, Math.max(0, currentIndex));
-  if (p >= idx * step) {
-    while (idx < count - 1 && p >= (idx + 1 / 3) * step - 1e-9) {
-      idx += 1;
-    }
-  } else {
-    while (idx > 0 && p <= (idx - 1 / 3) * step + 1e-9) {
-      idx -= 1;
-    }
-  }
-  return idx;
+/**
+ * Soft tactile detent gravity warp for continuous pointer following:
+ * keeps the knob 100% responsive under the cursor while imparting a gentle
+ * magnetic pull near each discrete detent tick (zero dead-zone stalling).
+ */
+function applyGentleDetentGravity(ptrPct: number, count: number): number {
+  const clamped = Math.min(1, Math.max(0, ptrPct));
+  if (count <= 1) return clamped;
+  const intervals = count - 1;
+  const pulled = clamped - Math.sin(clamped * Math.PI * 2 * intervals) * 0.011;
+  return Math.min(1, Math.max(0, pulled));
 }
 
 export interface PeriodicModelConsoleProps {
@@ -129,10 +122,12 @@ export interface PeriodicModelConsoleProps {
   readonly routingGroups: readonly RoutingGroupConfig[];
   readonly activeGroupId: string;
   readonly reasoningEffort: ReasoningEffort;
+  readonly persistentReasoning?: boolean;
   readonly layout?: string;
   readonly onLayoutChange?: (next: ModelPickerViewMode) => void;
   readonly onSelectGroup: (groupId: string) => void;
   readonly onChangeReasoningEffort: (effort: ReasoningEffort) => void;
+  readonly onChangePersistentReasoning?: (enabled: boolean) => void;
   readonly onRefreshModels?: () => void;
   readonly onOpenUsageSettings?: () => void;
   readonly onOpenRoutingSettings: () => void;
@@ -145,8 +140,10 @@ export function PeriodicModelConsole({
   routingGroups,
   activeGroupId,
   reasoningEffort,
+  persistentReasoning = false,
   onSelectGroup,
   onChangeReasoningEffort,
+  onChangePersistentReasoning,
   onRefreshModels,
   onOpenUsageSettings,
   onOpenRoutingSettings,
@@ -159,45 +156,74 @@ export function PeriodicModelConsole({
   const [hoveredGroupId, setHoveredGroupId] = useState<string | null>(null);
   const sliderTrackRef = useRef<HTMLDivElement | null>(null);
   const isDraggingSliderRef = useRef(false);
+  const dragDesiredPctRef = useRef<number | null>(null);
+  const dragEnteredMaxRef = useRef(false);
+  const dragLastOriginRef = useRef<{ readonly clientX: number; readonly clientY: number } | undefined>(
+    undefined,
+  );
+  const springRafRef = useRef<number | null>(null);
 
   const targetIdx = Math.max(0, EFFORT_STEPS.indexOf(reasoningEffort));
-  const targetPct = targetIdx / (EFFORT_STEPS.length - 1);
+  const targetPct = persistentReasoning ? 1 : targetIdx / (EFFORT_STEPS.length - 1);
   const [visualPct, setVisualPct] = useState(targetPct);
+  const visualPctRef = useRef(targetPct);
+  visualPctRef.current = visualPct;
+  const targetPctRef = useRef(targetPct);
+  targetPctRef.current = targetPct;
   const [riseKey, setRiseKey] = useState(0);
-  const prevEffortRef = useRef(reasoningEffort);
+  const prevLabelKeyRef = useRef(`${reasoningEffort}:${persistentReasoning}`);
 
   useEffect(() => {
-    if (prevEffortRef.current !== reasoningEffort) {
-      prevEffortRef.current = reasoningEffort;
+    const key = `${reasoningEffort}:${persistentReasoning}`;
+    if (prevLabelKeyRef.current !== key) {
+      prevLabelKeyRef.current = key;
       setRiseKey((k) => k + 1);
     }
-  }, [reasoningEffort]);
+  }, [reasoningEffort, persistentReasoning]);
 
-  // Smooth damped catch-up physics along the 28px optical capsule track
-  useEffect(() => {
-    if (Math.abs(visualPct - targetPct) < 0.002) {
-      if (visualPct !== targetPct) setVisualPct(targetPct);
-      return;
-    }
+  const ensureSpringLoop = () => {
+    if (springRafRef.current !== null) return;
     if (typeof window === "undefined" || typeof window.requestAnimationFrame !== "function") {
-      setVisualPct(targetPct);
+      const dest = dragDesiredPctRef.current ?? targetPctRef.current;
+      visualPctRef.current = dest;
+      setVisualPct(dest);
       return;
     }
-    let rafId = 0;
-    let cur = visualPct;
-    const step = () => {
-      const diff = targetPct - cur;
-      if (Math.abs(diff) < 0.003) {
-        setVisualPct(targetPct);
+    const tick = () => {
+      const isDragging = isDraggingSliderRef.current && dragDesiredPctRef.current !== null;
+      const goal = isDragging ? dragDesiredPctRef.current! : targetPctRef.current;
+      const cur = visualPctRef.current;
+      const diff = goal - cur;
+      if (Math.abs(diff) < 0.0018) {
+        visualPctRef.current = goal;
+        setVisualPct(goal);
+        if (isDragging) {
+          springRafRef.current = window.requestAnimationFrame(tick);
+        } else {
+          springRafRef.current = null;
+        }
         return;
       }
-      cur += diff * 0.34;
-      setVisualPct(cur);
-      rafId = window.requestAnimationFrame(step);
+      // Silky 60fps continuous follow while dragging; plush damped settle on release
+      const next = cur + diff * (isDragging ? 0.45 : 0.28);
+      visualPctRef.current = next;
+      setVisualPct(next);
+      springRafRef.current = window.requestAnimationFrame(tick);
     };
-    rafId = window.requestAnimationFrame(step);
-    return () => window.cancelAnimationFrame(rafId);
-  }, [targetPct, visualPct]);
+    springRafRef.current = window.requestAnimationFrame(tick);
+  };
+
+  useEffect(() => {
+    if (!isDraggingSliderRef.current && Math.abs(visualPctRef.current - targetPct) >= 0.0018) {
+      ensureSpringLoop();
+    }
+    return () => {
+      if (springRafRef.current !== null && typeof window !== "undefined") {
+        window.cancelAnimationFrame(springRafRef.current);
+        springRafRef.current = null;
+      }
+    };
+  }, [targetPct]);
 
   const q = filterQuery.trim().toLowerCase();
   const filteredEndpoints = useMemo(
@@ -280,16 +306,25 @@ export function PeriodicModelConsole({
   const applyEffortChange = (
     next: ReasoningEffort,
     origin?: { readonly clientX: number; readonly clientY: number },
+    deferWave = false,
   ) => {
+    if (persistentReasoning && onChangePersistentReasoning) {
+      onChangePersistentReasoning(false);
+    }
     if (next === reasoningEffort) return;
     const enteredMax = next === "max" && reasoningEffort !== "max";
     onChangeReasoningEffort(next);
     if (enteredMax) {
-      triggerMaxEffortInhaleWave(origin);
+      if (deferWave) {
+        dragEnteredMaxRef.current = true;
+        dragLastOriginRef.current = origin;
+      } else {
+        triggerMaxEffortInhaleWave(origin);
+      }
     }
   };
 
-  const commitSliderPointer = (clientX: number, snapNearest = false) => {
+  const commitSliderPointer = (clientX: number, isContinuousDrag = false) => {
     if (isEffortLocked) return;
     const el = sliderTrackRef.current;
     if (!el) return;
@@ -298,20 +333,38 @@ export function PeriodicModelConsole({
     // Align pointer coordinate to exact knob centers [11px .. width - 11px]
     const usable = rect.width - 22;
     const ptrPct = Math.min(1, Math.max(0, (clientX - (rect.left + 11)) / usable));
-    const idx = snapNearest
-      ? Math.round(ptrPct * (EFFORT_STEPS.length - 1))
-      : detentTargetIndex(targetIdx, ptrPct, EFFORT_STEPS.length);
+    if (isContinuousDrag) {
+      dragDesiredPctRef.current = applyGentleDetentGravity(ptrPct, EFFORT_STEPS.length);
+      ensureSpringLoop();
+    }
+    const idx = Math.round(ptrPct * (EFFORT_STEPS.length - 1));
     const next = EFFORT_STEPS[idx] ?? "medium";
-    applyEffortChange(next, {
-      clientX: rect.left + 11 + usable * (idx / (EFFORT_STEPS.length - 1)),
-      clientY: rect.top + rect.height / 2,
-    });
+    applyEffortChange(
+      next,
+      {
+        clientX: rect.left + 11 + usable * (idx / (EFFORT_STEPS.length - 1)),
+        clientY: rect.top + rect.height / 2,
+      },
+      isContinuousDrag,
+    );
+  };
+
+  const finishSliderDrag = () => {
+    if (!isDraggingSliderRef.current) return;
+    isDraggingSliderRef.current = false;
+    dragDesiredPctRef.current = null;
+    ensureSpringLoop();
+    if (dragEnteredMaxRef.current) {
+      dragEnteredMaxRef.current = false;
+      triggerMaxEffortInhaleWave(dragLastOriginRef.current);
+      dragLastOriginRef.current = undefined;
+    }
   };
 
   const knobPosCss = `calc(11px + (100% - 22px) * ${visualPct.toFixed(4)})`;
-  const isOff = reasoningEffort === "none";
+  const isOff = !persistentReasoning && reasoningEffort === "none";
   const energyAttr =
-    reasoningEffort === "max"
+    persistentReasoning || reasoningEffort === "max"
       ? "max"
       : reasoningEffort === "high" || reasoningEffort === "xhigh"
         ? "high"
@@ -321,11 +374,15 @@ export function PeriodicModelConsole({
     ? isZh
       ? "固定"
       : "Fixed"
-    : reasoningEffort === "none"
+    : persistentReasoning
       ? isZh
-        ? "无"
-        : "Off"
-      : effortLabelFor(reasoningEffort);
+        ? "持续推理"
+        : "Persistent"
+      : reasoningEffort === "none"
+        ? isZh
+          ? "无"
+          : "Off"
+        : effortLabelFor(reasoningEffort);
 
   return (
     <div
@@ -595,20 +652,20 @@ export function PeriodicModelConsole({
               onPointerDown={(ev) => {
                 if (isEffortLocked) return;
                 isDraggingSliderRef.current = true;
+                dragEnteredMaxRef.current = false;
                 ev.currentTarget.setPointerCapture?.(ev.pointerId);
                 commitSliderPointer(ev.clientX, true);
               }}
               onPointerMove={(ev) => {
                 if (!isDraggingSliderRef.current || isEffortLocked) return;
-                commitSliderPointer(ev.clientX, false);
+                commitSliderPointer(ev.clientX, true);
               }}
               onPointerUp={(ev) => {
-                if (!isDraggingSliderRef.current) return;
-                isDraggingSliderRef.current = false;
                 ev.currentTarget.releasePointerCapture?.(ev.pointerId);
+                finishSliderDrag();
               }}
               onPointerCancel={() => {
-                isDraggingSliderRef.current = false;
+                finishSliderDrag();
               }}
               className="zenshi-effort-track"
             >
@@ -704,6 +761,59 @@ export function PeriodicModelConsole({
                 ) : null}
               </div>
             </div>
+
+            {/* Protocol-Adaptive Persistent Reasoning Mode Toggle */}
+            {onChangePersistentReasoning && !isEffortLocked ? (
+              <div
+                title={
+                  isZh
+                    ? "Responses API 自动注入 background + persistent (24h) + clock；DeepSeek 等模型自动拉满深度推理并完整回传多轮思维链。"
+                    : "Responses API injects background + persistent (24h) + clock; DeepSeek and other models run max reasoning with preserved multi-turn traces."
+                }
+                className="mt-1.5 flex items-center justify-between gap-2 px-0.5"
+              >
+                <span className="inline-flex min-w-0 items-center gap-1.5 text-[11px] text-zenshi-fg-secondary">
+                  <InfinityIcon
+                    className={`h-3.5 w-3.5 shrink-0 ${
+                      persistentReasoning ? "text-zenshi-primary" : "text-zenshi-muted"
+                    }`}
+                    aria-hidden="true"
+                  />
+                  <span className="truncate">
+                    {isZh ? "持续推理" : "Persistent"}
+                  </span>
+                </span>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={persistentReasoning}
+                  aria-label={isZh ? "持续推理模式" : "Persistent reasoning mode"}
+                  data-testid="model-selector-persistent-toggle"
+                  onClick={(ev) => {
+                    const next = !persistentReasoning;
+                    onChangePersistentReasoning(next);
+                    if (next) {
+                      const r = ev.currentTarget.getBoundingClientRect();
+                      triggerMaxEffortInhaleWave({
+                        clientX: r.left + r.width / 2,
+                        clientY: r.top + r.height / 2,
+                      });
+                    }
+                  }}
+                  className={`relative inline-flex h-4 w-7 shrink-0 items-center rounded-full px-0.5 transition-colors duration-150 motion-reduce:transition-none ${
+                    persistentReasoning
+                      ? "bg-zenshi-primary"
+                      : "bg-[var(--zenshi-switch-off-bg)]"
+                  }`}
+                >
+                  <span
+                    className={`inline-block h-3 w-3 rounded-full bg-zenshi-card transition-transform duration-150 motion-reduce:transition-none ${
+                      persistentReasoning ? "translate-x-3" : "translate-x-0"
+                    }`}
+                  />
+                </button>
+              </div>
+            ) : null}
           </div>
         ) : null}
 

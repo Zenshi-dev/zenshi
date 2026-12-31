@@ -1151,6 +1151,7 @@ export interface SessionSummary {
   readonly model: string;
   readonly groupId: string;
   readonly reasoningEffort: ReasoningEffort;
+  readonly persistentReasoning?: boolean;
   readonly subagentModel?: string;
   readonly swarmModel?: string;
   readonly subagentReasoningEffort?: ReasoningEffort;
@@ -1688,6 +1689,7 @@ export interface AppearanceSettings {
   readonly streamerCustomTerms?: readonly string[];
   readonly streamerBlurOutputs?: boolean;
   readonly defaultReasoningEffort?: ReasoningEffort;
+  readonly defaultPersistentReasoning?: boolean;
   readonly soundCues?: boolean;
   readonly quickEntryHotkey?: string;
   readonly displayName?: string;
@@ -2101,6 +2103,7 @@ export interface DesktopRpcMap {
       readonly title?: string;
       readonly groupId?: string;
       readonly reasoningEffort?: ReasoningEffort;
+      readonly persistentReasoning?: boolean;
     };
     readonly result: SessionDetail;
   };
@@ -2195,7 +2198,11 @@ export interface DesktopRpcMap {
     readonly result: SessionSummary;
   };
   "session.setReasoningEffort": {
-    readonly params: { readonly sessionId: string; readonly reasoningEffort: ReasoningEffort };
+    readonly params: {
+      readonly sessionId: string;
+      readonly reasoningEffort: ReasoningEffort;
+      readonly persistentReasoning?: boolean;
+    };
     readonly result: SessionSummary;
   };
   "session.setAgentModels": {

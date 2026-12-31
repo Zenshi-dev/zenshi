@@ -1,6 +1,10 @@
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
+import {
+  openaiChatTranslator,
+  openaiResponsesTranslator,
+} from "@zenshi/ai";
 import { createDefaultSettings } from "../src/main/workspace-service.js";
 import { TitleBar } from "../src/renderer/components/chrome/TitleBar.js";
 import { BrowserTab } from "../src/renderer/components/aux-pane/BrowserTab.js";
@@ -1034,5 +1038,93 @@ describe("Frontier Studio UI & Zero-Lag Topology Upgrades", () => {
     expect(marketHtml).toContain("已审核");
     expect(marketHtml).toContain("未审核");
     expect(marketHtml).toContain("⚡");
+  });
+
+  it("wires protocol-adaptive Persistent Reasoning in OpenAI Responses, DeepSeek Chat, and PeriodicModelConsole", () => {
+    const respReq = openaiResponsesTranslator.encodeRequest(
+      {
+        model: "gpt-6.3-astra",
+        messages: [{ role: "user", content: [{ type: "text", text: "Migrate repo" }] }],
+        reasoningEffort: "high",
+        persistentReasoning: true,
+      },
+      { baseUrl: "https://api.openai.com/v1", model: "gpt-6.3-astra", apiKey: "sk-test" },
+    );
+    const respBody = respReq.body as Record<string, unknown>;
+    expect(respBody.background).toBe(true);
+    expect(respBody.reasoning).toEqual({
+      experimental: { persistent: { deadline: "24h" } },
+      summary: "auto",
+    });
+    expect((respBody.reasoning as Record<string, unknown>).effort).toBeUndefined();
+    expect(respBody.tools).toEqual([{ type: "clock" }]);
+
+    const dsReq = openaiChatTranslator.encodeRequest(
+      {
+        model: "deepseek-v4.1-flash-1017",
+        messages: [
+          { role: "user", content: [{ type: "text", text: "Solve" }] },
+          {
+            role: "assistant",
+            content: [
+              { type: "thinking", thinking: "step 1 analysis" },
+              {
+                type: "tool_call",
+                id: "call_1",
+                name: "read_file",
+                argumentsJson: '{"path":"a.ts"}',
+              },
+            ],
+          },
+          {
+            role: "tool",
+            content: [{ type: "tool_result", toolCallId: "call_1", content: "ok" }],
+          },
+        ],
+        reasoningEffort: "low",
+        persistentReasoning: true,
+      },
+      { baseUrl: "https://api.deepseek.com/v1", model: "deepseek-v4.1-flash-1017", apiKey: "sk-test" },
+    );
+    const dsBody = dsReq.body as Record<string, unknown>;
+    expect(dsBody.thinking).toEqual({ type: "enabled" });
+    expect(dsBody.reasoning_effort).toBe("max");
+    const dsMsgs = dsBody.messages as Array<Record<string, unknown>>;
+    expect(dsMsgs[1]?.reasoning_content).toBe("step 1 analysis");
+
+    const consoleHtml = renderToStaticMarkup(
+      <I18nProvider mode="zh-CN">
+        <PeriodicModelConsole
+          enabledEndpoints={[
+            {
+              id: "ep-ds",
+              label: "DeepSeek",
+              dialect: "openai-chat",
+              baseUrl: "https://api.deepseek.com/v1",
+              model: "deepseek-v4.1-flash-1017",
+              billing: "payg",
+              tier: "reasoning",
+              priority: 1,
+              weight: 100,
+              enabled: true,
+              hasApiKey: true,
+              health: "healthy",
+            },
+          ]}
+          routingGroups={[]}
+          activeGroupId="model/ep-ds"
+          reasoningEffort="medium"
+          persistentReasoning={true}
+          onSelectGroup={() => {}}
+          onChangeReasoningEffort={() => {}}
+          onChangePersistentReasoning={() => {}}
+          onOpenRoutingSettings={() => {}}
+          onClose={() => {}}
+          effortLabelFor={(e) => e}
+        />
+      </I18nProvider>,
+    );
+    expect(consoleHtml).toContain('data-testid="model-selector-persistent-toggle"');
+    expect(consoleHtml).toContain("持续推理");
   });
 });

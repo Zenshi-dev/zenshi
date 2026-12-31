@@ -419,6 +419,9 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
             ? { extensionsDir: params["extensionsDir"] }
             : {}),
           ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
+          ...(typeof params["persistentReasoning"] === "boolean"
+            ? { persistentReasoning: params["persistentReasoning"] }
+            : {}),
           ...(subagentModel !== undefined ? { subagentModel } : {}),
           ...(swarmModel !== undefined ? { swarmModel } : {}),
           ...(subagentReasoningEffort !== undefined ? { subagentReasoningEffort } : {}),
@@ -975,10 +978,14 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
         }
         const handle = resolveSession(params);
         handle.agent.setReasoningEffort(effort);
+        if (typeof params["persistentReasoning"] === "boolean") {
+          handle.agent.setPersistentReasoning(params["persistentReasoning"]);
+        }
         return {
           ok: true,
           sessionId: handle.sessionId,
           reasoningEffort: handle.agent.reasoningEffort,
+          persistentReasoning: handle.agent.persistentReasoning,
         };
       }
 

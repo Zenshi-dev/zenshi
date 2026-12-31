@@ -315,6 +315,7 @@ export function App({ client: injectedClient }: AppProps = {}) {
     createThreadDraftMap(),
   );
   const [idleReasoningEffort, setIdleReasoningEffort] = useState<ReasoningEffort>("medium");
+  const [idlePersistentReasoning, setIdlePersistentReasoning] = useState<boolean>(false);
   const [midTurnMode, setMidTurnMode] = useState<MidTurnMode>("followUp");
   const [contextCandidates, setContextCandidates] = useState<
     readonly ContextMentionCandidate[]
@@ -485,6 +486,9 @@ export function App({ client: injectedClient }: AppProps = {}) {
       }
       if (boot.settings.appearance.defaultReasoningEffort) {
         setIdleReasoningEffort(boot.settings.appearance.defaultReasoningEffort);
+      }
+      if (typeof boot.settings.appearance.defaultPersistentReasoning === "boolean") {
+        setIdlePersistentReasoning(boot.settings.appearance.defaultPersistentReasoning);
       }
       setPlugins(boot.plugins);
       setSlashCommands(
@@ -1655,6 +1659,7 @@ export function App({ client: injectedClient }: AppProps = {}) {
             ...(activeProject ? { projectId: activeProject.id, cwd: activeProject.path } : {}),
             ...(settings ? { groupId: settings.routing.activeGroupId } : {}),
             reasoningEffort: idleReasoningEffort,
+            persistentReasoning: idlePersistentReasoning,
           })
           .then((detail) => {
             setSessions((prev) => mergeSessionSummary(prev, detail.summary));
@@ -1788,6 +1793,7 @@ export function App({ client: injectedClient }: AppProps = {}) {
           ...(targetProject ? { projectId: targetProject.id, cwd: targetProject.path } : {}),
           ...(settings ? { groupId: settings.routing.activeGroupId } : {}),
           reasoningEffort: idleReasoningEffort,
+          persistentReasoning: idlePersistentReasoning,
         })
         .then((detail) => {
           setActiveSession(detail);
@@ -2048,6 +2054,7 @@ export function App({ client: injectedClient }: AppProps = {}) {
         targetSession = await client.invoke("session.create", {
           ...(activeProject ? { projectId: activeProject.id, cwd: activeProject.path } : {}),
           reasoningEffort: idleReasoningEffort,
+          persistentReasoning: idlePersistentReasoning,
         });
         activeSessionRef.current = targetSession;
         setActiveSession(targetSession);
@@ -3287,6 +3294,9 @@ export function App({ client: injectedClient }: AppProps = {}) {
                 routingGroups={settings.routing.groups}
                 activeGroupId={activeGroupId}
                 reasoningEffort={activeSession?.summary.reasoningEffort ?? idleReasoningEffort}
+                persistentReasoning={
+                  activeSession?.summary.persistentReasoning ?? idlePersistentReasoning
+                }
                 sendKey={settings.appearance.sendKey ?? "enter"}
                 isStreaming={activeSession?.summary.status === "working"}
                 mascotStyle={settings.appearance.mascotStyle ?? "obsidian"}
@@ -3400,6 +3410,47 @@ export function App({ client: injectedClient }: AppProps = {}) {
                     .invoke("session.setReasoningEffort", {
                       sessionId: activeSessionId,
                       reasoningEffort,
+                    })
+                    .then((summary) => {
+                      setSessions((prev) => mergeSessionSummary(prev, summary));
+                      setActiveSession((prev) =>
+                        prev && prev.summary.id === summary.id ? { ...prev, summary } : prev,
+                      );
+                    });
+                }}
+                onChangePersistentReasoning={(persistentReasoning: boolean) => {
+                  const curEffort = activeSession?.summary.reasoningEffort ?? idleReasoningEffort;
+                  setIdlePersistentReasoning(persistentReasoning);
+                  setSettings((prev) =>
+                    prev
+                      ? {
+                          ...prev,
+                          appearance: {
+                            ...prev.appearance,
+                            defaultPersistentReasoning: persistentReasoning,
+                          },
+                        }
+                      : prev,
+                  );
+                  if (!activeSessionId) {
+                    void client
+                      .invoke("settings.update", {
+                        patch: {
+                          appearance: {
+                            ...(settings?.appearance ?? { theme: "system" }),
+                            defaultPersistentReasoning: persistentReasoning,
+                          },
+                        },
+                      })
+                      .then((updated) => setSettings(updated))
+                      .catch(() => {});
+                    return;
+                  }
+                  void client
+                    .invoke("session.setReasoningEffort", {
+                      sessionId: activeSessionId,
+                      reasoningEffort: curEffort,
+                      persistentReasoning,
                     })
                     .then((summary) => {
                       setSessions((prev) => mergeSessionSummary(prev, summary));

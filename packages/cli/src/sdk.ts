@@ -1081,6 +1081,7 @@ export interface CreateAgentSessionOptions {
   readonly maxOutputTokens?: number;
   readonly temperature?: number;
   readonly reasoningEffort?: ReasoningEffort;
+  readonly persistentReasoning?: boolean;
   readonly subagentModel?: string;
   readonly swarmModel?: string;
   readonly subagentReasoningEffort?: ReasoningEffort;
@@ -3469,6 +3470,7 @@ export async function createAgentSession(
     ...(options.maxOutputTokens !== undefined ? { maxOutputTokens: options.maxOutputTokens } : {}),
     ...(options.temperature !== undefined ? { temperature: options.temperature } : {}),
     ...(options.reasoningEffort !== undefined ? { reasoningEffort: options.reasoningEffort } : {}),
+    ...(options.persistentReasoning ? { persistentReasoning: true } : {}),
     contextWindow: resolveActiveContextWindow(activeModel),
     ...(options.reserveTokens !== undefined ? { reserveTokens: options.reserveTokens } : {}),
     ...(options.keepRecentTokens !== undefined

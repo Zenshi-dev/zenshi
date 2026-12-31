@@ -504,6 +504,7 @@ export interface ComposerProps {
   readonly routingGroups: readonly RoutingGroupConfig[];
   readonly activeGroupId: string;
   readonly reasoningEffort: ReasoningEffort;
+  readonly persistentReasoning?: boolean;
   readonly sendKey?: "enter" | "ctrl-enter";
   readonly isStreaming: boolean;
   readonly mascotStyle?: MascotCompanionStyle;
@@ -526,6 +527,7 @@ export interface ComposerProps {
   readonly onAbort: () => void;
   readonly onChangeGroup: (groupId: string) => void;
   readonly onChangeReasoningEffort: (effort: ReasoningEffort) => void;
+  readonly onChangePersistentReasoning?: (enabled: boolean) => void;
   readonly onOpenRoutingSettings: () => void;
   readonly onOpenUsageSettings?: () => void;
   readonly onRefreshModels?: () => void;
@@ -612,6 +614,7 @@ export function Composer({
   routingGroups,
   activeGroupId,
   reasoningEffort,
+  persistentReasoning = false,
   sendKey = "enter",
   isStreaming,
   mascotStyle = "obsidian",
@@ -634,6 +637,7 @@ export function Composer({
   onAbort,
   onChangeGroup,
   onChangeReasoningEffort,
+  onChangePersistentReasoning,
   onOpenRoutingSettings,
   onOpenUsageSettings,
   onRefreshModels,
@@ -2091,7 +2095,11 @@ export function Composer({
                     />
                     <span className="max-w-52 truncate" data-testid="model-selector-trigger-label">
                       {activeGroupLabel}
-                      {enabledEndpoints.length > 0 && reasoningEffort !== "none" ? (
+                      {enabledEndpoints.length > 0 && persistentReasoning ? (
+                        <span className="ml-1 font-normal text-zenshi-primary">
+                          {locale.startsWith("zh") ? "持续" : "Persistent"}
+                        </span>
+                      ) : enabledEndpoints.length > 0 && reasoningEffort !== "none" ? (
                         <span className="ml-1 font-normal text-zenshi-muted">
                           {effortBadgeFor(reasoningEffort)}
                         </span>
@@ -2106,8 +2114,12 @@ export function Composer({
                       routingGroups={routingGroups}
                       activeGroupId={activeGroupId}
                       reasoningEffort={reasoningEffort}
+                      persistentReasoning={persistentReasoning}
                       onSelectGroup={onChangeGroup}
                       onChangeReasoningEffort={onChangeReasoningEffort}
+                      {...(onChangePersistentReasoning
+                        ? { onChangePersistentReasoning }
+                        : {})}
                       {...(onRefreshModels ? { onRefreshModels } : {})}
                       {...(onOpenUsageSettings ? { onOpenUsageSettings } : {})}
                       onOpenRoutingSettings={onOpenRoutingSettings}

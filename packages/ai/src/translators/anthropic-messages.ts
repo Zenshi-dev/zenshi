@@ -326,15 +326,18 @@ export const anthropicMessagesTranslator: ProtocolTranslator = {
 
     const caps = inferModelCapabilities(ctx.model, ctx.baseUrl, "anthropic-messages");
     const encodedMessages = encodeAnthropicMessages(req, enableCache, remainingBreakpoints);
+    const effectiveEffort: ReasoningEffort | undefined = req.persistentReasoning
+      ? "max"
+      : req.reasoningEffort;
     const useAdaptiveThinking =
       !useCompatFallback &&
       caps.anthropicAdaptiveThinking &&
       req.reasoningBudgetTokens === undefined &&
-      req.reasoningEffort !== undefined &&
-      req.reasoningEffort !== "none";
+      effectiveEffort !== undefined &&
+      effectiveEffort !== "none";
     const rawThinkingBudget = useAdaptiveThinking
       ? undefined
-      : reasoningEffortToBudgetTokens(req.reasoningEffort, req.reasoningBudgetTokens);
+      : reasoningEffortToBudgetTokens(effectiveEffort, req.reasoningBudgetTokens);
     const thinkingBudget =
       !useCompatFallback && caps.anthropicSupportsThinking ? rawThinkingBudget : undefined;
     const thinkingActive = useAdaptiveThinking || thinkingBudget !== undefined;
@@ -396,10 +399,10 @@ export const anthropicMessagesTranslator: ProtocolTranslator = {
         body.tool_choice = { type: "tool", name: req.toolChoice.name };
       }
     }
-    if (useAdaptiveThinking && req.reasoningEffort) {
+    if (useAdaptiveThinking && effectiveEffort) {
       body.thinking = { type: "adaptive", display: "summarized" };
       const mappedEffort =
-        req.reasoningEffort === "xhigh" ? "max" : req.reasoningEffort;
+        effectiveEffort === "xhigh" ? "max" : effectiveEffort;
       body.output_config = { effort: mappedEffort };
     } else if (thinkingBudget !== undefined) {
       body.thinking = { type: "enabled", budget_tokens: thinkingBudget };

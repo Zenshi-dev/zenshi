@@ -197,6 +197,7 @@ export interface AgentLoopConfig {
   readonly maxOutputTokens?: number;
   readonly temperature?: number;
   readonly reasoningEffort?: ReasoningEffort;
+  readonly persistentReasoning?: boolean;
   readonly contextWindow?: number;
   readonly reserveTokens?: number;
   readonly keepRecentTokens?: number;
@@ -958,6 +959,7 @@ export async function* runAgentLoop(
       ...(clampedMaxOut !== undefined ? { maxOutputTokens: clampedMaxOut } : {}),
       ...(config.temperature !== undefined ? { temperature: config.temperature } : {}),
       ...(config.reasoningEffort !== undefined ? { reasoningEffort: config.reasoningEffort } : {}),
+      ...(config.persistentReasoning ? { persistentReasoning: true } : {}),
       metadata: {
         ...(config.requestMetadata ?? {}),
         workspace: config.cwd,

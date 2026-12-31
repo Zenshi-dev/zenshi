@@ -237,7 +237,24 @@ export const openaiResponsesTranslator: ProtocolTranslator = {
     if (req.topP !== undefined) {
       body.top_p = req.topP;
     }
-    if (req.reasoningEffort && req.reasoningEffort !== "none") {
+    if (req.persistentReasoning) {
+      // OpenAI Responses persistent reasoning is mutually exclusive with fixed `reasoning.effort`.
+      body.background = true;
+      body.reasoning = {
+        experimental: {
+          persistent: {
+            deadline: req.persistentReasoningDeadline?.trim() || "24h",
+          },
+        },
+        summary: "auto",
+      };
+      const existingTools = Array.isArray(body.tools)
+        ? (body.tools as Record<string, unknown>[])
+        : [];
+      if (!existingTools.some((t) => t.type === "clock")) {
+        body.tools = [...existingTools, { type: "clock" }];
+      }
+    } else if (req.reasoningEffort && req.reasoningEffort !== "none") {
       const caps = inferModelCapabilities(ctx.model, ctx.baseUrl, "openai-responses");
       const wireEffort =
         req.reasoningEffort === "max" || req.reasoningEffort === "xhigh"

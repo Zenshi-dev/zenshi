@@ -128,14 +128,14 @@ export function AboutAppTab({
       <button
         type="button"
         data-testid="about-github-star-card"
-        onClick={() => openExternal("https://github.com/koko2376/zenshi")}
+        onClick={() => openExternal("https://github.com/Zenshi-dev/zenshi")}
         className="group flex w-full flex-wrap items-center justify-between gap-4 rounded-xl border border-zenshi-border bg-zenshi-card px-5 py-4 text-left transition-colors duration-150 hover:border-zenshi-border-strong hover:bg-[var(--zenshi-hover)] motion-reduce:transition-none"
       >
         <div className="min-w-0 flex-1 space-y-1">
           <div className="flex items-center gap-2">
             <Globe className="h-4 w-4 shrink-0 text-zenshi-fg" aria-hidden="true" />
             <span className="font-mono text-sm font-semibold text-zenshi-fg">
-              github.com/koko2376/zenshi
+              github.com/Zenshi-dev/zenshi
             </span>
             <ExternalLink
               className="h-3.5 w-3.5 text-zenshi-muted transition-transform duration-150 group-hover:translate-x-0.5"
@@ -168,7 +168,7 @@ export function AboutAppTab({
       <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
         <button
           type="button"
-          onClick={() => openExternal("https://github.com/koko2376/zenshi-plugins")}
+          onClick={() => openExternal("https://github.com/Zenshi-dev/zenshi-plugins")}
           className="flex items-center justify-between gap-2 rounded-xl border border-zenshi-border bg-zenshi-card px-4 py-3 text-left text-xs transition-colors hover:bg-[var(--zenshi-hover)]"
         >
           <div className="min-w-0">
@@ -176,7 +176,7 @@ export function AboutAppTab({
               {isZh ? "社区插件索引仓库" : "Community Plugin Registry"}
             </div>
             <div className="truncate font-mono text-[11px] text-zenshi-muted">
-              koko2376/zenshi-plugins
+              Zenshi-dev/zenshi-plugins
             </div>
           </div>
           <ExternalLink className="h-3.5 w-3.5 shrink-0 text-zenshi-muted" aria-hidden="true" />
@@ -184,7 +184,7 @@ export function AboutAppTab({
 
         <button
           type="button"
-          onClick={() => openExternal("https://github.com/koko2376/zenshi/issues")}
+          onClick={() => openExternal("https://github.com/Zenshi-dev/zenshi/issues")}
           className="flex items-center justify-between gap-2 rounded-xl border border-zenshi-border bg-zenshi-card px-4 py-3 text-left text-xs transition-colors hover:bg-[var(--zenshi-hover)]"
         >
           <div className="min-w-0">
@@ -192,7 +192,7 @@ export function AboutAppTab({
               {isZh ? "反馈与功能建议" : "Issues & Feature Requests"}
             </div>
             <div className="truncate font-mono text-[11px] text-zenshi-muted">
-              koko2376/zenshi/issues
+              Zenshi-dev/zenshi/issues
             </div>
           </div>
           <ExternalLink className="h-3.5 w-3.5 shrink-0 text-zenshi-muted" aria-hidden="true" />

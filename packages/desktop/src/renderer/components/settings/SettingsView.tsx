@@ -870,7 +870,7 @@ export function SettingsView({
   const [updaterState, setUpdaterState] = useState<AppUpdaterState>(() => ({
     currentVersion: "0.1.4",
     channel: "stable",
-    feedUrl: "https://github.com/koko2376/zenshi/releases/latest/download/latest.yml",
+    feedUrl: "https://github.com/Zenshi-dev/zenshi/releases/latest/download/latest.yml",
     status: "idle",
     isPackaged: false,
     downloadProgressPct: 0,

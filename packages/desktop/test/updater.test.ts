@@ -126,7 +126,7 @@ describe("updater: multi-channel manifest parsing & SHA-512 verification", () =>
     expect(afterCheck.channel).toBe("beta");
     expect(afterCheck.status).toBe("available");
     expect(afterCheck.availableRelease?.version).toBe("0.2.0-beta.1");
-    expect(seenUrls[0]).toBe("https://github.com/koko2376/zenshi/releases/latest/download/beta.yml");
+    expect(seenUrls[0]).toBe("https://github.com/Zenshi-dev/zenshi/releases/latest/download/beta.yml");
 
     const afterDownload = await updater.downloadUpdate();
     expect(afterDownload.status).toBe("downloaded");

@@ -277,7 +277,7 @@ export function createDefaultSettings(): DesktopSettings {
     },
     pluginsRegistry: {
       localPluginDirs: ["./bundles", "./skills"],
-      registryUrl: "https://raw.githubusercontent.com/koko2376/zenshi-plugins/main/index.json",
+      registryUrl: "https://raw.githubusercontent.com/Zenshi-dev/zenshi-plugins/main/index.json",
       requireEd25519Signature: true,
       quarantineEnabled: true,
       autoRollbackOnCrash: true,

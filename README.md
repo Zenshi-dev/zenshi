@@ -7,10 +7,10 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/koko2376/zenshi/releases/latest">Download desktop</a> ·
+  <a href="https://github.com/Zenshi-dev/zenshi/releases/latest">Download desktop</a> ·
   <a href="#screenshots">Screenshots</a> ·
   <a href="#quick-start">Quick start</a> ·
-  <a href="https://github.com/koko2376/zenshi-plugins">Plugins</a> ·
+  <a href="https://github.com/Zenshi-dev/zenshi-plugins">Plugins</a> ·
   <a href="./README.zh-CN.md">简体中文</a>
 </p>
 
@@ -19,12 +19,12 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/koko2376/zenshi/releases/latest"><img src="https://img.shields.io/github/v/release/koko2376/zenshi?style=flat-square&color=2563C9" alt="Latest release"/></a>
+  <a href="https://github.com/Zenshi-dev/zenshi/releases/latest"><img src="https://img.shields.io/github/v/release/Zenshi-dev/zenshi?style=flat-square&color=2563C9" alt="Latest release"/></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/license-Apache_2.0-2563C9?style=flat-square" alt="Apache-2.0 License"/></a>
-  <a href="https://github.com/koko2376/zenshi/stargazers"><img src="https://img.shields.io/github/stars/koko2376/zenshi?style=flat-square&color=111215" alt="GitHub stars"/></a>
+  <a href="https://github.com/Zenshi-dev/zenshi/stargazers"><img src="https://img.shields.io/github/stars/Zenshi-dev/zenshi?style=flat-square&color=111215" alt="GitHub stars"/></a>
 </p>
 
-**Download**: installers for Windows (`.exe` setup and portable), macOS (Apple Silicon `.dmg` and `.zip`), and Linux (`.AppImage` and `.deb`) are on [GitHub Releases](https://github.com/koko2376/zenshi/releases/latest). Every build bundles the compiled Rust `zenshi-native` binary and built-in streaming auto-updates. You do not need to build anything to use it.
+**Download**: installers for Windows (`.exe` setup and portable), macOS (Apple Silicon `.dmg` and `.zip`), and Linux (`.AppImage` and `.deb`) are on [GitHub Releases](https://github.com/Zenshi-dev/zenshi/releases/latest). Every build bundles the compiled Rust `zenshi-native` binary and built-in streaming auto-updates. You do not need to build anything to use it.
 
 ## Screenshots
 
@@ -53,7 +53,7 @@
 | Multi-provider router | Translates streaming requests across OpenAI Chat, OpenAI Responses, Anthropic Messages, and Gemini. Supports multiple API keys per provider with per-key cooldowns, automatic failover on 429 and 5xx responses, 5 core routing strategies plus expandable strategies, a draggable live route HUD, and streaming secret redaction. |
 | Swarm and subagents | Spawns isolated parallel subagents with per-worker model and reasoning effort settings, or runs a multi-agent Swarm with a shared message board, live topology graph, and git worktree isolation. |
 | File undo and OS sandbox | Revert to any earlier user turn with a preview of created, modified, and deleted files plus inline diffs. Choose whether to restore workspace files or rewind the conversation only, with the original prompt and attachments placed back in the composer. Bundled Rust (`crates/zenshi-native`) handles OS write confinement and warm `glob`, `grep`, and symbol indexing. |
-| Plugins, skills, and MCP | Extends the runtime through a versioned `apiVersion: "1.0"` SDK supporting `request:beforeSend`, `context:transform`, `turn:before`, `turn:after`, custom tools, and slash commands. Drop local `.ts` extensions into `.zenshi/extensions/` and run `/reload`, install signed `.lpkg` packages from the [plugin registry](https://github.com/koko2376/zenshi-plugins), connect MCP servers, or use the 16 built-in skills. |
+| Plugins, skills, and MCP | Extends the runtime through a versioned `apiVersion: "1.0"` SDK supporting `request:beforeSend`, `context:transform`, `turn:before`, `turn:after`, custom tools, and slash commands. Drop local `.ts` extensions into `.zenshi/extensions/` and run `/reload`, install signed `.lpkg` packages from the [plugin registry](https://github.com/Zenshi-dev/zenshi-plugins), connect MCP servers, or use the 16 built-in skills. |
 | Desktop tools and privacy | Includes a sandboxed preview browser, multi-tab code editor, persistent terminals, scheduled cron jobs, voice dictation, 30 languages, and Light / Sakura / Dark themes. Streamer mode masks API keys, emails, and IPs and blurs local file paths, filenames, and usernames until hovered. |
 | Footprint | Keeps the base system prompt under 1,000 tokens (checked in CI), runs around 237 MB idle working set across Electron processes, ships in a ~94 MB Windows installer, and applies ~210 KB sidecar hot-update deltas. See [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) for measurements and invariants. |
 
@@ -73,7 +73,7 @@
 
 ### Desktop app
 
-Download the latest build from [GitHub Releases](https://github.com/koko2376/zenshi/releases/latest), add one or more provider API keys (or point to a local Ollama server), and open a project folder.
+Download the latest build from [GitHub Releases](https://github.com/Zenshi-dev/zenshi/releases/latest), add one or more provider API keys (or point to a local Ollama server), and open a project folder.
 
 ### Build from source
 

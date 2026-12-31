@@ -1,7 +1,16 @@
 # Changelog
 
 All notable changes to Zenshi are documented in this file.
-Full release downloads and platform installers are published on [GitHub Releases](https://github.com/koko2376/zenshi/releases).
+Full release downloads and platform installers are published on [GitHub Releases](https://github.com/Zenshi-dev/zenshi/releases).
+
+## [0.1.18] - 2026-12-31
+
+### Changed
+- **GitHub Organization Migration (`Zenshi-dev`):** Migrated `zenshi` and `zenshi-plugins` under the official `https://github.com/Zenshi-dev` organization and updated auto-updater feed URLs, plugin registry index URLs, About links, and docs accordingly.
+- **Theme-Adaptive Zenshi Starburst Icon:** Replaced the blue 4-point fallback star in `ModelBrandIcon` (Orchestrator, Smart Auto-Router, routing groups, and custom endpoints) with the crisp Zenshi banner starburst emblem using `currentColor` (`text-zenshi-fg` — black on light themes, white on dark themes).
+
+### Fixed
+- **CI Test Alignment:** Restored `$ ` prefix on Bash headings and updated streamer-mode test expectations for default-collapsed settled tool cards.
 
 ## [0.1.17] - 2026-12-31
 

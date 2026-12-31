@@ -1,10 +1,10 @@
 {
   "name": "@zenshi/desktop",
-  "version": "0.1.17",
+  "version": "0.1.18",
   "private": true,
   "description": "Zenshi clean-room Electron desktop workbench shell and renderer runtime",
   "author": "koko <kokozenshii0308@gmail.com>",
-  "homepage": "https://github.com/koko2376/zenshi",
+  "homepage": "https://github.com/Zenshi-dev/zenshi",
   "license": "Apache-2.0",
   "type": "module",
   "main": "./dist/index.js",

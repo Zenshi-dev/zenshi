@@ -397,12 +397,17 @@ describe("v0.1.6 batch fixes (#1–#11)", () => {
     expect(html).not.toContain("9999999999999999");
     expect(html).not.toContain("192.0.2.55");
     expect(html).not.toContain("bob@secret.io");
-    // Assert positive rendered evidence that tool details & thinking actually mounted redacted
+    // Assert positive rendered evidence that prompt, markdown, tool heading, and thinking actually mounted redacted
     expect(html).toContain("C:\\Users\\•••\\app");
     expect(html).toContain("o•••@•••");
     expect(html).toContain("Connected to •••.•••.•••.••• with token sk-••••••••");
-    expect(html).toContain("http://127.0.0.1:8080 with sk-••••••••");
-    expect(html).toContain("Error connecting to •••.•••.•••.••• for b•••@•••");
+    expect(html).toContain("$ curl -H");
+    expect(html).toContain("http://127.0.0.1:8080");
+    // Settled error tool calls stay collapsed by default until clicked
+    expect(html).toContain('aria-expanded="false"');
+    expect(redactForStreamerMode("Error connecting to 192.0.2.55 for bob@secret.io", true)).toBe(
+      "Error connecting to •••.•••.•••.••• for b•••@•••",
+    );
     expect(html).toContain(
       'Reading <span class="zenshi-streamer-blur" data-testid="streamer-blur-span">/home/•••/.env</span> for api_key=••••••••',
     );

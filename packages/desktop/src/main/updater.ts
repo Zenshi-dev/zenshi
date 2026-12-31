@@ -17,7 +17,7 @@ import type {
 } from "../shared/contracts.js";
 
 export const DEFAULT_UPDATE_FEED_BASE_URL =
-  "https://github.com/koko2376/zenshi/releases/latest/download" as const;
+  "https://github.com/Zenshi-dev/zenshi/releases/latest/download" as const;
 
 const AUTO_UPDATE_LOG_MAX_BYTES = 2 * 1024 * 1024;
 

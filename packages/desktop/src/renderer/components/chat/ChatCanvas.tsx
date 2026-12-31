@@ -1586,7 +1586,7 @@ export function formatToolCallHeading(toolCall: ToolCallBlock): {
         const clean = val.trim().replace(/\s+/g, " ");
         return {
           verb,
-          target: k === "command" || k === "CommandLine" ? clean : clean,
+          target: k === "command" || k === "CommandLine" ? `$ ${clean}` : clean,
         };
       }
     }

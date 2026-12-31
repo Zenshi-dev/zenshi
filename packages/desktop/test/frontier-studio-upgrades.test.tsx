@@ -1002,7 +1002,7 @@ describe("Frontier Studio UI & Zero-Lag Topology Upgrades", () => {
     );
     expect(aboutHtml).toContain('data-testid="settings-about-app-view"');
     expect(aboutHtml).toContain('data-testid="about-github-star-card"');
-    expect(aboutHtml).toContain("github.com/koko2376/zenshi");
+    expect(aboutHtml).toContain("github.com/Zenshi-dev/zenshi");
     expect(aboutHtml).toContain("点个 Star");
 
     const marketHtml = renderToStaticMarkup(

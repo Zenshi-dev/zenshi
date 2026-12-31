@@ -761,7 +761,7 @@ function createBrowserPreviewBridge(): ZenshiDesktopBridge {
   let updaterState: AppUpdaterState = {
     currentVersion: "0.1.4",
     channel: "stable",
-    feedUrl: "https://github.com/koko2376/zenshi/releases/latest/download/latest.yml",
+    feedUrl: "https://github.com/Zenshi-dev/zenshi/releases/latest/download/latest.yml",
     status: "idle",
     isPackaged: false,
     downloadProgressPct: 0,
@@ -2421,7 +2421,7 @@ function createBrowserPreviewBridge(): ZenshiDesktopBridge {
             const file = ch === "canary" ? "canary.yml" : ch === "beta" ? "beta.yml" : "latest.yml";
             return setUpdaterState({
               channel: ch,
-              feedUrl: `https://github.com/koko2376/zenshi/releases/latest/download/${file}`,
+              feedUrl: `https://github.com/Zenshi-dev/zenshi/releases/latest/download/${file}`,
               status: "idle",
               downloadProgressPct: 0,
               availableRelease: undefined,
@@ -2435,7 +2435,7 @@ function createBrowserPreviewBridge(): ZenshiDesktopBridge {
             const file = ch === "canary" ? "canary.yml" : ch === "beta" ? "beta.yml" : "latest.yml";
             return setUpdaterState({
               channel: ch,
-              feedUrl: `https://github.com/koko2376/zenshi/releases/latest/download/${file}`,
+              feedUrl: `https://github.com/Zenshi-dev/zenshi/releases/latest/download/${file}`,
               status: "up-to-date",
               lastCheckedAt: Date.now(),
               lastError: undefined,

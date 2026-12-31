@@ -7,7 +7,7 @@ import type {
 } from "../shared/contracts.js";
 
 export const DEFAULT_MARKETPLACE_REGISTRY_URL =
-  "https://raw.githubusercontent.com/koko2376/zenshi-plugins/main/index.json";
+  "https://raw.githubusercontent.com/Zenshi-dev/zenshi-plugins/main/index.json";
 
 const ALLOWED_CATEGORIES = new Set<PluginCategory>(["plugin", "skill", "agent", "mcp"]);
 const ALLOWED_SHELVES = new Set<PluginMarketplaceShelf>([

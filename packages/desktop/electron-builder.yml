@@ -75,7 +75,7 @@ extraResources:
 
 publish:
   - provider: github
-    owner: koko2376
+    owner: Zenshi-dev
     repo: zenshi
 
 win:

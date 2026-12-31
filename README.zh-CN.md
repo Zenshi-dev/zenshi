@@ -7,10 +7,10 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/koko2376/zenshi/releases/latest">下载桌面端</a> ·
+  <a href="https://github.com/Zenshi-dev/zenshi/releases/latest">下载桌面端</a> ·
   <a href="#界面预览">界面预览</a> ·
   <a href="#快速开始">快速开始</a> ·
-  <a href="https://github.com/koko2376/zenshi-plugins">插件仓库</a> ·
+  <a href="https://github.com/Zenshi-dev/zenshi-plugins">插件仓库</a> ·
   <a href="./README.md">English</a>
 </p>
 
@@ -19,12 +19,12 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/koko2376/zenshi/releases/latest"><img src="https://img.shields.io/github/v/release/koko2376/zenshi?style=flat-square&color=2563C9" alt="最新版本"/></a>
+  <a href="https://github.com/Zenshi-dev/zenshi/releases/latest"><img src="https://img.shields.io/github/v/release/Zenshi-dev/zenshi?style=flat-square&color=2563C9" alt="最新版本"/></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/license-Apache_2.0-2563C9?style=flat-square" alt="Apache-2.0 协议"/></a>
-  <a href="https://github.com/koko2376/zenshi/stargazers"><img src="https://img.shields.io/github/stars/koko2376/zenshi?style=flat-square&color=111215" alt="GitHub Stars"/></a>
+  <a href="https://github.com/Zenshi-dev/zenshi/stargazers"><img src="https://img.shields.io/github/stars/Zenshi-dev/zenshi?style=flat-square&color=111215" alt="GitHub Stars"/></a>
 </p>
 
-**下载安装**：前往 [GitHub Releases](https://github.com/koko2376/zenshi/releases/latest) 直接获取 Windows（`.exe` 安装版与便携版）、macOS（Apple Silicon `.dmg` / `.zip`）或 Linux（`.AppImage` / `.deb`）安装包。每个版本均预打包编译好的 Rust `zenshi-native` 原生组件，并支持应用内流式自动更新，无需自行编译。
+**下载安装**：前往 [GitHub Releases](https://github.com/Zenshi-dev/zenshi/releases/latest) 直接获取 Windows（`.exe` 安装版与便携版）、macOS（Apple Silicon `.dmg` / `.zip`）或 Linux（`.AppImage` / `.deb`）安装包。每个版本均预打包编译好的 Rust `zenshi-native` 原生组件，并支持应用内流式自动更新，无需自行编译。
 
 ## 界面预览
 
@@ -53,7 +53,7 @@
 | 多协议模型路由与容灾 | 统一流式中间层，双向适配 OpenAI Chat、OpenAI Responses、Anthropic Messages 与 Gemini 四种协议。支持单供应商配置多个 API Key 轮换与独立冷却、429/5xx 自动切换备用节点、多种路由策略、实时悬浮路由追踪 HUD 与流式密钥脱敏。 |
 | 蜂群与子智能体协作 | 启动相互隔离的并行子智能体，可为不同子智能体单独指定模型与思考档位；也可开启多智能体 Swarm 协作，提供共享消息板、实时拓扑图与 Git Worktree 分支隔离。 |
 | 差异预览撤销与系统沙箱 | 在任意一条用户消息上点击“撤销到此处”，弹窗预览受影响的新增、修改和删除文件及只读 Diff，可选择只回退对话或连同工作区文件一并还原，并将原消息和附件填回输入框。内置 Rust（`crates/zenshi-native`）提供操作系统级写隔离沙箱与常驻 `glob` / `grep` / 代码符号索引。 |
-| 插件、技能与 MCP | 提供版本化 `apiVersion: "1.0"` 插件 SDK，开放 `request:beforeSend`、`context:transform`、`turn:before`、`turn:after`、自定义工具与斜杠命令。可将本地 `.ts` 脚本放入 `.zenshi/extensions/` 后执行 `/reload` 热加载，也可从[插件市场仓库](https://github.com/koko2376/zenshi-plugins)安装签名 `.lpkg` 插件、接入 MCP Server，或使用内置的 16 个技能。 |
+| 插件、技能与 MCP | 提供版本化 `apiVersion: "1.0"` 插件 SDK，开放 `request:beforeSend`、`context:transform`、`turn:before`、`turn:after`、自定义工具与斜杠命令。可将本地 `.ts` 脚本放入 `.zenshi/extensions/` 后执行 `/reload` 热加载，也可从[插件市场仓库](https://github.com/Zenshi-dev/zenshi-plugins)安装签名 `.lpkg` 插件、接入 MCP Server，或使用内置的 16 个技能。 |
 | 桌面工具与主播隐私模式 | 内置沙箱预览浏览器、多标签代码编辑器、持久化终端、定时任务、语音输入、30 种语言与浅色 / 樱花粉 / 深色主题。开启主播模式后，自动隐藏密钥、邮箱与 IP，并对本机路径、文件名和用户名做悬停可见的轻量模糊打码。 |
 | 资源占用 | 基础系统提示词严格控制在 1,000 Token 以内（CI 门禁校验），桌面端 4 进程空闲总内存约 237 MB，Windows 安装包约 94 MB，Sidecar 差量热更新约 210 KB。具体架构与实测项见 [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md)。 |
 
@@ -73,7 +73,7 @@
 
 ### 直接使用桌面端
 
-前往 [GitHub Releases](https://github.com/koko2376/zenshi/releases/latest) 下载对应系统安装包，打开后填入任意模型服务商 API Key（或连接本地 Ollama），选择工作目录即可开始使用。
+前往 [GitHub Releases](https://github.com/Zenshi-dev/zenshi/releases/latest) 下载对应系统安装包，打开后填入任意模型服务商 API Key（或连接本地 Ollama），选择工作目录即可开始使用。
 
 ### 从源码运行
 

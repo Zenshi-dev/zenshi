@@ -71,7 +71,7 @@ describe("v0.1.2 sidecar, updater, and key-selection regressions", () => {
 
   it("points default updater feed to GitHub Releases and picks platform-specific manifests", () => {
     expect(DEFAULT_UPDATE_FEED_BASE_URL).toBe(
-      "https://github.com/koko2376/zenshi/releases/latest/download",
+      "https://github.com/Zenshi-dev/zenshi/releases/latest/download",
     );
     expect(channelManifestFilename("stable", "win32")).toBe("latest.yml");
     expect(channelManifestFilename("stable", "darwin")).toBe("latest-mac.yml");

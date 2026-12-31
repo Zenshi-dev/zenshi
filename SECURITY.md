@@ -16,7 +16,7 @@ Security fixes are backported and released on the latest `0.1.x` minor line:
 If you discover a security vulnerability in Zenshi — including sandbox escape, credential/API-key leakage, Electron IPC/preload isolation bypass, plugin host privilege escalation, or update verification issues — please report it privately using one of the following channels:
 
 1. **GitHub Private Vulnerability Reporting (Preferred):**
-   Open a private security advisory at https://github.com/koko2376/zenshi/security/advisories/new
+   Open a private security advisory at https://github.com/Zenshi-dev/zenshi/security/advisories/new
 2. **Email:**
    Send an encrypted or plain-text report to `kokozenshii0308@gmail.com` with subject `[SECURITY] Zenshi: <brief summary>`.
 

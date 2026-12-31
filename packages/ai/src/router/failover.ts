@@ -39,7 +39,7 @@ import type {
 
 export const ZENSHI_CLIENT_USER_AGENT = "Zenshi/0.1.13";
 export const ZENSHI_CLIENT_TITLE = "Zenshi";
-export const ZENSHI_CLIENT_REFERER = "https://github.com/koko2376/zenshi";
+export const ZENSHI_CLIENT_REFERER = "https://github.com/Zenshi-dev/zenshi";
 
 export interface BeforeSendRequestContext {
   readonly providerId: string;

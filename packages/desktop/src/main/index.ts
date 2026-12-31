@@ -4944,6 +4944,9 @@ class DesktopMainRuntime {
         if (patch.appearance?.appIcon) {
           this.applyAppIcon(patch.appearance.appIcon);
         }
+        if (patch.appearance?.locale !== undefined) {
+          this.refreshTrayContextMenu();
+        }
         if (patch.appearance?.keepAwake !== undefined) {
           this.syncPowerSaveBlocker();
         }
@@ -5300,12 +5303,46 @@ class DesktopMainRuntime {
     }
   }
 
+  private isZhUi(): boolean {
+    const uiLocale = this.workspace.getSettings().appearance.locale;
+    return (
+      uiLocale === "zh-CN" ||
+      uiLocale === "zh-TW" ||
+      ((!uiLocale || uiLocale === "system") &&
+        app.getLocale().toLowerCase().startsWith("zh"))
+    );
+  }
+
   private focusMainWindow(): void {
     if (!this.mainWindow || this.mainWindow.isDestroyed()) {
       this.createMainWindow();
     }
+    if (this.mainWindow?.isMinimized()) {
+      this.mainWindow.restore();
+    }
     this.mainWindow?.show();
     this.mainWindow?.focus();
+  }
+
+  private dispatchMenuAction(
+    action:
+      | "open-settings"
+      | "open-about"
+      | "new-conversation"
+      | "toggle-sidebar"
+      | "toggle-aux"
+      | "command-palette",
+  ): void {
+    this.focusMainWindow();
+    const win = this.mainWindow;
+    if (!win || win.isDestroyed()) return;
+    if (win.webContents.isLoading()) {
+      win.webContents.once("did-finish-load", () => {
+        this.emitEvent({ type: "app:menuAction", payload: { action } });
+      });
+      return;
+    }
+    this.emitEvent({ type: "app:menuAction", payload: { action } });
   }
 
   private installMacApplicationMenu(): void {
@@ -5319,10 +5356,7 @@ class DesktopMainRuntime {
           | "toggle-sidebar"
           | "toggle-aux"
           | "command-palette",
-      ) => {
-        this.focusMainWindow();
-        this.emitEvent({ type: "app:menuAction", payload: { action } });
-      };
+      ) => this.dispatchMenuAction(action);
 
       const template: Electron.MenuItemConstructorOptions[] = [
         {
@@ -5429,6 +5463,47 @@ class DesktopMainRuntime {
     }
   }
 
+  private refreshTrayContextMenu(): void {
+    if (!this.tray || this.tray.isDestroyed()) return;
+    const isZh = this.isZhUi();
+    this.tray.setContextMenu(
+      Menu.buildFromTemplate([
+        {
+          label: isZh ? "显示 Zenshi" : "Show Zenshi",
+          click: () => this.focusMainWindow(),
+        },
+        {
+          label: isZh ? "新建对话" : "New Conversation",
+          click: () => this.dispatchMenuAction("new-conversation"),
+        },
+        { type: "separator" },
+        {
+          label: isZh ? "设置…" : "Settings…",
+          click: () => this.dispatchMenuAction("open-settings"),
+        },
+        {
+          label: isZh ? "检查更新…" : "Check for Updates…",
+          click: () => {
+            this.dispatchMenuAction("open-about");
+            void this.updater.checkForUpdates().catch(() => undefined);
+          },
+        },
+        {
+          label: isZh ? "关于 Zenshi" : "About Zenshi",
+          click: () => this.dispatchMenuAction("open-about"),
+        },
+        { type: "separator" },
+        {
+          label: isZh ? "退出 Zenshi" : "Quit Zenshi",
+          click: () => {
+            this.markExplicitQuit();
+            app.quit();
+          },
+        },
+      ]),
+    );
+  }
+
   private ensureSystemTray(): void {
     if (this.tray) return;
     const activeIcon = this.workspace.getSettings().appearance.appIcon ?? "portrait-light";
@@ -5439,40 +5514,9 @@ class DesktopMainRuntime {
       if (img.isEmpty()) return;
       const tray = new Tray(img);
       tray.setToolTip("Zenshi");
-      tray.setContextMenu(
-        Menu.buildFromTemplate([
-          {
-            label: "Show Zenshi",
-            click: () => {
-              if (!this.mainWindow || this.mainWindow.isDestroyed()) {
-                this.createMainWindow();
-                return;
-              }
-              if (this.mainWindow.isMinimized()) this.mainWindow.restore();
-              this.mainWindow.show();
-              this.mainWindow.focus();
-            },
-          },
-          { type: "separator" },
-          {
-            label: "Quit Zenshi",
-            click: () => {
-              this.markExplicitQuit();
-              app.quit();
-            },
-          },
-        ]),
-      );
-      tray.on("click", () => {
-        if (!this.mainWindow || this.mainWindow.isDestroyed()) {
-          this.createMainWindow();
-          return;
-        }
-        if (this.mainWindow.isMinimized()) this.mainWindow.restore();
-        this.mainWindow.show();
-        this.mainWindow.focus();
-      });
       this.tray = tray;
+      this.refreshTrayContextMenu();
+      tray.on("click", () => this.focusMainWindow());
     } catch {
       // Headless / CI environment without system tray support
     }

@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Releases / 下载最新版本
+    url: https://github.com/koko2376/zenshi/releases
+    about: 提交 Bug 前请先确认是否已升级到最新的 Zenshi 版本。
+  - name: Plugin Registry / 插件市场与插件文档
+    url: https://github.com/koko2376/zenshi-plugins
+    about: 查看官方与社区插件目录，或提交自定义插件。

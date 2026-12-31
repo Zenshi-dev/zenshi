@@ -1,0 +1,37 @@
+name: Feature Request / 功能建议
+description: 为 Zenshi 提出新功能、体验改进或插件接口需求
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: 当前使用的 Zenshi 版本 / Current Version
+      description: 可在「设置 → 关于 Zenshi」中查看
+      placeholder: 例如 v0.1.14
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: 使用场景与痛点 / Problem or motivation
+      description: 这个需求想解决什么实际问题？
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 期望方案 / Proposed solution
+      description: 你期望的交互方式、配置或接口形态是什么？
+    validations:
+      required: true
+
+  - type: textarea
+    id: context
+    attributes:
+      label: 补充说明 / Additional context
+      description: 截图、草图或其他参考信息（选填）
+    validations:
+      required: false

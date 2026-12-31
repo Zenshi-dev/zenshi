@@ -528,20 +528,6 @@ export function TitleBar({
                         <span>{isZh ? "打开文件夹…" : "Open Folder…"}</span>
                       </button>
                     ) : null}
-                    {onOpenSettings ? (
-                      <button
-                        type="button"
-                        role="menuitem"
-                        onClick={() => {
-                          setBrandMenuOpen(false);
-                          onOpenSettings();
-                        }}
-                        className="flex h-8 w-full items-center gap-2 rounded-md px-2.5 text-left text-zenshi-fg transition-colors duration-150 hover:bg-[var(--zenshi-hover)] motion-reduce:transition-none"
-                      >
-                        <Settings className="h-3.5 w-3.5 text-zenshi-muted" aria-hidden="true" />
-                        <span>{t("sidebar.settings")}</span>
-                      </button>
-                    ) : null}
                     <div className="my-1 border-t border-zenshi-border" />
                     <button
                       type="button"
@@ -619,6 +605,31 @@ export function TitleBar({
                   </div>
                 ) : null}
               </div>
+
+              <div className="my-1 border-t border-zenshi-border" />
+
+              {/* 设置 */}
+              {onOpenSettings ? (
+                <button
+                  type="button"
+                  role="menuitem"
+                  data-testid="brand-menu-settings"
+                  onMouseEnter={() => setBrandSubmenu(null)}
+                  onClick={() => {
+                    setBrandMenuOpen(false);
+                    onOpenSettings();
+                  }}
+                  className="flex h-8 w-full items-center justify-between rounded-md px-2.5 text-left text-zenshi-fg transition-colors duration-150 hover:bg-[var(--zenshi-hover)] motion-reduce:transition-none"
+                >
+                  <span className="inline-flex items-center gap-2">
+                    <Settings className="h-3.5 w-3.5 text-zenshi-muted" aria-hidden="true" />
+                    <span>{t("sidebar.settings")}</span>
+                  </span>
+                  <span className="font-mono text-[11px] text-zenshi-muted">
+                    {formatShortcut("Mod+,", isMac)}
+                  </span>
+                </button>
+              ) : null}
 
               <div className="my-1 border-t border-zenshi-border" />
 

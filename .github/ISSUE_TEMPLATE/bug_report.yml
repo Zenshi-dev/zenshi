@@ -1,0 +1,73 @@
+name: Bug Report / 问题反馈
+description: 报告 Zenshi 的缺陷或异常行为（需填写版本号）
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈问题！请务必填写**当前版本号**与**操作系统**，并在提交前确认已在最新版本复现。
+        可在应用内 **设置 → 关于 Zenshi** 或左上角菜单中查看当前版本号。
+
+  - type: input
+    id: version
+    attributes:
+      label: Zenshi 版本号 / Zenshi Version
+      description: 请填写你当前运行的具体版本号（可在「设置 → 关于 Zenshi」中查看）
+      placeholder: 例如 v0.1.14
+    validations:
+      required: true
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: 操作系统 / Operating System
+      description: 你运行 Zenshi 的系统平台与架构
+      options:
+        - Windows 11 (x64)
+        - Windows 10 (x64)
+        - macOS (Apple Silicon / arm64)
+        - macOS (Intel / x64)
+        - Linux (x64)
+        - Linux (arm64)
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: latest_check
+    attributes:
+      label: 版本确认 / Version Verification
+      description: 请先确认不是已在最新版本修复的历史问题
+      options:
+        - label: 我已检查 Releases 或应用内「检查更新」，确认在最新正式版本中仍可复现此问题
+          required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述 / What happened?
+      description: 清晰描述遇到的异常现象，以及你期望的正常行为
+      placeholder: 例如：在切换模型或调整窗口缩放时……
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤 / Steps to reproduce
+      description: 给出稳定复现该问题的操作步骤
+      placeholder: |
+        1. 打开 Zenshi 并进入 ……
+        2. 点击 ……
+        3. 观察到 ……
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: 截图、报错信息或日志 / Screenshots, errors, or logs
+      description: 可直接粘贴截图、报错文本、或 `~/.zenshi/logs/` 中的相关日志（注意脱敏 API Key）
+      placeholder: 粘贴截图或报错内容（选填）
+    validations:
+      required: false

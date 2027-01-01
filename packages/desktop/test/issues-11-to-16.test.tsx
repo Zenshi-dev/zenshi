@@ -135,10 +135,10 @@ describe("Issues #11–#16 regressions", () => {
       ),
     );
 
-    expect(html).toContain('data-testid="worked-summary-group"');
-    // Running Write tool card must NOT pop out below the collapsed summary group
+    // Live streaming keeps the outer timeline ungrouped (no flashing/vanishing mid-turn text)
+    // while individual running write/edit tools render as calm collapsed rows instead of diff cards.
+    expect(html).not.toContain('data-testid="worked-summary-group"');
     expect(html).not.toContain('data-testid="studio-file-diff-card"');
-    // Calm single-line live shimmer status IS shown instead
-    expect(html).toContain('data-testid="collapsed-live-step-status"');
+    expect(html).toContain("src/new-file.ts");
   });
 });

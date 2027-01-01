@@ -1780,10 +1780,14 @@ export function partitionTurnSegments(
     };
   }
 
-  if (options.isActiveStreaming && options.hasRunningWorkTool) {
+  // While streaming, keep the outer timeline ungrouped so mid-turn narration never
+  // flashes into view and then vanishes into a collapsed summary when the next tool starts.
+  // Individual thinking blocks and tool groups remain collapsed in place, and once the turn
+  // finishes, everything up through the last action step collapses once into `Worked for`.
+  if (options.isActiveStreaming) {
     return {
-      workSegments: coalesceSegmentRun(resolvedSegments),
-      tailSegments: [],
+      workSegments: [],
+      tailSegments: coalesceSegmentRun(resolvedSegments),
       hasActionStep: true,
     };
   }
@@ -2426,7 +2430,7 @@ function ToolCallsSection({
     for (const tc of toolCalls) {
       if (isStepOrFocusToolName(tc.name)) continue;
       const { verb } = formatToolCallHeading(tc);
-      if (isFileMutationTool(tc, verb)) {
+      if (isFileMutationTool(tc, verb) && !(sessionWorking && tc.status === "running")) {
         out.push({ kind: "diff-card", call: tc });
       } else if (isExplorationToolVerb(verb)) {
         const prev = out[out.length - 1];
@@ -4400,10 +4404,10 @@ const ChatMessageRow = memo(function ChatMessageRow({
             }, 0);
             const workErrorCount = workToolCalls.filter(isRealToolError).length;
             const shouldGroupWork =
+              !isActiveStreaming &&
               hasActionStep &&
-              (isActiveStreaming
-                ? workSegments.length >= 1 && workStepCount >= 1
-                : workSegments.length >= 2 && workStepCount >= 2);
+              workSegments.length >= 2 &&
+              workStepCount >= 2;
             const effectiveDurationMs = isActiveStreaming
               ? Math.max(totalTurnDurationMs, Math.max(1000, liveWorkNowMs - msg.createdAt))
               : totalTurnDurationMs;

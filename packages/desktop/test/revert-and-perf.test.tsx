@@ -256,9 +256,12 @@ describe("Conversation Revert UX & Modal", () => {
       </I18nProvider>,
     );
 
-    expect(html).toContain('data-testid="worked-summary-group"');
-    expect(html).toContain("已工作");
-    // Prior completed tool details should be collapsed by default (not expanded raw in the stream)
-    expect(html).not.toContain("rg -n request:beforeSend");
+    // While streaming, outer timeline stays ungrouped so mid-turn narration never flashes & vanishes,
+    // while each thinking block and completed tool card stays collapsed by default.
+    expect(html).not.toContain('data-testid="worked-summary-group"');
+    expect(html).toContain('data-testid="thinking-disclosure"');
+    expect(html).toContain('aria-expanded="false"');
+    // Prior completed tool output details remain collapsed by default
+    expect(html).not.toContain("matched");
   });
 });

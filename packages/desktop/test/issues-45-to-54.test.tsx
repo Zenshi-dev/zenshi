@@ -166,7 +166,7 @@ describe("Issues #45–#54 desktop regressions", () => {
     expect(streamerHtml).toContain(encodeURIComponent("D:\\Workspace\\Demo\\Saved\\My Clips\\flight test.webm"));
   });
 
-  it("#46: ChatCanvas keeps intermediate text folded while a tool call is running and App flushes deltas before tool/message boundaries", () => {
+  it("#46: mid-turn narration stays visible while streaming (never flashes/vanishes), folds once on completion, and App flushes deltas cleanly", () => {
     const now = Date.now();
     const runningSession: SessionDetail = {
       summary: makeSessionSummary({ status: "working" }),
@@ -178,7 +178,7 @@ describe("Issues #45–#54 desktop regressions", () => {
           id: "a1",
           parentId: "u1",
           role: "assistant",
-          content: "INTERMEDIATE_NARRATION_MUST_STAY_FOLDED",
+          content: "MID_TURN_NARRATION_STAYS_VISIBLE",
           toolCalls: [
             {
               id: "tc-run-1",
@@ -191,7 +191,7 @@ describe("Issues #45–#54 desktop regressions", () => {
           ],
           segments: [
             { id: "seg-1", kind: "tools", toolCallIds: ["tc-run-1"] },
-            { id: "seg-2", kind: "text", content: "INTERMEDIATE_NARRATION_MUST_STAY_FOLDED" },
+            { id: "seg-2", kind: "text", content: "MID_TURN_NARRATION_STAYS_VISIBLE" },
           ],
           createdAt: now - 4000,
         },
@@ -215,16 +215,17 @@ describe("Issues #45–#54 desktop regressions", () => {
         }),
       ),
     );
-    expect(htmlWhileRunning).not.toContain("INTERMEDIATE_NARRATION_MUST_STAY_FOLDED");
+    expect(htmlWhileRunning).not.toContain('data-testid="worked-summary-group"');
+    expect(htmlWhileRunning).toContain("MID_TURN_NARRATION_STAYS_VISIBLE");
 
     const doneSession: SessionDetail = {
       ...runningSession,
-      summary: makeSessionSummary({ status: "working" }),
+      summary: makeSessionSummary({ status: "idle" }),
       messages: [
         runningSession.messages[0]!,
         {
           ...runningSession.messages[1]!,
-          content: "FINAL_VISIBLE_ANSWER_OUTSIDE_FOLD",
+          content: "MID_TURN_NARRATION_STAYS_VISIBLE FINAL_VISIBLE_ANSWER_OUTSIDE_FOLD",
           toolCalls: [
             {
               id: "tc-run-1",
@@ -236,10 +237,22 @@ describe("Issues #45–#54 desktop regressions", () => {
               durationMs: 42,
               startedAt: now - 1500,
             },
+            {
+              id: "tc-run-2",
+              name: "read",
+              argsSummary: "path=tsconfig.json",
+              argsJson: '{"path":"tsconfig.json"}',
+              status: "done",
+              output: "{}",
+              durationMs: 18,
+              startedAt: now - 900,
+            },
           ],
           segments: [
             { id: "seg-1", kind: "tools", toolCallIds: ["tc-run-1"] },
-            { id: "seg-2", kind: "text", content: "FINAL_VISIBLE_ANSWER_OUTSIDE_FOLD" },
+            { id: "seg-2", kind: "text", content: "MID_TURN_NARRATION_STAYS_VISIBLE" },
+            { id: "seg-3", kind: "tools", toolCallIds: ["tc-run-2"] },
+            { id: "seg-4", kind: "text", content: "FINAL_VISIBLE_ANSWER_OUTSIDE_FOLD" },
           ],
         },
       ],
@@ -262,6 +275,8 @@ describe("Issues #45–#54 desktop regressions", () => {
         }),
       ),
     );
+    expect(htmlAfterToolDone).toContain('data-testid="worked-summary-group"');
+    expect(htmlAfterToolDone).not.toContain("MID_TURN_NARRATION_STAYS_VISIBLE");
     expect(htmlAfterToolDone).toContain("FINAL_VISIBLE_ANSWER_OUTSIDE_FOLD");
 
     const appSrc = readFileSync(resolve(__dirname, "../src/renderer/App.tsx"), "utf8");

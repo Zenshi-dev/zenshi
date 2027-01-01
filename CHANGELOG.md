@@ -3,6 +3,11 @@
 All notable changes to Zenshi are documented in this file.
 Full release downloads and platform installers are published on [GitHub Releases](https://github.com/Zenshi-dev/zenshi/releases).
 
+## [0.1.30] - 2027-01-01
+
+### Fixed
+- **Zero-Flash Streaming Timeline & Settle-Time Work Folding:** Kept the outer assistant timeline ungrouped while a turn is actively streaming so mid-turn narration never flashes into view and then vanishes into a collapsed summary when the next tool starts. Individual thinking blocks, tool calls, and in-flight file mutations stay cleanly collapsed as compact single-line rows during execution, and all intermediate work collapses once into `Worked for` after the turn completes (leaving the final answer unbroken outside).
+
 ## [0.1.29] - 2027-01-01
 
 ### Fixed

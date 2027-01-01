@@ -11,6 +11,7 @@ import {
   scanMemoryThreat,
   USER_MEMORY_CHAR_LIMIT,
 } from "../src/sdk.js";
+import { MAX_CONSOLIDATION_FAILURES_PER_TURN } from "../src/knowledge-tools.js";
 
 const tempDirs: string[] = [];
 function makeTempDir(prefix: string): string {
@@ -386,5 +387,51 @@ describe("Proactive persistent memory (USER.md & MEMORY.md) & budget governance"
     expect(auditRaw).toContain('"source":"background-curator"');
 
     await handle.close();
+  });
+
+  it("trips the consolidation failure circuit breaker after 3 failed mutations and resets on success or new turn", async () => {
+    expect(MAX_CONSOLIDATION_FAILURES_PER_TURN).toBe(3);
+    const cwd = makeTempDir("zenshi-mem-cb-cwd-");
+    const homeDir = makeTempDir("zenshi-mem-cb-home-");
+    const handle = createKnowledgeToolset({
+      sessionId: "sess-mem-cb",
+      cwd,
+      homeDir,
+    });
+    const memTool = handle.tools.find((t) => t.schema.name === "memory")!;
+    const ctx = { sessionId: "sess-mem-cb", toolCallId: "tc-cb", cwd };
+
+    // First 3 failing mutations return actionable errors
+    for (let i = 1; i <= 3; i += 1) {
+      const fail = await memTool.execute(
+        { target: "project", action: "patch", match: `missing-${i}`, entry: "updated" },
+        ctx,
+      );
+      expect(fail.isError).toBe(true);
+    }
+
+    // 4th mutation attempt trips circuit breaker with terminal non-error stop signal
+    const tripped = await memTool.execute(
+      { target: "project", action: "patch", match: "missing-4", entry: "updated" },
+      ctx,
+    );
+    expect(tripped.isError).toBe(false);
+    expect(tripped.content).toContain("Memory update failed 3 times in this turn.");
+    expect(tripped.content).toContain("Stop retrying memory calls");
+    expect(tripped.metadata?.["done"]).toBe(true);
+    expect(tripped.metadata?.["circuitBreakerOpen"]).toBe(true);
+
+    // Read remains allowed while breaker is open
+    const readRes = await memTool.execute({ target: "project", action: "read" }, ctx);
+    expect(readRes.isError).toBe(false);
+
+    // Resetting for a new turn allows mutations again
+    handle.resetConsolidationFailures();
+    const okRes = await memTool.execute(
+      { target: "project", action: "add", entry: "Verified build command: pnpm.cmd build" },
+      ctx,
+    );
+    expect(okRes.isError).toBe(false);
+    expect(fs.existsSync(path.join(cwd, ".zenshi", "MEMORY.md"))).toBe(true);
   });
 });

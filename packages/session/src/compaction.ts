@@ -25,6 +25,74 @@ export const DEFAULT_RESERVE_TOKENS = 16_384;
 export const DEFAULT_KEEP_RECENT_TOKENS = 20_000;
 
 /**
+ * Default character budget for the deterministic post-compaction Anchor Index section.
+ */
+export const ANCHOR_INDEX_BUDGET_CHARS = 4_000;
+
+/**
+ * Canonical Markdown heading used for the deterministic Anchor Index section.
+ */
+export const ANCHOR_INDEX_HEADING = "## Anchor Index (exact identifiers)";
+
+/**
+ * Identifier category harvested deterministically into the Anchor Index.
+ */
+export type AnchorCategory =
+  | "pr"
+  | "commit"
+  | "branch"
+  | "file"
+  | "error"
+  | "handle"
+  | "url";
+
+/**
+ * Ranked identifier entry stored inside the deterministic Anchor Index.
+ */
+export interface AnchorEntry {
+  readonly category: AnchorCategory;
+  readonly value: string;
+  readonly count: number;
+}
+
+/**
+ * Options for `buildAnchorIndex()`.
+ */
+export interface BuildAnchorIndexOptions {
+  /** Maximum characters allocated to the formatted Anchor Index section (default: `4000`). */
+  readonly budgetChars?: number;
+  /** Prior anchor entries carried forward from the previous compaction summary. */
+  readonly carried?: readonly AnchorEntry[];
+}
+
+/**
+ * Options for `computeCompactionPolicy()`.
+ */
+export interface CompactionPolicyOptions {
+  /** Model maximum context window in tokens. */
+  readonly contextWindow: number;
+  /** Request output token reservation (`maxOutputTokens`), or `0` when omitted. */
+  readonly outputReserve?: number;
+  /** Configured headroom reserve beyond output reservation (default: `DEFAULT_RESERVE_TOKENS`). */
+  readonly reserveTokens?: number;
+  /** Optional proactive trigger ratio against `effectiveWindow` (default: `0.8`). */
+  readonly thresholdRatio?: number;
+}
+
+/**
+ * Output-reservation-aware compaction thresholds derived for a model request.
+ */
+export interface CompactionPolicy {
+  readonly contextWindow: number;
+  readonly outputReserve: number;
+  readonly effectiveWindow: number;
+  readonly headroom: number;
+  readonly triggerTokens: number;
+  readonly reserveTokens: number;
+  readonly tailBudget: number;
+}
+
+/**
  * Structural message shape accepted by `estimateTokens` (satisfied by both `MessageEntry` and `ContextMessage`).
  */
 export interface TokenEstimableMessage {
@@ -254,6 +322,73 @@ export function estimateTextTokens(text: string): number {
   }
 
   return Math.max(1, Math.ceil(units));
+}
+
+/**
+ * Computes an output-reservation-aware compaction policy from the model context window,
+ * optional request `maxOutputTokens` reservation, and configured headroom reserve.
+ */
+export function computeCompactionPolicy(
+  options: CompactionPolicyOptions,
+): CompactionPolicy {
+  const contextWindow =
+    Number.isFinite(options.contextWindow) && options.contextWindow > 0
+      ? Math.floor(options.contextWindow)
+      : 0;
+  if (contextWindow === 0) {
+    return {
+      contextWindow: 0,
+      outputReserve: 0,
+      effectiveWindow: 0,
+      headroom: 0,
+      triggerTokens: 0,
+      reserveTokens: 0,
+      tailBudget: 0,
+    };
+  }
+
+  const rawOutputReserve =
+    options.outputReserve !== undefined && Number.isFinite(options.outputReserve)
+      ? Math.floor(options.outputReserve)
+      : 0;
+  const outputReserve =
+    rawOutputReserve > 0 && rawOutputReserve < contextWindow ? rawOutputReserve : 0;
+  const effectiveWindow = contextWindow - outputReserve;
+
+  const configuredReserve =
+    options.reserveTokens !== undefined && Number.isFinite(options.reserveTokens)
+      ? Math.floor(options.reserveTokens)
+      : DEFAULT_RESERVE_TOKENS;
+  const headroom = Math.min(65_536, Math.max(0, configuredReserve));
+
+  const ratio =
+    options.thresholdRatio !== undefined &&
+    Number.isFinite(options.thresholdRatio) &&
+    options.thresholdRatio > 0 &&
+    options.thresholdRatio <= 1
+      ? options.thresholdRatio
+      : 0.8;
+
+  const triggerTokens =
+    effectiveWindow > headroom
+      ? Math.max(1, Math.min(Math.floor(effectiveWindow * ratio), effectiveWindow - headroom))
+      : Math.max(1, Math.floor(effectiveWindow * 0.85));
+
+  const reserveTokens = Math.max(0, contextWindow - triggerTokens);
+  const tailBudget = Math.max(
+    Math.min(10_000, Math.floor(triggerTokens * 0.5)),
+    Math.min(25_000, Math.floor(contextWindow * 0.025), Math.floor(triggerTokens * 0.5)),
+  );
+
+  return {
+    contextWindow,
+    outputReserve,
+    effectiveWindow,
+    headroom,
+    triggerTokens,
+    reserveTokens,
+    tailBudget,
+  };
 }
 
 /**
@@ -735,8 +870,294 @@ export async function runCompaction(
   if (signal?.aborted) {
     throw createCompactionAbortError(signal);
   }
-  const entry = createCompactionEntry(preparation, summary, options);
+  const carriedAnchors =
+    preparation.previousSummary !== null
+      ? parseAnchorIndexEntries(extractAnchorIndexSection(preparation.previousSummary))
+      : [];
+  const compactedSourceText = preparation.entriesToSummarize
+    .map((e) => renderMessageForCompaction(e, false))
+    .join("\n");
+  const anchorIndex = buildAnchorIndex(compactedSourceText, { carried: carriedAnchors });
+  const cleanedSummary = stripAnchorIndexSection(summary).trim();
+  const finalSummary =
+    anchorIndex.length > 0
+      ? cleanedSummary.length > 0
+        ? `${cleanedSummary}\n\n${anchorIndex}`
+        : anchorIndex
+      : cleanedSummary;
+  const entry = createCompactionEntry(preparation, finalSummary, options);
   return { preparation, entry };
+}
+
+const ANCHOR_CATEGORY_ORDER: readonly AnchorCategory[] = [
+  "pr",
+  "commit",
+  "branch",
+  "file",
+  "error",
+  "handle",
+  "url",
+];
+
+const ANCHOR_PATTERNS: readonly { readonly category: AnchorCategory; readonly regex: RegExp }[] = [
+  { category: "pr", regex: /#\d{3,6}\b/g },
+  { category: "commit", regex: /\b[0-9a-f]{9,40}\b/g },
+  {
+    category: "branch",
+    regex: /\b(?:fix|feat|docs|refactor|chore|salvage|ent)\/[A-Za-z0-9._/-]{3,60}/g,
+  },
+  {
+    category: "file",
+    regex: /\b[\w./-]+\/[\w.-]+\.(?:py|ts|tsx|js|jsx|mjs|rs|go|md|yaml|yml|json|toml|sh)\b/g,
+  },
+  {
+    category: "error",
+    regex: /\b(?:[A-Z][a-zA-Z]*Error|Exception|ENOSPC|EACCES|SIGKILL|Traceback)\b[^\n]{0,90}/g,
+  },
+  { category: "handle", regex: /@[A-Za-z0-9-]{3,30}\b/g },
+  { category: "url", regex: /https?:\/\/[^\s)"']{10,110}/g },
+];
+
+const ANCHOR_LABEL_TO_CATEGORY: Readonly<Record<string, AnchorCategory>> = {
+  pr: "pr",
+  prs: "pr",
+  commit: "commit",
+  commits: "commit",
+  branch: "branch",
+  branches: "branch",
+  file: "file",
+  files: "file",
+  error: "error",
+  errors: "error",
+  handle: "handle",
+  handles: "handle",
+  url: "url",
+  urls: "url",
+};
+
+const ANCHOR_HEADING_RE = /^## Anchor Index \(exact identifiers\)[ \t]*$/m;
+
+function formatAnchorValue(entry: AnchorEntry): string {
+  return entry.count > 1 ? `${entry.value}(x${entry.count})` : entry.value;
+}
+
+function formatAnchorSection(buckets: ReadonlyMap<AnchorCategory, readonly AnchorEntry[]>): string {
+  const lines: string[] = [];
+  for (const category of ANCHOR_CATEGORY_ORDER) {
+    const items = buckets.get(category);
+    if (!items || items.length === 0) continue;
+    if (category === "error") {
+      for (const item of items) {
+        lines.push(`error: ${formatAnchorValue(item)}`);
+      }
+    } else {
+      lines.push(`${category}: ${items.map(formatAnchorValue).join(", ")}`);
+    }
+  }
+  if (lines.length === 0) return "";
+  return `${ANCHOR_INDEX_HEADING}\n${lines.join("\n")}`;
+}
+
+/**
+ * Extracts the `## Anchor Index (exact identifiers)` section body (if present) from a summary.
+ */
+function extractAnchorIndexSection(text: string): string {
+  const match = ANCHOR_HEADING_RE.exec(text);
+  if (!match) return "";
+  const afterHeading = text.slice(match.index);
+  const bodyStart = afterHeading.indexOf("\n");
+  if (bodyStart === -1) return "";
+  const rest = afterHeading.slice(bodyStart + 1);
+  const nextHeadingMatch = /^##\s+/m.exec(rest);
+  const body = nextHeadingMatch ? rest.slice(0, nextHeadingMatch.index) : rest;
+  return `${ANCHOR_INDEX_HEADING}\n${body.trim()}`;
+}
+
+/**
+ * Removes any existing `## Anchor Index (exact identifiers)` section from a summary body.
+ */
+function stripAnchorIndexSection(text: string): string {
+  let result = text;
+  while (true) {
+    const match = ANCHOR_HEADING_RE.exec(result);
+    if (!match) break;
+    const start = match.index;
+    const afterHeading = result.slice(start + match[0].length);
+    const nextHeadingMatch = /^##\s+/m.exec(afterHeading);
+    const end = nextHeadingMatch
+      ? start + match[0].length + nextHeadingMatch.index
+      : result.length;
+    result = `${result.slice(0, start).trimEnd()}\n\n${result.slice(end).trimStart()}`;
+  }
+  return result.replace(/\n{3,}/g, "\n\n").trim();
+}
+
+function parseAnchorToken(raw: string): { readonly value: string; readonly count: number } | null {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) return null;
+  const countMatch = /\(x(\d+)\)$/.exec(trimmed);
+  if (countMatch?.[1] !== undefined) {
+    const parsedCount = Number.parseInt(countMatch[1], 10);
+    const value = trimmed.slice(0, countMatch.index).trim();
+    if (value.length > 0 && Number.isFinite(parsedCount) && parsedCount > 0) {
+      return { value, count: parsedCount };
+    }
+  }
+  return { value: trimmed, count: 1 };
+}
+
+/**
+ * Parses serialized Anchor Index entries from a formatted `## Anchor Index (exact identifiers)` section.
+ */
+export function parseAnchorIndexEntries(section: string): AnchorEntry[] {
+  if (!section || section.trim().length === 0) return [];
+  const source = ANCHOR_HEADING_RE.test(section) ? extractAnchorIndexSection(section) : section;
+  const entries: AnchorEntry[] = [];
+  for (const rawLine of source.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line === ANCHOR_INDEX_HEADING) continue;
+    const colonIdx = line.indexOf(":");
+    if (colonIdx <= 0) continue;
+    const label = line.slice(0, colonIdx).trim().toLowerCase();
+    const category = ANCHOR_LABEL_TO_CATEGORY[label];
+    if (!category) continue;
+    const payload = line.slice(colonIdx + 1).trim();
+    if (!payload) continue;
+    if (category === "error") {
+      const parsed = parseAnchorToken(payload);
+      if (parsed) {
+        entries.push({ category, value: parsed.value, count: parsed.count });
+      }
+    } else {
+      for (const token of payload.split(/,\s+/)) {
+        const parsed = parseAnchorToken(token);
+        if (parsed) {
+          entries.push({ category, value: parsed.value, count: parsed.count });
+        }
+      }
+    }
+  }
+  return entries;
+}
+
+/**
+ * Deterministically harvests exact technical identifiers from `text` (and optional
+ * `carried` entries from a prior summary), ranks them by frequency then recency, and
+ * allocates the character budget round-robin across categories.
+ */
+export function buildAnchorIndex(
+  text: string,
+  options: BuildAnchorIndexOptions = {},
+): string {
+  const budgetChars = Math.max(
+    0,
+    Math.floor(options.budgetChars ?? ANCHOR_INDEX_BUDGET_CHARS),
+  );
+  if (budgetChars <= ANCHOR_INDEX_HEADING.length) return "";
+
+  interface RankedAnchor {
+    readonly category: AnchorCategory;
+    readonly value: string;
+    count: number;
+    recency: number;
+  }
+
+  const byKey = new Map<string, RankedAnchor>();
+  const carried = options.carried ?? [];
+  for (let i = 0; i < carried.length; i += 1) {
+    const item = carried[i];
+    if (!item || !item.value) continue;
+    const value = item.category === "error" ? item.value.replace(/\s+/g, " ").trim() : item.value.trim();
+    if (!value) continue;
+    const count = Math.max(1, Math.floor(item.count || 1));
+    const key = `${item.category}\0${value}`;
+    const existing = byKey.get(key);
+    if (existing) {
+      existing.count += count;
+      existing.recency = Math.max(existing.recency, -carried.length + i);
+    } else {
+      byKey.set(key, {
+        category: item.category,
+        value,
+        count,
+        recency: -carried.length + i,
+      });
+    }
+  }
+
+  if (text.length > 0) {
+    for (const { category, regex } of ANCHOR_PATTERNS) {
+      const re = new RegExp(regex.source, regex.flags);
+      for (const match of text.matchAll(re)) {
+        const raw = match[0];
+        const value =
+          category === "error"
+            ? raw.replace(/\s+/g, " ").trim()
+            : category === "branch" || category === "url"
+              ? raw.trim().replace(/[.,;:]+$/, "")
+              : raw.trim();
+        if (!value) continue;
+        const pos = match.index ?? 0;
+        const key = `${category}\0${value}`;
+        const existing = byKey.get(key);
+        if (existing) {
+          existing.count += 1;
+          existing.recency = Math.max(existing.recency, pos);
+        } else {
+          byKey.set(key, { category, value, count: 1, recency: pos });
+        }
+      }
+    }
+  }
+
+  if (byKey.size === 0) return "";
+
+  const rankedBuckets = new Map<AnchorCategory, RankedAnchor[]>();
+  for (const cat of ANCHOR_CATEGORY_ORDER) {
+    rankedBuckets.set(cat, []);
+  }
+  for (const item of byKey.values()) {
+    rankedBuckets.get(item.category)?.push(item);
+  }
+  for (const list of rankedBuckets.values()) {
+    list.sort(
+      (a, b) =>
+        b.count - a.count ||
+        b.recency - a.recency ||
+        a.value.localeCompare(b.value),
+    );
+  }
+
+  const selected = new Map<AnchorCategory, AnchorEntry[]>();
+  for (const cat of ANCHOR_CATEGORY_ORDER) {
+    selected.set(cat, []);
+  }
+
+  let bestFormatted = "";
+  let round = 0;
+  while (true) {
+    let sawCandidate = false;
+    let addedInRound = false;
+    for (const cat of ANCHOR_CATEGORY_ORDER) {
+      const list = rankedBuckets.get(cat);
+      if (!list || round >= list.length) continue;
+      sawCandidate = true;
+      const candidate = list[round]!;
+      const target = selected.get(cat)!;
+      target.push({ category: candidate.category, value: candidate.value, count: candidate.count });
+      const formatted = formatAnchorSection(selected);
+      if (formatted.length <= budgetChars) {
+        bestFormatted = formatted;
+        addedInRound = true;
+      } else {
+        target.pop();
+      }
+    }
+    if (!sawCandidate || !addedInRound) break;
+    round += 1;
+  }
+
+  return bestFormatted;
 }
 
 /**

@@ -414,6 +414,7 @@ function collectSessionFiles(searchDirs: readonly string[], activeSessionId: str
 
 export const USER_MEMORY_CHAR_LIMIT = 1_375;
 export const PROJECT_MEMORY_CHAR_LIMIT = 2_200;
+export const MAX_CONSOLIDATION_FAILURES_PER_TURN = 3;
 
 const SECRET_LEAK_PATTERNS: readonly RegExp[] = [
   /\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{20,}\b/,
@@ -845,6 +846,7 @@ export interface CreateKnowledgeToolsetOptions {
 export interface KnowledgeToolsetHandle {
   readonly tools: readonly CoreTool[];
   readonly todoStore: SessionTodoStore;
+  readonly resetConsolidationFailures: () => void;
 }
 
 /**
@@ -864,6 +866,14 @@ export function createKnowledgeToolset(
   if (options.onTodoUpdate) {
     todoStore.addListener(options.onTodoUpdate);
   }
+  let consolidationFailures = 0;
+  const resetConsolidationFailures = (): void => {
+    consolidationFailures = 0;
+  };
+  const recordConsolidationFailure = (result: ToolResult): ToolResult => {
+    consolidationFailures += 1;
+    return result;
+  };
 
   const defaultSearchDirs = [
     ...(options.sessionSearchDirs ?? []),
@@ -1388,6 +1398,19 @@ export function createKnowledgeToolset(
         };
       }
 
+      if (consolidationFailures >= MAX_CONSOLIDATION_FAILURES_PER_TURN) {
+        return {
+          content: `Memory update failed ${MAX_CONSOLIDATION_FAILURES_PER_TURN} times in this turn. Stop retrying memory calls — leave memory unchanged for now and continue responding to the user.`,
+          isError: false,
+          metadata: {
+            target,
+            done: true,
+            circuitBreakerOpen: true,
+            failures: consolidationFailures,
+          },
+        };
+      }
+
       const opsToApply: readonly Record<string, unknown>[] =
         rawOps && rawOps.length > 0
           ? rawOps
@@ -1424,16 +1447,16 @@ export function createKnowledgeToolset(
               : "";
 
         if ((act === "add" || act === "replace" || act === "patch") && !entryRaw) {
-          return {
+          return recordConsolidationFailure({
             content: `Action '${act}' (op #${i + 1}) requires a non-empty 'entry' (or 'new_text') string.`,
             isError: true,
-          };
+          });
         }
 
         if (entryRaw) {
           const threat = scanMemoryThreat(entryRaw);
           if (threat) {
-            return { content: threat, isError: true };
+            return recordConsolidationFailure({ content: threat, isError: true });
           }
         }
 
@@ -1459,14 +1482,17 @@ export function createKnowledgeToolset(
           protectedLines.add(bullet);
         } else if (act === "patch") {
           if (!matchRaw) {
-            return {
+            return recordConsolidationFailure({
               content: `Action 'patch' (op #${i + 1}) requires 'match' or 'old_text'.`,
               isError: true,
-            };
+            });
           }
           const idx = working.findIndex((l) => l.toLowerCase().includes(matchRaw.toLowerCase()));
           if (idx === -1) {
-            return { content: `No memory line matched "${matchRaw}".`, isError: true };
+            return recordConsolidationFailure({
+              content: `No memory line matched "${matchRaw}".`,
+              isError: true,
+            });
           }
           const curLine = working[idx]!;
           const pos = curLine.toLowerCase().indexOf(matchRaw.toLowerCase());
@@ -1476,7 +1502,7 @@ export function createKnowledgeToolset(
               : formatBullet(entryRaw);
           const patchThreat = scanMemoryThreat(patched);
           if (patchThreat) {
-            return { content: patchThreat, isError: true };
+            return recordConsolidationFailure({ content: patchThreat, isError: true });
           }
           const nextLine = formatBullet(patched.replace(/^-\s+/, ""));
           working[idx] = nextLine;
@@ -1484,14 +1510,17 @@ export function createKnowledgeToolset(
           summaryParts.push(`patched "${matchRaw.slice(0, 40)}"`);
         } else if (act === "replace") {
           if (!matchRaw) {
-            return {
+            return recordConsolidationFailure({
               content: `Action 'replace' (op #${i + 1}) requires 'match' substring.`,
               isError: true,
-            };
+            });
           }
           const idx = working.findIndex((l) => l.toLowerCase().includes(matchRaw.toLowerCase()));
           if (idx === -1) {
-            return { content: `No memory line matched "${matchRaw}".`, isError: true };
+            return recordConsolidationFailure({
+              content: `No memory line matched "${matchRaw}".`,
+              isError: true,
+            });
           }
           const nextLine = formatBullet(entryRaw);
           working[idx] = nextLine;
@@ -1499,19 +1528,25 @@ export function createKnowledgeToolset(
           summaryParts.push(`replaced "${matchRaw.slice(0, 40)}"`);
         } else if (act === "remove") {
           if (!matchRaw) {
-            return {
+            return recordConsolidationFailure({
               content: `Action 'remove' (op #${i + 1}) requires 'match' substring.`,
               isError: true,
-            };
+            });
           }
           const filtered = working.filter((l) => !l.toLowerCase().includes(matchRaw.toLowerCase()));
           if (filtered.length === working.length) {
-            return { content: `No memory line matched "${matchRaw}".`, isError: true };
+            return recordConsolidationFailure({
+              content: `No memory line matched "${matchRaw}".`,
+              isError: true,
+            });
           }
           working.splice(0, working.length, ...filtered);
           summaryParts.push(`removed "${matchRaw.slice(0, 40)}"`);
         } else {
-          return { content: `Unsupported memory action "${act}".`, isError: true };
+          return recordConsolidationFailure({
+            content: `Unsupported memory action "${act}".`,
+            isError: true,
+          });
         }
       }
 
@@ -1528,7 +1563,7 @@ export function createKnowledgeToolset(
           nextBody = finalLines.join("\n");
           autoConsolidated = true;
         } else {
-          return {
+          return recordConsolidationFailure({
             content: `Memory character budget exceeded for ${target} (${nextBody.length}/${limitChars} chars). Consolidate, shorten, or remove outdated bullets in a single 'operations' batch instead of truncating.`,
             isError: true,
             metadata: {
@@ -1536,12 +1571,13 @@ export function createKnowledgeToolset(
               usedChars: nextBody.length,
               limitChars,
             },
-          };
+          });
         }
       }
 
       fs.mkdirSync(path.dirname(filePath), { recursive: true });
       fs.writeFileSync(filePath, finalLines.length > 0 ? `${nextBody}\n` : "", "utf8");
+      consolidationFailures = 0;
       const pct = Math.min(100, Math.round((nextBody.length / limitChars) * 100));
       appendMemoryAuditRecord(auditPath, {
         ts: new Date().toISOString(),
@@ -1858,5 +1894,5 @@ export function createKnowledgeToolset(
     tools.push(cronjobManageTool);
   }
 
-  return { tools, todoStore };
+  return { tools, todoStore, resetConsolidationFailures };
 }

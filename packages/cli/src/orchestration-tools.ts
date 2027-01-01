@@ -330,6 +330,7 @@ interface LazySwarmModule {
       readonly name: string;
       readonly brief?: string;
       readonly model?: string;
+      readonly reasoningEffort?: ReasoningEffort;
     }) => void;
     readonly onStateChange?: () => void;
     readonly workerExecutor?: (ctx: {
@@ -337,6 +338,7 @@ interface LazySwarmModule {
       readonly brief: string;
       readonly workspacePath: string;
       readonly model?: string;
+      readonly reasoningEffort?: ReasoningEffort;
       readonly signal: AbortSignal;
       postMessage(text: string): Promise<unknown>;
     }) => Promise<void>;
@@ -1046,9 +1048,9 @@ export function createOrchestrationToolset(
             ? rawModel
             : (options.getSwarmModel?.() || options.getModel());
         const effectiveMaxConcurrentWorkers =
-          options.maxConcurrentWorkers === 0
+          options.maxConcurrentWorkers === undefined || options.maxConcurrentWorkers === 0
             ? Number.MAX_SAFE_INTEGER
-            : Math.max(1, Math.min(100, Math.floor(options.maxConcurrentWorkers ?? 8)));
+            : Math.max(1, Math.floor(options.maxConcurrentWorkers));
         const runtime = new mod.SwarmRuntime({
           repoRoot: resolvedDir,
           stateDir,
@@ -1103,7 +1105,9 @@ export function createOrchestrationToolset(
             const startedAt = enqueued?.startedAt ?? Date.now();
             const workerModel = resolveWorkerModel(wctx.model ?? enqueued?.model);
             const workerEffort =
-              options.getSubagentReasoningEffort?.() ?? options.getReasoningEffort?.();
+              wctx.reasoningEffort ??
+              options.getSubagentReasoningEffort?.() ??
+              options.getReasoningEffort?.();
             const workerTranscript: SubagentTranscriptItem[] = [
               {
                 id: `${workerSubId}_u0`,
@@ -1284,6 +1288,11 @@ export function createOrchestrationToolset(
           description: "Workspace isolation ('share' uses git worktree, 'branch' uses local clone).",
         },
         model: { type: "string", description: "Optional model override." },
+        reasoningEffort: {
+          type: "string",
+          enum: ["none", "low", "medium", "high", "xhigh", "max"],
+          description: "Optional reasoning effort override for added worker(s) (does not change model).",
+        },
         n: { type: "integer", description: "Number of homogeneous workers to spawn." },
         tasks: {
           type: "array",

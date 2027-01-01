@@ -833,7 +833,11 @@ export function scanFileContent(
       const wideParagraphRe = /<p\b([^>]*)>([\s\S]*?)<\/p>/gi;
       while ((m = wideParagraphRe.exec(content)) !== null) {
         const attrs = m[1]!;
-        const innerText = m[2]!.replace(/<[^>]+>/g, "").replace(/\s+/g, " ").trim();
+        const innerText = m[2]!
+          .replace(/<[^>]+>/g, "")
+          .replace(/\{[\s\S]*?\}/g, "")
+          .replace(/\s+/g, " ")
+          .trim();
         if (/\bmax-w-(?:5xl|6xl|7xl|full|none)\b/.test(attrs)) {
           violations.push(
             makeViolation(

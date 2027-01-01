@@ -19,8 +19,8 @@ import {
 } from "@zenshi/ai";
 import {
   buildSessionContext,
+  computeCompactionPolicy,
   createExtractiveSummary,
-  DEFAULT_KEEP_RECENT_TOKENS,
   DEFAULT_RESERVE_TOKENS,
   estimateTextTokens,
   runCompaction,
@@ -583,6 +583,7 @@ export const STRUCTURED_COMPACTION_SYSTEM_PROMPT = [
   "## 9. Next Immediate Step",
   "State the single concrete next action to execute immediately upon resuming, directly aligned with the latest user request.",
   "",
+  "Quote any explicit user-stated safety, architecture, or \"never/always\" rules verbatim in the relevant section rather than paraphrasing them.",
   "If <previous_summary> is provided, merge its still-relevant facts with the newly compacted turns without losing earlier user messages or modified file paths.",
   "If <compact_instructions> is provided, give extra weight and detail to the requested focus area.",
 ].join("\n");
@@ -777,7 +778,12 @@ export async function* runAgentLoop(
   const contextWindow =
     config.contextWindow ?? inferModelCapabilities(model).contextWindow;
   const reserveTokens = config.reserveTokens ?? DEFAULT_RESERVE_TOKENS;
-  const keepRecentTokens = config.keepRecentTokens ?? DEFAULT_KEEP_RECENT_TOKENS;
+  const initialCompactionPolicy = computeCompactionPolicy({
+    contextWindow,
+    outputReserve: config.maxOutputTokens ?? 0,
+    reserveTokens,
+  });
+  const keepRecentTokens = config.keepRecentTokens ?? initialCompactionPolicy.tailBudget;
 
   const stablePrefix =
     config.stablePrefix ??
@@ -888,11 +894,17 @@ export async function* runAgentLoop(
       const estimatedOccupancy =
         preCtx.estimatedTokens + stablePrefix.estimatedTokens + estimateActiveDeferredToolTokens();
       const effectiveContextTokens = Math.max(lastObservedInputTokens, estimatedOccupancy);
+      const turnCompactionPolicy = computeCompactionPolicy({
+        contextWindow,
+        outputReserve: adaptiveMaxOutputTokens ?? 0,
+        reserveTokens,
+      });
+      const turnKeepRecentTokens = config.keepRecentTokens ?? turnCompactionPolicy.tailBudget;
       if (
         shouldCompact({
           contextTokens: effectiveContextTokens,
           contextWindow,
-          reserveTokens,
+          reserveTokens: turnCompactionPolicy.reserveTokens,
         })
       ) {
         const preHook = await config.onBeforeCompaction?.({ reason: "auto" });
@@ -909,7 +921,7 @@ export async function* runAgentLoop(
           let compacted: Awaited<ReturnType<typeof runCompaction>>;
           try {
             compacted = await runCompaction(session.getBranch(), summarizer, {
-              keepRecentTokens,
+              keepRecentTokens: turnKeepRecentTokens,
               preservedPrefixHash: stablePrefix.prefixHash,
               ...(preHook?.customInstructions
                 ? { customInstructions: preHook.customInstructions }

@@ -3,6 +3,20 @@
 All notable changes to Zenshi are documented in this file.
 Full release downloads and platform installers are published on [GitHub Releases](https://github.com/Zenshi-dev/zenshi/releases).
 
+## [0.1.38] - 2027-01-01
+
+### Added
+- **Swarm Worker Reasoning Effort (#89):** Exposed optional `reasoningEffort` (`none` / `low` / `medium` / `high` / `xhigh` / `max`) on `swarm` `add` calls, persisted per member and decoupled from model selection so setting effort never pins or alters the worker model.
+- **Deterministic Compaction Anchor Index:** Added a zero-LLM mechanical anchor index (4,000-char round-robin budget) carrying exact PR/issue numbers, commit SHAs, branches, file paths, errors, handles, and URLs across compactions, paired with verbatim rule preservation guidance in the structured summary prompt.
+- **Output-Reservation-Aware Compaction Policy:** Added `computeCompactionPolicy` to subtract active request output reservations before computing proactive compaction thresholds and recent-tail budgets.
+- **Memory Consolidation Circuit Breaker:** Added a per-turn 3-failure terminal stop on failing memory mutations (reset automatically on each new turn) to prevent repeated retry loops while keeping read/history access intact.
+- **Adaptive Swarm Rate-Limit Backoff & Uncapped Defaults (#91):** Switched Swarm concurrency defaults from `8` to unlimited (`0`), removed artificial `32` / `100` UI and RPC caps, added per-model AIMD throttling that activates only on real `429` / quota responses and recovers automatically after consecutive successes, and surfaced an inline concurrency badge + quick-edit popover in `SwarmTab`.
+
+### Fixed
+- **Streaming Auto-Scroll Reliability (#88):** Separated stick-to-bottom (`70px`) and jump-button (`100px`) thresholds, locked `overflow-anchor: none` while following, guarded programmatic scroll targets, filtered `ctrlKey` / horizontal / nested-container wheel events, and preserved follow state across layout shrink without user intent.
+- **Conversation Prose Width Alignment (#90):** Removed 6 hardcoded `max-w-[65ch]` / `max-w-[68ch]` caps in `ChatCanvas` so prose, lists, and thinking text cleanly follow the configured `--zenshi-col-max` width across all layout presets.
+- **Standard RFC 9110 `User-Agent` Attribution (#92):** Replaced the hardcoded `Zenshi/0.1.13` header with a dynamic `zenshi/{version} (+https://github.com/Zenshi-dev/zenshi)` identity read from package metadata, stopped sending non-standard `X-Title` / `HTTP-Referer` globally by default, and kept `request:beforeSend` plugin overrides intact.
+
 ## [0.1.37] - 2027-01-01
 
 ### Added

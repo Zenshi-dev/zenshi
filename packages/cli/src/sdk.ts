@@ -3135,6 +3135,7 @@ export async function createAgentSession(
   };
 
   const todoStore = new SessionTodoStore(options.onTodoUpdate);
+  let resetMemoryConsolidationFailures: (() => void) | undefined;
   if (options.enableKnowledgeTools ?? Boolean(options.enableOrchestrationTools)) {
     const searchDirs = [
       ...(options.sessionSearchDirs ?? []),
@@ -3155,6 +3156,7 @@ export async function createAgentSession(
         ? { cronBridge: options.cronBridge }
         : {}),
     });
+    resetMemoryConsolidationFailures = knowledge.resetConsolidationFailures;
     for (const kt of knowledge.tools) {
       if (!combinedExtraTools.some((t) => t.schema.name === kt.schema.name)) {
         combinedExtraTools.push(kt);
@@ -5313,6 +5315,7 @@ export async function createAgentSession(
     text: string,
     opts?: { readonly signal?: AbortSignal; readonly images?: readonly PromptImageInput[] },
   ): AsyncGenerator<AgentEvent, AgentRunSummary, void> {
+    resetMemoryConsolidationFailures?.();
     const prepared = await prepareSlashOrPrompt(text, opts?.signal);
     if (prepared.mode === "local") {
       const summary = makeLocalSummary(prepared.output);

@@ -830,6 +830,12 @@ const messages: Readonly<Record<string, string>> = Object.freeze({
   "swarm.topology.activeOnlyAllActive": "Skrýt zastavené, offline a nečinné členy bez přímých zmínek (všichni jsou aktivní)",
   "swarm.topology.expandAll": "Rozbalit @all",
   "swarm.topology.expandAllTooltip": "Vykreslit zprávy @all jako přerušované hrany ke všem členům",
-  "swarm.topology.expandAllEmpty": "Na nástěnce nejsou žádné zprávy @all"
+  "swarm.topology.expandAllEmpty": "Na nástěnce nejsou žádné zprávy @all",
+  "swarm.concurrency.unlimited": "Unlimited",
+  "swarm.concurrency.cap": "Cap {count}",
+  "swarm.concurrency.title": "Parallel concurrency cap",
+  "swarm.concurrency.hint": "0 or blank = unlimited. 429 backoff stays active.",
+  "swarm.concurrency.save": "Apply",
+  "swarm.concurrency.openSettings": "Settings",
 });
 export default messages;

@@ -830,6 +830,12 @@ const messages: Readonly<Record<string, string>> = Object.freeze({
   "swarm.topology.activeOnlyAllActive": "Dölj stoppade, offline- och vilande medlemmar utan direkta omnämnanden (alla är aktiva)",
   "swarm.topology.expandAll": "Expandera @all",
   "swarm.topology.expandAllTooltip": "Rita @all-utskick som streckade linjer till varje medlem",
-  "swarm.topology.expandAllEmpty": "Inga @all-utskick på tavlan"
+  "swarm.topology.expandAllEmpty": "Inga @all-utskick på tavlan",
+  "swarm.concurrency.unlimited": "Unlimited",
+  "swarm.concurrency.cap": "Cap {count}",
+  "swarm.concurrency.title": "Parallel concurrency cap",
+  "swarm.concurrency.hint": "0 or blank = unlimited. 429 backoff stays active.",
+  "swarm.concurrency.save": "Apply",
+  "swarm.concurrency.openSettings": "Settings",
 });
 export default messages;

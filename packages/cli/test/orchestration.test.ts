@@ -365,4 +365,81 @@ describe("Orchestration tools: Subagents, Swarm, AskQuestion & Background Tasks"
     expect(expanded.expandedPrompt).toContain("Phase 2: Iterative Execute -> Verify -> Self-Heal Loop");
     await handle.close();
   });
+
+  it("Issue #89 & #91: swarm add forwards reasoningEffort without altering model and respects inherited effort when omitted", async () => {
+    const cwd = makeWorkDir();
+    const recordedEfforts: Array<{ model: string; effort?: string; sys: string }> = [];
+
+    const mockStream: StreamGeneratorFn = async function* (req) {
+      const sysStr = typeof req.system === "string" ? req.system : JSON.stringify(req.system ?? "");
+      const isWorker = sysStr.includes("You are Swarm worker");
+      if (isWorker) {
+        recordedEfforts.push({
+          model: req.model,
+          ...(req.reasoningEffort !== undefined ? { effort: req.reasoningEffort } : {}),
+          sys: sysStr,
+        });
+        yield { type: "text_delta", text: "done" };
+        yield {
+          type: "done",
+          stopReason: "end_turn",
+          usage: createTokenUsage({ input: 10, output: 5 }),
+        };
+        return;
+      }
+
+      const hasTool = req.messages.some((m) => m.role === "tool");
+      if (!hasTool) {
+        yield makeToolCallEnd("tc_sw_e1", "swarm", {
+          action: "add",
+          name: "alpha",
+          brief: "Alpha task",
+          reasoningEffort: "xhigh",
+        });
+        yield makeToolCallEnd("tc_sw_e2", "swarm", {
+          action: "add",
+          name: "beta",
+          brief: "Beta task",
+        });
+        yield {
+          type: "done",
+          stopReason: "tool_use",
+          usage: createTokenUsage({ input: 20, output: 10 }),
+        };
+        return;
+      }
+
+      yield { type: "text_delta", text: "Both workers launched." };
+      yield {
+        type: "done",
+        stopReason: "end_turn",
+        usage: createTokenUsage({ input: 20, output: 5 }),
+      };
+    };
+
+    const handle = await createAgentSession({
+      cwd,
+      model: "group/default-main",
+      reasoningEffort: "low",
+      subagentReasoningEffort: "medium",
+      enableOrchestrationTools: true,
+      streamFn: mockStream,
+    });
+
+    await handle.prompt("Launch alpha with xhigh effort and beta with default effort");
+    const deadline = Date.now() + 4000;
+    while (recordedEfforts.length < 2 && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+
+    const alphaCall = recordedEfforts.find((r) => r.sys.includes("@alpha"));
+    const betaCall = recordedEfforts.find((r) => r.sys.includes("@beta"));
+
+    expect(alphaCall?.model).toBe("group/default-main");
+    expect(alphaCall?.effort).toBe("xhigh");
+    expect(betaCall?.model).toBe("group/default-main");
+    expect(betaCall?.effort).toBe("medium");
+
+    await handle.close();
+  });
 });

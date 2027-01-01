@@ -830,6 +830,12 @@ const messages: Readonly<Record<string, string>> = Object.freeze({
   "swarm.topology.activeOnlyAllActive": "Ascunde membrii opriți, offline sau inactivi fără mențiuni directe (toți sunt activi)",
   "swarm.topology.expandAll": "Extinde @all",
   "swarm.topology.expandAllTooltip": "Afișează mesajele @all ca linii punctate către fiecare membru",
-  "swarm.topology.expandAllEmpty": "Nu există difuzări @all pe tablă"
+  "swarm.topology.expandAllEmpty": "Nu există difuzări @all pe tablă",
+  "swarm.concurrency.unlimited": "Unlimited",
+  "swarm.concurrency.cap": "Cap {count}",
+  "swarm.concurrency.title": "Parallel concurrency cap",
+  "swarm.concurrency.hint": "0 or blank = unlimited. 429 backoff stays active.",
+  "swarm.concurrency.save": "Apply",
+  "swarm.concurrency.openSettings": "Settings",
 });
 export default messages;

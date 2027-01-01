@@ -830,6 +830,12 @@ const messages: Readonly<Record<string, string>> = Object.freeze({
   "swarm.topology.activeOnlyAllActive": "Piilota pysäytetyt, offline- ja joutilaat jäsenet ilman suoria mainintoja (kaikki aktiivisia)",
   "swarm.topology.expandAll": "Laajenna @all",
   "swarm.topology.expandAllTooltip": "Piirrä @all-lähetykset katkoviivoina jokaiselle jäsenelle",
-  "swarm.topology.expandAllEmpty": "Ei @all-lähetyksiä taululla"
+  "swarm.topology.expandAllEmpty": "Ei @all-lähetyksiä taululla",
+  "swarm.concurrency.unlimited": "Unlimited",
+  "swarm.concurrency.cap": "Cap {count}",
+  "swarm.concurrency.title": "Parallel concurrency cap",
+  "swarm.concurrency.hint": "0 or blank = unlimited. 429 backoff stays active.",
+  "swarm.concurrency.save": "Apply",
+  "swarm.concurrency.openSettings": "Settings",
 });
 export default messages;

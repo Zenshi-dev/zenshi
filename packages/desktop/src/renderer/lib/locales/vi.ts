@@ -830,6 +830,12 @@ const messages: Readonly<Record<string, string>> = Object.freeze({
   "swarm.topology.activeOnlyAllActive": "Ẩn thành viên đã dừng, ngoại tuyến hoặc rảnh không có nhắc trực tiếp (tất cả đang hoạt động)",
   "swarm.topology.expandAll": "Mở rộng @all",
   "swarm.topology.expandAllTooltip": "Vẽ thông báo @all thành đường nét đứt tới mọi thành viên",
-  "swarm.topology.expandAllEmpty": "Chưa có thông báo @all trên bảng"
+  "swarm.topology.expandAllEmpty": "Chưa có thông báo @all trên bảng",
+  "swarm.concurrency.unlimited": "Unlimited",
+  "swarm.concurrency.cap": "Cap {count}",
+  "swarm.concurrency.title": "Parallel concurrency cap",
+  "swarm.concurrency.hint": "0 or blank = unlimited. 429 backoff stays active.",
+  "swarm.concurrency.save": "Apply",
+  "swarm.concurrency.openSettings": "Settings",
 });
 export default messages;

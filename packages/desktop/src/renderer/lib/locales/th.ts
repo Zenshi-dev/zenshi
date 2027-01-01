@@ -830,6 +830,12 @@ const messages: Readonly<Record<string, string>> = Object.freeze({
   "swarm.topology.activeOnlyAllActive": "ซ่อนสมาชิกที่หยุด ออฟไลน์ หรือว่างโดยไม่มีการกล่าวถึงโดยตรง (ทุกคนกำลังทำงาน)",
   "swarm.topology.expandAll": "ขยาย @all",
   "swarm.topology.expandAllTooltip": "แสดงข้อความประกาศ @all เป็นเส้นประไปยังสมาชิกทุกคน",
-  "swarm.topology.expandAllEmpty": "ไม่มีประกาศ @all บนบอร์ด"
+  "swarm.topology.expandAllEmpty": "ไม่มีประกาศ @all บนบอร์ด",
+  "swarm.concurrency.unlimited": "Unlimited",
+  "swarm.concurrency.cap": "Cap {count}",
+  "swarm.concurrency.title": "Parallel concurrency cap",
+  "swarm.concurrency.hint": "0 or blank = unlimited. 429 backoff stays active.",
+  "swarm.concurrency.save": "Apply",
+  "swarm.concurrency.openSettings": "Settings",
 });
 export default messages;

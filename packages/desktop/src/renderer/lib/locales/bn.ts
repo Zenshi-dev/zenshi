@@ -830,6 +830,12 @@ const messages: Readonly<Record<string, string>> = Object.freeze({
   "swarm.topology.activeOnlyAllActive": "বন্ধ, অফলাইন এবং সরাসরি উল্লেখহীন নিষ্ক্রিয় সদস্য লুকান (সবাই সক্রিয়)",
   "swarm.topology.expandAll": "@all প্রসারিত করুন",
   "swarm.topology.expandAllTooltip": "@all ব্রডকাস্ট বার্তা প্রতিটি সদস্যের দিকে ড্যাশড রেখায় দেখান",
-  "swarm.topology.expandAllEmpty": "বোর্ডে কোনো @all ব্রডকাস্ট নেই"
+  "swarm.topology.expandAllEmpty": "বোর্ডে কোনো @all ব্রডকাস্ট নেই",
+  "swarm.concurrency.unlimited": "Unlimited",
+  "swarm.concurrency.cap": "Cap {count}",
+  "swarm.concurrency.title": "Parallel concurrency cap",
+  "swarm.concurrency.hint": "0 or blank = unlimited. 429 backoff stays active.",
+  "swarm.concurrency.save": "Apply",
+  "swarm.concurrency.openSettings": "Settings",
 });
 export default messages;

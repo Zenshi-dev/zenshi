@@ -2,7 +2,7 @@ import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { SwarmRuntime } from "../src/coordinator.js";
+import { SwarmRuntime, detectRateLimitError } from "../src/coordinator.js";
 import { SWARM_BUNDLE_MANIFEST, createSwarmTools } from "../src/tools.js";
 
 const tempDirs: string[] = [];
@@ -259,6 +259,209 @@ describe("Swarm plugin tool suite", () => {
     await runtime.waitForAllWorkers();
     expect(peakActive).toBe(3);
     expect([...subagentStatusByName.values()].every((s) => s === "done")).toBe(true);
+    await runtime.dispose();
+  });
+
+  it("Issue #89: forwards optional reasoningEffort on swarm add without altering model", async () => {
+    const dir = await makeTempDir();
+    const seenContexts: Array<{ name: string; model?: string; reasoningEffort?: string }> = [];
+
+    const runtime = new SwarmRuntime({
+      repoRoot: dir,
+      stateDir: path.join(dir, "state-effort"),
+      defaultModel: "default-model-x",
+      workerExecutor: async (ctx) => {
+        seenContexts.push({
+          name: ctx.name,
+          model: ctx.model,
+          reasoningEffort: ctx.reasoningEffort,
+        });
+      },
+    });
+    await runtime.init();
+    const swarmTool = createSwarmTools(runtime).find((t) => t.schema.name === "swarm")!;
+    const ctx = { cwd: dir, agentName: "coordinator" };
+
+    // Setting reasoningEffort alone must NOT alter model
+    const addEffortOnly = await swarmTool.execute(
+      {
+        action: "add",
+        name: "thinker",
+        brief: "Analyze architecture",
+        reasoningEffort: "xhigh",
+      },
+      ctx,
+    );
+    expect(addEffortOnly.isError).toBe(false);
+
+    // Omitting reasoningEffort leaves it undefined on the worker context & record
+    const addDefault = await swarmTool.execute(
+      {
+        action: "add",
+        name: "plain",
+        brief: "Run checks",
+      },
+      ctx,
+    );
+    expect(addDefault.isError).toBe(false);
+
+    // Setting both model and reasoningEffort keeps both intact
+    const addBoth = await swarmTool.execute(
+      {
+        action: "add",
+        name: "custom",
+        brief: "Deep review",
+        model: "model-beta",
+        reasoningEffort: "max",
+      },
+      ctx,
+    );
+    expect(addBoth.isError).toBe(false);
+
+    await runtime.waitForAllWorkers();
+
+    const thinkerRec = await runtime.roster.getMember("thinker");
+    const plainRec = await runtime.roster.getMember("plain");
+    const customRec = await runtime.roster.getMember("custom");
+
+    expect(thinkerRec?.model).toBe("default-model-x");
+    expect(thinkerRec?.reasoningEffort).toBe("xhigh");
+    expect(plainRec?.model).toBe("default-model-x");
+    expect(plainRec?.reasoningEffort).toBeUndefined();
+    expect(customRec?.model).toBe("model-beta");
+    expect(customRec?.reasoningEffort).toBe("max");
+
+    expect(seenContexts.find((c) => c.name === "thinker")).toEqual({
+      name: "thinker",
+      model: "default-model-x",
+      reasoningEffort: "xhigh",
+    });
+    expect(seenContexts.find((c) => c.name === "plain")).toEqual({
+      name: "plain",
+      model: "default-model-x",
+      reasoningEffort: undefined,
+    });
+    expect(seenContexts.find((c) => c.name === "custom")).toEqual({
+      name: "custom",
+      model: "model-beta",
+      reasoningEffort: "max",
+    });
+
+    await runtime.dispose();
+  });
+
+  it("Issue #91: runs 12 workers concurrently by default (unlimited) and when maxConcurrentWorkers=0", async () => {
+    for (const explicitCap of [undefined, 0]) {
+      const dir = await makeTempDir();
+      let active = 0;
+      let peak = 0;
+      const releases: Array<() => void> = [];
+
+      const runtime = new SwarmRuntime({
+        repoRoot: dir,
+        stateDir: path.join(dir, `state-unlimited-${String(explicitCap)}`),
+        defaultModel: "model-alpha",
+        ...(explicitCap !== undefined ? { maxConcurrentWorkers: explicitCap } : {}),
+        workerExecutor: async () => {
+          active += 1;
+          peak = Math.max(peak, active);
+          await new Promise<void>((resolve) => releases.push(resolve));
+          active -= 1;
+        },
+      });
+      await runtime.init();
+      await runtime.addMember({
+        name: "burst",
+        brief: "Run concurrently",
+        n: 12,
+      });
+
+      const deadline = Date.now() + 3000;
+      while (releases.length < 12 && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      expect(peak).toBe(12);
+      expect(runtime.getModelThrottle("model-alpha")).toBeUndefined();
+
+      for (const rel of releases) rel();
+      await runtime.waitForAllWorkers();
+      await runtime.dispose();
+    }
+  });
+
+  it("Issue #91: applies adaptive AIMD 429 backoff per model and recovers after consecutive successes", async () => {
+    expect(detectRateLimitError("plain timeout")).toEqual({ isRateLimit: false });
+    expect(detectRateLimitError("HTTP 429 Too Many Requests retry-after: 2")).toEqual({
+      isRateLimit: true,
+      retryAfterMs: 2000,
+    });
+    expect(detectRateLimitError("RESOURCE_EXHAUSTED quota exceeded")).toEqual({
+      isRateLimit: true,
+    });
+
+    const dir = await makeTempDir();
+    let releaseFirstWave!: () => void;
+    const firstWaveStarted: string[] = [];
+    const firstWaveGate = new Promise<void>((resolve) => {
+      releaseFirstWave = resolve;
+    });
+
+    const runtime = new SwarmRuntime({
+      repoRoot: dir,
+      stateDir: path.join(dir, "state-aimd"),
+      defaultModel: "rate-model",
+      workerExecutor: async (ctx) => {
+        if (ctx.brief.includes("FAIL_429")) {
+          if (ctx.name === "wave-1") {
+            firstWaveStarted.push(ctx.name);
+            while (firstWaveStarted.length < 4) {
+              await new Promise((r) => setTimeout(r, 5));
+            }
+            throw new Error("HTTP 429 rate limit exceeded retry-after: 1");
+          }
+          firstWaveStarted.push(ctx.name);
+          await firstWaveGate;
+          return;
+        }
+      },
+    });
+    await runtime.init();
+
+    // Launch 4 concurrent workers on rate-model; wave-1 hits 429 while all 4 are active
+    await runtime.addMember({
+      name: "wave",
+      brief: "FAIL_429",
+      n: 4,
+    });
+    await runtime.waitForWorker("wave-1");
+
+    const after429 = runtime.getModelThrottle("rate-model");
+    expect(after429).toBeDefined();
+    expect(after429?.cap).toBe(2);
+    expect(after429?.cooldownUntil).toBeGreaterThan(Date.now());
+
+    // Healthy other model is NOT throttled
+    expect(runtime.getModelThrottle("healthy-model")).toBeUndefined();
+
+    // Wait for short 1s cooldown to expire and release remaining 3 workers (they succeed!)
+    releaseFirstWave();
+    await runtime.waitForAllWorkers();
+
+    // After 3 successes in wave-2/3/4, cap rises from 2 -> 3
+    const afterWave1Recovery = runtime.getModelThrottle("rate-model");
+    expect(afterWave1Recovery).toBeDefined();
+    expect(afterWave1Recovery?.cap).toBe(3);
+
+    // Wait past cooldown, then run 6 more successes (3 to raise 3->4, 3 to raise 4->5 > peakObserved 4 -> cleared!)
+    const waitMs = Math.max(0, (afterWave1Recovery?.cooldownUntil ?? 0) - Date.now() + 20);
+    if (waitMs > 0) await new Promise((r) => setTimeout(r, waitMs));
+
+    for (let i = 1; i <= 6; i += 1) {
+      await runtime.addMember({ name: `rec-${i}`, brief: "OK" });
+      await runtime.waitForWorker(`rec-${i}`);
+    }
+    expect(runtime.getModelThrottle("rate-model")).toBeUndefined();
+
     await runtime.dispose();
   });
 });

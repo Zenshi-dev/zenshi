@@ -2,9 +2,13 @@ import { describe, expect, it } from "vitest";
 import {
   DEFAULT_KEEP_RECENT_TOKENS,
   DEFAULT_RESERVE_TOKENS,
+  ANCHOR_INDEX_BUDGET_CHARS,
+  ANCHOR_INDEX_HEADING,
   SessionError,
   SessionTree,
   type MessageEntry,
+  buildAnchorIndex,
+  computeCompactionPolicy,
   computePrefixHash,
   createCompactionEntry,
   createExtractiveSummary,
@@ -13,6 +17,7 @@ import {
   extractToolCallIds,
   extractToolResultIds,
   findCompactionCutPoint,
+  parseAnchorIndexEntries,
   prepareCompaction,
   runCompaction,
   shouldCompact,
@@ -515,5 +520,143 @@ describe("Compaction cut-point safety and iterative compaction", () => {
     // Newest tool result stays 100% verbatim!
     expect(JSON.stringify(micro.messages[2]!.content)).not.toContain("micro-compacted");
     expect(micro.messages[2]).toBe(trRecent);
+  });
+});
+
+describe("Mechanical Anchor Index and output-reservation-aware compaction policy", () => {
+  it("harvests exact identifiers across all 7 categories, ranks by frequency then recency, and round-trips", () => {
+    const sample = [
+      "Investigated #101 and commit deadbeef123 on branch fix/auth-refresh.",
+      "Updated packages/session/src/compaction.ts and packages/core/src/loop.ts.",
+      "Hit TypeError: Cannot read properties of undefined (reading 'id').",
+      "Pinged @alice-dev and @bob-eng about https://example.com/org/repo/issues/101.",
+      "Rechecked #101, #202, #101 and packages/session/src/compaction.ts again.",
+      "Also saw ENOSPC: no space left on device on build.",
+    ].join("\n");
+
+    const section = buildAnchorIndex(sample);
+    expect(section.startsWith(`${ANCHOR_INDEX_HEADING}\n`)).toBe(true);
+    expect(section.length).toBeLessThanOrEqual(ANCHOR_INDEX_BUDGET_CHARS);
+    expect(section).toContain("pr: #101(x3), #202");
+    expect(section).toContain("commit: deadbeef123");
+    expect(section).toContain("branch: fix/auth-refresh");
+    expect(section).toContain("file: packages/session/src/compaction.ts(x2), packages/core/src/loop.ts");
+    expect(section).toContain("error: TypeError: Cannot read properties of undefined (reading 'id')");
+    expect(section).toContain("error: ENOSPC: no space left on device");
+    // @bob-eng appears more recently than @alice-dev so recency tie-break ranks it first
+    expect(section).toContain("handle: @bob-eng, @alice-dev");
+    expect(section).toContain("branch: fix/auth-refresh\n");
+    expect(section).toContain("url: https://example.com/org/repo/issues/101");
+    expect(section).not.toContain("fix/auth-refresh.");
+    expect(section).not.toContain("issues/101.");
+
+    // Empty input returns empty string
+    expect(buildAnchorIndex("plain prose with no exact identifiers")).toBe("");
+
+    // Round-trip parse matches serialized counts
+    const parsed = parseAnchorIndexEntries(section);
+    expect(parsed.find((e) => e.category === "pr" && e.value === "#101")?.count).toBe(3);
+    expect(
+      parsed.find((e) => e.category === "file" && e.value === "packages/session/src/compaction.ts")
+        ?.count,
+    ).toBe(2);
+    expect(parsed.filter((e) => e.category === "error").length).toBe(2);
+
+    // Carried counts accumulate across compactions
+    const carriedSection = buildAnchorIndex("Revisited #101 and #303", { carried: parsed });
+    const reparsed = parseAnchorIndexEntries(carriedSection);
+    expect(reparsed.find((e) => e.category === "pr" && e.value === "#101")?.count).toBe(4);
+    expect(reparsed.find((e) => e.category === "pr" && e.value === "#303")?.count).toBe(1);
+    expect(reparsed.find((e) => e.category === "commit" && e.value === "deadbeef123")?.count).toBe(
+      1,
+    );
+  });
+
+  it("allocates budget round-robin so one large category cannot crowd out others", () => {
+    const manyFiles = Array.from(
+      { length: 80 },
+      (_, i) => `packages/feature-${i}/src/module-${i}/implementation.ts`,
+    ).join(" ");
+    const text = `${manyFiles}\nSee #999 and commit abcdef123456 on feat/round-robin by @carol-ops.`;
+    const section = buildAnchorIndex(text, { budgetChars: 350 });
+
+    expect(section.length).toBeLessThanOrEqual(350);
+    expect(section).toContain("#999");
+    expect(section).toContain("abcdef123456");
+    expect(section).toContain("feat/round-robin");
+    expect(section).toContain("@carol-ops");
+    expect(section).toContain("file: ");
+  });
+
+  it("strips stale LLM-echoed Anchor Index sections and rebuilds deterministically in runCompaction", async () => {
+    const pad = "context detail ".repeat(40);
+    const branch = [
+      msg("u1", null, "user", `Fix #420 in packages/core/src/loop.ts ${pad}`),
+      msg("a1", "u1", "assistant", `Saw commit 0123456789ab on fix/loop-bug ${pad}`),
+      msg("u2", "a1", "user", `Keep recent turn ${pad}`),
+      msg("a2", "u2", "assistant", "Recent response"),
+    ];
+
+    const res = await runCompaction(
+      branch,
+      () =>
+        [
+          "## 1. Primary Request and Intent",
+          "Fix issue.",
+          "",
+          ANCHOR_INDEX_HEADING,
+          "pr: #99999(x9)",
+        ].join("\n"),
+      { keepRecentTokens: 120 },
+    );
+    expect(res).not.toBeNull();
+    const summary = res!.entry.summary;
+    // Only one fresh heading, stale hallucinated #99999 removed, real anchors present.
+    expect(summary.split(ANCHOR_INDEX_HEADING)).toHaveLength(2);
+    expect(summary).not.toContain("#99999");
+    expect(summary).toContain("#420");
+    expect(summary).toContain("0123456789ab");
+    expect(summary).toContain("fix/loop-bug");
+    expect(summary).toContain("packages/core/src/loop.ts");
+  });
+
+  it("computes output-reservation-aware compaction triggers and tail budgets", () => {
+    // 200k window with 32,768 max output reservation -> effective 167,232 -> trigger 80% = 133,785
+    const withOutputReserve = computeCompactionPolicy({
+      contextWindow: 200_000,
+      outputReserve: 32_768,
+      reserveTokens: 16_384,
+    });
+    expect(withOutputReserve.effectiveWindow).toBe(167_232);
+    expect(withOutputReserve.triggerTokens).toBe(133_785);
+    expect(withOutputReserve.reserveTokens).toBe(200_000 - 133_785);
+    expect(withOutputReserve.tailBudget).toBe(10_000);
+
+    // Invalid outputReserve (>= contextWindow or <= 0) falls back to full contextWindow
+    const fallback = computeCompactionPolicy({
+      contextWindow: 100_000,
+      outputReserve: 150_000,
+      reserveTokens: 16_384,
+    });
+    expect(fallback.outputReserve).toBe(0);
+    expect(fallback.effectiveWindow).toBe(100_000);
+    expect(fallback.triggerTokens).toBe(80_000);
+
+    // Large window (1M) grows tailBudget up to 25,000 cap
+    const largeWindow = computeCompactionPolicy({
+      contextWindow: 1_000_000,
+      outputReserve: 0,
+      reserveTokens: 16_384,
+    });
+    expect(largeWindow.tailBudget).toBe(25_000);
+
+    // Small window where effectiveWindow <= headroom falls back to 85%
+    const smallWindow = computeCompactionPolicy({
+      contextWindow: 10_000,
+      outputReserve: 0,
+      reserveTokens: 16_384,
+    });
+    expect(smallWindow.triggerTokens).toBe(8_500);
+    expect(smallWindow.reserveTokens).toBe(1_500);
   });
 });

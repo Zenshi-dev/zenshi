@@ -830,6 +830,12 @@ const messages: Readonly<Record<string, string>> = Object.freeze({
   "swarm.topology.activeOnlyAllActive": "Nascondi membri fermi, offline o inattivi senza menzioni dirette (tutti attualmente attivi)",
   "swarm.topology.expandAll": "Espandi @all",
   "swarm.topology.expandAllTooltip": "Disegna i broadcast @all come linee tratteggiate verso ogni membro",
-  "swarm.topology.expandAllEmpty": "Nessun broadcast @all nella bacheca"
+  "swarm.topology.expandAllEmpty": "Nessun broadcast @all nella bacheca",
+  "swarm.concurrency.unlimited": "Unlimited",
+  "swarm.concurrency.cap": "Cap {count}",
+  "swarm.concurrency.title": "Parallel concurrency cap",
+  "swarm.concurrency.hint": "0 or blank = unlimited. 429 backoff stays active.",
+  "swarm.concurrency.save": "Apply",
+  "swarm.concurrency.openSettings": "Settings",
 });
 export default messages;

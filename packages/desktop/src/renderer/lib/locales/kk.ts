@@ -830,6 +830,12 @@ const messages: Readonly<Record<string, string>> = Object.freeze({
   "swarm.topology.activeOnlyAllActive": "Тоқтатылған, офлайн және тікелей аталмаған бос мүшелерді жасыру (барлығы белсенді)",
   "swarm.topology.expandAll": "@all жаю",
   "swarm.topology.expandAllTooltip": "@all хабарламаларын барлық мүшелерге үзік сызықпен көрсету",
-  "swarm.topology.expandAllEmpty": "Тақтада @all хабарламалары жоқ"
+  "swarm.topology.expandAllEmpty": "Тақтада @all хабарламалары жоқ",
+  "swarm.concurrency.unlimited": "Unlimited",
+  "swarm.concurrency.cap": "Cap {count}",
+  "swarm.concurrency.title": "Parallel concurrency cap",
+  "swarm.concurrency.hint": "0 or blank = unlimited. 429 backoff stays active.",
+  "swarm.concurrency.save": "Apply",
+  "swarm.concurrency.openSettings": "Settings",
 });
 export default messages;

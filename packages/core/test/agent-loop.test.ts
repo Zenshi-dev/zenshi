@@ -634,4 +634,53 @@ describe("ZenshiAgent core loop invariants", () => {
     expect(summary.stopReason).toBe("end_turn");
     expect(summary.finalText).toBe("Part 2 completing the answer.");
   });
+
+  it("includes verbatim constraint instruction in compaction prompt and respects maxOutputTokens reservation", async () => {
+    expect(STRUCTURED_COMPACTION_SYSTEM_PROMPT).toContain(
+      'Quote any explicit user-stated safety, architecture, or "never/always" rules verbatim',
+    );
+    expect(STRUCTURED_COMPACTION_SYSTEM_PROMPT).not.toContain("<pinned_constraints>");
+
+    const cwd = makeWorkDir();
+    const session = SessionStore.inMemory({ cwd });
+    // Seed ~900 tokens of conversation history
+    for (let i = 0; i < 4; i += 1) {
+      await session.appendMessage({
+        role: "user",
+        content: [{ type: "text", text: `Turn ${i}: ${"detailed spec ".repeat(25)}` }],
+      });
+      await session.appendMessage({
+        role: "assistant",
+        content: [{ type: "text", text: `Reply ${i}: ${"code notes ".repeat(25)}` }],
+      });
+    }
+
+    const { streamFn } = createScriptedStream([
+      () => [
+        { type: "text_delta", text: "Done after reservation-aware compaction." },
+        { type: "done", stopReason: "end_turn", usage: createTokenUsage({ input: 100, output: 10 }) },
+      ],
+    ]);
+
+    // contextWindow = 4000, maxOutputTokens = 2500 -> effectiveWindow = 1500 -> trigger = min(1200, 1500-200) = 1200
+    // With system prefix + ~900 tokens history, this triggers auto-compaction!
+    const agent = new ZenshiAgent({
+      cwd,
+      model: "mock/model",
+      session,
+      streamFn,
+      contextWindow: 4000,
+      maxOutputTokens: 2500,
+      reserveTokens: 200,
+      keepRecentTokens: 150,
+      autoCompact: true,
+    });
+
+    const events: AgentEvent[] = [];
+    agent.subscribe((e) => {
+      events.push(e);
+    });
+    await agent.prompt("Continue");
+    expect(events.some((e) => e.type === "compaction")).toBe(true);
+  });
 });

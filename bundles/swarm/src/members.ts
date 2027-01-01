@@ -6,6 +6,21 @@ export type MemberState = "working" | "waiting" | "stopped" | "killed";
 
 export type WorkspaceMode = "inherit" | "share" | "branch";
 
+export type SwarmReasoningEffort = "none" | "low" | "medium" | "high" | "xhigh" | "max";
+
+const VALID_REASONING_EFFORTS: ReadonlySet<string> = new Set([
+  "none",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+]);
+
+export function isSwarmReasoningEffort(value: unknown): value is SwarmReasoningEffort {
+  return typeof value === "string" && VALID_REASONING_EFFORTS.has(value);
+}
+
 export interface SwarmMemberRecord {
   readonly name: string;
   readonly role?: string;
@@ -14,6 +29,7 @@ export interface SwarmMemberRecord {
   readonly workspacePath: string;
   readonly branchName?: string;
   readonly model?: string;
+  readonly reasoningEffort?: SwarmReasoningEffort;
   readonly group?: string;
   readonly brief?: string;
   readonly addedBy?: string;
@@ -54,6 +70,7 @@ export interface UpsertMemberInput {
   readonly workspacePath: string;
   readonly branchName?: string;
   readonly model?: string;
+  readonly reasoningEffort?: SwarmReasoningEffort;
   readonly group?: string;
   readonly brief?: string;
   readonly addedBy?: string;
@@ -67,6 +84,7 @@ export interface UpsertMemberInput {
 export interface UpdateMemberStateOptions {
   readonly waitSince?: number | null;
   readonly model?: string;
+  readonly reasoningEffort?: SwarmReasoningEffort;
   readonly workspacePath?: string;
   readonly branchName?: string;
   readonly channels?: readonly string[];
@@ -136,6 +154,9 @@ function parseMemberRecord(raw: unknown): SwarmMemberRecord | undefined {
     workspacePath: raw.workspacePath,
     ...(typeof raw.branchName === "string" ? { branchName: raw.branchName } : {}),
     ...(typeof raw.model === "string" ? { model: raw.model } : {}),
+    ...(isSwarmReasoningEffort(raw.reasoningEffort)
+      ? { reasoningEffort: raw.reasoningEffort }
+      : {}),
     ...(typeof raw.group === "string" ? { group: raw.group } : {}),
     ...(typeof raw.brief === "string" ? { brief: raw.brief } : {}),
     ...(typeof raw.addedBy === "string" ? { addedBy: raw.addedBy } : {}),
@@ -354,6 +375,11 @@ export class MemberRosterStore {
           : existing?.model !== undefined
             ? { model: existing.model }
             : {}),
+        ...(input.reasoningEffort !== undefined
+          ? { reasoningEffort: input.reasoningEffort }
+          : existing?.reasoningEffort !== undefined
+            ? { reasoningEffort: existing.reasoningEffort }
+            : {}),
         ...(input.group !== undefined
           ? { group: input.group }
           : existing?.group !== undefined
@@ -432,6 +458,7 @@ export class MemberRosterStore {
         ...existing,
         state,
         ...(extra.model !== undefined ? { model: extra.model } : {}),
+        ...(extra.reasoningEffort !== undefined ? { reasoningEffort: extra.reasoningEffort } : {}),
         ...(extra.workspacePath !== undefined ? { workspacePath: extra.workspacePath } : {}),
         ...(extra.branchName !== undefined ? { branchName: extra.branchName } : {}),
         ...(extra.channels !== undefined ? { channels: [...new Set(extra.channels.map((c) => c.trim().toLowerCase()).filter(Boolean))] } : {}),

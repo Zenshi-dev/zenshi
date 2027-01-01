@@ -45,7 +45,196 @@ export interface SwarmTabProps {
   readonly providerOrder?: readonly string[];
   readonly activeSwarmModel?: string;
   readonly onUpdateSwarmModel?: (model: string | null) => void;
+  readonly maxParallelWorkers?: number;
+  readonly onUpdateMaxParallelWorkers?: (next: number | undefined) => void;
+  readonly onOpenConcurrencySettings?: () => void;
   readonly onRefresh?: () => void;
+}
+
+export function formatSwarmConcurrencyLabel(
+  maxParallelWorkers: number | undefined,
+  t: (key: "swarm.concurrency.unlimited" | "swarm.concurrency.cap", vars?: Record<string, string | number>) => string,
+): string {
+  if (typeof maxParallelWorkers === "number" && Number.isFinite(maxParallelWorkers) && maxParallelWorkers >= 1) {
+    return t("swarm.concurrency.cap", { count: Math.floor(maxParallelWorkers) });
+  }
+  return t("swarm.concurrency.unlimited");
+}
+
+export function SwarmConcurrencyBadge({
+  maxParallelWorkers,
+  onUpdate,
+  onOpenSettings,
+}: {
+  readonly maxParallelWorkers?: number;
+  readonly onUpdate?: (next: number | undefined) => void;
+  readonly onOpenSettings?: () => void;
+}) {
+  const { t } = useI18n();
+  const [open, setOpen] = useState(false);
+  const [draft, setDraft] = useState(() =>
+    typeof maxParallelWorkers === "number" && maxParallelWorkers >= 1
+      ? String(Math.floor(maxParallelWorkers))
+      : "",
+  );
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    setDraft(
+      typeof maxParallelWorkers === "number" && maxParallelWorkers >= 1
+        ? String(Math.floor(maxParallelWorkers))
+        : "",
+    );
+    const onPointerDown = (ev: PointerEvent) => {
+      if (containerRef.current && !containerRef.current.contains(ev.target as Node)) {
+        setOpen(false);
+      }
+    };
+    window.addEventListener("pointerdown", onPointerDown);
+    return () => window.removeEventListener("pointerdown", onPointerDown);
+  }, [open, maxParallelWorkers]);
+
+  const badgeLabel = formatSwarmConcurrencyLabel(maxParallelWorkers, t);
+  const isCapped =
+    typeof maxParallelWorkers === "number" &&
+    Number.isFinite(maxParallelWorkers) &&
+    maxParallelWorkers >= 1;
+
+  const commitDraft = () => {
+    if (!onUpdate) return;
+    const raw = draft.trim();
+    if (raw === "") {
+      onUpdate(undefined);
+      setOpen(false);
+      triggerRef.current?.focus();
+      return;
+    }
+    const val = Number(raw);
+    if (Number.isFinite(val) && val === 0) {
+      onUpdate(0);
+    } else if (Number.isFinite(val) && val >= 1) {
+      onUpdate(Math.floor(val));
+    }
+    setOpen(false);
+    triggerRef.current?.focus();
+  };
+
+  return (
+    <div
+      ref={containerRef}
+      className="relative shrink-0"
+      onKeyDown={(e) => {
+        if (open && e.key === "Escape") {
+          e.preventDefault();
+          e.stopPropagation();
+          setOpen(false);
+          triggerRef.current?.focus();
+        }
+      }}
+    >
+      <button
+        ref={triggerRef}
+        type="button"
+        data-testid="swarm-concurrency-badge"
+        aria-label={t("swarm.concurrency.title")}
+        aria-haspopup="dialog"
+        aria-expanded={open}
+        onClick={() => setOpen((v) => !v)}
+        className={`inline-flex h-6 items-center gap-1 rounded-md border px-2 font-mono text-[11px] tabular-nums outline-none transition-colors duration-150 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none ${
+          isCapped
+            ? "border-zenshi-border-strong bg-[var(--zenshi-fill-muted)] text-zenshi-fg hover:bg-[var(--zenshi-hover)]"
+            : "border-zenshi-border bg-zenshi-card text-zenshi-muted hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg"
+        }`}
+      >
+        <span>{badgeLabel}</span>
+      </button>
+
+      {open ? (
+        <div
+          role="dialog"
+          aria-label={t("swarm.concurrency.title")}
+          data-testid="swarm-concurrency-popover"
+          className="absolute right-0 z-40 mt-1 w-60 overflow-hidden rounded-xl border border-zenshi-border-strong bg-zenshi-card text-xs text-zenshi-fg"
+          style={{ boxShadow: "var(--zenshi-shadow-md)" }}
+        >
+          <div className="p-3">
+          <div className="flex items-center justify-between gap-2">
+            <span className="font-medium text-zenshi-fg">
+              {t("swarm.concurrency.title")}
+            </span>
+            <span className="font-mono text-[11px] tabular-nums text-zenshi-muted">
+              {badgeLabel}
+            </span>
+          </div>
+          <p className="mt-1 text-[11px] leading-relaxed text-zenshi-muted">
+            {t("swarm.concurrency.hint")}
+          </p>
+          {onUpdate ? (
+            <form
+              className="mt-2.5 flex items-center gap-1.5"
+              onSubmit={(e) => {
+                e.preventDefault();
+                commitDraft();
+              }}
+            >
+              <input
+                type="number"
+                min={0}
+                value={draft}
+                onChange={(e) => setDraft(e.target.value)}
+                data-testid="swarm-concurrency-input"
+                placeholder={t("swarm.concurrency.unlimited")}
+                className="h-7 min-w-0 flex-1 rounded-md border border-zenshi-border-strong bg-zenshi-bg px-2 text-right font-mono text-[11px] tabular-nums text-zenshi-fg outline-none focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--zenshi-focus-ring)]"
+              />
+              <button
+                type="submit"
+                data-testid="swarm-concurrency-apply"
+                className="inline-flex h-7 shrink-0 items-center rounded-md bg-zenshi-fg px-2.5 text-[11px] font-medium text-zenshi-bg outline-none transition-opacity hover:opacity-90 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--zenshi-focus-ring)]"
+              >
+                {t("swarm.concurrency.save")}
+              </button>
+            </form>
+          ) : null}
+          {onUpdate || onOpenSettings ? (
+            <div className="mt-2 flex items-center justify-between gap-2 border-t border-zenshi-border pt-2">
+              {onUpdate ? (
+                <button
+                  type="button"
+                  data-testid="swarm-concurrency-reset"
+                  onClick={() => {
+                    onUpdate(undefined);
+                    setOpen(false);
+                    triggerRef.current?.focus();
+                  }}
+                  className="rounded px-1.5 py-0.5 text-[11px] text-zenshi-muted outline-none hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--zenshi-focus-ring)]"
+                >
+                  {t("swarm.concurrency.unlimited")}
+                </button>
+              ) : (
+                <span />
+              )}
+              {onOpenSettings ? (
+                <button
+                  type="button"
+                  data-testid="swarm-concurrency-open-settings"
+                  onClick={() => {
+                    setOpen(false);
+                    onOpenSettings();
+                  }}
+                  className="rounded px-1.5 py-0.5 text-[11px] font-medium text-zenshi-primary outline-none hover:underline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--zenshi-focus-ring)]"
+                >
+                  {t("swarm.concurrency.openSettings")}
+                </button>
+              ) : null}
+            </div>
+          ) : null}
+          </div>
+        </div>
+      ) : null}
+    </div>
+  );
 }
 
 export function SwarmModelPicker({
@@ -1278,6 +1467,9 @@ export function SwarmTab({
   providerOrder,
   activeSwarmModel,
   onUpdateSwarmModel,
+  maxParallelWorkers,
+  onUpdateMaxParallelWorkers,
+  onOpenConcurrencySettings,
   onRefresh,
 }: SwarmTabProps) {
   const { t, locale } = useI18n();
@@ -1487,17 +1679,24 @@ export function SwarmTab({
             </div>
           </div>
 
-          {onRefresh && (
-            <button
-              type="button"
-              onClick={onRefresh}
-              className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded border border-transparent text-zenshi-muted transition-colors duration-150 motion-reduce:transition-none hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg focus-visible:ring-2 focus-visible:ring-[var(--zenshi-focus-ring)]"
-              aria-label="Refresh swarm overview"
-              title="Refresh swarm overview"
-            >
-              <RefreshCw className="h-3.5 w-3.5" />
-            </button>
-          )}
+          <div className="flex shrink-0 items-center gap-1.5">
+            <SwarmConcurrencyBadge
+              {...(maxParallelWorkers !== undefined ? { maxParallelWorkers } : {})}
+              {...(onUpdateMaxParallelWorkers ? { onUpdate: onUpdateMaxParallelWorkers } : {})}
+              {...(onOpenConcurrencySettings ? { onOpenSettings: onOpenConcurrencySettings } : {})}
+            />
+            {onRefresh && (
+              <button
+                type="button"
+                onClick={onRefresh}
+                className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded border border-transparent text-zenshi-muted outline-none transition-colors duration-150 motion-reduce:transition-none hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--zenshi-focus-ring)]"
+                aria-label="Refresh swarm overview"
+                title="Refresh swarm overview"
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+              </button>
+            )}
+          </div>
         </div>
 
         {/* 4-View Switcher: Colony | Topology Replay | Board | Raw */}

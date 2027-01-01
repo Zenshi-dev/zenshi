@@ -1,5 +1,5 @@
 import type { SwarmRuntime } from "./coordinator.js";
-import type { WorkspaceMode } from "./members.js";
+import { isSwarmReasoningEffort, type SwarmReasoningEffort, type WorkspaceMode } from "./members.js";
 import type { MergeBackStrategy } from "./worktree.js";
 
 /**
@@ -104,6 +104,11 @@ export const SWARM_TOOL_SCHEMA: SwarmToolSchema = {
       model: {
         type: "string",
         description: "Model identifier for action='add' or action='model'.",
+      },
+      reasoningEffort: {
+        type: "string",
+        enum: ["none", "low", "medium", "high", "xhigh", "max"],
+        description: "Optional reasoning effort override for action='add' (does not change model).",
       },
       all: {
         type: "boolean",
@@ -301,11 +306,16 @@ export function createSwarmTool(
               workspaceRaw === "share" || workspaceRaw === "branch" || workspaceRaw === "inherit"
                 ? workspaceRaw
                 : "inherit";
+            const rawEffort = asOptionalString(args.reasoningEffort);
+            const reasoningEffort: SwarmReasoningEffort | undefined = isSwarmReasoningEffort(rawEffort)
+              ? rawEffort
+              : undefined;
             const members = await runtime.addMember({
               name,
               brief,
               workspace,
               model: asOptionalString(args.model),
+              ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
               fork: asOptionalString(args.fork),
               channels: asOptionalStringArray(args.channels),
               n: asOptionalInteger(args.n),

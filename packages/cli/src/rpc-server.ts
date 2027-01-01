@@ -376,7 +376,7 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
           typeof params["maxParallelWorkers"] === "number" &&
           Number.isFinite(params["maxParallelWorkers"]) &&
           params["maxParallelWorkers"] >= 0
-            ? Math.min(100, Math.floor(params["maxParallelWorkers"]))
+            ? Math.floor(params["maxParallelWorkers"])
             : undefined;
         const maxTurns =
           typeof params["maxTurns"] === "number" &&

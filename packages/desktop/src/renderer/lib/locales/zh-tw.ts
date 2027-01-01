@@ -830,6 +830,12 @@ const messages: Readonly<Record<string, string>> = Object.freeze({
   "swarm.topology.activeOnlyAllActive": "隱藏已休眠、已離線及無直接協作的閒置成員（目前全部成員均活躍）",
   "swarm.topology.expandAll": "展開 @all",
   "swarm.topology.expandAllTooltip": "將 @all 廣播訊息展開為指向所有成員的虛線連線",
-  "swarm.topology.expandAllEmpty": "目前看板暫無 @all 廣播"
+  "swarm.topology.expandAllEmpty": "目前看板暫無 @all 廣播",
+  "swarm.concurrency.unlimited": "不限",
+  "swarm.concurrency.cap": "上限 {count}",
+  "swarm.concurrency.title": "並發上限",
+  "swarm.concurrency.hint": "留空或填 0 為不限，觸發 429 自動退避。",
+  "swarm.concurrency.save": "套用",
+  "swarm.concurrency.openSettings": "前往設定",
 });
 export default messages;

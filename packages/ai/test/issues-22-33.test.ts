@@ -51,7 +51,7 @@ describe("Issues #22 & #33 regressions", () => {
       groups: [{ id: "group/local", strategy: "sequential", endpointIds: ["ep-static"] }],
     });
 
-    // 1. Without a plugin hook, default Zenshi identity headers are enforced and static UA collisions are stripped
+    // 1. Without a plugin hook, only standard User-Agent is set by default and static UA collisions are stripped
     const defaultRouter = new SmartRouter({
       pool,
       defaultGroupId: "group/local",
@@ -67,18 +67,46 @@ describe("Issues #22 & #33 regressions", () => {
     });
     expect(staticHeaders).toHaveLength(1);
     expect(staticHeaders[0]?.["User-Agent"]).toBe(ZENSHI_CLIENT_USER_AGENT);
-    expect(staticHeaders[0]?.["X-Title"]).toBe(ZENSHI_CLIENT_TITLE);
-    expect(staticHeaders[0]?.["HTTP-Referer"]).toBe(ZENSHI_CLIENT_REFERER);
+    expect(staticHeaders[0]?.["X-Title"]).toBeUndefined();
+    expect(staticHeaders[0]?.["HTTP-Referer"]).toBeUndefined();
     expect(staticHeaders[0]?.["X-Custom-Static"]).toBe("kept");
 
     // 2. With a request:beforeSend plugin, lowercase user-agent cleanly replaces User-Agent (no duplicate key)
-    //    and empty strings cleanly remove X-Title / HTTP-Referer
-    const pluginRouter = new SmartRouter({
+    //    and plugins can explicitly add or remove X-Title / HTTP-Referer
+    const pluginAddHeaders: Record<string, string>[] = [];
+    const pluginAddRouter = new SmartRouter({
       pool,
       defaultGroupId: "group/local",
       onBeforeSendRequest: async () => ({
         headers: {
           "user-agent": "plugin-override-ua/2.0",
+          "X-Title": ZENSHI_CLIENT_TITLE,
+          "HTTP-Referer": ZENSHI_CLIENT_REFERER,
+        },
+      }),
+      fetch: async (_input, init) => {
+        pluginAddHeaders.push((init?.headers ?? {}) as Record<string, string>);
+        return makeResponsesSse("ok-plugin-add");
+      },
+    });
+
+    await pluginAddRouter.complete({
+      model: "group/local",
+      messages: [{ role: "user", content: [{ type: "text", text: "ping" }] }],
+    });
+    expect(pluginAddHeaders).toHaveLength(1);
+    expect(pluginAddHeaders[0]?.["user-agent"]).toBe("plugin-override-ua/2.0");
+    expect(pluginAddHeaders[0]?.["User-Agent"]).toBeUndefined();
+    expect(pluginAddHeaders[0]?.["X-Title"]).toBe(ZENSHI_CLIENT_TITLE);
+    expect(pluginAddHeaders[0]?.["HTTP-Referer"]).toBe(ZENSHI_CLIENT_REFERER);
+
+    // 3. Plugins can also remove headers entirely via empty strings
+    const pluginRouter = new SmartRouter({
+      pool,
+      defaultGroupId: "group/local",
+      onBeforeSendRequest: async () => ({
+        headers: {
+          "user-agent": "",
           "x-title": "",
           "http-referer": "",
         },
@@ -94,7 +122,7 @@ describe("Issues #22 & #33 regressions", () => {
       messages: [{ role: "user", content: [{ type: "text", text: "ping" }] }],
     });
     expect(pluginHeaders).toHaveLength(1);
-    expect(pluginHeaders[0]?.["user-agent"]).toBe("plugin-override-ua/2.0");
+    expect(pluginHeaders[0]?.["user-agent"]).toBeUndefined();
     expect(pluginHeaders[0]?.["User-Agent"]).toBeUndefined();
     expect(pluginHeaders[0]?.["X-Title"]).toBeUndefined();
     expect(pluginHeaders[0]?.["x-title"]).toBeUndefined();

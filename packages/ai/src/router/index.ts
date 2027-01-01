@@ -28,6 +28,7 @@ export {
 } from "./pool.js";
 export { classifyRequestComplexity, StrategyPlanner } from "./strategies.js";
 export {
+  buildAppAttributionHeaders,
   classifyHttpFailure,
   classifyThrownFailure,
   executeWithFailover,
@@ -40,6 +41,7 @@ export {
   type AfterRequestErrorContext,
   type AfterRequestErrorHook,
   type AfterRequestErrorResult,
+  type AppAttributionIdentity,
   type BeforeSendRequestContext,
   type BeforeSendRequestHook,
   type BeforeSendRequestResult,

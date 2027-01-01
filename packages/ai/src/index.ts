@@ -102,6 +102,7 @@ export {
 // Smart Router, Account Pool & Auto-Failover
 export {
   AccountPool,
+  buildAppAttributionHeaders,
   classifyHttpFailure,
   classifyRequestComplexity,
   classifyThrownFailure,
@@ -129,6 +130,7 @@ export {
   type AfterRequestErrorContext,
   type AfterRequestErrorHook,
   type AfterRequestErrorResult,
+  type AppAttributionIdentity,
   type BeforeSendRequestContext,
   type BeforeSendRequestHook,
   type BeforeSendRequestResult,

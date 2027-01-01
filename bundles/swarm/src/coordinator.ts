@@ -12,6 +12,7 @@ import {
   validateWorkerName,
   type SwarmChannelRecord,
   type SwarmMemberRecord,
+  type SwarmReasoningEffort,
   type WorkspaceMode,
 } from "./members.js";
 import { StallMonitor, type StallMonitorOptions } from "./monitor.js";
@@ -23,6 +24,59 @@ import {
   type ProvisionedWorkspace,
 } from "./worktree.js";
 
+const RATE_LIMIT_ERROR_RE =
+  /\b429\b|RESOURCE_EXHAUSTED|rate[\s_-]?limit|too many requests|quota exceeded/i;
+const RETRY_AFTER_SECONDS_RE =
+  /retry[\s_-]?after["']?\s*[:=\s]\s*(\d+(?:\.\d+)?)\s*(?:s|sec|secs|seconds?)?/i;
+const ADAPTIVE_RECOVERY_STREAK = 3;
+const ADAPTIVE_MIN_COOLDOWN_MS = 1_000;
+const ADAPTIVE_MAX_COOLDOWN_MS = 30_000;
+
+export interface RateLimitDetection {
+  readonly isRateLimit: boolean;
+  readonly retryAfterMs?: number;
+}
+
+export function detectRateLimitError(text: string): RateLimitDetection {
+  if (!RATE_LIMIT_ERROR_RE.test(text)) {
+    return { isRateLimit: false };
+  }
+  const match = RETRY_AFTER_SECONDS_RE.exec(text);
+  if (match && match[1]) {
+    const seconds = Number(match[1]);
+    if (Number.isFinite(seconds) && seconds >= 0) {
+      return {
+        isRateLimit: true,
+        retryAfterMs: Math.min(
+          ADAPTIVE_MAX_COOLDOWN_MS,
+          Math.max(ADAPTIVE_MIN_COOLDOWN_MS, Math.round(seconds * 1000)),
+        ),
+      };
+    }
+  }
+  return { isRateLimit: true };
+}
+
+export interface ModelThrottleSnapshot {
+  readonly cap: number;
+  readonly cooldownUntil: number;
+  readonly consecutiveSuccesses: number;
+  readonly peakObserved: number;
+}
+
+interface ModelThrottleState {
+  cap: number;
+  cooldownUntil: number;
+  consecutiveSuccesses: number;
+  peakObserved: number;
+}
+
+interface QueuedWorkerWaiter {
+  readonly modelKey: string;
+  readonly signal: AbortSignal;
+  readonly wake: () => void;
+}
+
 export interface WorkerContext {
   readonly name: string;
   readonly brief: string;
@@ -30,6 +84,7 @@ export interface WorkerContext {
   readonly workspacePath: string;
   readonly branchName?: string;
   readonly model?: string;
+  readonly reasoningEffort?: SwarmReasoningEffort;
   readonly group?: string;
   readonly board: SwarmBoard;
   readonly roster: MemberRosterStore;
@@ -58,7 +113,7 @@ export interface SwarmRuntimeOptions {
   readonly availableModels?: readonly string[];
   readonly branchPrefix?: string;
   readonly workerExecutor?: WorkerExecutor;
-  /** Maximum concurrently executing swarm workers (default: 8; pass 0 for unlimited). */
+  /** Maximum concurrently executing swarm workers (default: 0 / unlimited). */
   readonly maxConcurrentWorkers?: number;
   /** Optional callback fired immediately when a worker is enqueued in `"waiting"` state before acquiring a slot. */
   readonly onWorkerEnqueued?: (record: SwarmMemberRecord) => void;
@@ -71,6 +126,7 @@ export interface AddMemberOptions {
   readonly brief: string;
   readonly workspace?: WorkspaceMode;
   readonly model?: string;
+  readonly reasoningEffort?: SwarmReasoningEffort;
   readonly role?: string;
   readonly addedBy?: string;
   readonly fork?: string;
@@ -122,7 +178,11 @@ export class SwarmRuntime {
   private readonly onWorkerEnqueued?: (record: SwarmMemberRecord) => void;
   private readonly onStateChange?: () => void;
   private activeWorkerSlots = 0;
-  private readonly workerWaitQueue: Array<() => void> = [];
+  private readonly activeSlotsByModel = new Map<string, number>();
+  private readonly modelThrottles = new Map<string, ModelThrottleState>();
+  private readonly rateLimitedWorkers = new Set<string>();
+  private readonly workerWaitQueue: QueuedWorkerWaiter[] = [];
+  private cooldownWakeTimer: ReturnType<typeof setTimeout> | undefined;
   private readonly workspaces = new Map<string, ProvisionedWorkspace>();
   private readonly runningWorkers = new Map<string, RunningWorkerHandle>();
   private readonly doneWaiters = new Set<() => void>();
@@ -137,9 +197,9 @@ export class SwarmRuntime {
     this.availableModels = options.availableModels ?? [this.defaultModel];
     this.defaultExecutor = options.workerExecutor;
     this.maxConcurrentWorkers =
-      options.maxConcurrentWorkers === 0
+      options.maxConcurrentWorkers === undefined || options.maxConcurrentWorkers === 0
         ? Number.MAX_SAFE_INTEGER
-        : Math.max(1, Math.floor(options.maxConcurrentWorkers ?? 8));
+        : Math.max(1, Math.floor(options.maxConcurrentWorkers));
     this.onWorkerEnqueued = options.onWorkerEnqueued;
     this.onStateChange = options.onStateChange;
 
@@ -204,6 +264,125 @@ export class SwarmRuntime {
 
   public getWorkspaceHandle(name: string): ProvisionedWorkspace | undefined {
     return this.workspaces.get(name);
+  }
+
+  public getModelThrottle(model: string): ModelThrottleSnapshot | undefined {
+    const state = this.modelThrottles.get(this.normalizeModelKey(model));
+    return state ? { ...state } : undefined;
+  }
+
+  private normalizeModelKey(model?: string): string {
+    const raw = model?.trim();
+    return raw && raw.length > 0 ? raw : this.defaultModel;
+  }
+
+  private canAcquireSlot(modelKey: string, now = Date.now()): boolean {
+    if (this.activeWorkerSlots >= this.maxConcurrentWorkers) return false;
+    const throttle = this.modelThrottles.get(modelKey);
+    if (!throttle) return true;
+    if (now < throttle.cooldownUntil) return false;
+    const activeForModel = this.activeSlotsByModel.get(modelKey) ?? 0;
+    return activeForModel < throttle.cap;
+  }
+
+  private reserveSlot(modelKey: string): void {
+    this.activeWorkerSlots += 1;
+    const nextActive = (this.activeSlotsByModel.get(modelKey) ?? 0) + 1;
+    this.activeSlotsByModel.set(modelKey, nextActive);
+    const throttle = this.modelThrottles.get(modelKey);
+    if (throttle && nextActive > throttle.peakObserved) {
+      throttle.peakObserved = nextActive;
+    }
+  }
+
+  private releaseSlot(modelKey: string): void {
+    this.activeWorkerSlots = Math.max(0, this.activeWorkerSlots - 1);
+    const prev = this.activeSlotsByModel.get(modelKey) ?? 0;
+    if (prev <= 1) {
+      this.activeSlotsByModel.delete(modelKey);
+    } else {
+      this.activeSlotsByModel.set(modelKey, prev - 1);
+    }
+    this.pumpWaitQueue();
+  }
+
+  private scheduleCooldownWake(now = Date.now()): void {
+    if (this.cooldownWakeTimer !== undefined) {
+      clearTimeout(this.cooldownWakeTimer);
+      this.cooldownWakeTimer = undefined;
+    }
+    let earliest = Number.POSITIVE_INFINITY;
+    for (const waiter of this.workerWaitQueue) {
+      const throttle = this.modelThrottles.get(waiter.modelKey);
+      if (throttle && throttle.cooldownUntil > now && throttle.cooldownUntil < earliest) {
+        earliest = throttle.cooldownUntil;
+      }
+    }
+    if (!Number.isFinite(earliest)) return;
+    const delayMs = Math.max(10, earliest - now);
+    this.cooldownWakeTimer = setTimeout(() => {
+      this.cooldownWakeTimer = undefined;
+      this.pumpWaitQueue();
+    }, delayMs);
+    this.cooldownWakeTimer.unref?.();
+  }
+
+  private pumpWaitQueue(): void {
+    const now = Date.now();
+    let i = 0;
+    while (i < this.workerWaitQueue.length) {
+      const waiter = this.workerWaitQueue[i]!;
+      if (waiter.signal.aborted) {
+        this.workerWaitQueue.splice(i, 1);
+        waiter.wake();
+        continue;
+      }
+      if (this.canAcquireSlot(waiter.modelKey, now)) {
+        this.workerWaitQueue.splice(i, 1);
+        waiter.wake();
+        continue;
+      }
+      i += 1;
+    }
+    this.scheduleCooldownWake(now);
+  }
+
+  private recordModelRateLimit(modelKey: string, errorText: string): boolean {
+    const detection = detectRateLimitError(errorText);
+    if (!detection.isRateLimit) return false;
+    const now = Date.now();
+    const activeNow = this.activeSlotsByModel.get(modelKey) ?? 0;
+    const existing = this.modelThrottles.get(modelKey);
+    const observed = Math.max(existing?.peakObserved ?? 0, activeNow);
+    const baseline = existing ? existing.cap : activeNow || 2;
+    const nextCap = Math.max(1, Math.floor(baseline / 2));
+    const jitterMs = Math.floor(Math.random() * (detection.retryAfterMs !== undefined ? 250 : 1_000));
+    const cooldownMs = Math.min(
+      ADAPTIVE_MAX_COOLDOWN_MS,
+      (detection.retryAfterMs ?? ADAPTIVE_MIN_COOLDOWN_MS) + jitterMs,
+    );
+    this.modelThrottles.set(modelKey, {
+      cap: nextCap,
+      cooldownUntil: Math.max(existing?.cooldownUntil ?? 0, now + cooldownMs),
+      consecutiveSuccesses: 0,
+      peakObserved: Math.max(observed, activeNow, 1),
+    });
+    this.scheduleCooldownWake(now);
+    return true;
+  }
+
+  private recordModelSuccess(modelKey: string): void {
+    const throttle = this.modelThrottles.get(modelKey);
+    if (!throttle) return;
+    throttle.consecutiveSuccesses += 1;
+    if (throttle.consecutiveSuccesses < ADAPTIVE_RECOVERY_STREAK) return;
+    throttle.consecutiveSuccesses = 0;
+    throttle.cap += 1;
+    const now = Date.now();
+    if (throttle.cap > Math.max(throttle.peakObserved, 1) && now >= throttle.cooldownUntil) {
+      this.modelThrottles.delete(modelKey);
+    }
+    this.pumpWaitQueue();
   }
 
   public async addMember(options: AddMemberOptions): Promise<readonly SwarmMemberRecord[]> {
@@ -280,6 +459,9 @@ export class SwarmRuntime {
         workspacePath: provisioned.workspacePath,
         ...(provisioned.branchName !== undefined ? { branchName: provisioned.branchName } : {}),
         model,
+        ...(options.reasoningEffort !== undefined
+          ? { reasoningEffort: options.reasoningEffort }
+          : {}),
         ...(spec.group !== undefined ? { group: spec.group } : {}),
         brief: spec.brief,
         addedBy,
@@ -331,6 +513,7 @@ export class SwarmRuntime {
       workspacePath: record.workspacePath,
       ...(record.branchName !== undefined ? { branchName: record.branchName } : {}),
       ...(record.model !== undefined ? { model: record.model } : {}),
+      ...(record.reasoningEffort !== undefined ? { reasoningEffort: record.reasoningEffort } : {}),
       ...(record.group !== undefined ? { group: record.group } : {}),
       board: this.board,
       roster: this.roster,
@@ -348,42 +531,43 @@ export class SwarmRuntime {
         }),
     };
 
+    const modelKey = this.normalizeModelKey(record.model);
+
     const acquireWorkerSlot = async (): Promise<boolean> => {
       if (controller.signal.aborted) return false;
-      if (this.activeWorkerSlots < this.maxConcurrentWorkers) {
-        this.activeWorkerSlots += 1;
+      if (this.canAcquireSlot(modelKey)) {
+        this.reserveSlot(modelKey);
         return true;
       }
       return new Promise<boolean>((resolve) => {
-        const onWake = (): void => {
-          controller.signal.removeEventListener("abort", onAbort);
-          if (controller.signal.aborted) {
-            const next = this.workerWaitQueue.shift();
-            if (next) next();
-            resolve(false);
-            return;
-          }
-          this.activeWorkerSlots += 1;
-          resolve(true);
+        const waiter: QueuedWorkerWaiter = {
+          modelKey,
+          signal: controller.signal,
+          wake: (): void => {
+            controller.signal.removeEventListener("abort", onAbort);
+            if (controller.signal.aborted) {
+              resolve(false);
+              return;
+            }
+            this.reserveSlot(modelKey);
+            resolve(true);
+          },
         };
         const onAbort = (): void => {
-          const idx = this.workerWaitQueue.indexOf(onWake);
+          const idx = this.workerWaitQueue.indexOf(waiter);
           if (idx >= 0) this.workerWaitQueue.splice(idx, 1);
           resolve(false);
         };
-        this.workerWaitQueue.push(onWake);
+        this.workerWaitQueue.push(waiter);
         controller.signal.addEventListener("abort", onAbort, { once: true });
+        this.scheduleCooldownWake();
       });
-    };
-
-    const releaseWorkerSlot = (): void => {
-      this.activeWorkerSlots = Math.max(0, this.activeWorkerSlots - 1);
-      const next = this.workerWaitQueue.shift();
-      if (next) next();
     };
 
     const completion = (async () => {
       let acquired = false;
+      let hitError = false;
+      let hitRateLimit = false;
       try {
         acquired = await acquireWorkerSlot();
         if (!acquired || controller.signal.aborted) return;
@@ -396,8 +580,10 @@ export class SwarmRuntime {
         }
         await executor(ctx);
       } catch (err) {
+        hitError = true;
         if (!controller.signal.aborted) {
           const msg = err instanceof Error ? err.message : String(err);
+          hitRateLimit = this.recordModelRateLimit(modelKey, msg);
           await this.board
             .append({
               agent: record.name,
@@ -407,8 +593,18 @@ export class SwarmRuntime {
             .catch(() => undefined);
         }
       } finally {
+        const postedRateLimit = this.rateLimitedWorkers.delete(record.name);
+        if (
+          acquired &&
+          !controller.signal.aborted &&
+          !hitError &&
+          !hitRateLimit &&
+          !postedRateLimit
+        ) {
+          this.recordModelSuccess(modelKey);
+        }
         if (acquired) {
-          releaseWorkerSlot();
+          this.releaseSlot(modelKey);
         }
         this.runningWorkers.delete(record.name);
         const current = await this.roster.getMember(record.name).catch(() => undefined);
@@ -447,6 +643,16 @@ export class SwarmRuntime {
       replyTo: options.replyTo,
     });
     await this.roster.markPosted(agent, message.seq);
+
+    if (
+      (message.kind === "stall" || /Worker encountered error:/i.test(message.text)) &&
+      detectRateLimitError(message.text).isRateLimit
+    ) {
+      const sender = await this.roster.getMember(agent).catch(() => undefined);
+      if (this.recordModelRateLimit(this.normalizeModelKey(sender?.model), message.text)) {
+        this.rateLimitedWorkers.add(agent);
+      }
+    }
 
     if (message.kind === "done" || isDoneMessage(message.text)) {
       for (const notify of this.doneWaiters) {
@@ -753,6 +959,10 @@ export class SwarmRuntime {
 
   public async dispose(options: { readonly cleanupWorktrees?: boolean } = {}): Promise<void> {
     this.stopMonitor();
+    if (this.cooldownWakeTimer !== undefined) {
+      clearTimeout(this.cooldownWakeTimer);
+      this.cooldownWakeTimer = undefined;
+    }
 
     // Abort and settle every running in-process worker.
     const active = [...this.runningWorkers.values()];

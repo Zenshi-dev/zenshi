@@ -830,6 +830,12 @@ const messages: Readonly<Record<string, string>> = Object.freeze({
   "swarm.topology.activeOnlyAllActive": "Sembunyikan ahli berhenti, luar talian atau melahu tanpa sebutan langsung (semua aktif)",
   "swarm.topology.expandAll": "Kembangkan @all",
   "swarm.topology.expandAllTooltip": "Lukis siaran @all sebagai garisan putus-putus kepada setiap ahli",
-  "swarm.topology.expandAllEmpty": "Tiada siaran @all di papan"
+  "swarm.topology.expandAllEmpty": "Tiada siaran @all di papan",
+  "swarm.concurrency.unlimited": "Unlimited",
+  "swarm.concurrency.cap": "Cap {count}",
+  "swarm.concurrency.title": "Parallel concurrency cap",
+  "swarm.concurrency.hint": "0 or blank = unlimited. 429 backoff stays active.",
+  "swarm.concurrency.save": "Apply",
+  "swarm.concurrency.openSettings": "Settings",
 });
 export default messages;

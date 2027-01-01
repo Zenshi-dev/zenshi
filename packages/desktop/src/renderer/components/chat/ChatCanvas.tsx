@@ -1231,7 +1231,7 @@ const MarkdownBody = memo(function MarkdownBody({
             if (!media) {
               const fallbackTarget = parseWorkspaceLinkTarget(block.src);
               return (
-                <p key={idx} className="m-0 max-w-[65ch]">
+                <p key={idx} className="m-0">
                   {fallbackTarget && onOpenWorkspaceFile ? (
                     <button
                       type="button"
@@ -1390,7 +1390,7 @@ const MarkdownBody = memo(function MarkdownBody({
                 style={{ boxShadow: "var(--zenshi-shadow-sm)" }}
               >
                 <AlertIcon className={`mt-0.5 h-3.5 w-3.5 shrink-0 ${iconColorClass}`} aria-hidden="true" />
-                <div className="min-w-0 flex-1 max-w-[68ch] text-zenshi-fg-secondary">
+                <div className="min-w-0 flex-1 text-zenshi-fg-secondary">
                   {renderInlineMarkdown(block.text, linkHandlers)}
                 </div>
               </div>
@@ -1438,7 +1438,7 @@ const MarkdownBody = memo(function MarkdownBody({
             );
           case "list":
             return block.ordered ? (
-              <ol key={idx} className="max-w-[68ch] list-decimal space-y-1.5 pl-5">
+              <ol key={idx} className="list-decimal space-y-1.5 pl-5">
                 {block.items.map((item, itemIdx) => (
                   <li key={itemIdx}>
                     {renderInlineMarkdown(item, linkHandlers)}
@@ -1447,7 +1447,7 @@ const MarkdownBody = memo(function MarkdownBody({
                 ))}
               </ol>
             ) : (
-              <ul key={idx} className="max-w-[68ch] list-disc space-y-1.5 pl-5">
+              <ul key={idx} className="list-disc space-y-1.5 pl-5">
                 {block.items.map((item, itemIdx) => (
                   <li key={itemIdx}>
                     {renderInlineMarkdown(item, linkHandlers)}
@@ -1458,7 +1458,7 @@ const MarkdownBody = memo(function MarkdownBody({
             );
           case "paragraph":
             return (
-              <p key={idx} className="max-w-[68ch]">
+              <p key={idx}>
                 {renderInlineMarkdown(block.text, linkHandlers)}
                 {inlineCaret(isLastBlock)}
               </p>
@@ -4946,7 +4946,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
               <div>
                 <p
                   ref={userTextRef}
-                  className={`max-w-[68ch] whitespace-pre-wrap leading-relaxed ${
+                  className={`whitespace-pre-wrap leading-relaxed ${
                     userPromptNeedsClamp && !userPromptExpanded
                       ? "zenshi-user-clamp-mask max-h-48 overflow-hidden"
                       : ""
@@ -5524,6 +5524,102 @@ const ChatMessageRow = memo(function ChatMessageRow({
   );
 });
 
+export const FOLLOW_BOTTOM_THRESHOLD_PX = 70;
+export const SCROLL_BOTTOM_BTN_THRESHOLD_PX = 100;
+
+export interface ProgrammaticScrollTarget {
+  readonly top: number;
+  readonly createdAt: number;
+  readonly expiresAt: number;
+  readonly behavior?: "instant" | "smooth";
+}
+
+export function isEditableEventTarget(target: EventTarget | null): boolean {
+  if (!target || typeof target !== "object") return false;
+  const el = target as {
+    tagName?: string;
+    isContentEditable?: boolean;
+    closest?: (selector: string) => unknown;
+  };
+  if (el.isContentEditable) return true;
+  const tag = typeof el.tagName === "string" ? el.tagName.toUpperCase() : "";
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
+  if (typeof el.closest === "function") {
+    return Boolean(
+      el.closest('input, textarea, select, [contenteditable="true"], [contenteditable=""]'),
+    );
+  }
+  return false;
+}
+
+export function hasScrollableNestedAncestor(
+  target: EventTarget | null,
+  scroller: HTMLElement,
+  deltaY: number,
+): boolean {
+  if (typeof HTMLElement === "undefined") return false;
+  let cur = target instanceof HTMLElement ? target : null;
+  while (cur && cur !== scroller) {
+    if (cur.scrollHeight > cur.clientHeight + 1) {
+      let scrollableOverflow = true;
+      if (typeof window !== "undefined" && typeof window.getComputedStyle === "function") {
+        const oy = window.getComputedStyle(cur).overflowY;
+        scrollableOverflow = oy === "auto" || oy === "scroll" || oy === "overlay";
+      }
+      if (scrollableOverflow) {
+        if (deltaY < 0 && cur.scrollTop > 0) return true;
+        if (deltaY > 0 && cur.scrollTop + cur.clientHeight < cur.scrollHeight - 1) return true;
+      }
+    }
+    cur = cur.parentElement;
+  }
+  return false;
+}
+
+export function classifyWheelScrollIntent(params: {
+  readonly ctrlKey: boolean;
+  readonly deltaX: number;
+  readonly deltaY: number;
+  readonly target: EventTarget | null;
+  readonly scroller: HTMLElement;
+}): "ignore" | "detach" | "down" {
+  const { ctrlKey, deltaX, deltaY, target, scroller } = params;
+  if (ctrlKey) return "ignore";
+  if (Math.abs(deltaY) <= Math.abs(deltaX)) return "ignore";
+  if (hasScrollableNestedAncestor(target, scroller, deltaY)) return "ignore";
+  if (deltaY < -2) return "detach";
+  if (deltaY > 2) return "down";
+  return "ignore";
+}
+
+export function shouldSuppressProgrammaticScroll(params: {
+  readonly scrollTop: number;
+  readonly target: ProgrammaticScrollTarget | null;
+  readonly lastUserScrollIntentAt: number;
+  readonly now: number;
+  readonly currentlyFollowing: boolean;
+}): "none" | "suppress" | "repin" {
+  const { scrollTop, target, lastUserScrollIntentAt, now, currentlyFollowing } = params;
+  if (!target || now > target.expiresAt) return "none";
+  if (lastUserScrollIntentAt >= target.createdAt) return "none";
+  if (target.behavior === "smooth" && scrollTop <= target.top + 2) return "suppress";
+  if (Math.abs(scrollTop - target.top) <= 2) return "suppress";
+  if (currentlyFollowing && scrollTop >= target.top - 2) return "repin";
+  return "none";
+}
+
+export function computeScrollBottomButtonVisible(params: {
+  readonly following: boolean;
+  readonly distFromBottom: number;
+  readonly messageCount: number;
+}): boolean {
+  return (
+    !params.following &&
+    params.distFromBottom > SCROLL_BOTTOM_BTN_THRESHOLD_PX &&
+    params.messageCount > 0
+  );
+}
+
 // ---------------------------------------------------------------------------
 // Main ChatCanvas Component
 // ---------------------------------------------------------------------------
@@ -5579,7 +5675,46 @@ export const ChatCanvas = memo(function ChatCanvas({
   const contentRef = useRef<HTMLDivElement | null>(null);
   const lastSessionIdRef = useRef<string | null>(null);
   const stickToBottomRef = useRef(true);
+  const programmaticScrollTargetRef = useRef<ProgrammaticScrollTarget | null>(null);
+  const lastUserScrollIntentRef = useRef(0);
+  const lastTouchYRef = useRef<number | null>(null);
   const [showScrollBottomBtn, setShowScrollBottomBtn] = useState(false);
+
+  const setStickToBottom = useCallback((next: boolean) => {
+    stickToBottomRef.current = next;
+    const el = scrollRef.current;
+    if (el) {
+      el.style.overflowAnchor = next ? "none" : "auto";
+    }
+  }, []);
+
+  const pinScrollToBottom = useCallback(
+    (el: HTMLDivElement, behavior: "instant" | "smooth" = "instant") => {
+      const top = Math.max(0, el.scrollHeight - el.clientHeight);
+      const now = Date.now();
+      programmaticScrollTargetRef.current = {
+        top,
+        createdAt: now,
+        expiresAt: now + (behavior === "smooth" ? 650 : 220),
+        behavior,
+      };
+      if (typeof el.scrollTo === "function") {
+        try {
+          el.scrollTo({ top, behavior: behavior as ScrollBehavior });
+        } catch {
+          el.scrollTop = top;
+        }
+      } else {
+        el.scrollTop = top;
+      }
+    },
+    [],
+  );
+
+  const pinScrollToBottomRef = useRef(pinScrollToBottom);
+  pinScrollToBottomRef.current = pinScrollToBottom;
+  const setStickToBottomRef = useRef(setStickToBottom);
+  setStickToBottomRef.current = setStickToBottom;
   const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
   const copiedMsgTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const selectionCopyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -5673,14 +5808,14 @@ export const ChatCanvas = memo(function ChatCanvas({
     const currentId = session?.summary.id ?? null;
     if (!el || currentId === lastSessionIdRef.current) return;
     lastSessionIdRef.current = currentId;
-    stickToBottomRef.current = true;
+    setStickToBottom(true);
     setShowScrollBottomBtn(false);
-    el.scrollTop = el.scrollHeight;
+    pinScrollToBottom(el);
     let rafId = 0;
     if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
       rafId = window.requestAnimationFrame(() => {
         if (scrollRef.current && stickToBottomRef.current) {
-          scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+          pinScrollToBottom(scrollRef.current);
         }
       });
     }
@@ -5689,27 +5824,27 @@ export const ChatCanvas = memo(function ChatCanvas({
         window.cancelAnimationFrame(rafId);
       }
     };
-  }, [session?.summary.id]);
+  }, [session?.summary.id, pinScrollToBottom, setStickToBottom]);
   void savedScrollTop;
 
   // Force-scroll to bottom immediately whenever the user submits a message (prompt, steer, or followUp)
   useLayoutEffect(() => {
     if (!scrollToBottomNonce || scrollToBottomNonce <= 0) return;
     const el = scrollRef.current;
-    stickToBottomRef.current = true;
+    setStickToBottomRef.current(true);
     setShowScrollBottomBtn(false);
     if (!el) return;
-    el.scrollTop = el.scrollHeight;
+    pinScrollToBottomRef.current(el);
     let raf1 = 0;
     let raf2 = 0;
     if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
       raf1 = window.requestAnimationFrame(() => {
         if (scrollRef.current) {
-          scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+          pinScrollToBottomRef.current(scrollRef.current);
         }
         raf2 = window.requestAnimationFrame(() => {
           if (scrollRef.current) {
-            scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+            pinScrollToBottomRef.current(scrollRef.current);
           }
         });
       });
@@ -5735,7 +5870,7 @@ export const ChatCanvas = memo(function ChatCanvas({
   useEffect(() => {
     const el = scrollRef.current;
     if (!el || !stickToBottomRef.current) return;
-    el.scrollTop = el.scrollHeight;
+    pinScrollToBottom(el);
   }, [
     session?.summary.id,
     messageCount,
@@ -5746,42 +5881,77 @@ export const ChatCanvas = memo(function ChatCanvas({
     queuedCount,
     pendingApprovals.length,
     pendingQuestions.length,
+    pinScrollToBottom,
   ]);
 
   const syncScrollBottomIndicator = useCallback(() => {
     const el = scrollRef.current;
     if (!el || !session) return;
     const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-    const nearBottom = distFromBottom < 72;
-    stickToBottomRef.current = nearBottom;
-    setShowScrollBottomBtn(!nearBottom && (session.messages.length ?? 0) > 0);
-  }, [session]);
+    const nearBottom = distFromBottom <= FOLLOW_BOTTOM_THRESHOLD_PX;
+    setStickToBottom(nearBottom);
+    setShowScrollBottomBtn(
+      computeScrollBottomButtonVisible({
+        following: nearBottom,
+        distFromBottom,
+        messageCount: session.messages.length ?? 0,
+      }),
+    );
+  }, [session, setStickToBottom]);
 
-  // Recompute scroll-to-bottom visibility whenever inner transcript height changes.
-  // When already pinned near the bottom (e.g. expanding a Steps card or tool block),
-  // keep following the bottom edge so the newly revealed items stay visible instead
-  // of prematurely detaching and popping up the scroll-down button.
+  // Keep following the bottom edge when transcript or viewport resizes while pinned.
   useEffect(() => {
     const scroller = scrollRef.current;
     const inner = contentRef.current;
     if (!scroller || typeof ResizeObserver === "undefined") return;
+    scroller.style.overflowAnchor = stickToBottomRef.current ? "none" : "auto";
     const ro = new ResizeObserver(() => {
       if (stickToBottomRef.current) {
-        scroller.scrollTop = scroller.scrollHeight;
+        pinScrollToBottom(scroller);
         setShowScrollBottomBtn(false);
         return;
       }
-      syncScrollBottomIndicator();
+      const distFromBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
+      setShowScrollBottomBtn(
+        computeScrollBottomButtonVisible({
+          following: false,
+          distFromBottom,
+          messageCount,
+        }),
+      );
     });
     ro.observe(scroller);
     if (inner) ro.observe(inner);
     return () => ro.disconnect();
-  }, [syncScrollBottomIndicator, messageCount]);
+  }, [messageCount, pinScrollToBottom]);
 
   const handleScroll = () => {
     if (selectionPill) setSelectionPill(null);
     const el = scrollRef.current;
     if (!el || !session) return;
+    const now = Date.now();
+    const target = programmaticScrollTargetRef.current;
+    if (target && now > target.expiresAt) {
+      programmaticScrollTargetRef.current = null;
+    }
+    const suppressAction = shouldSuppressProgrammaticScroll({
+      scrollTop: el.scrollTop,
+      target: programmaticScrollTargetRef.current,
+      lastUserScrollIntentAt: lastUserScrollIntentRef.current,
+      now,
+      currentlyFollowing: stickToBottomRef.current,
+    });
+    if (suppressAction === "repin") {
+      pinScrollToBottom(el);
+      setShowScrollBottomBtn(false);
+      onScrollPositionChange(session.summary.id, el.scrollTop);
+      return;
+    }
+    if (suppressAction === "suppress") {
+      setShowScrollBottomBtn(false);
+      onScrollPositionChange(session.summary.id, el.scrollTop);
+      return;
+    }
     syncScrollBottomIndicator();
     onScrollPositionChange(session.summary.id, el.scrollTop);
   };
@@ -5906,11 +6076,61 @@ export const ChatCanvas = memo(function ChatCanvas({
         onScroll={handleScroll}
         onMouseUp={() => setTimeout(updateSelectionPill, 20)}
         onKeyUp={updateSelectionPill}
-        onWheel={(e) => {
-          if (e.deltaY < -4) {
-            stickToBottomRef.current = false;
+        onKeyDown={(e) => {
+          if (isEditableEventTarget(e.target)) return;
+          if (e.key === "ArrowUp" || e.key === "PageUp" || e.key === "Home") {
+            lastUserScrollIntentRef.current = Date.now();
+            programmaticScrollTargetRef.current = null;
+            setStickToBottom(false);
+          } else if (e.key === "ArrowDown" || e.key === "PageDown" || e.key === "End") {
+            lastUserScrollIntentRef.current = Date.now();
+            programmaticScrollTargetRef.current = null;
           }
         }}
+        onPointerDown={(e) => {
+          const scroller = scrollRef.current;
+          if (!scroller) return;
+          const rect = scroller.getBoundingClientRect();
+          const nearScrollbar = rect.width > 0 && rect.right - e.clientX <= 20;
+          if (e.target === scroller || nearScrollbar) {
+            lastUserScrollIntentRef.current = Date.now();
+            programmaticScrollTargetRef.current = null;
+          }
+        }}
+        onTouchStart={(e) => {
+          lastTouchYRef.current = e.touches[0]?.clientY ?? null;
+          lastUserScrollIntentRef.current = Date.now();
+          programmaticScrollTargetRef.current = null;
+        }}
+        onTouchMove={(e) => {
+          const currentY = e.touches[0]?.clientY ?? null;
+          lastUserScrollIntentRef.current = Date.now();
+          programmaticScrollTargetRef.current = null;
+          if (currentY !== null && lastTouchYRef.current !== null && currentY - lastTouchYRef.current > 2) {
+            setStickToBottom(false);
+          }
+          lastTouchYRef.current = currentY;
+        }}
+        onWheel={(e) => {
+          const scroller = scrollRef.current;
+          if (!scroller) return;
+          const intent = classifyWheelScrollIntent({
+            ctrlKey: e.ctrlKey,
+            deltaX: e.deltaX,
+            deltaY: e.deltaY,
+            target: e.target,
+            scroller,
+          });
+          if (intent === "detach") {
+            lastUserScrollIntentRef.current = Date.now();
+            programmaticScrollTargetRef.current = null;
+            setStickToBottom(false);
+          } else if (intent === "down") {
+            lastUserScrollIntentRef.current = Date.now();
+            programmaticScrollTargetRef.current = null;
+          }
+        }}
+        style={{ overflowAnchor: stickToBottomRef.current ? "none" : "auto" }}
         className="relative flex min-h-0 flex-1 flex-col overflow-y-auto bg-transparent"
         data-testid="conversation-view"
       >
@@ -6298,15 +6518,12 @@ export const ChatCanvas = memo(function ChatCanvas({
             onClick={() => {
               const el = scrollRef.current;
               if (!el) return;
-              stickToBottomRef.current = true;
+              setStickToBottom(true);
               setShowScrollBottomBtn(false);
-              el.scrollTo({
-                top: el.scrollHeight,
-                behavior: reducedMotion ? "auto" : "smooth",
-              });
+              pinScrollToBottom(el, reducedMotion ? "instant" : "smooth");
             }}
             aria-label="Scroll to latest message"
-            className="pointer-events-auto inline-flex h-7 items-center gap-1 rounded-full border border-zenshi-border-strong bg-zenshi-card px-3 text-xs text-zenshi-fg-secondary transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg motion-reduce:transition-none"
+            className="pointer-events-auto inline-flex h-7 items-center gap-1 rounded-full border border-zenshi-border-strong bg-zenshi-card px-3 text-xs text-zenshi-fg-secondary outline-none transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none"
             style={{ boxShadow: "var(--zenshi-shadow-sm)" }}
           >
             <ArrowDown className="h-3.5 w-3.5" aria-hidden="true" />

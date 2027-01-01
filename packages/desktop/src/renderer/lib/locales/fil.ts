@@ -830,6 +830,12 @@ const messages: Readonly<Record<string, string>> = Object.freeze({
   "swarm.topology.activeOnlyAllActive": "Itago ang mga tumigil, offline, at idle na miyembro na walang direktang mention (lahat aktibo)",
   "swarm.topology.expandAll": "Palawakin @all",
   "swarm.topology.expandAllTooltip": "Ipakita ang @all broadcast bilang putol-putol na linya sa lahat ng miyembro",
-  "swarm.topology.expandAllEmpty": "Walang @all broadcast sa board"
+  "swarm.topology.expandAllEmpty": "Walang @all broadcast sa board",
+  "swarm.concurrency.unlimited": "Unlimited",
+  "swarm.concurrency.cap": "Cap {count}",
+  "swarm.concurrency.title": "Parallel concurrency cap",
+  "swarm.concurrency.hint": "0 or blank = unlimited. 429 backoff stays active.",
+  "swarm.concurrency.save": "Apply",
+  "swarm.concurrency.openSettings": "Settings",
 });
 export default messages;

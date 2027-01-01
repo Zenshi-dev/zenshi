@@ -6898,9 +6898,11 @@ export function SettingsView({
                           <input
                             type="number"
                             min={0}
-                            max={32}
                             data-testid="global-max-workers-input"
                             defaultValue={settings.routing.maxParallelWorkers ?? ""}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter") e.currentTarget.blur();
+                            }}
                             onBlur={(e) => {
                               const raw = e.target.value.trim();
                               const val = Number(raw);
@@ -6911,11 +6913,11 @@ export function SettingsView({
                                   maxParallelWorkers: 0,
                                 });
                               } else if (raw !== "" && Number.isFinite(val) && val >= 1) {
-                                const clamped = Math.min(32, Math.floor(val));
-                                e.target.value = String(clamped);
+                                const nextCap = Math.floor(val);
+                                e.target.value = String(nextCap);
                                 void commitRouting({
                                   ...nextRouting,
-                                  maxParallelWorkers: clamped,
+                                  maxParallelWorkers: nextCap,
                                 });
                               } else {
                                 e.target.value = "";
@@ -6925,7 +6927,7 @@ export function SettingsView({
                               }
                             }}
                             placeholder={t("settings.models.globalMaxWorkersPlaceholder")}
-                            className="h-8 w-44 rounded-md border border-zenshi-border-strong bg-zenshi-bg px-2.5 text-right font-mono text-xs tabular-nums text-zenshi-fg outline-none focus-visible:ring-2 focus-visible:ring-[var(--zenshi-focus-ring)]"
+                            className="h-8 w-44 rounded-md border border-zenshi-border-strong bg-zenshi-bg px-2.5 text-right font-mono text-xs tabular-nums text-zenshi-fg outline-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--zenshi-focus-ring)]"
                           />
                         </div>
 

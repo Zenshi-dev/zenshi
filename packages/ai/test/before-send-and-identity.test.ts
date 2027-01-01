@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   AccountPool,
+  buildAppAttributionHeaders,
   SmartRouter,
   ZENSHI_CLIENT_REFERER,
   ZENSHI_CLIENT_TITLE,
@@ -20,7 +21,7 @@ function makeOpenAiSseResponse(text: string): Response {
 }
 
 describe("Zenshi client identity headers & request:beforeSend hook", () => {
-  it("injects default Zenshi User-Agent, X-Title, and HTTP-Referer headers and allows request:beforeSend body folding", async () => {
+  it("injects only standard RFC 9110 User-Agent by default (no X-Title/HTTP-Referer) and allows request:beforeSend body folding", async () => {
     let seenUrl = "";
     let seenHeaders: Record<string, string> = {};
     let seenBody: Record<string, unknown> = {};
@@ -83,8 +84,17 @@ describe("Zenshi client identity headers & request:beforeSend hook", () => {
     expect(result.text).toBe("Folded OK");
     expect(seenUrl).toContain("/chat/completions");
     expect(seenHeaders["User-Agent"]).toBe(ZENSHI_CLIENT_USER_AGENT);
-    expect(seenHeaders["X-Title"]).toBe(ZENSHI_CLIENT_TITLE);
-    expect(seenHeaders["HTTP-Referer"]).toBe(ZENSHI_CLIENT_REFERER);
+    expect(ZENSHI_CLIENT_USER_AGENT).toMatch(
+      /^zenshi\/\d+\.\d+\.\d+.* \(\+https:\/\/github\.com\/Zenshi-dev\/zenshi\)$/,
+    );
+    expect(ZENSHI_CLIENT_USER_AGENT).not.toContain("0.1.13");
+    expect(seenHeaders["X-Title"]).toBeUndefined();
+    expect(seenHeaders["HTTP-Referer"]).toBeUndefined();
+    expect(ZENSHI_CLIENT_TITLE).toBe("Zenshi");
+    expect(ZENSHI_CLIENT_REFERER).toBe("https://github.com/Zenshi-dev/zenshi");
+    expect(buildAppAttributionHeaders()).toEqual({
+      "User-Agent": ZENSHI_CLIENT_USER_AGENT,
+    });
     expect(seenHeaders["X-Plugin-Fold"]).toBe("active");
     expect(seenBody["x_history_folded"]).toBe(true);
     expect(hookAttempt).toBe(1);

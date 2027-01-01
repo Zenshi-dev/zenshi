@@ -100,6 +100,9 @@ export interface AuxPaneProps {
   readonly onSelectAuxPlugin?: (pluginId: string) => void;
   readonly onOpenPluginDetail?: (pluginId: string) => void;
   readonly onRefreshSwarm?: () => void;
+  readonly maxParallelWorkers?: number;
+  readonly onUpdateMaxParallelWorkers?: (next: number | undefined) => void;
+  readonly onOpenConcurrencySettings?: () => void;
   readonly onRefreshGit?: () => void;
   readonly onOpenPlugins?: () => void;
   readonly onOpenFileQuickSearch?: () => void;
@@ -249,6 +252,9 @@ export function AuxPane(props: AuxPaneProps) {
     onSelectAuxPlugin,
     onOpenPluginDetail,
     onRefreshSwarm,
+  maxParallelWorkers,
+  onUpdateMaxParallelWorkers,
+  onOpenConcurrencySettings,
     onRefreshGit,
     onOpenPlugins,
     onOpenInBrowser,
@@ -1360,6 +1366,9 @@ export function AuxPane(props: AuxPaneProps) {
                       ? (model) => onUpdateAgentModels({ swarmModel: model })
                       : undefined
                   }
+                  maxParallelWorkers={maxParallelWorkers}
+                  onUpdateMaxParallelWorkers={onUpdateMaxParallelWorkers}
+                  onOpenConcurrencySettings={onOpenConcurrencySettings}
                   onRefresh={onRefreshSwarm}
                 />
               ) : null}

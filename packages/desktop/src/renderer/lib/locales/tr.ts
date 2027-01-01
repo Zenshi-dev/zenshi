@@ -830,6 +830,12 @@ const messages: Readonly<Record<string, string>> = Object.freeze({
   "swarm.topology.activeOnlyAllActive": "Durdurulmuş, çevrimdışı ve doğrudan bahsedilmeyen boşta üyeleri gizle (tümü şu an aktif)",
   "swarm.topology.expandAll": "@all genişlet",
   "swarm.topology.expandAllTooltip": "@all yayınlarını tüm üyelere kesikli çizgi olarak çiz",
-  "swarm.topology.expandAllEmpty": "Panoda @all yayını yok"
+  "swarm.topology.expandAllEmpty": "Panoda @all yayını yok",
+  "swarm.concurrency.unlimited": "Unlimited",
+  "swarm.concurrency.cap": "Cap {count}",
+  "swarm.concurrency.title": "Parallel concurrency cap",
+  "swarm.concurrency.hint": "0 or blank = unlimited. 429 backoff stays active.",
+  "swarm.concurrency.save": "Apply",
+  "swarm.concurrency.openSettings": "Settings",
 });
 export default messages;

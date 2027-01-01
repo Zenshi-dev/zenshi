@@ -4514,6 +4514,26 @@ export function App({ client: injectedClient }: AppProps = {}) {
             activeSubagentModel={activeSession?.summary.subagentModel}
             activeSwarmModel={activeSession?.summary.swarmModel}
             activeSubagentEffort={activeSession?.summary.subagentReasoningEffort}
+            maxParallelWorkers={settings?.routing.maxParallelWorkers}
+            onUpdateMaxParallelWorkers={
+              settings
+                ? (next) => {
+                    const nextRouting = { ...settings.routing };
+                    if (next === undefined) {
+                      delete (nextRouting as { maxParallelWorkers?: number }).maxParallelWorkers;
+                    } else {
+                      nextRouting.maxParallelWorkers = next;
+                    }
+                    void client
+                      .invoke("settings.update", { patch: { routing: nextRouting } })
+                      .then((updated) => {
+                        setSettings(updated);
+                      })
+                      .catch(() => {});
+                  }
+                : undefined
+            }
+            onOpenConcurrencySettings={() => handleOpenSettings("models-routing")}
             onUpdateAgentModels={
               activeSessionId
                 ? (next) => {

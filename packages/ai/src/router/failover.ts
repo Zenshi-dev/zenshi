@@ -7,6 +7,9 @@
  * the next healthy node while emitting real-time `route:*` telemetry events.
  */
 
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   EMPTY_USAGE,
   estimateUsageCostUsd,
@@ -38,9 +41,76 @@ import type {
   RetryableErrorCategory,
 } from "./types.js";
 
-export const ZENSHI_CLIENT_USER_AGENT = "Zenshi/0.1.13";
+function resolveZenshiAppVersion(): string {
+  try {
+    const envVersion =
+      typeof process !== "undefined" ? process.env?.["ZENSHI_VERSION"]?.trim() : undefined;
+    if (envVersion) return envVersion;
+  } catch {
+    // Ignore restricted environment lookups
+  }
+  const candidates: string[] = [];
+  try {
+    const here = path.dirname(fileURLToPath(import.meta.url));
+    candidates.push(
+      path.resolve(here, "../../../desktop/package.json"),
+      path.resolve(here, "../../../../packages/desktop/package.json"),
+      path.resolve(here, "../../package.json"),
+      path.resolve(here, "../../../package.json"),
+    );
+  } catch {
+    // Fallback for bundled environments where import.meta.url may be unavailable
+  }
+  try {
+    if (typeof process !== "undefined" && typeof process.cwd === "function") {
+      candidates.push(
+        path.resolve(process.cwd(), "packages/desktop/package.json"),
+        path.resolve(process.cwd(), "packages/ai/package.json"),
+        path.resolve(process.cwd(), "package.json"),
+      );
+    }
+  } catch {
+    // Ignore cwd lookup failures
+  }
+  for (const candidate of candidates) {
+    try {
+      if (!fs.existsSync(candidate)) continue;
+      const parsed = JSON.parse(fs.readFileSync(candidate, "utf8")) as { version?: unknown };
+      if (typeof parsed.version === "string" && parsed.version.trim().length > 0) {
+        return parsed.version.trim();
+      }
+    } catch {
+      // Try next candidate
+    }
+  }
+  return "0.0.0";
+}
+
+const ZENSHI_APP_VERSION = resolveZenshiAppVersion();
+
+export const ZENSHI_CLIENT_USER_AGENT = `zenshi/${ZENSHI_APP_VERSION} (+https://github.com/Zenshi-dev/zenshi)`;
 export const ZENSHI_CLIENT_TITLE = "Zenshi";
 export const ZENSHI_CLIENT_REFERER = "https://github.com/Zenshi-dev/zenshi";
+
+export interface AppAttributionIdentity {
+  readonly product?: string;
+  readonly version?: string;
+  readonly url?: string;
+}
+
+/**
+ * Build standard RFC 9110 application attribution headers (`User-Agent` only).
+ */
+export function buildAppAttributionHeaders(
+  identity?: AppAttributionIdentity,
+): Record<string, string> {
+  const product = identity?.product?.trim() || "zenshi";
+  const version = identity?.version?.trim() || ZENSHI_APP_VERSION;
+  const url = identity?.url?.trim() || ZENSHI_CLIENT_REFERER;
+  return {
+    "User-Agent": url ? `${product}/${version} (+${url})` : `${product}/${version}`,
+  };
+}
 
 export interface BeforeSendRequestContext {
   readonly providerId: string;
@@ -95,17 +165,14 @@ export type AfterRequestErrorHook = (
   ctx: AfterRequestErrorContext,
 ) => Promise<AfterRequestErrorResult | void> | AfterRequestErrorResult | void;
 
-const RESERVED_ATTRIBUTION_HEADER_KEYS = new Set([
-  "user-agent",
-  "x-title",
-  "http-referer",
-]);
+const RESERVED_ATTRIBUTION_HEADER_KEYS = new Set(["user-agent"]);
 
 /**
- * Always apply Zenshi's default product identity headers to outbound requests,
- * stripping case-insensitive collisions from static endpoint configuration.
- * Plugins that need to override or suppress identity headers do so explicitly
- * via the `request:beforeSend` hook (`mergePluginRequestHeaders`).
+ * Apply Zenshi's standard RFC 9110 `User-Agent` header to outbound requests,
+ * stripping case-insensitive `user-agent` collisions from static endpoint
+ * configuration. Non-standard attribution headers (`X-Title`, `HTTP-Referer`)
+ * are NOT attached by default. Plugins that need to override, add, or suppress
+ * any header do so explicitly via `request:beforeSend` (`mergePluginRequestHeaders`).
  */
 function applyDefaultClientIdentityHeaders(
   headers: Readonly<Record<string, string>>,
@@ -115,9 +182,7 @@ function applyDefaultClientIdentityHeaders(
     if (RESERVED_ATTRIBUTION_HEADER_KEYS.has(k.toLowerCase())) continue;
     out[k] = v;
   }
-  out["User-Agent"] = ZENSHI_CLIENT_USER_AGENT;
-  out["X-Title"] = ZENSHI_CLIENT_TITLE;
-  out["HTTP-Referer"] = ZENSHI_CLIENT_REFERER;
+  Object.assign(out, buildAppAttributionHeaders());
   return out;
 }
 

@@ -9,8 +9,14 @@ import type {
 export const DEFAULT_MARKETPLACE_REGISTRY_URL =
   "https://raw.githubusercontent.com/Zenshi-dev/zenshi-plugins/main/index.json";
 
+export const DEFAULT_MARKETPLACE_MIRROR_URL =
+  "https://cdn.jsdelivr.net/gh/Zenshi-dev/zenshi-plugins@main/index.json";
+
 export const DEFAULT_TAGGED_CATALOG_URL =
   "https://raw.githubusercontent.com/Zenshi-dev/zenshi-plugins/dist/tagged.json";
+
+export const DEFAULT_TAGGED_CATALOG_MIRROR_URL =
+  "https://cdn.jsdelivr.net/gh/Zenshi-dev/zenshi-plugins@dist/tagged.json";
 
 const OWNER_REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const RFC3339_TIMESTAMP_RE =
@@ -83,27 +89,54 @@ export function resolveLocalPluginIconAsset(
   return {};
 }
 
-export async function fetchCuratedMarketplaceIndex(registryUrl: string): Promise<{
+async function fetchJsonWithTimeout(
+  url: string,
+  fetchImpl: typeof fetch,
+  headers: Record<string, string> = { accept: "application/json" },
+  timeoutMs = 10_000,
+): Promise<unknown> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetchImpl(url, {
+      signal: controller.signal,
+      headers,
+    });
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status} fetching ${url}`);
+    }
+    return await res.json();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function fetchCuratedMarketplaceIndex(
+  registryUrl: string,
+  fetchImpl: typeof fetch = fetch,
+): Promise<{
   readonly updatedAt: string;
   readonly plugins: readonly PluginCatalogItem[];
 }> {
   if (!registryUrl.startsWith("https://")) {
     throw new Error(`Registry URL must use HTTPS: ${registryUrl}`);
   }
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 10_000);
+  const candidates =
+    registryUrl === DEFAULT_MARKETPLACE_REGISTRY_URL
+      ? [registryUrl, DEFAULT_MARKETPLACE_MIRROR_URL]
+      : [registryUrl];
   let payload: unknown;
-  try {
-    const res = await fetch(registryUrl, {
-      signal: controller.signal,
-      headers: { accept: "application/json" },
-    });
-    if (!res.ok) {
-      throw new Error(`HTTP ${res.status} fetching ${registryUrl}`);
+  const errors: string[] = [];
+  for (const candidateUrl of candidates) {
+    try {
+      payload = await fetchJsonWithTimeout(candidateUrl, fetchImpl);
+      break;
+    } catch (err) {
+      errors.push(err instanceof Error ? err.message : String(err));
     }
-    payload = await res.json();
-  } finally {
-    clearTimeout(timer);
+  }
+  if (payload === undefined) {
+    throw new Error(errors.join(" | ") || `Failed to fetch ${registryUrl}`);
   }
 
   if (!payload || typeof payload !== "object") {
@@ -271,6 +304,7 @@ function parseTaggedInstallSpec(raw: unknown): string | null {
 export async function fetchPrebuiltTaggedCatalog(
   url = DEFAULT_TAGGED_CATALOG_URL,
   maxAgeMs = 48 * 3600 * 1000,
+  fetchImpl: typeof fetch = fetch,
 ): Promise<{
   readonly topic: string;
   readonly updatedAt: string;
@@ -279,20 +313,14 @@ export async function fetchPrebuiltTaggedCatalog(
   if (!url.startsWith("https://")) {
     throw new Error(`Tagged catalog URL must use HTTPS: ${url}`);
   }
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 10_000);
   let payload: unknown;
   try {
-    const res = await fetch(url, {
-      signal: controller.signal,
-      headers: { accept: "application/json" },
-    });
-    if (!res.ok) {
-      throw new Error(`HTTP ${res.status} fetching tagged catalog ${url}`);
+    payload = await fetchJsonWithTimeout(url, fetchImpl);
+  } catch (err) {
+    if (err instanceof Error && err.message.startsWith("HTTP ")) {
+      throw new Error(`${err.message} (tagged catalog)`);
     }
-    payload = await res.json();
-  } finally {
-    clearTimeout(timer);
+    throw err;
   }
 
   if (!payload || typeof payload !== "object") {
@@ -431,17 +459,22 @@ export async function fetchPrebuiltTaggedCatalog(
   };
 }
 
-export async function fetchGitHubTopicPlugins(topic = "zenshi-plugin"): Promise<{
+export async function fetchGitHubTopicPlugins(
+  topic = "zenshi-plugin",
+  fetchImpl: typeof fetch = fetch,
+): Promise<{
   readonly topic: string;
   readonly updatedAt: string;
   readonly plugins: readonly PluginCatalogItem[];
 }> {
   const safeTopic = topic.trim().toLowerCase().replace(/[^a-z0-9-]/g, "") || "zenshi-plugin";
   if (safeTopic === "zenshi-plugin") {
-    try {
-      return await fetchPrebuiltTaggedCatalog(DEFAULT_TAGGED_CATALOG_URL);
-    } catch {
-      // Fall back seamlessly to live GitHub topic search API when pre-built catalog is unavailable or stale.
+    for (const candidateUrl of [DEFAULT_TAGGED_CATALOG_URL, DEFAULT_TAGGED_CATALOG_MIRROR_URL]) {
+      try {
+        return await fetchPrebuiltTaggedCatalog(candidateUrl, 48 * 3600 * 1000, fetchImpl);
+      } catch {
+        // Fall through to mirror or live GitHub topic search API when unavailable or stale.
+      }
     }
   }
   const apiUrl = `https://api.github.com/search/repositories?q=topic:${encodeURIComponent(safeTopic)}&sort=stars&order=desc&per_page=50`;
@@ -449,7 +482,7 @@ export async function fetchGitHubTopicPlugins(topic = "zenshi-plugin"): Promise<
   const timer = setTimeout(() => controller.abort(), 10_000);
   let payload: unknown;
   try {
-    const res = await fetch(apiUrl, {
+    const res = await fetchImpl(apiUrl, {
       signal: controller.signal,
       headers: {
         accept: "application/vnd.github+json",

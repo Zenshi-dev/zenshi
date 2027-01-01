@@ -56,6 +56,11 @@ import type {
 } from "../shared/computer-types.js";
 import { getDesktopClient, type ZenshiDesktopClient } from "./lib/client.js";
 import {
+  mergeGlobalSwarmSnapshot,
+  mergeSwarmSnapshotBySession,
+  resolveVisibleSwarm,
+} from "./lib/swarm-state.js";
+import {
   getLocaleDescriptor,
   I18nProvider,
   parseLocaleArg,
@@ -253,6 +258,8 @@ export function App({ client: injectedClient }: AppProps = {}) {
   );
   const [scheduledTasks, setScheduledTasks] = useState<readonly ScheduledTaskItem[]>([]);
   const [swarm, setSwarm] = useState<SwarmOverviewSnapshot | null>(null);
+  const [swarmBySession, setSwarmBySession] = useState<Record<string, SwarmOverviewSnapshot>>({});
+  const swarmRefreshSeqRef = useRef(0);
   const [subagents, setSubagents] = useState<readonly SubagentItem[]>([]);
   const [backgroundTasks, setBackgroundTasks] = useState<readonly BackgroundTaskItem[]>([]);
   const [terminals, setTerminals] = useState<readonly TerminalSessionInfo[]>([]);
@@ -715,6 +722,11 @@ export function App({ client: injectedClient }: AppProps = {}) {
       );
       setScheduledTasks(boot.scheduledTasks);
       setSwarm(boot.swarm);
+      if (boot.swarm.sessionId) {
+        setSwarmBySession((prev) =>
+          mergeSwarmSnapshotBySession(prev, boot.swarm, boot.activeSession?.summary.id),
+        );
+      }
       setSubagents(boot.subagents);
       setBackgroundTasks(boot.backgroundTasks);
       setTerminals(boot.terminals);
@@ -1239,7 +1251,10 @@ export function App({ client: injectedClient }: AppProps = {}) {
         );
       }),
       client.on("swarm:updated", (snapshot) => {
-        setSwarm(snapshot);
+        setSwarm((prev) => mergeGlobalSwarmSnapshot(prev, snapshot));
+        setSwarmBySession((prev) =>
+          mergeSwarmSnapshotBySession(prev, snapshot, activeSessionIdRef.current),
+        );
       }),
       client.on("task:updated", (task) => {
         setBackgroundTasks((prev) => {
@@ -1931,9 +1946,21 @@ export function App({ client: injectedClient }: AppProps = {}) {
             : null;
           setActiveProjectId(matchingProj);
           if (detail.summary.cwd) {
+            const reqSeq = ++swarmRefreshSeqRef.current;
+            const targetSessionId = detail.summary.id;
             void client
               .invoke("swarm.getOverview", { cwd: detail.summary.cwd })
-              .then(setSwarm)
+              .then((snapshot) => {
+                if (reqSeq !== swarmRefreshSeqRef.current) return;
+                setSwarm((prev) => mergeGlobalSwarmSnapshot(prev, snapshot));
+                setSwarmBySession((prev) =>
+                  mergeSwarmSnapshotBySession(
+                    prev,
+                    snapshot,
+                    snapshot.sessionId ?? targetSessionId,
+                  ),
+                );
+              })
               .catch(() => undefined);
           }
         })
@@ -2358,9 +2385,17 @@ export function App({ client: injectedClient }: AppProps = {}) {
 
   const handleRefreshSwarm = useCallback(() => {
     const cwd = activeProject?.path ?? activeSession?.summary.cwd;
+    const reqSessionId = activeSessionIdRef.current;
+    const reqSeq = ++swarmRefreshSeqRef.current;
     void client
       .invoke("swarm.getOverview", cwd ? { cwd } : {})
-      .then((snapshot) => setSwarm(snapshot))
+      .then((snapshot) => {
+        if (reqSeq !== swarmRefreshSeqRef.current) return;
+        setSwarm((prev) => mergeGlobalSwarmSnapshot(prev, snapshot));
+        setSwarmBySession((prev) =>
+          mergeSwarmSnapshotBySession(prev, snapshot, snapshot.sessionId ?? reqSessionId),
+        );
+      })
       .catch(() => {});
   }, [client, activeProject?.path, activeSession?.summary.cwd]);
 
@@ -3069,35 +3104,25 @@ export function App({ client: injectedClient }: AppProps = {}) {
     return false;
   }, [activeSession]);
 
-  const visibleSwarm = useMemo<SwarmOverviewSnapshot>(() => {
-    const emptySwarm: SwarmOverviewSnapshot = {
-      active: false,
-      goal: "",
-      updatedAt: 0,
-      threads: [],
-      members: [],
-      messages: [],
-      screenshots: [],
-    };
-    if (!swarm) return emptySwarm;
-    if (shareAgentsAcrossSessions) return swarm;
-    if (!activeSessionId) return emptySwarm;
-    const activeCwd = activeSession?.summary.cwd;
-    const matchesCwd =
-      !swarm.cwd || !activeCwd || swarm.cwd.toLowerCase() === activeCwd.toLowerCase();
-    if (!matchesCwd) return emptySwarm;
-    if (swarm.sessionId) {
-      return swarm.sessionId === activeSessionId ? swarm : emptySwarm;
-    }
-    // Legacy on-disk swarm without sessionId: only display on a session that actually ran Swarm tools.
-    return activeSessionHasSwarmActivity ? swarm : emptySwarm;
-  }, [
-    shareAgentsAcrossSessions,
-    swarm,
-    activeSession?.summary.cwd,
-    activeSessionId,
-    activeSessionHasSwarmActivity,
-  ]);
+  const visibleSwarm = useMemo<SwarmOverviewSnapshot>(
+    () =>
+      resolveVisibleSwarm({
+        swarm,
+        swarmBySession,
+        activeSessionId,
+        activeCwd: activeSession?.summary.cwd,
+        shareAgentsAcrossSessions,
+        activeSessionHasSwarmActivity,
+      }),
+    [
+      shareAgentsAcrossSessions,
+      swarm,
+      swarmBySession,
+      activeSession?.summary.cwd,
+      activeSessionId,
+      activeSessionHasSwarmActivity,
+    ],
+  );
 
   const activeAgentCount = useMemo(() => {
     const workingSessions = sessions.filter((s) => s.status === "working").length;
@@ -4502,8 +4527,10 @@ export function App({ client: injectedClient }: AppProps = {}) {
                     : "";
                 showNotice(
                   res.fromCache
-                    ? `离线缓存 · ${res.syncedCount} 个扩展${extra}`
-                    : `已同步插件市场 · ${res.syncedCount} 个扩展${extra}`,
+                    ? `离线缓存 · ${res.syncedCount} 个扩展${extra}${res.error ? ` (${res.error})` : ""}`
+                    : res.error
+                      ? `已同步主索引 ${res.syncedCount} 个扩展，社区发现失败：${res.error}`
+                      : `已同步插件市场 · ${res.syncedCount} 个扩展${extra}`,
                 );
                 return {
                   syncedCount: res.syncedCount,
@@ -4511,6 +4538,7 @@ export function App({ client: injectedClient }: AppProps = {}) {
                     ? { discoveredCount: res.discoveredCount }
                     : {}),
                   fromCache: res.fromCache,
+                  ...(res.error ? { error: res.error } : {}),
                 };
               }}
               onInstallLocal={async (path, kind) => {

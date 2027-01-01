@@ -428,6 +428,7 @@ export interface WorkspaceServiceOptions {
   readonly defaultWorkspacePath?: string;
   readonly emitEvent?: (event: DesktopEvent) => void;
   readonly secretVault?: SecretVaultAdapter;
+  readonly marketplaceFetch?: typeof fetch;
 }
 
 function maskApiKeyValue(raw: string): string {
@@ -772,6 +773,7 @@ export class WorkspaceService {
   private readonly emitEvent?: (event: DesktopEvent) => void;
   private readonly secretVault: SecretVaultAdapter;
   private readonly fallbackAesVault: SecretVaultAdapter;
+  private readonly marketplaceFetch?: typeof fetch;
 
   private settings: DesktopSettings;
   private accountsState: StoredAccountsFile;
@@ -809,6 +811,7 @@ export class WorkspaceService {
     this.emitEvent = options.emitEvent;
     this.fallbackAesVault = createLocalAesVault(this.dataDir);
     this.secretVault = options.secretVault ?? this.fallbackAesVault;
+    this.marketplaceFetch = options.marketplaceFetch;
 
     this.settings = this.loadSettings();
     this.accountsState = this.loadAccounts();
@@ -4194,12 +4197,16 @@ export class WorkspaceService {
     readonly updatedAt: string;
     readonly registryUrl: string;
     readonly fromCache: boolean;
+    readonly error?: string;
     readonly plugins: readonly PluginCatalogItem[];
   }> {
     const configured = (overrideUrl ?? this.settings.pluginsRegistry.registryUrl ?? "").trim();
     const registryUrl = configured || DEFAULT_MARKETPLACE_REGISTRY_URL;
     try {
-      const fetched = await fetchCuratedMarketplaceIndex(registryUrl);
+      const fetched = await fetchCuratedMarketplaceIndex(
+        registryUrl,
+        this.marketplaceFetch ?? fetch,
+      );
       this.marketplacePlugins = [...fetched.plugins];
       this.marketplaceUpdatedAt = fetched.updatedAt;
       writeJsonAtomic(this.marketplaceCacheFile, {
@@ -4209,12 +4216,17 @@ export class WorkspaceService {
       });
 
       let discoveredCount: number | undefined;
+      let communityError: string | undefined;
       if (options?.includeCommunity !== false) {
         try {
           const topicRes = await this.discoverCommunityTopicPlugins("zenshi-plugin");
           discoveredCount = topicRes.discoveredCount;
-        } catch {
+          if (topicRes.fromCache && topicRes.error) {
+            communityError = topicRes.error;
+          }
+        } catch (err) {
           discoveredCount = this.discoveredTopicPlugins.length;
+          communityError = err instanceof Error ? err.message : String(err);
         }
       }
 
@@ -4224,6 +4236,7 @@ export class WorkspaceService {
         updatedAt: fetched.updatedAt,
         registryUrl,
         fromCache: false,
+        ...(communityError ? { error: communityError } : {}),
         plugins: this.listPlugins(),
       };
     } catch (err) {
@@ -4234,6 +4247,7 @@ export class WorkspaceService {
           updatedAt: this.marketplaceUpdatedAt,
           registryUrl,
           fromCache: true,
+          error: err instanceof Error ? err.message : String(err),
           plugins: this.listPlugins(),
         };
       }
@@ -4251,7 +4265,7 @@ export class WorkspaceService {
   }> {
     const safeTopic = topic.trim().toLowerCase().replace(/[^a-z0-9-]/g, "") || "zenshi-plugin";
     try {
-      const fetched = await fetchGitHubTopicPlugins(safeTopic);
+      const fetched = await fetchGitHubTopicPlugins(safeTopic, this.marketplaceFetch ?? fetch);
       this.discoveredTopicPlugins = [...fetched.plugins];
       this.discoveredTopicUpdatedAt = fetched.updatedAt;
       writeJsonAtomic(this.topicDiscoveryCacheFile, {

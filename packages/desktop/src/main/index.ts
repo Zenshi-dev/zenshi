@@ -676,6 +676,11 @@ class DesktopMainRuntime {
       dataDir,
       ...(app.isPackaged ? {} : { defaultWorkspacePath: process.cwd() }),
       emitEvent: (event) => this.emitEvent(event),
+      marketplaceFetch: ((input: RequestInfo | URL, init?: RequestInit) =>
+        net.fetch(
+          input instanceof URL ? input.toString() : (input as string | Request),
+          init,
+        )) as typeof fetch,
       secretVault: {
         encrypt: (plain) => {
           if (safeStorage.isEncryptionAvailable()) {
@@ -1603,6 +1608,13 @@ class DesktopMainRuntime {
             )
           : undefined);
       const rawSnap = this.workspace.getSwarmOverview(targetCwd);
+      const hasSnapData =
+        rawSnap.active ||
+        rawSnap.members.length > 0 ||
+        rawSnap.messages.length > 0 ||
+        rawSnap.threads.length > 0 ||
+        rawSnap.screenshots.length > 0 ||
+        rawSnap.updatedAt > 0;
       const persistedOwner = rawSnap.sessionId
         ? ([...this.sessions.values()].find(
             (s) =>
@@ -1614,7 +1626,7 @@ class DesktopMainRuntime {
         ownerRec?.summary.id ??
         (targetCwd ? this.swarmOwnerByCwd.get(targetCwd.toLowerCase()) : undefined) ??
         (rawSnap.active ? (this.activeSessionId ?? undefined) : undefined);
-      if (targetCwd && resolvedOwner) {
+      if (targetCwd && resolvedOwner && (hasSnapData || persistedOwner || ownerRec)) {
         this.swarmOwnerByCwd.set(targetCwd.toLowerCase(), resolvedOwner);
       }
       const snapshot = resolvedOwner
@@ -2897,6 +2909,13 @@ class DesktopMainRuntime {
 
   private resolveSwarmOverviewForCwd(cwd?: string): import("../shared/contracts.js").SwarmOverviewSnapshot {
     const rawSnap = this.workspace.getSwarmOverview(cwd);
+    const hasSnapData =
+      rawSnap.active ||
+      rawSnap.members.length > 0 ||
+      rawSnap.messages.length > 0 ||
+      rawSnap.threads.length > 0 ||
+      rawSnap.screenshots.length > 0 ||
+      rawSnap.updatedAt > 0;
     const normCwd = (cwd ?? rawSnap.cwd ?? "").toLowerCase();
     const mappedFromSnap = rawSnap.sessionId
       ? ([...this.sessions.values()].find(
@@ -2908,7 +2927,7 @@ class DesktopMainRuntime {
       mappedFromSnap ??
       (normCwd ? this.swarmOwnerByCwd.get(normCwd) : undefined) ??
       (rawSnap.active ? (this.activeSessionId ?? undefined) : undefined);
-    if (normCwd && ownerId) {
+    if (normCwd && ownerId && (hasSnapData || mappedFromSnap)) {
       this.swarmOwnerByCwd.set(normCwd, ownerId);
     }
     return ownerId ? { ...rawSnap, sessionId: ownerId } : rawSnap;

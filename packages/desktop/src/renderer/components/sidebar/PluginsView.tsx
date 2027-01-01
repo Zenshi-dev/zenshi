@@ -66,6 +66,7 @@ export interface PluginsPanelProps {
     readonly syncedCount: number;
     readonly discoveredCount?: number;
     readonly fromCache: boolean;
+    readonly error?: string;
   }>;
 }
 
@@ -242,6 +243,9 @@ export function PluginsView({
               ? ` + ${res.discoveredCount} 个社区`
               : ` + ${res.discoveredCount} community`
             : "";
+        if (res.error) {
+          setMarketplaceError(res.error);
+        }
         setMarketplaceStatus(
           isZh
             ? `${res.fromCache ? "离线缓存" : "已同步"} ${res.syncedCount}${extra}`
@@ -2020,6 +2024,30 @@ export function PluginsView({
                 ))}
               </div>
             </div>
+
+          {marketplaceError && !isFilteringBrowse && plugins.some((p) => p.shelf === "community" || p.installSource === "github-topic") ? (
+            <div
+              data-testid="marketplace-sync-error"
+              role="status"
+              className="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-zenshi-border bg-[var(--zenshi-fill-subtle)] px-4 py-2.5 text-xs text-zenshi-muted"
+            >
+              <span>
+                {isZh
+                  ? `市场同步失败，当前显示缓存数据：${marketplaceError}`
+                  : `Marketplace sync failed (showing cached data): ${marketplaceError}`}
+              </span>
+              {onSyncMarketplace ? (
+                <button
+                  type="button"
+                  disabled={marketplaceSyncing}
+                  onClick={runMarketplaceSync}
+                  className="rounded-md px-2 py-0.5 text-[11px] font-medium text-zenshi-fg outline-none transition-colors hover:bg-[var(--zenshi-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--zenshi-focus-ring)] disabled:opacity-50"
+                >
+                  {isZh ? "重试" : "Retry"}
+                </button>
+              ) : null}
+            </div>
+          ) : null}
 
           {isFilteringBrowse ? (
             marketplaceEntries.length === 0 ? (

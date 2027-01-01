@@ -3,7 +3,11 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  DEFAULT_MARKETPLACE_MIRROR_URL,
+  DEFAULT_MARKETPLACE_REGISTRY_URL,
+  DEFAULT_TAGGED_CATALOG_MIRROR_URL,
   DEFAULT_TAGGED_CATALOG_URL,
+  fetchCuratedMarketplaceIndex,
   fetchGitHubTopicPlugins,
   fetchPrebuiltTaggedCatalog,
 } from "../src/main/plugin-marketplace-service.js";
@@ -28,6 +32,7 @@ describe("GitHub topic discovery and smart plugin install", () => {
     const svc = new WorkspaceService({ dataDir, defaultWorkspacePath: wsDir });
     const fetchSpy = vi
       .spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(new Response("Not Found", { status: 404 }))
       .mockResolvedValueOnce(new Response("Not Found", { status: 404 }))
       .mockResolvedValueOnce(
         new Response(
@@ -57,9 +62,10 @@ describe("GitHub topic discovery and smart plugin install", () => {
       );
 
     const res = await svc.discoverCommunityTopicPlugins("zenshi-plugin");
-    expect(fetchSpy).toHaveBeenCalledTimes(2);
+    expect(fetchSpy).toHaveBeenCalledTimes(3);
     expect(String(fetchSpy.mock.calls[0]?.[0])).toBe(DEFAULT_TAGGED_CATALOG_URL);
-    expect(String(fetchSpy.mock.calls[1]?.[0])).toContain("per_page=50");
+    expect(String(fetchSpy.mock.calls[1]?.[0])).toBe(DEFAULT_TAGGED_CATALOG_MIRROR_URL);
+    expect(String(fetchSpy.mock.calls[2]?.[0])).toContain("per_page=50");
     expect(res.fromCache).toBe(false);
     expect(res.discoveredCount).toBe(1);
     const found = res.plugins.find((p) => p.id === "gh-topic.acme.zenshi-demo-skill");
@@ -76,6 +82,7 @@ describe("GitHub topic discovery and smart plugin install", () => {
     // Simulate offline/rate-limit failure: falls back cleanly to cached disk results with error warning
     fetchSpy
       .mockRejectedValueOnce(new Error("catalog offline"))
+      .mockRejectedValueOnce(new Error("mirror offline"))
       .mockRejectedValueOnce(new Error("offline"));
     const cached = await svc.discoverCommunityTopicPlugins("zenshi-plugin");
     expect(cached.fromCache).toBe(true);
@@ -155,6 +162,16 @@ describe("GitHub topic discovery and smart plugin install", () => {
       .mockResolvedValueOnce(
         new Response(
           JSON.stringify({
+            version: 1,
+            generated: staleTimestamp,
+            plugins: [{ installSpec: "acme/stale-plugin" }],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
             items: [
               {
                 full_name: "acme/fresh-live-plugin",
@@ -180,6 +197,7 @@ describe("GitHub topic discovery and smart plugin install", () => {
     const resetEpoch = Math.floor((Date.now() + 1800 * 1000) / 1000);
     vi.spyOn(globalThis, "fetch")
       .mockResolvedValueOnce(new Response("Not Found", { status: 404 }))
+      .mockResolvedValueOnce(new Response("Not Found", { status: 404 }))
       .mockResolvedValueOnce(
         new Response(JSON.stringify({ message: "API rate limit exceeded" }), {
           status: 403,
@@ -194,6 +212,7 @@ describe("GitHub topic discovery and smart plugin install", () => {
 
     vi.spyOn(globalThis, "fetch")
       .mockResolvedValueOnce(new Response("Not Found", { status: 404 }))
+      .mockResolvedValueOnce(new Response("Not Found", { status: 404 }))
       .mockResolvedValueOnce(
         new Response("Too Many Requests", {
           status: 429,
@@ -202,6 +221,116 @@ describe("GitHub topic discovery and smart plugin install", () => {
       );
 
     await expect(fetchGitHubTopicPlugins("zenshi-plugin")).rejects.toThrow(/retry after 60s/i);
+  });
+
+  it("uses injected marketplaceFetch and falls back to jsDelivr mirror for index and tagged catalog", async () => {
+    const freshTimestamp = new Date().toISOString();
+    const customFetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === DEFAULT_MARKETPLACE_REGISTRY_URL) {
+        throw new Error("primary blocked");
+      }
+      if (url === DEFAULT_MARKETPLACE_MIRROR_URL) {
+        return new Response(
+          JSON.stringify({
+            schemaVersion: 1,
+            updatedAt: freshTimestamp,
+            plugins: [
+              {
+                id: "mirror-demo",
+                name: "Mirror Demo",
+                version: "1.0.0",
+                description: "Loaded via mirror",
+                category: "plugin",
+                shelf: "productivity",
+                author: "zenshi",
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url === DEFAULT_TAGGED_CATALOG_URL) {
+        throw new Error("tagged primary blocked");
+      }
+      if (url === DEFAULT_TAGGED_CATALOG_MIRROR_URL) {
+        return new Response(
+          JSON.stringify({
+            version: 1,
+            generated: freshTimestamp,
+            plugins: [{ installSpec: "acme/mirror-topic-plugin", stars: 9 }],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      throw new Error(`unexpected URL: ${url}`);
+    }) as unknown as typeof fetch;
+
+    const curated = await fetchCuratedMarketplaceIndex(DEFAULT_MARKETPLACE_REGISTRY_URL, customFetch);
+    expect(curated.plugins.map((p) => p.id)).toEqual(["mirror-demo"]);
+
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "zenshi-mirror-data-"));
+    const wsDir = fs.mkdtempSync(path.join(os.tmpdir(), "zenshi-mirror-ws-"));
+    tmpDirs.push(dataDir, wsDir);
+
+    const svc = new WorkspaceService({
+      dataDir,
+      defaultWorkspacePath: wsDir,
+      marketplaceFetch: customFetch,
+    });
+    const synced = await svc.syncMarketplaceRegistry(undefined, { includeCommunity: true });
+    expect(synced.fromCache).toBe(false);
+    expect(synced.syncedCount).toBe(1);
+    expect(synced.discoveredCount).toBe(1);
+    expect(synced.plugins.some((p) => p.id === "mirror-demo")).toBe(true);
+    expect(synced.plugins.some((p) => p.id === "gh-topic.acme.mirror-topic-plugin")).toBe(true);
+  });
+
+  it("propagates error when syncMarketplaceRegistry falls back to cached data", async () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "zenshi-cache-err-data-"));
+    const wsDir = fs.mkdtempSync(path.join(os.tmpdir(), "zenshi-cache-err-ws-"));
+    tmpDirs.push(dataDir, wsDir);
+
+    let failAll = false;
+    const mockFetch = vi.fn(async (input: RequestInfo | URL) => {
+      if (failAll) throw new Error("proxy handshake timeout");
+      const url = String(input);
+      if (url === DEFAULT_MARKETPLACE_REGISTRY_URL) {
+        return new Response(
+          JSON.stringify({
+            schemaVersion: 1,
+            updatedAt: new Date().toISOString(),
+            plugins: [
+              {
+                id: "cached-one",
+                name: "Cached One",
+                version: "1.0.0",
+                description: "Cached plugin",
+                category: "plugin",
+                author: "zenshi",
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response("Not Found", { status: 404 });
+    }) as unknown as typeof fetch;
+
+    const svc = new WorkspaceService({
+      dataDir,
+      defaultWorkspacePath: wsDir,
+      marketplaceFetch: mockFetch,
+    });
+    const first = await svc.syncMarketplaceRegistry(undefined, { includeCommunity: false });
+    expect(first.fromCache).toBe(false);
+    expect(first.syncedCount).toBe(1);
+
+    failAll = true;
+    const fallback = await svc.syncMarketplaceRegistry(undefined, { includeCommunity: false });
+    expect(fallback.fromCache).toBe(true);
+    expect(fallback.syncedCount).toBe(1);
+    expect(fallback.error).toContain("proxy handshake timeout");
   });
 
   it("auto-detects local paths and rejects untrusted remote specs cleanly", async () => {

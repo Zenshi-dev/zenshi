@@ -3,6 +3,12 @@
 All notable changes to Zenshi are documented in this file.
 Full release downloads and platform installers are published on [GitHub Releases](https://github.com/Zenshi-dev/zenshi/releases).
 
+## [0.1.42] - 2027-01-01
+
+### Fixed
+- **Plugin Marketplace System Proxy & Mirror Fallback:** Injected Electron `net.fetch` into `WorkspaceService` (`marketplaceFetch`) so marketplace index, pre-built tagged catalog, and live GitHub discovery requests automatically respect OS/system proxies just like auto-update checks. Added jsDelivr mirror fallbacks for both `main/index.json` and `dist/tagged.json`, and surfaced real error messages instead of silently displaying stale cache when sync fails.
+- **Swarm Right-Hand Pane Flickering (#116):** Stored Swarm overview snapshots per session (`swarmBySession`), guarded against transient empty reads and strictly older out-of-order responses, added request sequence gating to `handleRefreshSwarm` and session-switch refreshes, and stopped empty snapshots from overwriting `swarmOwnerByCwd` in the main process.
+
 ## [0.1.41] - 2027-01-01
 
 ### Added

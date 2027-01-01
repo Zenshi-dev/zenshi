@@ -2831,6 +2831,7 @@ export interface DesktopRpcMap {
       readonly updatedAt: string;
       readonly registryUrl: string;
       readonly fromCache: boolean;
+      readonly error?: string;
       readonly plugins: readonly PluginCatalogItem[];
     };
   };
@@ -2841,6 +2842,7 @@ export interface DesktopRpcMap {
       readonly discoveredCount: number;
       readonly updatedAt: string;
       readonly fromCache: boolean;
+      readonly error?: string;
       readonly plugins: readonly PluginCatalogItem[];
     };
   };

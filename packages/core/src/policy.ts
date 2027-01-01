@@ -105,7 +105,24 @@ export function createWorkspaceRestrictedGuard(rootDir: string): ToolGuard {
 export function composeToolGuards(...guards: readonly (ToolGuard | undefined)[]): ToolGuard {
   const active = guards.filter((g): g is ToolGuard => g !== undefined);
   if (active.length === 0) return createLocalTrustGuard();
-  if (active.length === 1) return active[0]!;
+  if (active.length === 1) {
+    const guard = active[0]!;
+    return {
+      name: guard.name,
+      async beforeToolCall(ctx) {
+        try {
+          return await guard.beforeToolCall?.(ctx);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          return {
+            action: "deny",
+            reason: `ToolGuard "${guard.name ?? "guard"}" failed (fail-closed): ${msg}`,
+          };
+        }
+      },
+      afterToolCall: guard.afterToolCall,
+    };
+  }
 
   return {
     name: active.map((g) => g.name ?? "guard").join("+"),

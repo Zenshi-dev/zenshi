@@ -286,6 +286,28 @@ describe("core primitive: bash", () => {
 });
 
 describe("ToolGuard composition and workspace-restricted policy", () => {
+  it("fails closed when a single composed guard throws", async () => {
+    const cwd = makeWorkDir();
+    const composed = composeToolGuards({
+      name: "broken-guard",
+      beforeToolCall() {
+        throw new Error("single guard crashed");
+      },
+    });
+
+    const decision = await composed.beforeToolCall?.({
+      toolCallId: "tc-single",
+      toolName: "read",
+      args: { path: "inside/file.ts" },
+      cwd,
+      turnIndex: 0,
+    });
+
+    expect(decision?.action).toBe("deny");
+    expect(decision?.reason).toContain('ToolGuard "broken-guard" failed (fail-closed)');
+    expect(decision?.reason).toContain("single guard crashed");
+  });
+
   it("blocks paths escaping workspace root and fails closed if a guard throws", async () => {
     const cwd = makeWorkDir();
     const wsGuard = createWorkspaceRestrictedGuard(cwd);

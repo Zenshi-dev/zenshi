@@ -4,12 +4,15 @@ import "@fontsource-variable/inter";
 import "@fontsource-variable/jetbrains-mono";
 import "./styles/design-tokens.css";
 import { App } from "./App.js";
+import { ErrorBoundary } from "./components/ErrorBoundary.js";
 
 const rootEl = document.getElementById("root");
 if (rootEl) {
   createRoot(rootEl).render(
     <StrictMode>
-      <App />
+      <ErrorBoundary fallbackVariant="page">
+        <App />
+      </ErrorBoundary>
     </StrictMode>,
   );
 }

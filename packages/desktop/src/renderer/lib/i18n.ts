@@ -1218,7 +1218,7 @@ export const ZH_CN_MESSAGES: Readonly<Record<TranslationKey, string>> = Object.f
   "composer.commands": "斜杠命令",
   "composer.mentions": "上下文引用",
   "composer.favorites.title": "常用命令与模式",
-  "composer.favorites.empty": "勾选固定常用 / 命令",
+  "composer.favorites.empty": "点击星标固定常用 / 命令",
   "composer.favorites.manage": "管理",
   "composer.favorites.done": "完成",
   "composer.favorites.pin": "固定",

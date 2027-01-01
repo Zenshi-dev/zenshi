@@ -467,11 +467,18 @@ export class SidecarSupervisor {
     });
 
     this.lineBuffer = new JsonRpcLineBuffer();
+    const resourcesPath = (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath;
+    const spawnEnv: NodeJS.ProcessEnv =
+      typeof resourcesPath === "string" &&
+      resourcesPath.trim().length > 0 &&
+      !this.env["ZENSHI_RESOURCES_PATH"]
+        ? { ...this.env, ZENSHI_RESOURCES_PATH: resourcesPath }
+        : this.env;
     let proc: ChildProcess;
     try {
       proc = this.spawnImpl(process.execPath, [this.cliBinPath, "--mode", "rpc"], {
         cwd: this.cwd,
-        env: this.env,
+        env: spawnEnv,
       });
     } catch (err) {
       this.setStatus({

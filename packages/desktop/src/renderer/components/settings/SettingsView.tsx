@@ -887,7 +887,7 @@ export function SettingsView({
 
   const [scope, setScope] = useState<"global" | string>("global");
   const [selectedEndpointId, setSelectedEndpointId] = useState<string | null>(
-    settings.routing.endpoints[0]?.id ?? null,
+    settings?.routing?.endpoints?.[0]?.id ?? null,
   );
   const [editingApiKey, setEditingApiKey] = useState("");
   const [showApiKeyInput, setShowApiKeyInput] = useState(false);
@@ -1007,7 +1007,7 @@ export function SettingsView({
 
   // Account profile & password management state
   const [profileDisplayNameDraft, setProfileDisplayNameDraft] = useState(
-    currentUser?.displayName ?? settings.appearance.displayName ?? "",
+    currentUser?.displayName ?? settings?.appearance?.displayName ?? "",
   );
   const [selectedSettingsProjectId, setSelectedSettingsProjectId] = useState<string>(
     activeProjectId ?? projects[0]?.id ?? "",
@@ -1099,9 +1099,9 @@ export function SettingsView({
 
   useEffect(() => {
     setProfileDisplayNameDraft(
-      currentUser?.displayName ?? settings.appearance.displayName ?? "",
+      currentUser?.displayName ?? settings?.appearance?.displayName ?? "",
     );
-  }, [currentUser?.displayName, settings.appearance.displayName]);
+  }, [currentUser?.displayName, settings?.appearance?.displayName]);
 
   useEffect(() => {
     if (!client || !open) return;
@@ -1326,7 +1326,7 @@ export function SettingsView({
 
   const scopedProjectId = scope === "global" ? null : scope;
   const activeProjectOverride: ProjectSettingsOverride | undefined = scopedProjectId
-    ? settings.projectOverrides[scopedProjectId]
+    ? settings.projectOverrides?.[scopedProjectId]
     : undefined;
 
   const effectiveExecution: ExecutionSettings = useMemo(() => {
@@ -1430,24 +1430,27 @@ export function SettingsView({
   );
 
   const activeGroup: RoutingGroupConfig = useMemo(() => {
+    const groups = settings?.routing?.groups ?? [];
+    const endpoints = settings?.routing?.endpoints ?? [];
     return (
-      settings.routing.groups.find((g) => g.id === settings.routing.activeGroupId) ??
-      settings.routing.groups[0] ?? {
+      groups.find((g) => g.id === settings?.routing?.activeGroupId) ??
+      groups[0] ?? {
         id: "group/smart-default",
         label: "Smart Auto-Router",
         strategy: "smart",
-        endpointIds: settings.routing.endpoints.map((e) => e.id),
+        endpointIds: endpoints.map((e) => e.id),
       }
     );
-  }, [settings.routing]);
+  }, [settings?.routing]);
 
   const selectedEndpoint: ModelEndpointConfig | null = useMemo(() => {
+    const endpoints = settings?.routing?.endpoints ?? [];
     return (
-      settings.routing.endpoints.find((e) => e.id === selectedEndpointId) ??
-      settings.routing.endpoints[0] ??
+      endpoints.find((e) => e.id === selectedEndpointId) ??
+      endpoints[0] ??
       null
     );
-  }, [settings.routing.endpoints, selectedEndpointId]);
+  }, [settings?.routing?.endpoints, selectedEndpointId]);
 
   useEffect(() => {
     if (!selectedEndpoint) return;
@@ -2439,12 +2442,12 @@ export function SettingsView({
   const profileName =
     currentUser?.displayName ||
     currentUser?.username ||
-    settings.appearance.displayName?.trim() ||
+    settings?.appearance?.displayName?.trim() ||
     t("settings.localUser");
   const profileInitial = (profileName[0] ?? "U").toUpperCase();
-  const layoutPreset = settings.appearance.layoutPreset ?? "engineering";
-  const midTurnDefault = settings.appearance.midTurnDefault ?? "followUp";
-  const sendKey = settings.appearance.sendKey ?? "enter";
+  const layoutPreset = settings?.appearance?.layoutPreset ?? "engineering";
+  const midTurnDefault = settings?.appearance?.midTurnDefault ?? "followUp";
+  const sendKey = settings?.appearance?.sendKey ?? "enter";
 
   const dialogInner = (
     <div
@@ -9350,14 +9353,14 @@ export function SettingsView({
                 </div>
                 <SwitchRow
                   label={t("settings.registry.ed25519")}
-                  checked={settings.pluginsRegistry.requireEd25519Signature}
+                  checked={settings.pluginsRegistry?.requireEd25519Signature ?? false}
                   onChange={(next) => {
                     void updatePluginsRegistry({ requireEd25519Signature: next });
                   }}
                 />
                 <SwitchRow
                   label={t("settings.registry.quarantine")}
-                  checked={settings.pluginsRegistry.quarantineEnabled}
+                  checked={settings.pluginsRegistry?.quarantineEnabled ?? false}
                   onChange={(next) => {
                     void updatePluginsRegistry({ quarantineEnabled: next });
                   }}
@@ -9373,10 +9376,11 @@ export function SettingsView({
                   onSubmit={(e) => {
                     e.preventDefault();
                     const dir = newPluginDir.trim();
-                    if (!dir || settings.pluginsRegistry.localPluginDirs.includes(dir)) return;
+                    const currentDirs = settings.pluginsRegistry?.localPluginDirs ?? [];
+                    if (!dir || currentDirs.includes(dir)) return;
                     setNewPluginDir("");
                     void updatePluginsRegistry({
-                      localPluginDirs: [...settings.pluginsRegistry.localPluginDirs, dir],
+                      localPluginDirs: [...currentDirs, dir],
                     });
                   }}
                   className="flex flex-wrap gap-1.5"
@@ -9396,15 +9400,10 @@ export function SettingsView({
                         void client
                           .invoke("projects.pickDirectory", {})
                           .then((res) => {
-                            if (
-                              res.path &&
-                              !settings.pluginsRegistry.localPluginDirs.includes(res.path)
-                            ) {
+                            const currentDirs = settings.pluginsRegistry?.localPluginDirs ?? [];
+                            if (res.path && !currentDirs.includes(res.path)) {
                               void updatePluginsRegistry({
-                                localPluginDirs: [
-                                  ...settings.pluginsRegistry.localPluginDirs,
-                                  res.path,
-                                ],
+                                localPluginDirs: [...currentDirs, res.path],
                               });
                             }
                           })
@@ -9424,18 +9423,18 @@ export function SettingsView({
                   </button>
                 </form>
 
-                {settings.pluginsRegistry.localPluginDirs.length > 0 ? (
+                {(settings.pluginsRegistry?.localPluginDirs?.length ?? 0) > 0 ? (
                   <div className="flex flex-wrap gap-1.5 pt-1">
-                    {settings.pluginsRegistry.localPluginDirs.map((dir) => (
+                    {(settings.pluginsRegistry?.localPluginDirs ?? []).map((dir) => (
                       <button
                         key={dir}
                         type="button"
                         aria-label={`Remove ${dir}`}
                         onClick={() => {
                           void updatePluginsRegistry({
-                            localPluginDirs: settings.pluginsRegistry.localPluginDirs.filter(
-                              (d) => d !== dir,
-                            ),
+                            localPluginDirs: (
+                              settings.pluginsRegistry?.localPluginDirs ?? []
+                            ).filter((d) => d !== dir),
                           });
                         }}
                         className="inline-flex h-7 items-center gap-1 rounded-md bg-[var(--zenshi-fill-subtle)] px-2 font-mono text-[11px] text-zenshi-fg-secondary hover:text-zenshi-danger"

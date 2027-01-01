@@ -3,6 +3,18 @@
 All notable changes to Zenshi are documented in this file.
 Full release downloads and platform installers are published on [GitHub Releases](https://github.com/Zenshi-dev/zenshi/releases).
 
+## [0.1.40] - 2027-01-01
+
+### Added
+- **Layered `ErrorBoundary` Isolation & Crash Recovery (#101):** Added a reusable `ErrorBoundary` component with `resetKeys` auto-recovery, collapsible stack details, Copy/Retry/Close/Reload controls, and `lazyWithRetry` transient chunk-load retry wrapping the root `<App />`, `<LazySettingsView>`, and `<LazyAuxPane>`. Added a cooldown-guarded `render-process-gone` reload handler on the main window so transient renderer failures never leave a blank black screen.
+- **Explicit Sidecar Resource Path Propagation (#100):** Passed `ZENSHI_RESOURCES_PATH` into spawned sidecar child processes and prioritized it inside `resolveSidecarPackageCandidates` and `resolveBundleEntryCandidates` so packaged plugin-host/skills/bundle resolution never relies solely on chunk depth.
+
+### Changed
+- **Refined Favorite `/` Commands Inside the `+` Menu:** Moved favorite commands out of the main composer toolbar into the `+` menu as a clean top quick-action list plus a single-panel drill-in view (`Pinned` / `All`). Replaced square checkboxes with subtle borderless `Star` pin toggles for cleaner desktop aesthetics.
+
+### Fixed
+- **Defensive `SettingsView` Initial Render Guards (#101):** Added null-safe guards across initial `SettingsView` settings slices to avoid intermittent crashes when opening Settings.
+
 ## [0.1.39] - 2027-01-01
 
 ### Added

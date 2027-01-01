@@ -6750,6 +6750,26 @@ class DesktopMainRuntime {
     });
 
     this.mainWindow = win;
+    let lastRendererCrashReloadAt = 0;
+    win.webContents.on("render-process-gone", (_event, details) => {
+      console.error(
+        `[main] Renderer process gone (reason=${details.reason}, exitCode=${details.exitCode})`,
+      );
+      if (
+        (details.reason === "crashed" || details.reason === "oom") &&
+        !win.isDestroyed() &&
+        !win.webContents.isDestroyed()
+      ) {
+        const now = Date.now();
+        if (now - lastRendererCrashReloadAt >= 30_000) {
+          lastRendererCrashReloadAt = now;
+          console.warn("[main] Reloading main window after renderer crash.");
+          win.webContents.reload();
+        } else {
+          console.warn("[main] Skipping automatic reload after repeated renderer crash.");
+        }
+      }
+    });
     // Enforce strict sandbox isolation on embedded built-in browser <webview> tags
     win.webContents.on("will-attach-webview", (event, webPreferences, params) => {
       delete (webPreferences as { preload?: string }).preload;

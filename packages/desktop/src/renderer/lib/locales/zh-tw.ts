@@ -838,7 +838,7 @@ const messages: Readonly<Record<string, string>> = Object.freeze({
   "swarm.concurrency.save": "套用",
   "swarm.concurrency.openSettings": "前往設定",
   "composer.favorites.title": "常用指令與模式",
-  "composer.favorites.empty": "勾選固定常用 / 指令",
+  "composer.favorites.empty": "點擊星號固定常用 / 指令",
   "composer.favorites.manage": "管理",
   "composer.favorites.done": "完成",
   "composer.favorites.pin": "固定",

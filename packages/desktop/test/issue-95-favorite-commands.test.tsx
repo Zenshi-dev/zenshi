@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it } from "vitest";
@@ -103,21 +105,39 @@ function renderComposer(mode: "zh-CN" | "en-US"): string {
   );
 }
 
-describe("Issue #95 — favorite slash commands quick-access button", () => {
-  it("renders composer-favorites-button right next to the model picker trigger", () => {
+describe("Issue #95 — favorite slash commands integrated inside + menu", () => {
+  it("removes standalone composer-favorites-button from beside the model picker", () => {
     const zhHtml = renderComposer("zh-CN");
-    expect(zhHtml).toContain('data-testid="composer-favorites-button"');
-    expect(zhHtml).toContain('aria-label="常用命令与模式"');
+    expect(zhHtml).not.toContain('data-testid="composer-favorites-button"');
+    expect(zhHtml).not.toContain('data-testid="composer-favorites-popover"');
+    expect(zhHtml).toContain('data-testid="add-context-button"');
+    expect(zhHtml).toContain('data-testid="model-selector-trigger"');
     expect(zhHtml).toContain("focus-visible:ring-2");
 
-    const modelIdx = zhHtml.indexOf('data-testid="model-selector-trigger"');
-    const favIdx = zhHtml.indexOf('data-testid="composer-favorites-button"');
-    expect(modelIdx).toBeGreaterThan(-1);
-    expect(favIdx).toBeGreaterThan(modelIdx);
-
     const enHtml = renderComposer("en-US");
-    expect(enHtml).toContain('data-testid="composer-favorites-button"');
-    expect(enHtml).toContain('aria-label="Favorite commands"');
+    expect(enHtml).not.toContain('data-testid="composer-favorites-button"');
+    expect(enHtml).not.toContain('data-testid="composer-favorites-popover"');
+    expect(enHtml).toContain('data-testid="add-context-button"');
+  });
+
+  it("integrates favorites submenu into the + menu with star pins and no checkboxes", () => {
+    const composerPath = resolve(
+      __dirname,
+      "../src/renderer/components/composer/Composer.tsx",
+    );
+    const source = readFileSync(composerPath, "utf8");
+
+    expect(source).toContain('data-testid="composer-plus-favorites-trigger"');
+    expect(source).toContain('data-testid="composer-favorites-back"');
+    expect(source).toContain('data-testid="composer-favorites-view"');
+    expect(source).not.toContain('data-testid="composer-favorites-button"');
+    expect(source).not.toContain('role="checkbox"');
+    expect(source).not.toContain('type="checkbox"');
+    expect(source).not.toContain("CheckSquare");
+    expect(source).toContain("rounded-xl border border-zenshi-border-strong bg-zenshi-card p-1.5");
+    expect(source).toContain("aria-pressed={true}");
+    expect(source).toContain("aria-pressed={false}");
+    expect(source).toContain("Star");
   });
 
   it("loads, saves, dedupes, and toggles favorite commands safely with localStorage", () => {
@@ -169,8 +189,9 @@ describe("Issue #95 — favorite slash commands quick-access button", () => {
     }
 
     expect(translateMessage("zh-CN", "composer.favorites.title")).toBe("常用命令与模式");
+    expect(translateMessage("zh-CN", "composer.favorites.empty")).toBe("点击星标固定常用 / 命令");
     expect(translateMessage("zh-TW", "composer.favorites.title")).toBe("常用指令與模式");
-    expect(translateMessage("zh-TW", "composer.favorites.empty")).toBe("勾選固定常用 / 指令");
+    expect(translateMessage("zh-TW", "composer.favorites.empty")).toBe("點擊星號固定常用 / 指令");
     expect(translateMessage("en-US", "composer.favorites.title")).toBe("Favorite commands");
   });
 });

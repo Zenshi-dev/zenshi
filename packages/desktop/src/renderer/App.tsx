@@ -112,6 +112,7 @@ import {
   type ThreadDraftMap,
 } from "./components/composer/Composer.js";
 import { TooltipLayer } from "./components/common/TooltipLayer.js";
+import { ErrorBoundary, lazyWithRetry } from "./components/ErrorBoundary.js";
 import { OnboardingGate } from "./components/onboarding/OnboardingGate.js";
 import {
   type PluginsTopTabId,
@@ -128,11 +129,11 @@ const EMPTY_GIT_STATUS: WorkspaceGitStatus = Object.freeze({
   updatedAt: 0,
 });
 
-const LazyAuxPane = lazy(async () => {
+const LazyAuxPane = lazyWithRetry(async () => {
   const m = await import("./components/aux-pane/AuxPane.js");
   return { default: m.AuxPane };
 });
-const LazySettingsView = lazy(async () => {
+const LazySettingsView = lazyWithRetry(async () => {
   const m = await import("./components/settings/SettingsView.js");
   return { default: m.SettingsView };
 });
@@ -4490,8 +4491,13 @@ export function App({ client: injectedClient }: AppProps = {}) {
 
           {/* Right Unified-Sheet Omnibox Launcher & Auxiliary Pane (kept mounted in chat for smooth slide) */}
           {activeSection === "chat" ? (
-            <Suspense fallback={null}>
-              <LazyAuxPane
+            <ErrorBoundary
+              fallbackVariant="panel"
+              resetKeys={[auxPaneOpen, auxPaneTab]}
+              onClose={() => setAuxPaneOpen(false)}
+            >
+              <Suspense fallback={null}>
+                <LazyAuxPane
                 open={auxPaneOpen && activeSection === "chat"}
                 compactOverlay={isCompactAux}
                 isDraggingSash={draggingSidebarSash}
@@ -4510,7 +4516,7 @@ export function App({ client: injectedClient }: AppProps = {}) {
             swarm={visibleSwarm}
             subagents={visibleSubagents}
             endpoints={settings?.routing.endpoints ?? []}
-            streamerMode={settings.appearance.streamerMode === true}
+            streamerMode={settings?.appearance?.streamerMode === true}
             activeSubagentModel={activeSession?.summary.subagentModel}
             activeSwarmModel={activeSession?.summary.swarmModel}
             activeSubagentEffort={activeSession?.summary.subagentReasoningEffort}
@@ -4619,15 +4625,21 @@ export function App({ client: injectedClient }: AppProps = {}) {
             onRefreshGit={handleRefreshGit}
             onRefreshSwarm={handleRefreshSwarm}
           />
-            </Suspense>
+              </Suspense>
+            </ErrorBoundary>
           ) : null}
         </div>
       </div>
 
       {/* Centered Floating Settings Modal Overlay */}
       {settingsModalOpen ? (
-        <Suspense fallback={null}>
-          <LazySettingsView
+        <ErrorBoundary
+          fallbackVariant="modal"
+          resetKeys={[settingsModalOpen, settingsTab]}
+          onClose={() => setSettingsModalOpen(false)}
+        >
+          <Suspense fallback={null}>
+            <LazySettingsView
             open={settingsModalOpen}
         modal={true}
         currentUser={authStatus?.currentUser ?? null}
@@ -4722,7 +4734,8 @@ export function App({ client: injectedClient }: AppProps = {}) {
         }}
         onClose={handleCloseSettings}
       />
-        </Suspense>
+          </Suspense>
+        </ErrorBoundary>
       ) : null}
 
       {/* Draggable Floating Live Routing HUD over Chat Workspace */}

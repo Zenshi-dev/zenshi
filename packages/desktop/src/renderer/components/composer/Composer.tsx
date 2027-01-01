@@ -8,6 +8,8 @@ import {
   Bookmark,
   Check,
   ChevronDown,
+  ChevronLeft,
+  ChevronRight,
   Code2,
   FileText,
   Folder,
@@ -32,6 +34,7 @@ import {
   Slash,
   Sparkles,
   Square,
+  Star,
   Terminal,
   Undo2,
   Wand2,
@@ -1339,12 +1342,12 @@ export function Composer({
   const [voiceOverlayMode, setVoiceOverlayMode] = useState<"inline" | "stage">("inline");
   const voiceAutoSendRef = useRef(false);
   const [openMenu, setOpenMenu] = useState<
-    "env" | "project" | "model" | "permissions" | "context" | "add-context" | "favorites" | null
+    "env" | "project" | "model" | "permissions" | "context" | "add-context" | null
   >(null);
   const [favoriteCommandNames, setFavoriteCommandNames] = useState<string[]>(() =>
     loadFavoriteCommands(),
   );
-  const [favoritesManaging, setFavoritesManaging] = useState(false);
+  const [plusView, setPlusView] = useState<"root" | "favorites">("root");
   const [mcpResources, setMcpResources] = useState<
     readonly {
       readonly server: string;
@@ -1490,6 +1493,12 @@ export function Composer({
     window.addEventListener("keydown", onEsc);
     return () => window.removeEventListener("keydown", onEsc);
   }, [openMenu]);
+
+  useEffect(() => {
+    if (openMenu !== "add-context") {
+      setPlusView("root");
+    }
+  }, [openMenu]);
   useEffect(() => {
     if (!previewAttachment) return;
     const onEsc = (ev: KeyboardEvent) => {
@@ -1518,6 +1527,11 @@ export function Composer({
   const favoriteCommandSet = useMemo(
     () => new Set(favoriteCommandNames),
     [favoriteCommandNames],
+  );
+
+  const unpinnedCommands = useMemo(
+    () => effectiveCommands.filter((cmd) => !favoriteCommandSet.has(cmd.name)),
+    [effectiveCommands, favoriteCommandSet],
   );
 
   const handleToggleFavoriteCommand = useCallback((name: string) => {
@@ -2820,11 +2834,12 @@ export function Composer({
                     aria-expanded={openMenu === "add-context"}
                     onClick={() => {
                       setMcpResourcesOpen(false);
+                      setPlusView("root");
                       setOpenMenu((m) => (m === "add-context" ? null : "add-context"));
                     }}
                     aria-label={locale.startsWith("zh") ? "添加上下文" : "Add Context"}
                     title={locale.startsWith("zh") ? "添加上下文" : "Add Context"}
-                    className={`inline-flex h-7 w-7 items-center justify-center rounded-full transition-colors duration-150 ease-out motion-reduce:transition-none ${
+                    className={`inline-flex h-7 w-7 items-center justify-center rounded-full outline-none transition-colors duration-150 ease-out focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none ${
                       openMenu === "add-context"
                         ? "bg-[var(--zenshi-fill-muted)] text-zenshi-fg"
                         : "text-zenshi-fg-secondary hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg"
@@ -2837,293 +2852,489 @@ export function Composer({
                     <div
                       role="menu"
                       data-testid="add-context-popover"
-                      aria-label={locale.startsWith("zh") ? "添加上下文" : "Add Context"}
-                      className="absolute bottom-full left-0 z-40 mb-2 w-48 rounded-xl border border-zenshi-border-strong bg-zenshi-card p-1 text-xs"
+                      aria-label={
+                        plusView === "favorites"
+                          ? t("composer.favorites.title")
+                          : locale.startsWith("zh")
+                            ? "添加上下文"
+                            : "Add Context"
+                      }
+                      className={`absolute bottom-full left-0 z-40 mb-2 rounded-xl border border-zenshi-border-strong bg-zenshi-card p-1.5 text-xs ${
+                        plusView === "favorites" ? "w-72" : "w-56"
+                      }`}
                       style={{ boxShadow: "var(--zenshi-shadow-md)" }}
                     >
-                      <div className="px-2 pt-1 pb-1 text-[11px] font-medium text-zenshi-muted">
-                        {locale.startsWith("zh") ? "添加上下文" : "Add Context"}
-                      </div>
+                      {plusView === "favorites" ? (
+                        <div data-testid="composer-favorites-view">
+                          <div className="mb-1 flex items-center gap-1.5 border-b border-zenshi-border pb-1.5">
+                            <button
+                              type="button"
+                              data-testid="composer-favorites-back"
+                              aria-label={locale.startsWith("zh") ? "返回" : "Back"}
+                              title={locale.startsWith("zh") ? "返回" : "Back"}
+                              onClick={() => setPlusView("root")}
+                              className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-zenshi-muted outline-none transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none"
+                            >
+                              <ChevronLeft className="h-3.5 w-3.5" aria-hidden="true" />
+                            </button>
+                            <span className="truncate text-xs font-medium text-zenshi-fg">
+                              {t("composer.favorites.title")}
+                            </span>
+                            {favoriteCommands.length > 0 ? (
+                              <span className="ml-auto shrink-0 rounded-full bg-[var(--zenshi-fill-muted)] px-1.5 py-0.5 font-mono text-[11px] leading-none text-zenshi-muted tabular-nums">
+                                {favoriteCommands.length}
+                              </span>
+                            ) : null}
+                          </div>
 
-                      <button
-                        type="button"
-                        role="menuitem"
-                        onClick={() => {
-                          setOpenMenu(null);
-                          if (onPickFiles) {
-                            void onPickFiles().then((picked) => {
-                              if (picked.length > 0) {
-                                onAttachmentsChange([...attachments, ...picked]);
-                              }
-                            });
-                          } else {
-                            fileInputRef.current?.click();
-                          }
-                        }}
-                        className="flex h-8 w-full items-center gap-2.5 rounded-md px-2 text-left text-zenshi-fg transition-colors duration-150 hover:bg-[var(--zenshi-hover)] motion-reduce:transition-none"
-                      >
-                        <Paperclip className="h-3.5 w-3.5 shrink-0 text-zenshi-fg-secondary" aria-hidden="true" />
-                        <span>{locale.startsWith("zh") ? "文件" : "Files"}</span>
-                      </button>
+                          <div className="max-h-72 overflow-y-auto">
+                            {favoriteCommands.length > 0 ? (
+                              <div className="flex flex-col gap-0.5">
+                                {favoriteCommands.map((cmd) => (
+                                  <div
+                                    key={cmd.name}
+                                    className="group flex min-h-8 items-center gap-1 rounded-md px-1 transition-colors duration-150 hover:bg-[var(--zenshi-hover)] motion-reduce:transition-none"
+                                  >
+                                    <button
+                                      type="button"
+                                      role="menuitem"
+                                      data-testid={`composer-favorite-item-${cmd.name.slice(1)}`}
+                                      onClick={() => {
+                                        setOpenMenu(null);
+                                        insertSlashCommand(cmd);
+                                      }}
+                                      className="flex min-w-0 flex-1 items-center gap-2 rounded-md px-1.5 py-1.5 text-left outline-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--zenshi-focus-ring)]"
+                                    >
+                                      <span className="shrink-0 font-mono text-xs font-medium text-zenshi-fg">
+                                        {cmd.name}
+                                      </span>
+                                      <span className="truncate text-[11px] text-zenshi-muted">
+                                        {locale.startsWith("zh")
+                                          ? (SLASH_DESCRIPTIONS_ZH[cmd.name] ?? cmd.description)
+                                          : cmd.description}
+                                      </span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      data-testid={`composer-favorite-toggle-${cmd.name.slice(1)}`}
+                                      aria-pressed={true}
+                                      aria-label={`${t("composer.favorites.unpin")} ${cmd.name}`}
+                                      title={t("composer.favorites.unpin")}
+                                      onClick={(ev) => {
+                                        ev.stopPropagation();
+                                        handleToggleFavoriteCommand(cmd.name);
+                                      }}
+                                      className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-zenshi-warning outline-none transition-colors duration-150 hover:bg-[var(--zenshi-fill-subtle)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none"
+                                    >
+                                      <Star className="h-3.5 w-3.5 fill-current" aria-hidden="true" />
+                                    </button>
+                                  </div>
+                                ))}
+                              </div>
+                            ) : (
+                              <div className="px-2 py-1.5 text-[11px] text-zenshi-muted">
+                                {t("composer.favorites.empty")}
+                              </div>
+                            )}
 
-                      <button
-                        type="button"
-                        role="menuitem"
-                        onClick={() => {
-                          setOpenMenu(null);
-                          if (onPickFolderAttachment) {
-                            void onPickFolderAttachment().then((att) => {
-                              if (att) {
-                                onAttachmentsChange([...attachments, att]);
-                              }
-                            });
-                          } else if (onPickProjectFolder) {
-                            void onPickProjectFolder();
-                          }
-                        }}
-                        className="flex h-8 w-full items-center gap-2.5 rounded-md px-2 text-left text-zenshi-fg transition-colors duration-150 hover:bg-[var(--zenshi-hover)] motion-reduce:transition-none"
-                      >
-                        <Folder className="h-3.5 w-3.5 shrink-0 text-zenshi-fg-secondary" aria-hidden="true" />
-                        <span>{locale.startsWith("zh") ? "文件夹" : "Folder"}</span>
-                      </button>
+                            {unpinnedCommands.length > 0 ? (
+                              <div
+                                className={`flex flex-col gap-0.5 ${
+                                  favoriteCommands.length > 0
+                                    ? "mt-1.5 border-t border-zenshi-border pt-1.5"
+                                    : ""
+                                }`}
+                              >
+                                {unpinnedCommands.map((cmd) => (
+                                  <div
+                                    key={cmd.name}
+                                    className="group flex min-h-8 items-center gap-1 rounded-md px-1 transition-colors duration-150 hover:bg-[var(--zenshi-hover)] motion-reduce:transition-none"
+                                  >
+                                    <button
+                                      type="button"
+                                      role="menuitem"
+                                      data-testid={`composer-favorite-item-${cmd.name.slice(1)}`}
+                                      onClick={() => {
+                                        setOpenMenu(null);
+                                        insertSlashCommand(cmd);
+                                      }}
+                                      className="flex min-w-0 flex-1 items-center gap-2 rounded-md px-1.5 py-1.5 text-left outline-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--zenshi-focus-ring)]"
+                                    >
+                                      <span className="shrink-0 font-mono text-xs font-medium text-zenshi-fg">
+                                        {cmd.name}
+                                      </span>
+                                      <span className="truncate text-[11px] text-zenshi-muted">
+                                        {locale.startsWith("zh")
+                                          ? (SLASH_DESCRIPTIONS_ZH[cmd.name] ?? cmd.description)
+                                          : cmd.description}
+                                      </span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      data-testid={`composer-favorite-toggle-${cmd.name.slice(1)}`}
+                                      aria-pressed={false}
+                                      aria-label={`${t("composer.favorites.pin")} ${cmd.name}`}
+                                      title={t("composer.favorites.pin")}
+                                      onClick={(ev) => {
+                                        ev.stopPropagation();
+                                        handleToggleFavoriteCommand(cmd.name);
+                                      }}
+                                      className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-zenshi-muted/50 outline-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--zenshi-focus-ring)] transition-colors duration-150 hover:bg-[var(--zenshi-fill-subtle)] hover:text-zenshi-warning focus-visible:text-zenshi-warning group-hover:text-zenshi-muted motion-reduce:transition-none"
+                                    >
+                                      <Star className="h-3.5 w-3.5" aria-hidden="true" />
+                                    </button>
+                                  </div>
+                                ))}
+                              </div>
+                            ) : null}
+                          </div>
+                        </div>
+                      ) : (
+                        <>
+                          {favoriteCommands.length > 0 ? (
+                            <div className="mb-1 flex max-h-36 flex-col gap-0.5 overflow-y-auto">
+                              {favoriteCommands.map((cmd) => (
+                                <button
+                                  key={cmd.name}
+                                  type="button"
+                                  role="menuitem"
+                                  data-testid={`composer-plus-favorite-${cmd.name.slice(1)}`}
+                                  onClick={() => {
+                                    setOpenMenu(null);
+                                    insertSlashCommand(cmd);
+                                  }}
+                                  className="flex min-h-[32px] w-full items-center gap-2 rounded-md px-2 py-1 text-left text-zenshi-fg outline-none transition-colors duration-150 hover:bg-[var(--zenshi-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none"
+                                >
+                                  <Star
+                                    className="h-3 w-3 shrink-0 fill-current text-zenshi-warning"
+                                    aria-hidden="true"
+                                  />
+                                  <span className="shrink-0 font-mono text-xs font-medium text-zenshi-fg">
+                                    {cmd.name}
+                                  </span>
+                                  <span className="truncate text-[11px] text-zenshi-muted">
+                                    {locale.startsWith("zh")
+                                      ? (SLASH_DESCRIPTIONS_ZH[cmd.name] ?? cmd.description)
+                                      : cmd.description}
+                                  </span>
+                                </button>
+                              ))}
+                            </div>
+                          ) : null}
 
-                      <button
-                        type="button"
-                        role="menuitem"
-                        onClick={() => {
-                          setOpenMenu(null);
-                          const sep = draftText && !/\s$/.test(draftText) ? " " : "";
-                          const next = `${draftText}${sep}@`;
-                          commitDraftImmediate(next);
-                          setCaretPos(next.length);
-                          setPopoverDismissed(false);
-                          onQueryMentions("");
-                          requestAnimationFrame(() => {
-                            const ta = textareaRef.current;
-                            if (ta) {
-                              ta.focus();
-                              ta.setSelectionRange(next.length, next.length);
-                            }
-                          });
-                        }}
-                        className="flex h-8 w-full items-center gap-2.5 rounded-md px-2 text-left text-zenshi-fg transition-colors duration-150 hover:bg-[var(--zenshi-hover)] motion-reduce:transition-none"
-                      >
-                        <AtSign className="h-3.5 w-3.5 shrink-0 text-zenshi-fg-secondary" aria-hidden="true" />
-                        <span>{locale.startsWith("zh") ? "提及" : "Mentions"}</span>
-                      </button>
+                          <button
+                            type="button"
+                            role="menuitem"
+                            data-testid="composer-plus-favorites-trigger"
+                            aria-haspopup="menu"
+                            onClick={() => setPlusView("favorites")}
+                            className="flex h-8 w-full items-center gap-2.5 rounded-md px-2 text-left text-zenshi-fg outline-none transition-colors duration-150 hover:bg-[var(--zenshi-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none"
+                          >
+                            <Bookmark
+                              className="h-3.5 w-3.5 shrink-0 text-zenshi-fg-secondary"
+                              aria-hidden="true"
+                            />
+                            <span className="min-w-0 flex-1 truncate">
+                              {t("composer.favorites.title")}
+                            </span>
+                            {favoriteCommands.length > 0 ? (
+                              <span className="shrink-0 rounded-full bg-[var(--zenshi-fill-muted)] px-1.5 py-0.5 font-mono text-[11px] leading-none text-zenshi-muted tabular-nums">
+                                {favoriteCommands.length}
+                              </span>
+                            ) : null}
+                            <ChevronRight
+                              className="h-3.5 w-3.5 shrink-0 text-zenshi-muted"
+                              aria-hidden="true"
+                            />
+                          </button>
 
-                      <button
-                        type="button"
-                        role="menuitem"
-                        onClick={() => {
-                          setOpenMenu(null);
-                          const next = draftText.trim().length === 0 ? "/" : `${draftText} /`;
-                          commitDraftImmediate(next);
-                          setCaretPos(next.length);
-                          setPopoverDismissed(false);
-                          requestAnimationFrame(() => {
-                            const ta = textareaRef.current;
-                            if (ta) {
-                              ta.focus();
-                              ta.setSelectionRange(next.length, next.length);
-                            }
-                          });
-                        }}
-                        className="flex h-8 w-full items-center gap-2.5 rounded-md px-2 text-left text-zenshi-fg transition-colors duration-150 hover:bg-[var(--zenshi-hover)] motion-reduce:transition-none"
-                      >
-                        <Slash className="h-3.5 w-3.5 shrink-0 text-zenshi-fg-secondary" aria-hidden="true" />
-                        <span>{locale.startsWith("zh") ? "操作" : "Actions"}</span>
-                      </button>
+                          <div className="my-1 border-t border-zenshi-border" />
 
-                      {onOpenBrowser ? (
-                        <button
-                          type="button"
-                          role="menuitem"
-                          onClick={() => {
-                            setOpenMenu(null);
-                            onOpenBrowser();
-                          }}
-                          className="flex h-8 w-full items-center gap-2.5 rounded-md px-2 text-left text-zenshi-fg transition-colors duration-150 hover:bg-[var(--zenshi-hover)] motion-reduce:transition-none"
-                        >
-                          <Monitor className="h-3.5 w-3.5 shrink-0 text-zenshi-fg-secondary" aria-hidden="true" />
-                          <span>{locale.startsWith("zh") ? "浏览器" : "Browser"}</span>
-                        </button>
-                      ) : null}
+                          <div className="px-2 pt-0.5 pb-1 text-[11px] font-medium text-zenshi-muted">
+                            {locale.startsWith("zh") ? "添加上下文" : "Add Context"}
+                          </div>
 
-                      {onCaptureScreenshot ? (
-                        <button
-                          type="button"
-                          role="menuitem"
-                          onClick={() => {
-                            setOpenMenu(null);
-                            void onCaptureScreenshot().then((att) => {
-                              if (att) {
-                                onAttachmentsChange([...attachments, att]);
-                              }
-                            });
-                          }}
-                          className="flex h-8 w-full items-center gap-2.5 rounded-md px-2 text-left text-zenshi-fg transition-colors duration-150 hover:bg-[var(--zenshi-hover)] motion-reduce:transition-none"
-                        >
-                          <ImageIcon className="h-3.5 w-3.5 shrink-0 text-zenshi-fg-secondary" aria-hidden="true" />
-                          <span>{locale.startsWith("zh") ? "屏幕截图" : "Screenshot"}</span>
-                        </button>
-                      ) : null}
-
-                      {onListMcpResources ? (
-                        <div className="border-t border-zenshi-border pt-1 mt-1">
                           <button
                             type="button"
                             role="menuitem"
                             onClick={() => {
-                              const nextOpen = !mcpResourcesOpen;
-                              setMcpResourcesOpen(nextOpen);
-                              if (nextOpen) {
-                                setMcpResourcesLoading(true);
-                                void onListMcpResources()
-                                  .then((list) => setMcpResources(list))
-                                  .catch(() => setMcpResources([]))
-                                  .finally(() => setMcpResourcesLoading(false));
+                              setOpenMenu(null);
+                              if (onPickFiles) {
+                                void onPickFiles().then((picked) => {
+                                  if (picked.length > 0) {
+                                    onAttachmentsChange([...attachments, ...picked]);
+                                  }
+                                });
+                              } else {
+                                fileInputRef.current?.click();
                               }
                             }}
-                            className="flex h-8 w-full items-center justify-between rounded-md px-2 text-left text-zenshi-fg transition-colors duration-150 hover:bg-[var(--zenshi-hover)] motion-reduce:transition-none"
+                            className="flex h-8 w-full items-center gap-2.5 rounded-md px-2 text-left text-zenshi-fg outline-none transition-colors duration-150 hover:bg-[var(--zenshi-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none"
                           >
-                            <span className="inline-flex items-center gap-2.5">
-                              <Plug className="h-3.5 w-3.5 shrink-0 text-zenshi-fg-secondary" aria-hidden="true" />
-                              <span>{locale.startsWith("zh") ? "MCP 资源" : "MCP Resources"}</span>
-                            </span>
-                            <ChevronDown className={`h-3 w-3 text-zenshi-muted transition-transform ${mcpResourcesOpen ? "rotate-180" : ""}`} aria-hidden="true" />
+                            <Paperclip className="h-3.5 w-3.5 shrink-0 text-zenshi-fg-secondary" aria-hidden="true" />
+                            <span>{locale.startsWith("zh") ? "文件" : "Files"}</span>
                           </button>
 
-                          {mcpResourcesOpen ? (
-                            <div className="mt-0.5 max-h-36 overflow-y-auto px-1 pb-1">
-                              {mcpResourcesLoading ? (
-                                <div className="px-2 py-1 text-[11px] text-zenshi-muted">
-                                  {locale.startsWith("zh") ? "正在读取…" : "Loading…"}
+                          <button
+                            type="button"
+                            role="menuitem"
+                            onClick={() => {
+                              setOpenMenu(null);
+                              if (onPickFolderAttachment) {
+                                void onPickFolderAttachment().then((att) => {
+                                  if (att) {
+                                    onAttachmentsChange([...attachments, att]);
+                                  }
+                                });
+                              } else if (onPickProjectFolder) {
+                                void onPickProjectFolder();
+                              }
+                            }}
+                            className="flex h-8 w-full items-center gap-2.5 rounded-md px-2 text-left text-zenshi-fg outline-none transition-colors duration-150 hover:bg-[var(--zenshi-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none"
+                          >
+                            <Folder className="h-3.5 w-3.5 shrink-0 text-zenshi-fg-secondary" aria-hidden="true" />
+                            <span>{locale.startsWith("zh") ? "文件夹" : "Folder"}</span>
+                          </button>
+
+                          <button
+                            type="button"
+                            role="menuitem"
+                            onClick={() => {
+                              setOpenMenu(null);
+                              const sep = draftText && !/\s$/.test(draftText) ? " " : "";
+                              const next = `${draftText}${sep}@`;
+                              commitDraftImmediate(next);
+                              setCaretPos(next.length);
+                              setPopoverDismissed(false);
+                              onQueryMentions("");
+                              requestAnimationFrame(() => {
+                                const ta = textareaRef.current;
+                                if (ta) {
+                                  ta.focus();
+                                  ta.setSelectionRange(next.length, next.length);
+                                }
+                              });
+                            }}
+                            className="flex h-8 w-full items-center gap-2.5 rounded-md px-2 text-left text-zenshi-fg outline-none transition-colors duration-150 hover:bg-[var(--zenshi-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none"
+                          >
+                            <AtSign className="h-3.5 w-3.5 shrink-0 text-zenshi-fg-secondary" aria-hidden="true" />
+                            <span>{locale.startsWith("zh") ? "提及" : "Mentions"}</span>
+                          </button>
+
+                          <button
+                            type="button"
+                            role="menuitem"
+                            onClick={() => {
+                              setOpenMenu(null);
+                              const next = draftText.trim().length === 0 ? "/" : `${draftText} /`;
+                              commitDraftImmediate(next);
+                              setCaretPos(next.length);
+                              setPopoverDismissed(false);
+                              requestAnimationFrame(() => {
+                                const ta = textareaRef.current;
+                                if (ta) {
+                                  ta.focus();
+                                  ta.setSelectionRange(next.length, next.length);
+                                }
+                              });
+                            }}
+                            className="flex h-8 w-full items-center gap-2.5 rounded-md px-2 text-left text-zenshi-fg outline-none transition-colors duration-150 hover:bg-[var(--zenshi-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none"
+                          >
+                            <Slash className="h-3.5 w-3.5 shrink-0 text-zenshi-fg-secondary" aria-hidden="true" />
+                            <span>{locale.startsWith("zh") ? "操作" : "Actions"}</span>
+                          </button>
+
+                          {onOpenBrowser ? (
+                            <button
+                              type="button"
+                              role="menuitem"
+                              onClick={() => {
+                                setOpenMenu(null);
+                                onOpenBrowser();
+                              }}
+                              className="flex h-8 w-full items-center gap-2.5 rounded-md px-2 text-left text-zenshi-fg outline-none transition-colors duration-150 hover:bg-[var(--zenshi-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none"
+                            >
+                              <Monitor className="h-3.5 w-3.5 shrink-0 text-zenshi-fg-secondary" aria-hidden="true" />
+                              <span>{locale.startsWith("zh") ? "浏览器" : "Browser"}</span>
+                            </button>
+                          ) : null}
+
+                          {onCaptureScreenshot ? (
+                            <button
+                              type="button"
+                              role="menuitem"
+                              onClick={() => {
+                                setOpenMenu(null);
+                                void onCaptureScreenshot().then((att) => {
+                                  if (att) {
+                                    onAttachmentsChange([...attachments, att]);
+                                  }
+                                });
+                              }}
+                              className="flex h-8 w-full items-center gap-2.5 rounded-md px-2 text-left text-zenshi-fg outline-none transition-colors duration-150 hover:bg-[var(--zenshi-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none"
+                            >
+                              <ImageIcon className="h-3.5 w-3.5 shrink-0 text-zenshi-fg-secondary" aria-hidden="true" />
+                              <span>{locale.startsWith("zh") ? "屏幕截图" : "Screenshot"}</span>
+                            </button>
+                          ) : null}
+
+                          {onListMcpResources ? (
+                            <div className="mt-1 border-t border-zenshi-border pt-1">
+                              <button
+                                type="button"
+                                role="menuitem"
+                                onClick={() => {
+                                  const nextOpen = !mcpResourcesOpen;
+                                  setMcpResourcesOpen(nextOpen);
+                                  if (nextOpen) {
+                                    setMcpResourcesLoading(true);
+                                    void onListMcpResources()
+                                      .then((list) => setMcpResources(list))
+                                      .catch(() => setMcpResources([]))
+                                      .finally(() => setMcpResourcesLoading(false));
+                                  }
+                                }}
+                                className="flex h-8 w-full items-center justify-between rounded-md px-2 text-left text-zenshi-fg outline-none transition-colors duration-150 hover:bg-[var(--zenshi-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none"
+                              >
+                                <span className="inline-flex items-center gap-2.5">
+                                  <Plug className="h-3.5 w-3.5 shrink-0 text-zenshi-fg-secondary" aria-hidden="true" />
+                                  <span>{locale.startsWith("zh") ? "MCP 资源" : "MCP Resources"}</span>
+                                </span>
+                                <ChevronDown className={`h-3 w-3 text-zenshi-muted transition-transform ${mcpResourcesOpen ? "rotate-180" : ""}`} aria-hidden="true" />
+                              </button>
+
+                              {mcpResourcesOpen ? (
+                                <div className="mt-0.5 max-h-36 overflow-y-auto px-1 pb-1">
+                                  {mcpResourcesLoading ? (
+                                    <div className="px-2 py-1 text-[11px] text-zenshi-muted">
+                                      {locale.startsWith("zh") ? "正在读取…" : "Loading…"}
+                                    </div>
+                                  ) : mcpResources.length === 0 ? (
+                                    <div className="px-2 py-1 text-[11px] text-zenshi-muted">
+                                      {locale.startsWith("zh") ? "暂无可用资源" : "No resources"}
+                                    </div>
+                                  ) : (
+                                    mcpResources.map((res) => (
+                                      <button
+                                        key={`${res.server}:${res.uri}`}
+                                        type="button"
+                                        onClick={() => {
+                                          setOpenMenu(null);
+                                          if (onReadMcpResource) {
+                                            void onReadMcpResource(res.server, res.uri).then((loaded) => {
+                                              if (!loaded) return;
+                                              onAttachmentsChange([
+                                                ...attachments,
+                                                {
+                                                  id: `att-mcp-${Date.now().toString(36)}`,
+                                                  kind: "context",
+                                                  chipKind: "mcp-resource",
+                                                  name: res.name || res.uri,
+                                                  mimeType: loaded.mimeType ?? "text/plain",
+                                                  textContent: loaded.content,
+                                                  meta: { server: res.server, uri: res.uri },
+                                                },
+                                              ]);
+                                            });
+                                          }
+                                        }}
+                                        className="flex w-full items-center gap-1.5 rounded-md px-2 py-1 text-left text-[11px] text-zenshi-fg-secondary outline-none hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--zenshi-focus-ring)]"
+                                      >
+                                        <span className="truncate">{res.name || res.uri}</span>
+                                      </button>
+                                    ))
+                                  )}
                                 </div>
-                              ) : mcpResources.length === 0 ? (
-                                <div className="px-2 py-1 text-[11px] text-zenshi-muted">
-                                  {locale.startsWith("zh") ? "暂无可用资源" : "No resources"}
-                                </div>
-                              ) : (
-                                mcpResources.map((res) => (
-                                  <button
-                                    key={`${res.server}:${res.uri}`}
-                                    type="button"
-                                    onClick={() => {
-                                      setOpenMenu(null);
-                                      if (onReadMcpResource) {
-                                        void onReadMcpResource(res.server, res.uri).then((loaded) => {
-                                          if (!loaded) return;
-                                          onAttachmentsChange([
-                                            ...attachments,
-                                            {
-                                              id: `att-mcp-${Date.now().toString(36)}`,
-                                              kind: "context",
-                                              chipKind: "mcp-resource",
-                                              name: res.name || res.uri,
-                                              mimeType: loaded.mimeType ?? "text/plain",
-                                              textContent: loaded.content,
-                                              meta: { server: res.server, uri: res.uri },
-                                            },
-                                          ]);
-                                        });
-                                      }
-                                    }}
-                                    className="flex w-full items-center gap-1.5 rounded-md px-2 py-1 text-left text-[11px] text-zenshi-fg-secondary hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg"
-                                  >
-                                    <span className="truncate">{res.name || res.uri}</span>
-                                  </button>
-                                ))
-                              )}
+                              ) : null}
                             </div>
                           ) : null}
-                        </div>
-                      ) : null}
 
-                      {pluginComposerActions.length > 0 && onInvokeComposerAction ? (
-                        <div className="mt-1 border-t border-zenshi-border pt-1" data-testid="composer-plugin-actions">
-                          {pluginComposerActions.map((act) => {
-                            const pending = inFlightActionIds.has(act.id);
-                            const pinned = isActionPinned(act);
-                            return (
-                              <div
-                                key={act.id}
-                                className="flex items-center gap-1 rounded-md hover:bg-[var(--zenshi-hover)]"
-                              >
-                                <button
-                                  type="button"
-                                  role="menuitem"
-                                  disabled={pending && !act.allowConcurrent}
-                                  data-testid={`composer-plugin-action-${act.id}`}
-                                  title={
-                                    act.shortcut
-                                      ? `${act.tooltip ?? act.label} (${act.shortcut})`
-                                      : (act.tooltip ?? act.label)
-                                  }
-                                  onClick={() => {
-                                    setOpenMenu(null);
-                                    triggerPluginComposerAction(act);
-                                  }}
-                                  className="flex h-8 min-w-0 flex-1 items-center gap-2.5 rounded-md px-2 text-left text-zenshi-fg outline-none transition-colors duration-150 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--zenshi-focus-ring)] disabled:opacity-50 motion-reduce:transition-none"
-                                >
-                                  {pending ? (
-                                    <Loader2
-                                      className="h-3.5 w-3.5 shrink-0 animate-spin text-zenshi-primary"
-                                      aria-hidden="true"
-                                    />
-                                  ) : (
-                                    <PluginActionIcon
-                                      name={act.icon}
-                                      className="h-3.5 w-3.5 shrink-0 text-zenshi-fg-secondary"
-                                    />
-                                  )}
-                                  <span className="truncate">
-                                    {pending && act.loadingLabel ? act.loadingLabel : act.label}
-                                  </span>
-                                  {act.shortcut ? (
-                                    <span className="ml-auto shrink-0 font-mono text-[11px] text-zenshi-muted">
-                                      {act.shortcut}
-                                    </span>
-                                  ) : null}
-                                </button>
-                                <button
-                                  type="button"
-                                  data-testid={`composer-plugin-pin-${act.id}`}
-                                  aria-label={
-                                    pinned
-                                      ? locale.startsWith("zh")
-                                        ? "取消固定到工具栏"
-                                        : "Unpin from toolbar"
-                                      : locale.startsWith("zh")
-                                        ? "固定到工具栏"
-                                        : "Pin to toolbar"
-                                  }
-                                  title={
-                                    pinned
-                                      ? locale.startsWith("zh")
-                                        ? "取消固定"
-                                        : "Unpin"
-                                      : locale.startsWith("zh")
-                                        ? "固定到工具栏"
-                                        : "Pin to toolbar"
-                                  }
-                                  onClick={(ev) => {
-                                    ev.stopPropagation();
-                                    togglePinAction(act);
-                                  }}
-                                  className="mr-1 inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-zenshi-muted outline-none transition-colors duration-150 hover:bg-[var(--zenshi-fill-subtle)] hover:text-zenshi-fg focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none"
-                                >
-                                  {pinned ? (
-                                    <PinOff className="h-3 w-3" aria-hidden="true" />
-                                  ) : (
-                                    <Pin className="h-3 w-3" aria-hidden="true" />
-                                  )}
-                                </button>
-                              </div>
-                            );
-                          })}
-                        </div>
-                      ) : null}
+                          {pluginComposerActions.length > 0 && onInvokeComposerAction ? (
+                            <div className="mt-1 border-t border-zenshi-border pt-1" data-testid="composer-plugin-actions">
+                              {pluginComposerActions.map((act) => {
+                                const pending = inFlightActionIds.has(act.id);
+                                const pinned = isActionPinned(act);
+                                return (
+                                  <div
+                                    key={act.id}
+                                    className="flex items-center gap-1 rounded-md hover:bg-[var(--zenshi-hover)]"
+                                  >
+                                    <button
+                                      type="button"
+                                      role="menuitem"
+                                      disabled={pending && !act.allowConcurrent}
+                                      data-testid={`composer-plugin-action-${act.id}`}
+                                      title={
+                                        act.shortcut
+                                          ? `${act.tooltip ?? act.label} (${act.shortcut})`
+                                          : (act.tooltip ?? act.label)
+                                      }
+                                      onClick={() => {
+                                        setOpenMenu(null);
+                                        triggerPluginComposerAction(act);
+                                      }}
+                                      className="flex h-8 min-w-0 flex-1 items-center gap-2.5 rounded-md px-2 text-left text-zenshi-fg outline-none transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--zenshi-focus-ring)] disabled:opacity-50 motion-reduce:transition-none"
+                                    >
+                                      {pending ? (
+                                        <Loader2
+                                          className="h-3.5 w-3.5 shrink-0 animate-spin text-zenshi-primary"
+                                          aria-hidden="true"
+                                        />
+                                      ) : (
+                                        <PluginActionIcon
+                                          name={act.icon}
+                                          className="h-3.5 w-3.5 shrink-0 text-zenshi-fg-secondary"
+                                        />
+                                      )}
+                                      <span className="truncate">
+                                        {pending && act.loadingLabel ? act.loadingLabel : act.label}
+                                      </span>
+                                      {act.shortcut ? (
+                                        <span className="ml-auto shrink-0 font-mono text-[11px] text-zenshi-muted">
+                                          {act.shortcut}
+                                        </span>
+                                      ) : null}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      data-testid={`composer-plugin-pin-${act.id}`}
+                                      aria-label={
+                                        pinned
+                                          ? locale.startsWith("zh")
+                                            ? "取消固定到工具栏"
+                                            : "Unpin from toolbar"
+                                          : locale.startsWith("zh")
+                                            ? "固定到工具栏"
+                                            : "Pin to toolbar"
+                                      }
+                                      title={
+                                        pinned
+                                          ? locale.startsWith("zh")
+                                            ? "取消固定"
+                                            : "Unpin"
+                                          : locale.startsWith("zh")
+                                            ? "固定到工具栏"
+                                            : "Pin to toolbar"
+                                      }
+                                      onClick={(ev) => {
+                                        ev.stopPropagation();
+                                        togglePinAction(act);
+                                      }}
+                                      className="mr-1 inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-zenshi-muted outline-none transition-colors duration-150 hover:bg-[var(--zenshi-fill-subtle)] hover:text-zenshi-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none"
+                                    >
+                                      {pinned ? (
+                                        <PinOff className="h-3 w-3" aria-hidden="true" />
+                                      ) : (
+                                        <Pin className="h-3 w-3" aria-hidden="true" />
+                                      )}
+                                    </button>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          ) : null}
+                        </>
+                      )}
                     </div>
                   ) : null}
                 </div>
@@ -3196,152 +3407,6 @@ export function Composer({
                       onClose={() => setOpenMenu(null)}
                       effortLabelFor={effortBadgeFor}
                     />
-                  ) : null}
-                </div>
-
-                {/* Favorite Slash Commands & Modes Quick-Access */}
-                <div className="relative">
-                  <button
-                    type="button"
-                    data-testid="composer-favorites-button"
-                    aria-label={t("composer.favorites.title")}
-                    title={t("composer.favorites.title")}
-                    aria-expanded={openMenu === "favorites"}
-                    onClick={() => {
-                      setFavoritesManaging(false);
-                      setOpenMenu((m) => (m === "favorites" ? null : "favorites"));
-                    }}
-                    className={`inline-flex h-7 w-7 items-center justify-center rounded-full outline-none transition-colors duration-150 ease-out focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none ${
-                      openMenu === "favorites"
-                        ? "bg-[var(--zenshi-fill-muted)] text-zenshi-fg"
-                        : "text-zenshi-muted hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg"
-                    }`}
-                  >
-                    <Bookmark className="h-3.5 w-3.5" aria-hidden="true" />
-                  </button>
-
-                  {openMenu === "favorites" ? (
-                    <div
-                      role="dialog"
-                      data-testid="composer-favorites-popover"
-                      aria-label={t("composer.favorites.title")}
-                      className="absolute bottom-full left-0 z-40 mb-2 w-72 rounded-xl border border-zenshi-border-strong bg-zenshi-card p-1.5 text-xs"
-                      style={{ boxShadow: "var(--zenshi-shadow-md)" }}
-                    >
-                      <div className="flex items-center justify-between gap-2 px-2 pt-1 pb-1.5">
-                        <span className="text-[11px] font-medium text-zenshi-muted">
-                          {t("composer.favorites.title")}
-                        </span>
-                        {favoriteCommands.length > 0 ? (
-                          <button
-                            type="button"
-                            data-testid="composer-favorites-manage-toggle"
-                            onClick={() => setFavoritesManaging((v) => !v)}
-                            className="rounded-md px-1.5 py-0.5 text-[11px] font-medium text-zenshi-muted outline-none transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none"
-                          >
-                            {favoritesManaging
-                              ? t("composer.favorites.done")
-                              : t("composer.favorites.manage")}
-                          </button>
-                        ) : null}
-                      </div>
-
-                      {favoriteCommands.length > 0 ? (
-                        <div className="flex max-h-52 flex-col gap-0.5 overflow-y-auto">
-                          {favoriteCommands.map((cmd) => (
-                            <div
-                              key={cmd.name}
-                              className="group flex items-center gap-0.5 rounded-md hover:bg-[var(--zenshi-hover)]"
-                            >
-                              <button
-                                type="button"
-                                data-testid={`composer-favorite-item-${cmd.name.slice(1)}`}
-                                onClick={() => {
-                                  setOpenMenu(null);
-                                  insertSlashCommand(cmd);
-                                }}
-                                className="flex h-8 min-w-0 flex-1 items-center gap-2 rounded-md px-2 text-left text-zenshi-fg outline-none transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none"
-                              >
-                                <span className="shrink-0 font-mono text-xs font-medium text-zenshi-fg">
-                                  {cmd.name}
-                                </span>
-                                <span className="truncate text-[11px] text-zenshi-muted">
-                                  {locale.startsWith("zh")
-                                    ? (SLASH_DESCRIPTIONS_ZH[cmd.name] ?? cmd.description)
-                                    : cmd.description}
-                                </span>
-                              </button>
-                              <button
-                                type="button"
-                                data-testid={`composer-favorite-unpin-${cmd.name.slice(1)}`}
-                                aria-label={t("composer.favorites.unpin")}
-                                title={t("composer.favorites.unpin")}
-                                onClick={(ev) => {
-                                  ev.stopPropagation();
-                                  handleToggleFavoriteCommand(cmd.name);
-                                }}
-                                className="mr-0.5 inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-zenshi-muted opacity-0 outline-none transition-opacity duration-150 hover:bg-[var(--zenshi-fill-subtle)] hover:text-zenshi-fg focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--zenshi-focus-ring)] group-hover:opacity-100 group-focus-within:opacity-100 motion-reduce:transition-none"
-                              >
-                                <X className="h-3 w-3" aria-hidden="true" />
-                              </button>
-                            </div>
-                          ))}
-                        </div>
-                      ) : (
-                        <div className="px-2 pb-1.5 text-[11px] text-zenshi-muted">
-                          {t("composer.favorites.empty")}
-                        </div>
-                      )}
-
-                      {favoriteCommands.length === 0 || favoritesManaging ? (
-                        <div
-                          className={`flex max-h-56 flex-col gap-0.5 overflow-y-auto ${
-                            favoriteCommands.length > 0
-                              ? "mt-1.5 border-t border-zenshi-border pt-1.5"
-                              : ""
-                          }`}
-                        >
-                          {effectiveCommands.map((cmd) => {
-                            const pinned = favoriteCommandSet.has(cmd.name);
-                            return (
-                              <button
-                                key={cmd.name}
-                                type="button"
-                                role="checkbox"
-                                aria-checked={pinned}
-                                data-testid={`composer-favorite-toggle-${cmd.name.slice(1)}`}
-                                aria-label={`${
-                                  pinned
-                                    ? t("composer.favorites.unpin")
-                                    : t("composer.favorites.pin")
-                                } ${cmd.name}`}
-                                onClick={() => handleToggleFavoriteCommand(cmd.name)}
-                                className="flex h-8 w-full items-center gap-2 rounded-md px-2 text-left text-zenshi-fg outline-none transition-colors duration-150 hover:bg-[var(--zenshi-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none"
-                              >
-                                <span
-                                  className={`inline-flex h-4 w-4 shrink-0 items-center justify-center rounded border transition-colors duration-150 ${
-                                    pinned
-                                      ? "border-zenshi-fg bg-zenshi-fg text-zenshi-card"
-                                      : "border-zenshi-border-strong bg-transparent text-transparent"
-                                  }`}
-                                  aria-hidden="true"
-                                >
-                                  <Check className="h-2.5 w-2.5 stroke-[2.5]" />
-                                </span>
-                                <span className="shrink-0 font-mono text-xs font-medium text-zenshi-fg">
-                                  {cmd.name}
-                                </span>
-                                <span className="truncate text-[11px] text-zenshi-muted">
-                                  {locale.startsWith("zh")
-                                    ? (SLASH_DESCRIPTIONS_ZH[cmd.name] ?? cmd.description)
-                                    : cmd.description}
-                                </span>
-                              </button>
-                            );
-                          })}
-                        </div>
-                      ) : null}
-                    </div>
                   ) : null}
                 </div>
 

@@ -661,37 +661,43 @@ const currentDir = path.dirname(fileURLToPath(import.meta.url));
 export function resolveBundleEntryCandidates(
   bundleName: string,
   baseDir = currentDir,
-  resourcesPath = (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath,
+  resourcesPath =
+    process.env["ZENSHI_RESOURCES_PATH"] ||
+    (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath,
 ): readonly string[] {
+  const fromResources = resourcesPath
+    ? [
+        path.resolve(resourcesPath, `bundles/${bundleName}/dist/index.js`),
+        path.resolve(resourcesPath, `app.asar.unpacked/bundles/${bundleName}/dist/index.js`),
+      ]
+    : [];
   return [
+    ...fromResources,
     path.resolve(baseDir, `../../../../bundles/${bundleName}/dist/index.js`),
     path.resolve(baseDir, `../../../bundles/${bundleName}/dist/index.js`),
     path.resolve(baseDir, `../../bundles/${bundleName}/dist/index.js`),
-    ...(resourcesPath
-      ? [
-          path.resolve(resourcesPath, `bundles/${bundleName}/dist/index.js`),
-          path.resolve(resourcesPath, `app.asar.unpacked/bundles/${bundleName}/dist/index.js`),
-        ]
-      : []),
   ];
 }
 
 export function resolveSidecarPackageCandidates(
   packageName: "plugin-host" | "skills",
   baseDir = currentDir,
-  resourcesPath = (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath,
+  resourcesPath =
+    process.env["ZENSHI_RESOURCES_PATH"] ||
+    (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath,
 ): readonly string[] {
+  const fromResources = resourcesPath
+    ? [
+        path.resolve(resourcesPath, `sidecar/${packageName}/dist/index.js`),
+        path.resolve(resourcesPath, `packages/${packageName}/dist/index.js`),
+        path.resolve(resourcesPath, `app.asar.unpacked/packages/${packageName}/dist/index.js`),
+      ]
+    : [];
   return [
+    ...fromResources,
     path.resolve(baseDir, `../../../${packageName}/dist/index.js`),
     path.resolve(baseDir, `../../${packageName}/dist/index.js`),
     path.resolve(baseDir, `../${packageName}/dist/index.js`),
-    ...(resourcesPath
-      ? [
-          path.resolve(resourcesPath, `sidecar/${packageName}/dist/index.js`),
-          path.resolve(resourcesPath, `packages/${packageName}/dist/index.js`),
-          path.resolve(resourcesPath, `app.asar.unpacked/packages/${packageName}/dist/index.js`),
-        ]
-      : []),
   ];
 }
 

@@ -1,0 +1,124 @@
+import { PassThrough } from "node:stream";
+import { describe, expect, it } from "vitest";
+import {
+  startAcpServer,
+  startRpcServer,
+  type AgentSessionHandle,
+} from "../src/index.js";
+
+function createFakeSession(sessionId: string): AgentSessionHandle {
+  return {
+    agent: {
+      model: "test-model",
+      stablePrefix: { prefixHash: "test-prefix" },
+    } as AgentSessionHandle["agent"],
+    session: { getLeafId: () => null } as AgentSessionHandle["session"],
+    sessionId,
+    cwd: process.cwd(),
+    listGroups: () => [],
+    subscribe: () => () => undefined,
+    abort: () => undefined,
+    close: async () => undefined,
+  } as unknown as AgentSessionHandle;
+}
+
+function collectFrames(stream: PassThrough): {
+  readonly waitFor: (predicate: (frame: Record<string, unknown>) => boolean) => Promise<Record<string, unknown>>;
+} {
+  const frames: Record<string, unknown>[] = [];
+  const waiters: Array<{
+    readonly predicate: (frame: Record<string, unknown>) => boolean;
+    readonly resolve: (frame: Record<string, unknown>) => void;
+  }> = [];
+  let buffer = "";
+
+  stream.on("data", (chunk: Buffer | string) => {
+    buffer += typeof chunk === "string" ? chunk : chunk.toString("utf8");
+    let newline = buffer.indexOf("\n");
+    while (newline !== -1) {
+      const line = buffer.slice(0, newline);
+      buffer = buffer.slice(newline + 1);
+      if (line.trim().length > 0) {
+        const frame = JSON.parse(line) as Record<string, unknown>;
+        frames.push(frame);
+        for (let i = waiters.length - 1; i >= 0; i -= 1) {
+          if (waiters[i]!.predicate(frame)) {
+            waiters[i]!.resolve(frame);
+            waiters.splice(i, 1);
+          }
+        }
+      }
+      newline = buffer.indexOf("\n");
+    }
+  });
+
+  return {
+    waitFor(predicate) {
+      const existing = frames.find(predicate);
+      if (existing) return Promise.resolve(existing);
+      return new Promise((resolve) => {
+        waiters.push({ predicate, resolve });
+      });
+    },
+  };
+}
+
+describe("RPC and ACP parameter validation", () => {
+  it("rejects non-object RPC params before creating a session", async () => {
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const collector = collectFrames(output);
+    let createCalls = 0;
+    const server = startRpcServer({
+      input,
+      output,
+      sessionFactory: async () => {
+        createCalls += 1;
+        return createFakeSession("rpc-session");
+      },
+    });
+
+    for (const [id, params] of [
+      [1, []],
+      [2, null],
+      [3, "unexpected"],
+    ] as const) {
+      input.write(`${JSON.stringify({ jsonrpc: "2.0", id, method: "session.create", params })}\n`);
+      const response = await collector.waitFor((frame) => frame["id"] === id);
+      expect(response["error"]).toMatchObject({ code: -32602 });
+    }
+    expect(createCalls).toBe(0);
+
+    input.end();
+    await server.closed;
+  });
+
+  it("rejects non-object ACP params before creating a session", async () => {
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const collector = collectFrames(output);
+    let createCalls = 0;
+    const server = startAcpServer({
+      input,
+      output,
+      sessionFactory: async () => {
+        createCalls += 1;
+        return createFakeSession("acp-session");
+      },
+    });
+
+    for (const [id, params] of [
+      [1, []],
+      [2, null],
+      [3, "unexpected"],
+    ] as const) {
+      input.write(`${JSON.stringify({ jsonrpc: "2.0", id, method: "session/new", params })}\n`);
+      const response = await collector.waitFor((frame) => frame["id"] === id);
+      expect(response["error"]).toMatchObject({ code: -32602 });
+    }
+    expect(createCalls).toBe(0);
+
+    input.end();
+    await server.closed;
+  });
+});

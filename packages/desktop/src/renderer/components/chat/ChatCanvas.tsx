@@ -10,15 +10,19 @@ import {
   ChevronsUpDown,
   Copy,
   ExternalLink,
+  Eye,
   FileCode2,
   FileDiff,
+  FileSpreadsheet,
   FileText,
   GitBranch,
   GitFork,
   Globe,
+  Image as ImageIcon,
   Info,
   KeyRound,
   Layers,
+  MoreHorizontal,
   Paperclip,
   Pencil,
   RefreshCw,
@@ -140,7 +144,7 @@ function formatReconnectingReason(reason: string | undefined): string | null {
   if (!reason) return null;
   const cleaned = reason
     .trim()
-    .replace(/^transient_retry_/i, "")
+    .replace(/^transient_retry_\d*[:_-]?/i, "")
     .replace(/[\r\n]+/g, " ")
     .replace(/\s+/g, " ");
   if (!cleaned) return null;
@@ -248,7 +252,7 @@ export const ReconnectingStatusLine = memo(function ReconnectingStatusLine({
   );
 });
 
-const CodeBlockView = memo(function CodeBlockView({
+export const CodeBlockView = memo(function CodeBlockView({
   code,
   language,
   showStreamingCaret = false,
@@ -303,7 +307,7 @@ const CodeBlockView = memo(function CodeBlockView({
     >
       <div
         data-testid="code-block-header"
-        className="sticky top-0 z-10 flex items-center justify-between border-b border-zenshi-border bg-zenshi-bg px-3.5 py-1.5 text-[11px] text-zenshi-muted"
+        className="sticky top-8 z-[21] flex items-center justify-between border-b border-zenshi-border bg-zenshi-card px-3.5 py-1.5 text-[11px] text-zenshi-muted shadow-sm"
       >
         <span className="font-mono">{language?.trim() || "text"}</span>
         <div className="flex items-center gap-1">
@@ -3337,11 +3341,11 @@ const InlineTodoChecklistCard = memo(function InlineTodoChecklistCard({
   );
 });
 
-const CompactionStepRow = memo(function CompactionStepRow({
+export const CompactionStepRow = memo(function CompactionStepRow({
   compaction,
 }: {
   readonly compaction: {
-    readonly status: "running" | "done";
+    readonly status: "running" | "done" | "cancelled" | "error";
     readonly reason?: "manual" | "auto" | "overflow";
     readonly summary?: string;
     readonly tokensBefore?: number;
@@ -3357,13 +3361,35 @@ const CompactionStepRow = memo(function CompactionStepRow({
   if (compaction.status === "running") {
     const liveLabel = isZh ? "正在压缩上下文…" : "Compacting conversation context…";
     return (
-      <div className="my-1" data-testid="compaction-timeline-row">
+      <div className="my-1" data-testid="compaction-timeline-row" data-status="running">
         <div className="-ml-1.5 inline-flex min-h-7 items-center gap-1.5 px-1.5 text-xs text-zenshi-muted">
           <span className="zenshi-shimmer-text">
             <span className="shimmer-text-mask">
               <span className="shimmer-text-track">{liveLabel}</span>
             </span>
           </span>
+        </div>
+      </div>
+    );
+  }
+
+  if (compaction.status === "cancelled") {
+    const canceledLabel = isZh ? "压缩已中止" : "Compaction canceled";
+    return (
+      <div className="my-1" data-testid="compaction-timeline-row" data-status="cancelled">
+        <div className="-ml-1.5 inline-flex min-h-7 items-center gap-1.5 px-1.5 text-xs text-zenshi-muted">
+          <span>{canceledLabel}</span>
+        </div>
+      </div>
+    );
+  }
+
+  if (compaction.status === "error") {
+    const errorLabel = isZh ? "压缩未完成" : "Compaction failed";
+    return (
+      <div className="my-1" data-testid="compaction-timeline-row" data-status="error">
+        <div className="-ml-1.5 inline-flex min-h-7 items-center gap-1.5 px-1.5 text-xs text-zenshi-muted">
+          <span>{errorLabel}</span>
         </div>
       </div>
     );
@@ -3853,48 +3879,464 @@ const ToolCallCard = memo(function ToolCallCard({
   );
 });
 
-function ArtifactCard({
+const ARTIFACT_STACK_DEFAULT_VISIBLE = 5;
+
+const ARTIFACT_IMAGE_EXT_SET = new Set([
+  "png",
+  "apng",
+  "webp",
+  "gif",
+  "jpg",
+  "jpeg",
+  "bmp",
+  "svg",
+  "avif",
+  "ico",
+]);
+const ARTIFACT_DATA_EXT_SET = new Set([
+  "json",
+  "jsonl",
+  "yaml",
+  "yml",
+  "toml",
+  "xml",
+  "csv",
+  "tsv",
+  "sql",
+  "xlsx",
+  "xls",
+]);
+const ARTIFACT_CODE_EXT_SET = new Set([
+  "ts",
+  "tsx",
+  "js",
+  "jsx",
+  "mjs",
+  "cjs",
+  "py",
+  "rs",
+  "go",
+  "java",
+  "kt",
+  "c",
+  "h",
+  "cpp",
+  "hpp",
+  "cs",
+  "css",
+  "scss",
+  "less",
+  "sh",
+  "ps1",
+  "bat",
+  "rb",
+  "php",
+  "swift",
+  "vue",
+  "svelte",
+]);
+
+function extractArtifactExtension(artifact: ArtifactSummary): string | null {
+  const candidates = [artifact.path, artifact.title];
+  for (const candidate of candidates) {
+    if (!candidate) continue;
+    const base = candidate.split(/[\\/]/).pop() ?? "";
+    const dotIdx = base.lastIndexOf(".");
+    if (dotIdx > 0 && dotIdx < base.length - 1) {
+      const ext = base.slice(dotIdx + 1).toLowerCase().replace(/[^a-z0-9]/g, "");
+      if (ext && ext.length <= 8) return ext;
+    }
+  }
+  return null;
+}
+
+function getArtifactVisualMeta(artifact: ArtifactSummary, isZh: boolean) {
+  const ext = extractArtifactExtension(artifact);
+  const isHtml = artifact.kind === "html" || ext === "html" || ext === "htm";
+  if (isHtml) {
+    return {
+      Icon: Globe,
+      iconBoxClass: "bg-[var(--zenshi-accent-soft)] text-zenshi-primary",
+      typeLabel: isZh ? "网页" : "HTML",
+      ext,
+      isHtml: true,
+    };
+  }
+  if (artifact.kind === "mermaid" || ext === "mmd" || ext === "mermaid") {
+    return {
+      Icon: Layers,
+      iconBoxClass: "bg-[var(--zenshi-accent-soft)] text-zenshi-primary",
+      typeLabel: isZh ? "图表" : "Mermaid",
+      ext,
+      isHtml: false,
+    };
+  }
+  if (artifact.kind === "diff" || ext === "diff" || ext === "patch") {
+    return {
+      Icon: FileDiff,
+      iconBoxClass: "bg-[var(--zenshi-warning-soft)] text-zenshi-warning",
+      typeLabel: isZh ? "差异" : "Diff",
+      ext,
+      isHtml: false,
+    };
+  }
+  if (ext && ARTIFACT_IMAGE_EXT_SET.has(ext)) {
+    return {
+      Icon: ImageIcon,
+      iconBoxClass: "bg-[var(--zenshi-success-soft)] text-zenshi-success",
+      typeLabel: isZh ? "图片" : "Image",
+      ext,
+      isHtml: false,
+    };
+  }
+  if (ext && ARTIFACT_DATA_EXT_SET.has(ext)) {
+    return {
+      Icon: FileSpreadsheet,
+      iconBoxClass: "bg-[var(--zenshi-warning-soft)] text-zenshi-warning",
+      typeLabel: isZh ? "数据" : "Data",
+      ext,
+      isHtml: false,
+    };
+  }
+  if (artifact.kind === "code" || (ext && ARTIFACT_CODE_EXT_SET.has(ext))) {
+    return {
+      Icon: FileCode2,
+      iconBoxClass: "bg-[var(--zenshi-fill-subtle)] text-zenshi-fg-secondary",
+      typeLabel: isZh ? "代码" : "Code",
+      ext,
+      isHtml: false,
+    };
+  }
+  return {
+    Icon: FileText,
+    iconBoxClass: "bg-[var(--zenshi-fill-subtle)] text-zenshi-fg-secondary",
+    typeLabel: artifact.kind === "markdown" ? "Markdown" : isZh ? "文档" : "Document",
+    ext,
+    isHtml: false,
+  };
+}
+
+function toLocalFileUrl(filePath: string): string {
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(filePath)) return filePath;
+  const normalized = filePath.replace(/\\/g, "/");
+  if (/^[a-zA-Z]:\//.test(normalized)) {
+    return `file:///${encodeURI(normalized)}`;
+  }
+  return `file://${normalized.startsWith("/") ? "" : "/"}${encodeURI(normalized)}`;
+}
+
+const ResourceCard = memo(function ResourceCard({
   artifact,
+  stacked = false,
   onOpen,
+  onOpenWorkspaceFile,
+  onOpenExternalUrl,
 }: {
   readonly artifact: ArtifactSummary;
+  readonly stacked?: boolean;
   readonly onOpen: (artifact: ArtifactSummary) => void;
+  readonly onOpenWorkspaceFile?: (filePath: string, line?: number) => void;
+  readonly onOpenExternalUrl?: (url: string) => void;
 }) {
-  const { t, locale } = useI18n();
-  const Icon =
-    artifact.kind === "html"
-      ? Globe
-      : artifact.kind === "mermaid"
-        ? Layers
-        : artifact.kind === "diff"
-          ? FileDiff
-          : artifact.kind === "code"
-            ? FileCode2
-            : FileText;
+  const { locale } = useI18n();
+  const isZh = locale.startsWith("zh");
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [copiedField, setCopiedField] = useState<"path" | "content" | null>(null);
+  const menuContainerRef = useRef<HTMLDivElement | null>(null);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const meta = useMemo(() => getArtifactVisualMeta(artifact, isZh), [artifact, isZh]);
+  const metaLabel = meta.ext
+    ? `${meta.typeLabel} · .${meta.ext}`
+    : artifact.language
+      ? `${meta.typeLabel} · ${artifact.language}`
+      : meta.typeLabel;
+  const { Icon } = meta;
+
+  useEffect(() => {
+    if (!menuOpen) return;
+    const handlePointerDown = (event: MouseEvent) => {
+      if (
+        menuContainerRef.current &&
+        !menuContainerRef.current.contains(event.target as Node)
+      ) {
+        setMenuOpen(false);
+      }
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.stopPropagation();
+        setMenuOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", handlePointerDown);
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", handlePointerDown);
+      document.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [menuOpen]);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    };
+  }, []);
+
+  const flashCopied = (field: "path" | "content", text: string) => {
+    void copyTextToClipboard(text).then((ok) => {
+      if (!ok) return;
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+      setCopiedField(field);
+      copyTimerRef.current = setTimeout(() => {
+        copyTimerRef.current = null;
+        setCopiedField(null);
+        setMenuOpen(false);
+      }, 900);
+    });
+  };
 
   return (
-    <button
-      type="button"
-      onClick={() => onOpen(artifact)}
-      className="mt-2 flex w-full items-center justify-between gap-3 rounded-md border border-zenshi-border bg-zenshi-card px-3 py-2 text-left transition-colors duration-150 ease-out hover:border-zenshi-border-strong hover:bg-[var(--zenshi-hover)] motion-reduce:transition-none"
+    <div
+      data-testid={stacked ? "file-card-stack-row" : "resource-card"}
+      className={
+        stacked
+          ? "group/row relative flex min-h-11 items-center gap-2.5 px-2.5 py-1.5 transition-colors duration-150 ease-out hover:bg-[var(--zenshi-hover)] motion-reduce:transition-none"
+          : "group/row relative flex min-h-11 max-w-[520px] items-center gap-2.5 rounded-xl border border-zenshi-border bg-zenshi-card px-2.5 py-1.5 transition-colors duration-150 ease-out hover:border-zenshi-border-strong hover:bg-[var(--zenshi-hover)] motion-reduce:transition-none"
+      }
     >
-      <span className="flex min-w-0 items-center gap-2">
-        <Icon className="h-4 w-4 shrink-0 text-zenshi-primary" aria-hidden="true" />
-        <span className="min-w-0">
-          <span className="block truncate text-[13px] font-medium text-zenshi-fg">
+      <button
+        type="button"
+        onClick={() => onOpen(artifact)}
+        className="flex min-w-0 flex-1 items-center gap-2.5 rounded-md text-left outline-none focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--zenshi-focus-ring)]"
+      >
+        <span
+          className={`inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md ${meta.iconBoxClass}`}
+          aria-hidden="true"
+        >
+          <Icon className="h-4 w-4" />
+        </span>
+        <span className="min-w-0 flex-1">
+          <span className="block truncate text-[13px] font-medium leading-4 text-zenshi-fg">
             {artifact.title}
           </span>
-          <span className="block font-mono text-[11px] text-zenshi-muted">
-            {artifact.kind}
+          <span className="mt-0.5 block truncate text-[11px] leading-4 text-zenshi-muted">
+            {metaLabel}
           </span>
         </span>
-      </span>
-      <span className="shrink-0 rounded-md border border-zenshi-border bg-[var(--zenshi-fill-subtle)] px-2 py-0.5 text-[11px] font-medium text-zenshi-fg-secondary">
-        {t("chat.openInAux")}
-      </span>
-    </button>
+      </button>
+
+      <div
+        ref={menuContainerRef}
+        className="relative flex shrink-0 items-center gap-0.5"
+      >
+        <button
+          type="button"
+          onClick={() => onOpen(artifact)}
+          aria-label={isZh ? `打开 ${artifact.title}` : `Open ${artifact.title}`}
+          title={isZh ? "预览" : "Preview"}
+          className={`inline-flex h-7 w-7 items-center justify-center rounded-md text-zenshi-muted outline-none transition-all duration-150 ease-out hover:bg-[var(--zenshi-fill-muted)] hover:text-zenshi-fg focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none ${
+            menuOpen ? "opacity-100" : "opacity-0 group-hover/row:opacity-100 group-focus-within/row:opacity-100"
+          }`}
+        >
+          <Eye className="h-3.5 w-3.5" aria-hidden="true" />
+        </button>
+
+        <button
+          type="button"
+          aria-haspopup="menu"
+          aria-expanded={menuOpen}
+          aria-label={isZh ? `${artifact.title} 更多操作` : `More actions for ${artifact.title}`}
+          data-testid="resource-card-menu-btn"
+          onClick={(e) => {
+            e.stopPropagation();
+            setMenuOpen((prev) => !prev);
+          }}
+          className={`inline-flex h-7 w-7 items-center justify-center rounded-md text-zenshi-muted outline-none transition-all duration-150 ease-out hover:bg-[var(--zenshi-fill-muted)] hover:text-zenshi-fg focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none ${
+            menuOpen ? "opacity-100 bg-[var(--zenshi-fill-muted)] text-zenshi-fg" : "opacity-0 group-hover/row:opacity-100 group-focus-within/row:opacity-100"
+          }`}
+        >
+          <MoreHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
+        </button>
+
+        {menuOpen ? (
+          <div
+            role="menu"
+            data-testid="resource-card-menu"
+            className="absolute right-0 top-full z-40 mt-1 min-w-[176px] rounded-xl border border-zenshi-border-strong bg-zenshi-card p-1 text-xs shadow-[var(--zenshi-shadow-md)]"
+          >
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                setMenuOpen(false);
+                onOpen(artifact);
+              }}
+              className="flex h-8 w-full items-center gap-2 rounded-md px-2.5 text-left text-zenshi-fg-secondary outline-none transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none"
+            >
+              <Eye className="h-3.5 w-3.5 shrink-0 text-zenshi-muted" aria-hidden="true" />
+              <span>{isZh ? "预览" : "Preview"}</span>
+            </button>
+
+            {meta.isHtml ? (
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setMenuOpen(false);
+                  if (artifact.path && onOpenExternalUrl) {
+                    onOpenExternalUrl(toLocalFileUrl(artifact.path));
+                  } else {
+                    onOpen(artifact);
+                  }
+                }}
+                className="flex h-8 w-full items-center gap-2 rounded-md px-2.5 text-left text-zenshi-fg-secondary outline-none transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none"
+              >
+                <ExternalLink className="h-3.5 w-3.5 shrink-0 text-zenshi-muted" aria-hidden="true" />
+                <span>{isZh ? "在浏览器中打开" : "Open in browser"}</span>
+              </button>
+            ) : null}
+
+            {artifact.path && onOpenWorkspaceFile ? (
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setMenuOpen(false);
+                  onOpenWorkspaceFile(artifact.path!);
+                }}
+                className="flex h-8 w-full items-center gap-2 rounded-md px-2.5 text-left text-zenshi-fg-secondary outline-none transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none"
+              >
+                <FileCode2 className="h-3.5 w-3.5 shrink-0 text-zenshi-muted" aria-hidden="true" />
+                <span>{isZh ? "在编辑器中查看源码" : "View source in editor"}</span>
+              </button>
+            ) : null}
+
+            {artifact.path ? (
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => flashCopied("path", artifact.path!)}
+                className="flex h-8 w-full items-center gap-2 rounded-md px-2.5 text-left text-zenshi-fg-secondary outline-none transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none"
+              >
+                {copiedField === "path" ? (
+                  <Check className="h-3.5 w-3.5 shrink-0 text-zenshi-success" aria-hidden="true" />
+                ) : (
+                  <Copy className="h-3.5 w-3.5 shrink-0 text-zenshi-muted" aria-hidden="true" />
+                )}
+                <span>
+                  {copiedField === "path"
+                    ? isZh ? "已复制路径" : "Path copied"
+                    : isZh ? "复制路径" : "Copy path"}
+                </span>
+              </button>
+            ) : null}
+
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => flashCopied("content", artifact.content)}
+              className="flex h-8 w-full items-center gap-2 rounded-md px-2.5 text-left text-zenshi-fg-secondary outline-none transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none"
+            >
+              {copiedField === "content" ? (
+                <Check className="h-3.5 w-3.5 shrink-0 text-zenshi-success" aria-hidden="true" />
+              ) : (
+                <Copy className="h-3.5 w-3.5 shrink-0 text-zenshi-muted" aria-hidden="true" />
+              )}
+              <span>
+                {copiedField === "content"
+                  ? isZh ? "已复制内容" : "Content copied"
+                  : isZh ? "复制内容" : "Copy content"}
+              </span>
+            </button>
+          </div>
+        ) : null}
+      </div>
+    </div>
   );
-}
+});
+
+export const ArtifactCardStack = memo(function ArtifactCardStack({
+  artifacts,
+  onOpen,
+  onOpenWorkspaceFile,
+  onOpenExternalUrl,
+}: {
+  readonly artifacts: readonly ArtifactSummary[];
+  readonly onOpen: (artifact: ArtifactSummary) => void;
+  readonly onOpenWorkspaceFile?: (filePath: string, line?: number) => void;
+  readonly onOpenExternalUrl?: (url: string) => void;
+}) {
+  const { locale } = useI18n();
+  const isZh = locale.startsWith("zh");
+  const [expanded, setExpanded] = useState(false);
+
+  if (artifacts.length === 0) return null;
+
+  if (artifacts.length === 1) {
+    return (
+      <div className="pt-2">
+        <ResourceCard
+          artifact={artifacts[0]!}
+          onOpen={onOpen}
+          {...(onOpenWorkspaceFile ? { onOpenWorkspaceFile } : {})}
+          {...(onOpenExternalUrl ? { onOpenExternalUrl } : {})}
+        />
+      </div>
+    );
+  }
+
+  const overflowCount = Math.max(0, artifacts.length - ARTIFACT_STACK_DEFAULT_VISIBLE);
+  const visibleArtifacts =
+    expanded || overflowCount === 0
+      ? artifacts
+      : artifacts.slice(0, ARTIFACT_STACK_DEFAULT_VISIBLE);
+
+  return (
+    <div className="pt-2">
+      <div
+        role="group"
+        aria-label={isZh ? `文件 (${artifacts.length})` : `Files (${artifacts.length})`}
+        data-testid="file-card-stack"
+        className="max-w-[520px] divide-y divide-zenshi-border rounded-xl border border-zenshi-border bg-zenshi-card"
+      >
+        {visibleArtifacts.map((art) => (
+          <ResourceCard
+            key={art.id}
+            artifact={art}
+            stacked={true}
+            onOpen={onOpen}
+            {...(onOpenWorkspaceFile ? { onOpenWorkspaceFile } : {})}
+            {...(onOpenExternalUrl ? { onOpenExternalUrl } : {})}
+          />
+        ))}
+        {overflowCount > 0 ? (
+          <button
+            type="button"
+            data-testid="file-card-stack-toggle"
+            aria-expanded={expanded}
+            onClick={() => setExpanded((prev) => !prev)}
+            className="flex h-9 w-full items-center justify-center gap-1.5 rounded-b-xl px-3 text-xs font-medium text-zenshi-muted outline-none transition-colors duration-150 ease-out hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none"
+          >
+            {expanded ? (
+              <>
+                <span>{isZh ? "收起" : "Show less"}</span>
+                <ChevronDown className="h-3.5 w-3.5 rotate-180" aria-hidden="true" />
+              </>
+            ) : (
+              <>
+                <span>
+                  {isZh ? `还有 ${overflowCount} 个文件` : `${overflowCount} more files`}
+                </span>
+                <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
+              </>
+            )}
+          </button>
+        ) : null}
+      </div>
+    </div>
+  );
+});
 
 function PendingApprovalBanner({
   item,
@@ -4976,11 +5418,12 @@ const ChatMessageRow = memo(function ChatMessageRow({
 
           {/* Defer inline artifact cards until turn completes so in-flight work stays uncluttered */}
           {!isActiveStreaming && msg.artifacts && msg.artifacts.length > 0 ? (
-            <div className="space-y-2 pt-1">
-              {msg.artifacts.map((art) => (
-                <ArtifactCard key={art.id} artifact={art} onOpen={onOpenArtifact} />
-              ))}
-            </div>
+            <ArtifactCardStack
+              artifacts={msg.artifacts}
+              onOpen={onOpenArtifact}
+              {...(onOpenWorkspaceFile ? { onOpenWorkspaceFile } : {})}
+              {...(onOpenExternalUrl ? { onOpenExternalUrl } : {})}
+            />
           ) : null}
         </div>
       )}

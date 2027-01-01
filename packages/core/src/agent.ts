@@ -750,85 +750,132 @@ export class ZenshiAgent {
     readonly summarizer?: CompactionSummarizer;
     readonly allowFullCompaction?: boolean;
     readonly customInstructions?: string;
+    readonly signal?: AbortSignal;
   }): Promise<CompactionEntry | null> {
-    const initialInstructions = options?.customInstructions?.trim() || undefined;
-    const preHook = await this.#onBeforeCompaction?.({
-      reason: "manual",
-      ...(initialInstructions ? { customInstructions: initialInstructions } : {}),
-    });
-    if (preHook?.blocked) return null;
-    const mergedInstructions =
-      [initialInstructions, preHook?.customInstructions?.trim()]
-        .filter((s): s is string => Boolean(s && s.length > 0))
-        .join("\n") || undefined;
-
-    for (const listener of [...this.#listeners]) {
-      await listener({
-        type: "compaction_start",
-        reason: "manual",
-        ...(mergedInstructions ? { customInstructions: mergedInstructions } : {}),
-      });
+    const compactController = new AbortController();
+    const ownsActiveAbort = this.#activeAbort === null;
+    if (ownsActiveAbort) {
+      this.#activeAbort = compactController;
     }
-
-    const summarizer =
-      options?.summarizer ??
-      (options?.useLlm
-        ? createLlmCompactionSummarizer(this.#streamFn, () => this.#model)
-        : (this.#compactionSummarizer ?? createExtractiveSummary));
-
-    const explicitKeep = options?.keepRecentTokens;
-    const initialKeep =
-      explicitKeep ??
-      (options?.allowFullCompaction
-        ? 0
-        : Math.min(6_000, this.#keepRecentTokens ?? DEFAULT_KEEP_RECENT_TOKENS));
-
-    let result = await runCompaction(this.session.getBranch(), summarizer, {
-      keepRecentTokens: initialKeep,
-      preservedPrefixHash: this.#stablePrefix.prefixHash,
-      ...(options?.allowFullCompaction !== undefined
-        ? { allowFullCompaction: options.allowFullCompaction }
-        : {}),
-      ...(mergedInstructions ? { customInstructions: mergedInstructions } : {}),
-    });
-
-    // When a user manually runs `/compact` on a short conversation whose tokens still fit inside
-    // `initialKeep`, fall back to full-branch compaction unless caller explicitly pinned `keepRecentTokens`.
-    if (!result && explicitKeep === undefined && !options?.allowFullCompaction) {
-      result = await runCompaction(this.session.getBranch(), summarizer, {
-        keepRecentTokens: 0,
-        allowFullCompaction: true,
-        preservedPrefixHash: this.#stablePrefix.prefixHash,
-        ...(mergedInstructions ? { customInstructions: mergedInstructions } : {}),
-      });
-    }
-
-    if (!result) return null;
-    const entry = await this.session.appendCompaction(result.entry);
-    if (this.#onAfterCompaction) {
-      const restored = await this.#onAfterCompaction(entry, {
-        reason: "manual",
-        keptEntryCount: result.preparation.keptEntries.length,
-        ...(mergedInstructions ? { customInstructions: mergedInstructions } : {}),
-      });
-      if (restored && restored.trim().length > 0) {
-        await this.session.appendMessage({
-          role: "user",
-          content: [{ type: "text", text: restored.trim() }],
-        });
+    const linkedParentAbort = ownsActiveAbort ? null : this.#activeAbort;
+    const onParentAbort = (): void => {
+      if (!compactController.signal.aborted) {
+        compactController.abort(linkedParentAbort?.signal.reason);
+      }
+    };
+    if (linkedParentAbort) {
+      if (linkedParentAbort.signal.aborted) {
+        onParentAbort();
+      } else {
+        linkedParentAbort.signal.addEventListener("abort", onParentAbort, { once: true });
       }
     }
-    for (const listener of [...this.#listeners]) {
-      await listener({
-        type: "compaction",
-        entry,
-        tokensBefore: result.preparation.tokensBefore,
-        tokensAfter: entry.tokensAfter ?? result.preparation.keptTokens,
-        reason: "manual",
-        keptEntryCount: result.preparation.keptEntries.length,
-      });
+    const externalSignal = options?.signal;
+    const onExternalAbort = (): void => {
+      if (!compactController.signal.aborted) {
+        compactController.abort(externalSignal?.reason);
+      }
+    };
+    if (externalSignal) {
+      if (externalSignal.aborted) {
+        onExternalAbort();
+      } else {
+        externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+      }
     }
-    return entry;
+
+    try {
+      const initialInstructions = options?.customInstructions?.trim() || undefined;
+      const preHook = await this.#onBeforeCompaction?.({
+        reason: "manual",
+        ...(initialInstructions ? { customInstructions: initialInstructions } : {}),
+      });
+      if (preHook?.blocked) return null;
+      const mergedInstructions =
+        [initialInstructions, preHook?.customInstructions?.trim()]
+          .filter((s): s is string => Boolean(s && s.length > 0))
+          .join("\n") || undefined;
+
+      for (const listener of [...this.#listeners]) {
+        await listener({
+          type: "compaction_start",
+          reason: "manual",
+          ...(mergedInstructions ? { customInstructions: mergedInstructions } : {}),
+        });
+      }
+
+      const summarizer: CompactionSummarizer =
+        options?.summarizer ??
+        (options?.useLlm
+          ? createLlmCompactionSummarizer(this.#streamFn, () => this.#model)
+          : (this.#compactionSummarizer ?? ((prep) => createExtractiveSummary(prep))));
+
+      const explicitKeep = options?.keepRecentTokens;
+      const initialKeep =
+        explicitKeep ??
+        (options?.allowFullCompaction
+          ? 0
+          : Math.min(6_000, this.#keepRecentTokens ?? DEFAULT_KEEP_RECENT_TOKENS));
+
+      let result = await runCompaction(this.session.getBranch(), summarizer, {
+        keepRecentTokens: initialKeep,
+        preservedPrefixHash: this.#stablePrefix.prefixHash,
+        signal: compactController.signal,
+        ...(options?.allowFullCompaction !== undefined
+          ? { allowFullCompaction: options.allowFullCompaction }
+          : {}),
+        ...(mergedInstructions ? { customInstructions: mergedInstructions } : {}),
+      });
+
+      // When a user manually runs `/compact` on a short conversation whose tokens still fit inside
+      // `initialKeep`, fall back to full-branch compaction unless caller explicitly pinned `keepRecentTokens`.
+      if (!result && explicitKeep === undefined && !options?.allowFullCompaction) {
+        result = await runCompaction(this.session.getBranch(), summarizer, {
+          keepRecentTokens: 0,
+          allowFullCompaction: true,
+          preservedPrefixHash: this.#stablePrefix.prefixHash,
+          signal: compactController.signal,
+          ...(mergedInstructions ? { customInstructions: mergedInstructions } : {}),
+        });
+      }
+
+      if (!result) return null;
+      const entry = await this.session.appendCompaction(result.entry);
+      if (this.#onAfterCompaction) {
+        const restored = await this.#onAfterCompaction(entry, {
+          reason: "manual",
+          keptEntryCount: result.preparation.keptEntries.length,
+          ...(mergedInstructions ? { customInstructions: mergedInstructions } : {}),
+        });
+        if (restored && restored.trim().length > 0) {
+          await this.session.appendMessage({
+            role: "user",
+            content: [{ type: "text", text: restored.trim() }],
+          });
+        }
+      }
+      for (const listener of [...this.#listeners]) {
+        await listener({
+          type: "compaction",
+          entry,
+          tokensBefore: result.preparation.tokensBefore,
+          tokensAfter: entry.tokensAfter ?? result.preparation.keptTokens,
+          reason: "manual",
+          keptEntryCount: result.preparation.keptEntries.length,
+        });
+      }
+      return entry;
+    } finally {
+      if (externalSignal) {
+        externalSignal.removeEventListener("abort", onExternalAbort);
+      }
+      if (linkedParentAbort) {
+        linkedParentAbort.signal.removeEventListener("abort", onParentAbort);
+      }
+      if (ownsActiveAbort && this.#activeAbort === compactController) {
+        this.#activeAbort = null;
+      }
+    }
   }
 
   /** Inspect cumulative telemetry statistics (TTFT, KV cache hit ratio, usage, cost). */

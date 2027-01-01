@@ -3,6 +3,22 @@
 All notable changes to Zenshi are documented in this file.
 Full release downloads and platform installers are published on [GitHub Releases](https://github.com/Zenshi-dev/zenshi/releases).
 
+## [0.1.37] - 2027-01-01
+
+### Added
+- **Cross-Platform Computer Use Subsystem:** Added a full clean-room desktop automation stack with:
+  - 15-action `computer` tool (`list_apps`, `list_windows`, `get_window`, `launch_app`, `activate_window`, `get_window_state`, `click`, `press_key`, `type_text`, `scroll`, `set_value`, `drag`, `perform_secondary_action`, `start_audio_recording`, `stop_audio_recording`) backed by real native OS input/capture paths (`win32` Win32/UIA + `desktopCapturer`, `darwin` AppleScript + `desktopCapturer`, `linux` `wmctrl`/`xdotool` + `desktopCapturer`);
+  - Security & policy engine enforcing mandatory blocked apps/OS shortcuts (`Win`/`Meta`/`Cmd`), lock-screen detection, 4-tier confirmation taxonomy, X11 keysym normalization, observe→act→refresh state invalidation, single-active-request mutex (`-32000`), and 300s approval bridge with atomic persistence at `~/.zenshi/computer-use/config.json`;
+  - Execution-scoped global `Escape` emergency-stop hotkey, transparent click-through overlay HUD window, floating PIP status badge, in-chat approval card (`Deny` / `Allow this conversation` / `Always allow this app`), and a dedicated **Settings → Computer Use** management page.
+- **Compact Grouped Artifact Card Stack (#86):** Replaced tall vertically stacked per-message artifact cards with a compact `ResourceCard` + `file-card-stack` container (`role="group"`, `44px` rows, `32×32` semantic tinted icon boxes, `type · .ext` metadata, hover/focus `...` overflow menu with browser/editor/copy actions), displaying up to 5 items by default with a `N more files` / `Show less` disclosure toggle.
+
+### Fixed
+- **Compaction `AbortSignal` Propagation & Wedged Session Recovery (#83):** Passed `AbortSignal` through `runCompaction`, `createLlmCompactionSummarizer`, auto/overflow compaction, and manual `compact()` with an immediate abort race (leaving the 9-section structured handoff prompt untouched). Invalidated wedged remote session handles on abort timeout or `already running` errors so subsequent turns recover cleanly, and deduplicated `transient_retry_2:TTFT_TIMEOUT` banners.
+- **Aborted Compaction Timeline Status (#82):** Added `"cancelled"` and `"error"` states to `CompactionStepRow` and reconciled orphaned `running` compaction segments on `session.abort`, turn completion, and error paths so `Compacting context…` never lingers after stopping.
+- **Sticky Code Block Header Clearance (#84):** Moved `CodeBlockView`'s opaque sticky header to `top-8 z-[21]` with subtle shadow so it clears the `h-8 z-20` top scroll fade gradient cleanly.
+- **Themed Memory Workspace Switcher & Dark-Mode Select Fallback (#87):** Replaced the native `<select>` in Memory & Rules with a custom dark/light-aware popover listbox and added semantic `select, option` CSS fallback colors.
+- **Sidebar Project Label Consistency:** Replaced the remaining hardcoded `工作区` / `Workspaces` labels in `Sidebar.tsx` with `t("sidebar.projects")` (`项目` / `專案`).
+
 ## [0.1.36] - 2027-01-01
 
 ### Fixed

@@ -150,7 +150,18 @@ export interface CreateCompactionEntryOptions {
  */
 export type CompactionSummarizer = (
   preparation: CompactionPreparation,
+  signal?: AbortSignal,
 ) => Promise<string> | string;
+
+/**
+ * Options for `runCompaction()`.
+ */
+export interface RunCompactionOptions
+  extends PrepareCompactionOptions,
+    CreateCompactionEntryOptions {
+  /** Optional abort signal propagated to the summarizer and used to unblock immediately. */
+  readonly signal?: AbortSignal;
+}
 
 /**
  * Result of `runCompaction()`.
@@ -661,6 +672,22 @@ export function createCompactionEntry(
   };
 }
 
+function createCompactionAbortError(signal: AbortSignal): Error {
+  const reason: unknown = signal.reason;
+  if (reason instanceof Error && reason.name === "AbortError") {
+    return reason;
+  }
+  const message =
+    typeof reason === "string" && reason.trim().length > 0
+      ? reason
+      : reason instanceof Error && reason.message.trim().length > 0
+        ? reason.message
+        : "Compaction aborted.";
+  const err = new Error(message);
+  err.name = "AbortError";
+  return err;
+}
+
 /**
  * End-to-end compaction orchestrator using a pluggable summarizer callback.
  * Returns `null` when compaction is unnecessary or no safe cut point exists.
@@ -668,13 +695,46 @@ export function createCompactionEntry(
 export async function runCompaction(
   branchEntries: readonly SessionEntry[],
   summarizer: CompactionSummarizer,
-  options: PrepareCompactionOptions & CreateCompactionEntryOptions = {},
+  options: RunCompactionOptions = {},
 ): Promise<RunCompactionResult | null> {
+  const { signal } = options;
+  if (signal?.aborted) {
+    throw createCompactionAbortError(signal);
+  }
   const preparation = prepareCompaction(branchEntries, options);
   if (!preparation.canCompact) {
     return null;
   }
-  const summary = await summarizer(preparation);
+  if (signal?.aborted) {
+    throw createCompactionAbortError(signal);
+  }
+  const summarizerPromise = Promise.resolve().then(() => summarizer(preparation, signal));
+  let summary: string;
+  if (signal) {
+    // Prevent unhandled rejection if a slow summarizer rejects after abort wins the race.
+    summarizerPromise.catch(() => undefined);
+    let onAbort: (() => void) | undefined;
+    const abortPromise = new Promise<never>((_resolve, reject) => {
+      if (signal.aborted) {
+        reject(createCompactionAbortError(signal));
+        return;
+      }
+      onAbort = () => reject(createCompactionAbortError(signal));
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
+    try {
+      summary = await Promise.race([summarizerPromise, abortPromise]);
+    } finally {
+      if (onAbort) {
+        signal.removeEventListener("abort", onAbort);
+      }
+    }
+  } else {
+    summary = await summarizerPromise;
+  }
+  if (signal?.aborted) {
+    throw createCompactionAbortError(signal);
+  }
   const entry = createCompactionEntry(preparation, summary, options);
   return { preparation, entry };
 }

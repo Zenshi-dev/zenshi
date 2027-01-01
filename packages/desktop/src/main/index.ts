@@ -104,6 +104,8 @@ import {
   captureDesktopScreenPreviews,
   IsolatedBrowserController,
 } from "./browser-controller.js";
+import { ComputerController } from "./computer-controller.js";
+import type { ComputerActionRequest } from "../shared/computer-types.js";
 import { DevServerManager } from "./dev-server-detector.js";
 import { DesktopIpcBus, type RpcHandlerRegistry } from "./ipc-bus.js";
 import { attachStartupLoadingOverlay } from "./loading-overlay.js";
@@ -472,6 +474,21 @@ const OFFSCREEN_VISUAL_PROBE_JS = `(() => {
   return defects.slice(0, 25);
 })()`;
 
+function reconcileRunningCompactionSegments(
+  msg: ChatMessageItem,
+  targetStatus: "cancelled" | "error",
+): ChatMessageItem | null {
+  if (!msg.segments?.some((s) => s.kind === "compaction" && s.status === "running")) {
+    return null;
+  }
+  const nextSegments = msg.segments.map((s) =>
+    s.kind === "compaction" && s.status === "running"
+      ? { ...s, status: targetStatus }
+      : s,
+  );
+  return { ...msg, segments: nextSegments };
+}
+
 interface MainSessionRecord {
   summary: SessionSummary;
   messages: ChatMessageItem[];
@@ -590,6 +607,7 @@ class DesktopMainRuntime {
   private readonly updater: AppUpdaterService;
   private readonly pluginViews: PluginViewHostManager;
   private readonly browserController: IsolatedBrowserController;
+  private readonly computerController: ComputerController;
   private readonly ipcBus: DesktopIpcBus;
 
   private readonly sessions = new Map<string, MainSessionRecord>();
@@ -791,6 +809,14 @@ class DesktopMainRuntime {
       ...(initialAppearance.browserDefaultWireframes !== undefined
         ? { initialShowWireframes: initialAppearance.browserDefaultWireframes }
         : {}),
+    });
+
+    this.computerController = new ComputerController({
+      onOverlayChange: (overlay) => this.emitEvent({ type: "computer:overlay", payload: overlay }),
+      onApprovalRequest: (event) =>
+        this.emitEvent({ type: "computer:approval-request", payload: event }),
+      onStateChange: (snapshot) =>
+        this.emitEvent({ type: "computer:state-changed", payload: snapshot }),
     });
 
     this.ipcBus = new DesktopIpcBus({
@@ -1239,6 +1265,10 @@ class DesktopMainRuntime {
         elements: snap.elements,
         consoleEntries: snap.consoleEntries,
       };
+    }
+
+    if (method === "computer.request") {
+      return this.computerController.executeAction(params as unknown as ComputerActionRequest);
     }
 
     throw new Error(`Unsupported server request "${method}".`);
@@ -4053,28 +4083,44 @@ class DesktopMainRuntime {
                 !wasAborted &&
                 (endStopReason === "error" || endStopReason === "content_filter");
               const endedTruncated = !wasAborted && endStopReason === "max_tokens";
-              // Reconcile any orphaned running tool call spinners when the turn settles.
+              // Reconcile any orphaned running tool call spinners and compaction segments when the turn settles.
               if (!newerTurnRunning) {
                 for (let mi = 0; mi < rec.messages.length; mi++) {
                   const msg = rec.messages[mi]!;
-                  if (!msg.toolCalls?.some((tc) => tc.status === "running")) continue;
-                  const nextTcs = msg.toolCalls.map((tc) => {
-                    if (tc.status !== "running") return tc;
-                    const fixed: ToolCallBlock = {
-                      ...tc,
-                      status: wasAborted ? "cancelled" : endedWithFailure ? "error" : "done",
-                      output: tc.output || (wasAborted ? "Aborted." : "Interrupted before tool completion."),
-                      durationMs:
-                        tc.durationMs ??
-                        (tc.startedAt ? Math.max(0, Date.now() - tc.startedAt) : 0),
-                    };
-                    this.emitEvent({
-                      type: "session:tool",
-                      payload: { sessionId, messageId: msg.id, toolCall: fixed },
+                  let updatedMsg = msg;
+                  if (msg.toolCalls?.some((tc) => tc.status === "running")) {
+                    const nextTcs = msg.toolCalls.map((tc) => {
+                      if (tc.status !== "running") return tc;
+                      const fixed: ToolCallBlock = {
+                        ...tc,
+                        status: wasAborted ? "cancelled" : endedWithFailure ? "error" : "done",
+                        output: tc.output || (wasAborted ? "Aborted." : "Interrupted before tool completion."),
+                        durationMs:
+                          tc.durationMs ??
+                          (tc.startedAt ? Math.max(0, Date.now() - tc.startedAt) : 0),
+                      };
+                      this.emitEvent({
+                        type: "session:tool",
+                        payload: { sessionId, messageId: msg.id, toolCall: fixed },
+                      });
+                      return fixed;
                     });
-                    return fixed;
-                  });
-                  rec.messages[mi] = { ...msg, toolCalls: nextTcs };
+                    updatedMsg = { ...updatedMsg, toolCalls: nextTcs };
+                  }
+                  const reconciledCompact = reconcileRunningCompactionSegments(
+                    updatedMsg,
+                    "cancelled",
+                  );
+                  if (reconciledCompact) {
+                    updatedMsg = reconciledCompact;
+                    this.emitEvent({
+                      type: "session:message",
+                      payload: { sessionId, message: updatedMsg },
+                    });
+                  }
+                  if (updatedMsg !== msg) {
+                    rec.messages[mi] = updatedMsg;
+                  }
                 }
               }
               if (endedTruncated && mIdx !== -1) {
@@ -4119,6 +4165,7 @@ class DesktopMainRuntime {
                 });
               }
               this.schedulePersistSessions();
+              this.computerController.endTurn(sessionId);
               this.emitEvent({
                 type: "session:done",
                 payload: { sessionId, messageId: assistantId, usage: usagePayload },
@@ -4159,24 +4206,40 @@ class DesktopMainRuntime {
                 if (!newerTurnRunning) {
                   for (let mi = 0; mi < rec.messages.length; mi++) {
                     const msg = rec.messages[mi]!;
-                    if (!msg.toolCalls?.some((tc) => tc.status === "running")) continue;
-                    const nextTcs = msg.toolCalls.map((tc) => {
-                      if (tc.status !== "running") return tc;
-                      const fixed: ToolCallBlock = {
-                        ...tc,
-                        status: "cancelled",
-                        output: tc.output || "Aborted.",
-                        durationMs:
-                          tc.durationMs ??
-                          (tc.startedAt ? Math.max(0, Date.now() - tc.startedAt) : 0),
-                      };
-                      this.emitEvent({
-                        type: "session:tool",
-                        payload: { sessionId, messageId: msg.id, toolCall: fixed },
+                    let updatedMsg = msg;
+                    if (msg.toolCalls?.some((tc) => tc.status === "running")) {
+                      const nextTcs = msg.toolCalls.map((tc) => {
+                        if (tc.status !== "running") return tc;
+                        const fixed: ToolCallBlock = {
+                          ...tc,
+                          status: "cancelled",
+                          output: tc.output || "Aborted.",
+                          durationMs:
+                            tc.durationMs ??
+                            (tc.startedAt ? Math.max(0, Date.now() - tc.startedAt) : 0),
+                        };
+                        this.emitEvent({
+                          type: "session:tool",
+                          payload: { sessionId, messageId: msg.id, toolCall: fixed },
+                        });
+                        return fixed;
                       });
-                      return fixed;
-                    });
-                    rec.messages[mi] = { ...msg, toolCalls: nextTcs };
+                      updatedMsg = { ...updatedMsg, toolCalls: nextTcs };
+                    }
+                    const reconciledCompact = reconcileRunningCompactionSegments(
+                      updatedMsg,
+                      "cancelled",
+                    );
+                    if (reconciledCompact) {
+                      updatedMsg = reconciledCompact;
+                      this.emitEvent({
+                        type: "session:message",
+                        payload: { sessionId, message: updatedMsg },
+                      });
+                    }
+                    if (updatedMsg !== msg) {
+                      rec.messages[mi] = updatedMsg;
+                    }
                   }
                   rec.summary = { ...rec.summary, status: "idle", updatedAt: Date.now() };
                 }
@@ -4186,6 +4249,11 @@ class DesktopMainRuntime {
                 return;
               }
               const errText = err instanceof Error ? err.message : String(err);
+              if (/already running/i.test(errText) && rec.remoteSessionId === remoteSid) {
+                delete rec.remoteSessionId;
+              }
+              const compactionTargetStatus: "cancelled" | "error" =
+                /abort|cancell?ed/i.test(errText) ? "cancelled" : "error";
               const errObj =
                 err && typeof err === "object" ? (err as Record<string, unknown>) : undefined;
               const errData =
@@ -4213,7 +4281,7 @@ class DesktopMainRuntime {
               const errIdx = rec.messages.findIndex((m) => m.id === assistantId);
               if (errIdx !== -1) {
                 const cur = rec.messages[errIdx]!;
-                const updatedErrMsg: ChatMessageItem = {
+                let updatedErrMsg: ChatMessageItem = {
                   ...cur,
                   turnError:
                     cur.turnError ??
@@ -4235,11 +4303,28 @@ class DesktopMainRuntime {
                       : tc,
                   ),
                 };
+                updatedErrMsg =
+                  reconcileRunningCompactionSegments(updatedErrMsg, compactionTargetStatus) ??
+                  updatedErrMsg;
                 rec.messages[errIdx] = updatedErrMsg;
                 this.emitEvent({
                   type: "session:message",
                   payload: { sessionId, message: updatedErrMsg },
                 });
+              }
+              for (let mi = 0; mi < rec.messages.length; mi++) {
+                if (mi === errIdx) continue;
+                const reconciledCompact = reconcileRunningCompactionSegments(
+                  rec.messages[mi]!,
+                  compactionTargetStatus,
+                );
+                if (reconciledCompact) {
+                  rec.messages[mi] = reconciledCompact;
+                  this.emitEvent({
+                    type: "session:message",
+                    payload: { sessionId, message: reconciledCompact },
+                  });
+                }
               }
               rec.summary = {
                 ...rec.summary,
@@ -4249,6 +4334,7 @@ class DesktopMainRuntime {
                 updatedAt: Date.now(),
               };
               this.schedulePersistSessions();
+              this.computerController.endTurn(sessionId);
               this.emitEvent({ type: "session:done", payload: { sessionId, messageId: assistantId } });
               this.emitEvent({ type: "session:updated", payload: { session: rec.summary } });
               this.maybeNotifyDesktop(rec.summary.title, `Error: ${errText}`, sessionId);
@@ -4608,40 +4694,67 @@ class DesktopMainRuntime {
           this.emitEvent({ type: "question:resolved", payload: { requestId, sessionId } });
         }
         if (this.sidecar.getStatus().state === "ready" && rec.remoteSessionId) {
+          const targetRemoteId = rec.remoteSessionId;
           let abortTimer: ReturnType<typeof setTimeout> | undefined;
-          await Promise.race([
+          let abortTimedOut = false;
+          const abortResult = await Promise.race([
             this.sidecar
-              .request("session.abort", { sessionId: rec.remoteSessionId })
+              .request<{ readonly ok?: boolean; readonly idle?: boolean }>("session.abort", {
+                sessionId: targetRemoteId,
+              })
               .catch(() => undefined),
-            new Promise<void>((resolve) => {
-              abortTimer = setTimeout(resolve, 1800);
+            new Promise<undefined>((resolve) => {
+              abortTimer = setTimeout(() => {
+                abortTimedOut = true;
+                resolve(undefined);
+              }, 1800);
               if (typeof abortTimer.unref === "function") abortTimer.unref();
             }),
           ]);
           if (abortTimer !== undefined) clearTimeout(abortTimer);
+          if (
+            (abortTimedOut || abortResult?.idle === false) &&
+            rec.remoteSessionId === targetRemoteId
+          ) {
+            delete rec.remoteSessionId;
+          }
         }
         for (let mi = 0; mi < rec.messages.length; mi++) {
           const msg = rec.messages[mi]!;
-          if (!msg.toolCalls?.some((tc) => tc.status === "running")) continue;
-          const nextTcs = msg.toolCalls.map((tc) => {
-            if (tc.status !== "running") return tc;
-            const fixed: ToolCallBlock = {
-              ...tc,
-              status: "error",
-              output: tc.output || "Aborted.",
-              durationMs:
-                tc.durationMs ?? (tc.startedAt ? Math.max(0, Date.now() - tc.startedAt) : 0),
-            };
-            this.emitEvent({
-              type: "session:tool",
-              payload: { sessionId, messageId: msg.id, toolCall: fixed },
+          let updatedMsg = msg;
+          if (msg.toolCalls?.some((tc) => tc.status === "running")) {
+            const nextTcs = msg.toolCalls.map((tc) => {
+              if (tc.status !== "running") return tc;
+              const fixed: ToolCallBlock = {
+                ...tc,
+                status: "error",
+                output: tc.output || "Aborted.",
+                durationMs:
+                  tc.durationMs ?? (tc.startedAt ? Math.max(0, Date.now() - tc.startedAt) : 0),
+              };
+              this.emitEvent({
+                type: "session:tool",
+                payload: { sessionId, messageId: msg.id, toolCall: fixed },
+              });
+              return fixed;
             });
-            return fixed;
-          });
-          rec.messages[mi] = { ...msg, toolCalls: nextTcs };
+            updatedMsg = { ...updatedMsg, toolCalls: nextTcs };
+          }
+          const reconciledCompact = reconcileRunningCompactionSegments(updatedMsg, "cancelled");
+          if (reconciledCompact) {
+            updatedMsg = reconciledCompact;
+            this.emitEvent({
+              type: "session:message",
+              payload: { sessionId, message: updatedMsg },
+            });
+          }
+          if (updatedMsg !== msg) {
+            rec.messages[mi] = updatedMsg;
+          }
         }
         rec.summary = { ...rec.summary, status: "idle", updatedAt: Date.now() };
         this.schedulePersistSessions();
+        this.computerController.endTurn(sessionId);
         this.emitEvent({ type: "session:updated", payload: { session: rec.summary } });
         return { ok: true };
       },
@@ -5364,6 +5477,21 @@ class DesktopMainRuntime {
       },
       "browser.pickElementAt": ({ x, y, tabId }) =>
         this.browserController.pickElementAt(x, y, tabId),
+      "computer.getState": () => this.computerController.getSnapshot(),
+      "computer.getSettings": () => this.computerController.getSettings(),
+      "computer.updateSettings": (params) => this.computerController.updateSettings(params),
+      "computer.listApps": () => this.computerController.listApps(),
+      "computer.listWindows": () => this.computerController.listWindows(),
+      "computer.getWindowState": (params) => this.computerController.getWindowState(params),
+      "computer.executeAction": (params) => this.computerController.executeAction(params),
+      "computer.requestPermissions": () => this.computerController.requestPermissions(),
+      "computer.resolveApproval": ({ requestId, decision }) =>
+        this.computerController.resolveApproval(requestId, decision),
+      "computer.removeAppApproval": ({ appId }) =>
+        this.computerController.removeAppApproval(appId),
+      "computer.stop": ({ sessionId }) => this.computerController.stop(sessionId),
+      "computer.setOverlayVisibility": ({ hidden }) =>
+        this.computerController.setOverlayVisibility(hidden),
       "projects.pickFiles": async () => {
         const res = this.mainWindow
           ? await dialog.showOpenDialog(this.mainWindow, {
@@ -7085,6 +7213,7 @@ class DesktopMainRuntime {
     this.flushUsageLedgerSync();
     this.flushArtifactsSync();
     this.devServers.dispose();
+    this.computerController.dispose();
     this.browserController.dispose();
     this.pluginViews.disposeAll();
     this.terminals.killAll();
@@ -7117,6 +7246,7 @@ class DesktopMainRuntime {
       this.pendingQuestions.delete(id);
     }
     this.devServers.dispose();
+    this.computerController.dispose();
     this.browserController.dispose();
     this.pluginViews.disposeAll();
     this.terminals.killAll();

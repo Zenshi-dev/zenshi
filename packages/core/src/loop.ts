@@ -613,12 +613,35 @@ function trimCompactionTranscriptHead(input: string, keepRatio: number): string 
  * Includes `<analysis>` scratchpad stripping and a 2-step retry ladder for
  * context-overflow head trimming and partial `max_tokens` preservation.
  */
+function createLoopAbortError(signal?: AbortSignal): Error {
+  const reason: unknown = signal?.reason;
+  if (reason instanceof Error && reason.name === "AbortError") {
+    return reason;
+  }
+  const message =
+    typeof reason === "string" && reason.trim().length > 0
+      ? reason
+      : reason instanceof Error && reason.message.trim().length > 0
+        ? reason.message
+        : "Compaction aborted.";
+  const err = new Error(message);
+  err.name = "AbortError";
+  return err;
+}
+
+function isAbortError(err: unknown): boolean {
+  return err instanceof Error && err.name === "AbortError";
+}
+
 export function createLlmCompactionSummarizer(
   streamFn: StreamGeneratorFn,
   modelOrGetter: string | (() => string),
   getMetadata?: () => Readonly<Record<string, string>> | undefined,
 ): CompactionSummarizer {
-  return async (preparation) => {
+  return async (preparation, signal) => {
+    if (signal?.aborted) {
+      throw createLoopAbortError(signal);
+    }
     const targetModel = typeof modelOrGetter === "function" ? modelOrGetter() : modelOrGetter;
 
     const runAttempt = async (
@@ -629,6 +652,9 @@ export function createLlmCompactionSummarizer(
       | { readonly kind: "overflow" }
       | { readonly kind: "failed" }
     > => {
+      if (signal?.aborted) {
+        throw createLoopAbortError(signal);
+      }
       const request: GenerationRequest = {
         model: targetModel,
         system: STRUCTURED_COMPACTION_SYSTEM_PROMPT,
@@ -651,7 +677,11 @@ export function createLlmCompactionSummarizer(
       const chunks: string[] = [];
       let stopReason: StopReason = "end_turn";
       try {
-        for await (const event of streamFn(request)) {
+        const iterable = streamFn(request, signal !== undefined ? { signal } : undefined);
+        for await (const event of iterable) {
+          if (signal?.aborted) {
+            throw createLoopAbortError(signal);
+          }
           if (event.type === "text_delta") chunks.push(event.text);
           else if (event.type === "done") stopReason = event.stopReason;
           else if (event.type === "error") {
@@ -661,6 +691,9 @@ export function createLlmCompactionSummarizer(
             return { kind: "failed" };
           }
         }
+        if (signal?.aborted) {
+          throw createLoopAbortError(signal);
+        }
         const stripped = stripCompactionAnalysisScratchpad(chunks.join(""));
         if (stripped.length === 0) return { kind: "failed" };
         if (stopReason === "max_tokens" && stripped.length < 320) {
@@ -668,6 +701,9 @@ export function createLlmCompactionSummarizer(
         }
         return { kind: "ok", summary: stripped, stopReason };
       } catch (err) {
+        if (signal?.aborted || isAbortError(err)) {
+          throw isAbortError(err) ? err : createLoopAbortError(signal);
+        }
         const msg = err instanceof Error ? err.message : String(err);
         if (isProviderContextOverflowError(msg)) {
           return { kind: "overflow" };
@@ -677,14 +713,26 @@ export function createLlmCompactionSummarizer(
     };
 
     const first = await runAttempt(preparation.compactionInputText, 8_192);
+    if (signal?.aborted) {
+      throw createLoopAbortError(signal);
+    }
     if (first.kind === "ok") return first.summary;
 
     if (first.kind === "overflow" && preparation.compactionInputText.length > 8_000) {
+      if (signal?.aborted) {
+        throw createLoopAbortError(signal);
+      }
       const trimmedInput = trimCompactionTranscriptHead(preparation.compactionInputText, 0.6);
       const second = await runAttempt(trimmedInput, 6_144);
+      if (signal?.aborted) {
+        throw createLoopAbortError(signal);
+      }
       if (second.kind === "ok") return second.summary;
     }
 
+    if (signal?.aborted) {
+      throw createLoopAbortError(signal);
+    }
     return createExtractiveSummary(preparation);
   };
 }
@@ -856,14 +904,29 @@ export async function* runAgentLoop(
               ? { customInstructions: preHook.customInstructions }
               : {}),
           };
-          const summarizer = config.compactionSummarizer ?? createExtractiveSummary;
-          const compacted = await runCompaction(session.getBranch(), summarizer, {
-            keepRecentTokens,
-            preservedPrefixHash: stablePrefix.prefixHash,
-            ...(preHook?.customInstructions
-              ? { customInstructions: preHook.customInstructions }
-              : {}),
-          });
+          const summarizer: CompactionSummarizer =
+            config.compactionSummarizer ?? ((prep) => createExtractiveSummary(prep));
+          let compacted: Awaited<ReturnType<typeof runCompaction>>;
+          try {
+            compacted = await runCompaction(session.getBranch(), summarizer, {
+              keepRecentTokens,
+              preservedPrefixHash: stablePrefix.prefixHash,
+              ...(preHook?.customInstructions
+                ? { customInstructions: preHook.customInstructions }
+                : {}),
+              ...(config.signal !== undefined ? { signal: config.signal } : {}),
+            });
+          } catch (err) {
+            if (config.signal?.aborted || isAbortError(err)) {
+              lastStopReason = "cancelled";
+              break outerLoop;
+            }
+            throw err;
+          }
+          if (config.signal?.aborted) {
+            lastStopReason = "cancelled";
+            break outerLoop;
+          }
           if (compacted) {
             const tokensAfter =
               compacted.entry.tokensAfter ?? compacted.preparation.keptTokens;
@@ -1261,31 +1324,60 @@ export async function* runAgentLoop(
         reason: "overflow",
         ...(preHook?.customInstructions ? { customInstructions: preHook.customInstructions } : {}),
       };
-      const summarizer = config.compactionSummarizer ?? createExtractiveSummary;
+      const summarizer: CompactionSummarizer =
+        config.compactionSummarizer ?? ((prep) => createExtractiveSummary(prep));
       const emergencyKeep = Math.min(8_000, Math.max(1, Math.floor(keepRecentTokens / 3)));
-      let compacted = await runCompaction(session.getBranch(), summarizer, {
-        keepRecentTokens: emergencyKeep,
-        preservedPrefixHash: stablePrefix.prefixHash,
-        ...(preHook?.customInstructions ? { customInstructions: preHook.customInstructions } : {}),
-      }).catch(() => null);
-      if (!compacted && emergencyKeep > 1) {
-        compacted = await runCompaction(session.getBranch(), summarizer, {
-          keepRecentTokens: 1,
+      const runOverflowAttempt = async (
+        opts: Parameters<typeof runCompaction>[2],
+      ): Promise<Awaited<ReturnType<typeof runCompaction>>> => {
+        try {
+          return await runCompaction(session.getBranch(), summarizer, {
+            ...opts,
+            ...(config.signal !== undefined ? { signal: config.signal } : {}),
+          });
+        } catch (err) {
+          if (config.signal?.aborted || isAbortError(err)) {
+            throw err;
+          }
+          return null;
+        }
+      };
+      let compacted: Awaited<ReturnType<typeof runCompaction>> = null;
+      try {
+        compacted = await runOverflowAttempt({
+          keepRecentTokens: emergencyKeep,
           preservedPrefixHash: stablePrefix.prefixHash,
-          ...(preHook?.customInstructions
-            ? { customInstructions: preHook.customInstructions }
-            : {}),
-        }).catch(() => null);
+          ...(preHook?.customInstructions ? { customInstructions: preHook.customInstructions } : {}),
+        });
+        if (!compacted && emergencyKeep > 1 && !config.signal?.aborted) {
+          compacted = await runOverflowAttempt({
+            keepRecentTokens: 1,
+            preservedPrefixHash: stablePrefix.prefixHash,
+            ...(preHook?.customInstructions
+              ? { customInstructions: preHook.customInstructions }
+              : {}),
+          });
+        }
+        if (!compacted && !config.signal?.aborted) {
+          compacted = await runOverflowAttempt({
+            keepRecentTokens: 0,
+            allowFullCompaction: true,
+            preservedPrefixHash: stablePrefix.prefixHash,
+            ...(preHook?.customInstructions
+              ? { customInstructions: preHook.customInstructions }
+              : {}),
+          });
+        }
+      } catch (err) {
+        if (config.signal?.aborted || isAbortError(err)) {
+          lastStopReason = "cancelled";
+          break outerLoop;
+        }
+        throw err;
       }
-      if (!compacted) {
-        compacted = await runCompaction(session.getBranch(), summarizer, {
-          keepRecentTokens: 0,
-          allowFullCompaction: true,
-          preservedPrefixHash: stablePrefix.prefixHash,
-          ...(preHook?.customInstructions
-            ? { customInstructions: preHook.customInstructions }
-            : {}),
-        }).catch(() => null);
+      if (config.signal?.aborted) {
+        lastStopReason = "cancelled";
+        break outerLoop;
       }
       if (compacted) {
         lastObservedInputTokens = 0;

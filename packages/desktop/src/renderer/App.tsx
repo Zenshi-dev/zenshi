@@ -47,6 +47,13 @@ import {
   WindowInfo,
   WorkspaceGitStatus,
 } from "../shared/contracts.js";
+import type {
+  ComputerApprovalDecision,
+  ComputerApprovalRequestEvent,
+  ComputerOverlayState,
+  ComputerRuntimeSnapshot,
+  ComputerUseSettings,
+} from "../shared/computer-types.js";
 import { getDesktopClient, type ZenshiDesktopClient } from "./lib/client.js";
 import {
   getLocaleDescriptor,
@@ -66,6 +73,10 @@ import {
 import { playApprovalNeededCue, playCompletionCue } from "./lib/sound-cues.js";
 import { applyStudioThemeToRoot } from "../shared/theme-presets.js";
 import { ChatCanvas } from "./components/chat/ChatCanvas.js";
+import {
+  ComputerUseApprovalCard,
+  ComputerUsePipBadge,
+} from "./components/chat/ComputerUseOverlay.js";
 import {
   PluginDockModal,
   type PluginDockModalDraftDirective,
@@ -259,6 +270,11 @@ export function App({ client: injectedClient }: AppProps = {}) {
   const [gitStatus, setGitStatus] = useState<WorkspaceGitStatus | null>(null);
   const [routeTraces, setRouteTraces] = useState<readonly RouteTraceRecord[]>([]);
   const [browserState, setBrowserState] = useState<BrowserSnapshotState | null>(null);
+  const [computerSnapshot, setComputerSnapshot] = useState<ComputerRuntimeSnapshot | null>(null);
+  const [computerOverlay, setComputerOverlay] = useState<ComputerOverlayState | null>(null);
+  const [computerApprovals, setComputerApprovals] = useState<
+    readonly ComputerApprovalRequestEvent[]
+  >([]);
   const [pendingApprovals, setPendingApprovals] = useState<readonly PendingToolApprovalItem[]>([]);
   const [pendingQuestions, setPendingQuestions] = useState<readonly PendingQuestionRequest[]>([]);
   const [goalBySession, setGoalBySession] = useState<Readonly<Record<string, DesktopGoalSnapshot>>>({});
@@ -726,6 +742,16 @@ export function App({ client: injectedClient }: AppProps = {}) {
       })
       .catch(() => undefined);
 
+    client
+      .invoke("computer.getState", {})
+      .then((snap) => {
+        if (cancelled || !snap || typeof snap !== "object") return;
+        setComputerSnapshot(snap);
+        setComputerOverlay(snap.overlay);
+        setComputerApprovals(snap.pendingApprovals);
+      })
+      .catch(() => undefined);
+
     const flushPendingDeltaFor = (sessionId: string, messageId: string): void => {
       const pendingKey = `${sessionId}::${messageId}`;
       const buffered = pendingDeltasRef.current.get(pendingKey);
@@ -1122,6 +1148,20 @@ export function App({ client: injectedClient }: AppProps = {}) {
           setAuxPaneTab("browser");
           setAuxPaneOpen(true);
         }
+      }),
+      client.on("computer:overlay", (overlay) => {
+        setComputerOverlay(overlay);
+      }),
+      client.on("computer:approval-request", (req) => {
+        setComputerApprovals((prev) => [
+          ...prev.filter((p) => p.requestId !== req.requestId),
+          req,
+        ]);
+      }),
+      client.on("computer:state-changed", (snap) => {
+        setComputerSnapshot(snap);
+        setComputerOverlay(snap.overlay);
+        setComputerApprovals(snap.pendingApprovals);
       }),
       client.on("session:tool", ({ sessionId, messageId, toolCall }) => {
         // Flush any buffered text/thinking BEFORE inserting the tool segment so earlier text
@@ -3294,7 +3334,7 @@ export function App({ client: injectedClient }: AppProps = {}) {
             void client.window.close();
           }}
         />
-        <TooltipLayer />
+      <TooltipLayer />
       </I18nProvider>
     );
   }
@@ -3988,6 +4028,22 @@ export function App({ client: injectedClient }: AppProps = {}) {
                 }}
               />
 
+              {computerApprovals.length > 0 ? (
+                <div className="px-4 pb-2">
+                  <ComputerUseApprovalCard
+                    request={computerApprovals[0]!}
+                    onDecision={(requestId, decision: ComputerApprovalDecision) => {
+                      setComputerApprovals((prev) =>
+                        prev.filter((item) => item.requestId !== requestId),
+                      );
+                      void client
+                        .invoke("computer.resolveApproval", { requestId, decision })
+                        .catch(() => undefined);
+                    }}
+                  />
+                </div>
+              ) : null}
+
               <Composer
                 session={activeSession?.summary ?? null}
                 sessions={sessions}
@@ -4585,6 +4641,55 @@ export function App({ client: injectedClient }: AppProps = {}) {
         floatingRouteHudOpen={floatingRouteHudOpen}
         updaterState={updaterState}
         onUpdaterStateChange={setUpdaterState}
+        computerSnapshot={computerSnapshot}
+        onUpdateComputerSettings={async (patch: Partial<ComputerUseSettings>) => {
+          try {
+            const next = await client.invoke("computer.updateSettings", patch);
+            setComputerSnapshot(next);
+            setComputerOverlay(next.overlay);
+            setComputerApprovals(next.pendingApprovals);
+          } catch {
+            // Silently ignore when runtime does not support computer control.
+          }
+        }}
+        onRequestComputerPermissions={async () => {
+          try {
+            const res = await client.invoke("computer.requestPermissions", {});
+            setComputerSnapshot((prev) =>
+              prev ? { ...prev, permission: res.permission } : prev,
+            );
+          } catch {
+            // Silently ignore when unsupported.
+          }
+        }}
+        onRemoveComputerAppApproval={async (appId: string) => {
+          try {
+            const next = await client.invoke("computer.removeAppApproval", { appId });
+            setComputerSnapshot(next);
+            setComputerOverlay(next.overlay);
+            setComputerApprovals(next.pendingApprovals);
+          } catch {
+            // Silently ignore when unsupported.
+          }
+        }}
+        onStopComputer={async () => {
+          try {
+            const next = await client.invoke("computer.stop", {});
+            setComputerSnapshot(next);
+            setComputerOverlay(next.overlay);
+            setComputerApprovals(next.pendingApprovals);
+          } catch {
+            // Silently ignore when unsupported.
+          }
+        }}
+        onRefreshComputerWindows={async () => {
+          try {
+            const list = await client.invoke("computer.listWindows", {});
+            return list.length;
+          } catch {
+            return 0;
+          }
+        }}
         onToggleFloatingRouteHud={() => {
           setFloatingRouteHudOpen((was) => {
             const next = !was;
@@ -4929,6 +5034,31 @@ export function App({ client: injectedClient }: AppProps = {}) {
         onToast={handlePluginToast}
         onClose={() => setPluginPanelModal(null)}
       />
+      {computerOverlay && computerOverlay.active && !computerOverlay.pipHidden ? (
+        <ComputerUsePipBadge
+          overlay={computerOverlay}
+          onHidePip={() => {
+            setComputerOverlay((prev) => (prev ? { ...prev, pipHidden: true } : prev));
+            void client
+              .invoke("computer.setOverlayVisibility", { hidden: true })
+              .then((next) => {
+                setComputerSnapshot(next);
+                setComputerOverlay(next.overlay);
+              })
+              .catch(() => undefined);
+          }}
+          onStop={() => {
+            void client
+              .invoke("computer.stop", {})
+              .then((next) => {
+                setComputerSnapshot(next);
+                setComputerOverlay(next.overlay);
+                setComputerApprovals(next.pendingApprovals);
+              })
+              .catch(() => undefined);
+          }}
+        />
+      ) : null}
       <TooltipLayer />
       </div>
     </I18nProvider>

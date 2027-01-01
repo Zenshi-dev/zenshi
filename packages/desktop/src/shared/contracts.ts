@@ -108,6 +108,7 @@ export type SettingsTabId =
   | "shortcuts"
   | "notifications"
   | "browser"
+  | "computer-use"
   | "plugins-registry"
   | "project"
   | "about"
@@ -539,7 +540,7 @@ export type ChatTurnSegment =
   | {
       readonly id: string;
       readonly kind: "compaction";
-      readonly status: "running" | "done";
+      readonly status: "running" | "done" | "cancelled" | "error";
       readonly reason?: "manual" | "auto" | "overflow";
       readonly summary?: string;
       readonly tokensBefore?: number;
@@ -2521,6 +2522,61 @@ export interface DesktopRpcMap {
     readonly params: BrowserActionInput;
     readonly result: BrowserSnapshotState;
   };
+  "computer.getState": {
+    readonly params: Record<string, never>;
+    readonly result: import("./computer-types.js").ComputerRuntimeSnapshot;
+  };
+  "computer.getSettings": {
+    readonly params: Record<string, never>;
+    readonly result: import("./computer-types.js").ComputerUseSettings;
+  };
+  "computer.updateSettings": {
+    readonly params: Partial<import("./computer-types.js").ComputerUseSettings>;
+    readonly result: import("./computer-types.js").ComputerRuntimeSnapshot;
+  };
+  "computer.listApps": {
+    readonly params: Record<string, never>;
+    readonly result: readonly import("./computer-types.js").ComputerAppEntry[];
+  };
+  "computer.listWindows": {
+    readonly params: Record<string, never>;
+    readonly result: readonly import("./computer-types.js").ComputerWindow[];
+  };
+  "computer.getWindowState": {
+    readonly params: {
+      readonly window: import("./computer-types.js").ComputerWindow;
+      readonly include_screenshot?: boolean;
+      readonly include_text?: boolean;
+    };
+    readonly result: import("./computer-types.js").ComputerWindowState;
+  };
+  "computer.executeAction": {
+    readonly params: import("./computer-types.js").ComputerActionRequest;
+    readonly result: import("./computer-types.js").ComputerActionResult;
+  };
+  "computer.requestPermissions": {
+    readonly params: Record<string, never>;
+    readonly result: { readonly permission: import("./computer-types.js").ComputerPermissionState };
+  };
+  "computer.resolveApproval": {
+    readonly params: {
+      readonly requestId: string;
+      readonly decision: import("./computer-types.js").ComputerApprovalDecision;
+    };
+    readonly result: { readonly ok: boolean };
+  };
+  "computer.removeAppApproval": {
+    readonly params: { readonly appId: string };
+    readonly result: import("./computer-types.js").ComputerRuntimeSnapshot;
+  };
+  "computer.stop": {
+    readonly params: { readonly sessionId?: string };
+    readonly result: import("./computer-types.js").ComputerRuntimeSnapshot;
+  };
+  "computer.setOverlayVisibility": {
+    readonly params: { readonly hidden: boolean };
+    readonly result: import("./computer-types.js").ComputerRuntimeSnapshot;
+  };
   "browser.clearSession": {
     readonly params: Record<string, never>;
     readonly result: BrowserSnapshotState;
@@ -3138,6 +3194,9 @@ export interface DesktopEventMap {
   readonly "app:focusSession": {
     readonly sessionId: string;
   };
+  readonly "computer:overlay": import("./computer-types.js").ComputerOverlayState;
+  readonly "computer:approval-request": import("./computer-types.js").ComputerApprovalRequestEvent;
+  readonly "computer:state-changed": import("./computer-types.js").ComputerRuntimeSnapshot;
 }
 
 export type DesktopEventType = keyof DesktopEventMap;

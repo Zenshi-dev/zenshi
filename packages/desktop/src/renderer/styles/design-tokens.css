@@ -1127,6 +1127,13 @@ button:disabled,
   cursor: default;
 }
 
+/* Native select/option dark-mode semantic fallback */
+select,
+option {
+  background-color: var(--zenshi-card);
+  color: var(--zenshi-fg);
+}
+
 /* Glass tooltip + shortcut keycap */
 @keyframes zenshi-tip-in {
   from {

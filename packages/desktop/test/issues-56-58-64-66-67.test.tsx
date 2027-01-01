@@ -163,8 +163,8 @@ describe("Issues #56, #58, #64, #66, #67 regressions", () => {
     const headerMatch = html.match(/data-testid="code-block-header"[^>]*class="([^"]+)"/);
     expect(headerMatch).not.toBeNull();
     expect(headerMatch![1]).toContain("sticky");
-    expect(headerMatch![1]).toContain("top-0");
-    expect(headerMatch![1]).toContain("bg-zenshi-bg");
+    expect(headerMatch![1]).toContain("top-8");
+    expect(headerMatch![1]).toContain("bg-zenshi-card");
 
     // 22 lines >= 20 threshold triggers fold button
     expect(html).toContain("22");

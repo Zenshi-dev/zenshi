@@ -137,6 +137,70 @@ export type BrowserInteractionCallback = (
   request: BrowserToolActionRequest,
 ) => Promise<BrowserToolActionResponse>;
 
+export type ComputerToolActionName =
+  | "list_apps"
+  | "list_windows"
+  | "get_window"
+  | "launch_app"
+  | "activate_window"
+  | "get_window_state"
+  | "click"
+  | "press_key"
+  | "type_text"
+  | "scroll"
+  | "set_value"
+  | "drag"
+  | "perform_secondary_action"
+  | "start_audio_recording"
+  | "stop_audio_recording";
+
+export interface ComputerToolActionRequest {
+  readonly action: ComputerToolActionName;
+  readonly sessionId?: string;
+  readonly turnId?: string;
+  readonly app?: string;
+  readonly id?: number;
+  readonly window?: {
+    readonly app: string;
+    readonly id: number;
+    readonly title?: string;
+  };
+  readonly include_screenshot?: boolean;
+  readonly include_text?: boolean;
+  readonly element_index?: number;
+  readonly x?: number;
+  readonly y?: number;
+  readonly from_x?: number;
+  readonly from_y?: number;
+  readonly to_x?: number;
+  readonly to_y?: number;
+  readonly scrollX?: number;
+  readonly scrollY?: number;
+  readonly screenshotId?: string;
+  readonly mouse_button?: "left" | "right" | "middle" | "l" | "r" | "m";
+  readonly click_count?: number;
+  readonly key?: string;
+  readonly text?: string;
+  readonly value?: string;
+  readonly secondary_action?: string;
+  readonly max_duration_ms?: number;
+}
+
+export interface ComputerToolActionResponse {
+  readonly ok: boolean;
+  readonly action: ComputerToolActionName;
+  readonly data?: unknown;
+  readonly screenshotUrl?: string;
+  readonly errorCode?: number;
+  readonly error?: string;
+  readonly riskTier?: "handoff" | "always_confirm" | "pre_approvable" | "always_allow";
+  readonly requiresHandoff?: boolean;
+}
+
+export type ComputerInteractionCallback = (
+  request: ComputerToolActionRequest,
+) => Promise<ComputerToolActionResponse>;
+
 export interface OrchestrationToolsetOptions {
   readonly parentSessionId: string;
   readonly cwd: string;
@@ -154,6 +218,7 @@ export interface OrchestrationToolsetOptions {
   readonly onBackgroundTaskUpdate?: (task: BackgroundTaskSnapshot) => void;
   readonly onSwarmUpdate?: (cwd: string) => void;
   readonly onBrowserRequest?: BrowserInteractionCallback;
+  readonly onComputerRequest?: ComputerInteractionCallback;
 }
 
 export interface OrchestrationToolsetHandle {
@@ -1417,6 +1482,188 @@ export function createOrchestrationToolset(
       },
     };
     tools.push(browserTool);
+  }
+
+  // 7. Optional Computer Use Tool (mounted when Desktop host connects `onComputerRequest`)
+  if (options.onComputerRequest) {
+    const computerCallback = options.onComputerRequest;
+    const computerTool: CoreTool = {
+      schema: {
+        name: "computer",
+        description:
+          "Inspect and interact with desktop applications and windows via observe-act-refresh workflows.",
+        parameters: {
+          type: "object",
+          properties: {
+            action: {
+              type: "string",
+              enum: [
+                "list_apps",
+                "list_windows",
+                "get_window",
+                "launch_app",
+                "activate_window",
+                "get_window_state",
+                "click",
+                "press_key",
+                "type_text",
+                "scroll",
+                "set_value",
+                "drag",
+                "perform_secondary_action",
+                "start_audio_recording",
+                "stop_audio_recording",
+              ],
+              description: "Desktop control action.",
+            },
+            app: { type: "string", description: "Target application name or identifier." },
+            id: { type: "integer", description: "Target window handle or numeric identifier." },
+            window: {
+              type: "object",
+              properties: {
+                app: { type: "string" },
+                id: { type: "integer" },
+                title: { type: "string" },
+              },
+              required: ["app", "id"],
+              additionalProperties: false,
+            },
+            include_screenshot: {
+              type: "boolean",
+              description: "Whether get_window_state captures a screenshot.",
+            },
+            include_text: {
+              type: "boolean",
+              description: "Whether get_window_state extracts accessibility text/tree.",
+            },
+            element_index: {
+              type: "integer",
+              description: "Accessibility element index from the latest get_window_state.",
+            },
+            x: { type: "number", description: "Target screen X coordinate." },
+            y: { type: "number", description: "Target screen Y coordinate." },
+            from_x: { type: "number", description: "Drag start X coordinate." },
+            from_y: { type: "number", description: "Drag start Y coordinate." },
+            to_x: { type: "number", description: "Drag end X coordinate." },
+            to_y: { type: "number", description: "Drag end Y coordinate." },
+            scrollX: { type: "number", description: "Horizontal scroll delta." },
+            scrollY: { type: "number", description: "Vertical scroll delta." },
+            screenshotId: {
+              type: "string",
+              description: "Freshness token returned by the latest get_window_state.",
+            },
+            mouse_button: {
+              type: "string",
+              enum: ["left", "right", "middle", "l", "r", "m"],
+              description: "Mouse button for click actions.",
+            },
+            click_count: {
+              type: "integer",
+              description: "Click count (1=single, 2=double, 3=triple).",
+            },
+            key: {
+              type: "string",
+              description: "X11 keysym combination (e.g. 'Control+c', 'Return', 'KP_Enter').",
+            },
+            text: { type: "string", description: "Text payload for type_text." },
+            value: { type: "string", description: "Value payload for set_value." },
+            secondary_action: {
+              type: "string",
+              description: "Accessibility action name (invoke, toggle, expand, collapse, select).",
+            },
+            max_duration_ms: {
+              type: "integer",
+              description: "Maximum audio recording duration in milliseconds.",
+            },
+          },
+          required: ["action"],
+          additionalProperties: false,
+        },
+      },
+      concurrency: "sequential",
+      async execute(args): Promise<ToolResult> {
+        const action = args["action"] as ComputerToolActionName;
+        const winArg =
+          args["window"] && typeof args["window"] === "object"
+            ? (args["window"] as { app: string; id: number; title?: string })
+            : undefined;
+        try {
+          const res = await computerCallback({
+            action,
+            sessionId: options.parentSessionId,
+            ...(typeof args["app"] === "string" ? { app: args["app"] } : {}),
+            ...(typeof args["id"] === "number" ? { id: args["id"] } : {}),
+            ...(winArg ? { window: winArg } : {}),
+            ...(typeof args["include_screenshot"] === "boolean"
+              ? { include_screenshot: args["include_screenshot"] }
+              : {}),
+            ...(typeof args["include_text"] === "boolean"
+              ? { include_text: args["include_text"] }
+              : {}),
+            ...(typeof args["element_index"] === "number"
+              ? { element_index: args["element_index"] }
+              : {}),
+            ...(typeof args["x"] === "number" ? { x: args["x"] } : {}),
+            ...(typeof args["y"] === "number" ? { y: args["y"] } : {}),
+            ...(typeof args["from_x"] === "number" ? { from_x: args["from_x"] } : {}),
+            ...(typeof args["from_y"] === "number" ? { from_y: args["from_y"] } : {}),
+            ...(typeof args["to_x"] === "number" ? { to_x: args["to_x"] } : {}),
+            ...(typeof args["to_y"] === "number" ? { to_y: args["to_y"] } : {}),
+            ...(typeof args["scrollX"] === "number" ? { scrollX: args["scrollX"] } : {}),
+            ...(typeof args["scrollY"] === "number" ? { scrollY: args["scrollY"] } : {}),
+            ...(typeof args["screenshotId"] === "string"
+              ? { screenshotId: args["screenshotId"] }
+              : {}),
+            ...(typeof args["mouse_button"] === "string"
+              ? { mouse_button: args["mouse_button"] as ComputerToolActionRequest["mouse_button"] }
+              : {}),
+            ...(typeof args["click_count"] === "number"
+              ? { click_count: args["click_count"] }
+              : {}),
+            ...(typeof args["key"] === "string" ? { key: args["key"] } : {}),
+            ...(typeof args["text"] === "string" ? { text: args["text"] } : {}),
+            ...(typeof args["value"] === "string" ? { value: args["value"] } : {}),
+            ...(typeof args["secondary_action"] === "string"
+              ? { secondary_action: args["secondary_action"] }
+              : {}),
+            ...(typeof args["max_duration_ms"] === "number"
+              ? { max_duration_ms: args["max_duration_ms"] }
+              : {}),
+          });
+
+          if (!res.ok) {
+            return {
+              content: [
+                `Computer action "${action}" failed${res.errorCode !== undefined ? ` [${res.errorCode}]` : ""}: ${res.error ?? "Unknown error"}`,
+                res.requiresHandoff ? "Manual user handoff is required." : "",
+              ]
+                .filter(Boolean)
+                .join("\n"),
+              isError: true,
+            };
+          }
+
+          const payloadText =
+            res.data !== undefined ? JSON.stringify(res.data, null, 2).slice(0, 12_000) : "ok";
+          return {
+            content: [
+              `Computer action "${action}" succeeded.`,
+              res.screenshotUrl ? `Screenshot captured (${res.screenshotUrl.length} chars data URL).` : "",
+              payloadText,
+            ]
+              .filter(Boolean)
+              .join("\n\n"),
+            isError: false,
+          };
+        } catch (err) {
+          return {
+            content: `Computer action "${action}" failed: ${err instanceof Error ? err.message : String(err)}`,
+            isError: true,
+          };
+        }
+      },
+    };
+    tools.push(computerTool);
   }
 
   return {

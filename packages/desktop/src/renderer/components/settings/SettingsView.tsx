@@ -27,6 +27,7 @@ import {
   Mic,
   Monitor,
   Moon,
+  MousePointerClick,
   Palette,
   Pencil,
   Plug,
@@ -120,6 +121,11 @@ import { SkillsSettingsTab } from "./SkillsSettingsTab.js";
 import { McpSettingsTab } from "./McpSettingsTab.js";
 import { ProjectSettingsTab } from "./ProjectSettingsTab.js";
 import { AboutAppTab } from "./AboutAppTab.js";
+import { ComputerUseSettingsTab } from "./ComputerUseSettingsTab.js";
+import type {
+  ComputerRuntimeSnapshot,
+  ComputerUseSettings,
+} from "../../../shared/computer-types.js";
 import { parseCurlProviderSnippet } from "../../lib/curl-import.js";
 import { buildOrderedProviderGroups, reorderIds } from "../../lib/model-grouping.js";
 
@@ -146,6 +152,12 @@ export interface SettingsViewProps {
   readonly onToggleFloatingRouteHud?: () => void;
   readonly updaterState?: AppUpdaterState | null;
   readonly onUpdaterStateChange?: (next: AppUpdaterState) => void;
+  readonly computerSnapshot?: ComputerRuntimeSnapshot | null;
+  readonly onUpdateComputerSettings?: (patch: Partial<ComputerUseSettings>) => Promise<void> | void;
+  readonly onRequestComputerPermissions?: () => Promise<void> | void;
+  readonly onRemoveComputerAppApproval?: (appId: string) => Promise<void> | void;
+  readonly onStopComputer?: () => Promise<void> | void;
+  readonly onRefreshComputerWindows?: () => Promise<number> | void;
   readonly onClose?: () => void;
 }
 
@@ -630,6 +642,150 @@ function SeedColorInput({
   );
 }
 
+export function MemoryWorkspaceSwitcher({
+  projects,
+  value,
+  onChange,
+  ariaLabel,
+}: {
+  readonly projects: readonly ProjectWorkspace[];
+  readonly value: string;
+  readonly onChange: (projectId: string) => void;
+  readonly ariaLabel: string;
+}) {
+  const [open, setOpen] = useState(false);
+  const [activeIndex, setActiveIndex] = useState(0);
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  const selectedIndex = Math.max(
+    0,
+    projects.findIndex((p) => p.id === value),
+  );
+  const selected = projects[selectedIndex] ?? projects[0];
+
+  useEffect(() => {
+    setActiveIndex(selectedIndex);
+  }, [selectedIndex, open]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onPointerDown = (event: MouseEvent) => {
+      if (rootRef.current && !rootRef.current.contains(event.target as Node)) {
+        setOpen(false);
+      }
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.stopPropagation();
+        setOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [open]);
+
+  if (projects.length === 0) return null;
+
+  const handleTriggerKeyDown = (event: React.KeyboardEvent<HTMLButtonElement>) => {
+    if (event.key === "ArrowDown") {
+      event.preventDefault();
+      if (!open) {
+        setOpen(true);
+      } else {
+        setActiveIndex((prev) => (prev + 1) % projects.length);
+      }
+    } else if (event.key === "ArrowUp") {
+      event.preventDefault();
+      if (!open) {
+        setOpen(true);
+      } else {
+        setActiveIndex((prev) => (prev - 1 + projects.length) % projects.length);
+      }
+    } else if (event.key === "Home" && open) {
+      event.preventDefault();
+      setActiveIndex(0);
+    } else if (event.key === "End" && open) {
+      event.preventDefault();
+      setActiveIndex(projects.length - 1);
+    } else if ((event.key === "Enter" || event.key === " ") && open) {
+      event.preventDefault();
+      const target = projects[activeIndex];
+      if (target) {
+        onChange(target.id);
+      }
+      setOpen(false);
+    } else if (event.key === "Escape" && open) {
+      event.preventDefault();
+      setOpen(false);
+    }
+  };
+
+  return (
+    <div ref={rootRef} className="relative inline-block">
+      <button
+        type="button"
+        data-testid="memory-workspace-switcher"
+        aria-haspopup="listbox"
+        aria-expanded={open}
+        aria-label={ariaLabel}
+        onClick={() => setOpen((prev) => !prev)}
+        onKeyDown={handleTriggerKeyDown}
+        className="inline-flex h-8 max-w-[220px] items-center justify-between gap-2 rounded-md border border-zenshi-border-strong bg-zenshi-card px-2.5 text-xs text-zenshi-fg outline-none transition-colors duration-150 hover:bg-[var(--zenshi-hover)] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none"
+      >
+        <span className="truncate">{selected?.name || selected?.path || ""}</span>
+        <ChevronDown
+          className={`h-3.5 w-3.5 shrink-0 text-zenshi-muted transition-transform duration-150 motion-reduce:transition-none ${
+            open ? "rotate-180" : ""
+          }`}
+          aria-hidden="true"
+        />
+      </button>
+
+      <div
+        role="listbox"
+        aria-label={ariaLabel}
+        aria-hidden={!open}
+        hidden={!open}
+        data-testid="memory-workspace-switcher-popover"
+        className="absolute left-0 top-full z-40 mt-1 max-h-64 min-w-[220px] max-w-[300px] overflow-y-auto rounded-xl border border-zenshi-border-strong bg-zenshi-card p-1 shadow-[var(--zenshi-shadow-md)]"
+      >
+        {projects.map((proj, idx) => {
+          const isSelected = proj.id === value;
+          const isHighlighted = idx === activeIndex;
+          return (
+            <button
+              key={proj.id}
+              type="button"
+              role="option"
+              aria-selected={isSelected}
+              onMouseEnter={() => setActiveIndex(idx)}
+              onClick={() => {
+                onChange(proj.id);
+                setOpen(false);
+              }}
+              className={`flex h-8 w-full items-center justify-between gap-2 rounded-md px-2.5 text-left text-xs outline-none transition-colors duration-150 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none ${
+                isSelected
+                  ? "bg-[var(--zenshi-fill-subtle)] font-medium text-zenshi-fg"
+                  : isHighlighted
+                    ? "bg-[var(--zenshi-hover)] text-zenshi-fg"
+                    : "text-zenshi-fg-secondary hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg"
+              }`}
+            >
+              <span className="truncate">{proj.name || proj.path}</span>
+              {isSelected ? (
+                <Check className="h-3.5 w-3.5 shrink-0 text-zenshi-primary" aria-hidden="true" />
+              ) : null}
+            </button>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
 export function SettingsView({
   open = true,
   modal = true,
@@ -653,6 +809,12 @@ export function SettingsView({
   onToggleFloatingRouteHud,
   updaterState: externalUpdaterState,
   onUpdaterStateChange,
+  computerSnapshot = null,
+  onUpdateComputerSettings,
+  onRequestComputerPermissions,
+  onRemoveComputerAppApproval,
+  onStopComputer,
+  onRefreshComputerWindows,
   onClose,
 }: SettingsViewProps): React.ReactElement | null {
   const { t, locale } = useI18n();
@@ -2222,6 +2384,12 @@ export function SettingsView({
             label: t("settings.tab.browser"),
             keywords: "browser wireframe viewport 浏览器 框线 视口",
             Icon: Globe,
+          },
+          {
+            id: "computer-use" as SettingsTabId,
+            label: locale.startsWith("zh") ? "电脑控制" : "Computer Use",
+            keywords: "computer desktop screen control gui pip sound 电脑 桌面 屏幕",
+            Icon: MousePointerClick,
           },
           {
             id: "memory-rules" as SettingsTabId,
@@ -7558,26 +7726,19 @@ export function SettingsView({
                     {t("settings.tab.memoryRules")}
                   </h2>
                   {projects.length > 0 ? (
-                    <select
-                      data-testid="memory-workspace-switcher"
-                      aria-label={
-                        locale.startsWith("zh")
-                          ? "切换记忆所属工作区"
-                          : "Select memory workspace"
-                      }
+                    <MemoryWorkspaceSwitcher
+                      projects={projects}
                       value={memoryWorkspaceId}
-                      onChange={(ev) => {
-                        setMemoryWorkspaceId(ev.target.value);
+                      ariaLabel={
+                        locale.startsWith("zh")
+                          ? "切换记忆所属项目"
+                          : "Select memory project"
+                      }
+                      onChange={(nextId) => {
+                        setMemoryWorkspaceId(nextId);
                         setMemoryDrafts({});
                       }}
-                      className="h-8 max-w-[220px] truncate rounded-md border border-zenshi-border bg-zenshi-bg px-2.5 text-xs text-zenshi-fg outline-none transition-colors duration-150 hover:bg-[var(--zenshi-hover)] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none"
-                    >
-                      {projects.map((proj) => (
-                        <option key={proj.id} value={proj.id}>
-                          {proj.name || proj.path}
-                        </option>
-                      ))}
-                    </select>
+                    />
                   ) : null}
                 </div>
                 <SegmentedPill<MemoryRuleTargetId>
@@ -9128,6 +9289,24 @@ export function SettingsView({
                 </div>
               </div>
             </div>
+          ) : null}
+
+          {/* 9b. COMPUTER USE (`电脑控制`) */}
+          {currentTab === "computer-use" ? (
+            <ComputerUseSettingsTab
+              snapshot={computerSnapshot}
+              {...(onUpdateComputerSettings ? { onUpdateSettings: onUpdateComputerSettings } : {})}
+              {...(onRequestComputerPermissions
+                ? { onRequestPermissions: onRequestComputerPermissions }
+                : {})}
+              {...(onRemoveComputerAppApproval
+                ? { onRemoveAppApproval: onRemoveComputerAppApproval }
+                : {})}
+              {...(onStopComputer ? { onStop: onStopComputer } : {})}
+              {...(onRefreshComputerWindows
+                ? { onRefreshWindows: onRefreshComputerWindows }
+                : {})}
+            />
           ) : null}
 
           {/* 10. ENVIRONMENT (`运行环境`) */}

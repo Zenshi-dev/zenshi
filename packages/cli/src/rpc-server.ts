@@ -905,8 +905,8 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
       case "session.abort": {
         const handle = resolveSession(params);
         handle.abort();
-        await handle.waitForIdle?.(1500);
-        return { ok: true, sessionId: handle.sessionId };
+        const idle = (await handle.waitForIdle?.(1500)) ?? true;
+        return { ok: true, sessionId: handle.sessionId, idle };
       }
 
       case "session.goalCommand": {

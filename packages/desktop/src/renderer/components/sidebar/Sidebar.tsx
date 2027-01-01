@@ -1319,16 +1319,16 @@ export const Sidebar = memo(function Sidebar({
               </div>
             ) : null}
 
-            {/* Dedicated top-level Workspaces header so New Workspace & Filter stay unambiguous */}
+            {/* Dedicated top-level Projects header so New Project & Filter stay unambiguous */}
             <div className="group/sec flex h-8 items-center justify-between px-2 text-xs font-normal text-zenshi-muted">
-              <span>{isZh ? "工作区" : "Workspaces"}</span>
+              <span>{t("sidebar.projects")}</span>
               <div className="flex items-center gap-0.5">
                 {onCreateProject ? (
                   <button
                     type="button"
                     data-testid="sidebar-create-project-btn"
-                    aria-label={isZh ? "新建工作区" : "New workspace"}
-                    title={isZh ? "新建工作区" : "New workspace"}
+                    aria-label={isZh ? "新建项目" : "New project"}
+                    title={isZh ? "新建项目" : "New project"}
                     onClick={(e) => {
                       e.stopPropagation();
                       onCreateProject();
@@ -1377,8 +1377,8 @@ export const Sidebar = memo(function Sidebar({
                           <button
                             type="button"
                             data-testid={`sidebar-project-menu-${grp.id}`}
-                            aria-label={isZh ? `管理工作区 ${grp.label}` : `Workspace actions for ${grp.label}`}
-                            title={isZh ? "工作区操作" : "Workspace actions"}
+                            aria-label={isZh ? `管理项目 ${grp.label}` : `Project actions for ${grp.label}`}
+                            title={isZh ? "项目操作" : "Project actions"}
                             onClick={(e) => {
                               e.stopPropagation();
                               const rect = e.currentTarget.getBoundingClientRect();
@@ -1431,7 +1431,7 @@ export const Sidebar = memo(function Sidebar({
                 className="flex h-8 w-full items-center gap-2 rounded-md px-2 text-xs text-zenshi-muted transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zenshi-primary/40 motion-reduce:transition-none"
               >
                 <FolderPlus className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                <span>{isZh ? "打开工作区" : "Open workspace"}</span>
+                <span>{isZh ? "打开项目" : "Open project"}</span>
               </button>
             ) : null}
           </div>
@@ -1847,14 +1847,14 @@ export const Sidebar = memo(function Sidebar({
                           role="menuitem"
                           onClick={() => {
                             onCopySessionMeta?.(
-                              isZh ? "工作区名称" : "Workspace Name",
+                              isZh ? "项目名称" : "Project Name",
                               wsName,
                             );
                             setContextMenu(null);
                           }}
                           className="flex h-8 w-full items-center rounded-md px-2.5 text-left text-zenshi-fg-secondary transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg motion-reduce:transition-none"
                         >
-                          {isZh ? "工作区名称" : "Workspace Name"}
+                          {isZh ? "项目名称" : "Project Name"}
                         </button>
                       ) : null;
                     })()}
@@ -2215,7 +2215,7 @@ export const Sidebar = memo(function Sidebar({
                 className="flex h-8 w-full items-center gap-2.5 rounded-md px-2.5 text-left text-zenshi-danger transition-colors duration-150 hover:bg-[var(--zenshi-danger-soft)] motion-reduce:transition-none"
               >
                 <Trash2 className="h-4 w-4 shrink-0" aria-hidden="true" />
-                <span>{isZh ? "删除工作区" : "Remove workspace"}</span>
+                <span>{isZh ? "删除项目" : "Remove project"}</span>
               </button>
             </>
           ) : null}

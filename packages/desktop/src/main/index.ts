@@ -36,6 +36,7 @@ import {
   appendSegmentToolCall,
   freezeTrailingThinkingSegment,
   resolveRoutingGroupContextWindow,
+  resolveSessionRouting,
   SURFACE_HEX,
   type AppIconId,
   type ApprovalDecisionType,
@@ -87,6 +88,7 @@ import {
   type WindowControlResponse,
   type WindowInfo,
 } from "../shared/contracts.js";
+import { duplicateSessionTranscript } from "./session-transcript.js";
 import { classifyTurnError } from "../shared/turn-error.js";
 
 const CANCELLED_TOOL_OUTPUT_RE =
@@ -105,9 +107,10 @@ import {
   IsolatedBrowserController,
 } from "./browser-controller.js";
 import { ComputerController } from "./computer-controller.js";
-import type { ComputerActionRequest } from "../shared/computer-types.js";
 import { DevServerManager } from "./dev-server-detector.js";
 import { DesktopIpcBus, type RpcHandlerRegistry } from "./ipc-bus.js";
+import { PeerMailbox, type PeerSession } from "./peer-mailbox.js";
+import type { PeerMessage } from "../shared/peer-messages.js";
 import { attachStartupLoadingOverlay } from "./loading-overlay.js";
 import {
   MEDIA_VIEW_PROTOCOL,
@@ -117,7 +120,7 @@ import {
   PluginViewHostManager,
   type PluginViewAdapterHandle,
 } from "./plugin-views.js";
-import { resolveDefaultCliBinPath, SidecarSupervisor } from "./sidecar.js";
+import { dispatchComputerRequest, resolveDefaultCliBinPath, SidecarSupervisor } from "./sidecar.js";
 import { TerminalManager } from "./terminal-manager.js";
 import {
   AppUpdaterService,
@@ -489,6 +492,12 @@ function reconcileRunningCompactionSegments(
   return { ...msg, segments: nextSegments };
 }
 
+type PromptContract = import("../shared/contracts.js").DesktopRpcMap["session.prompt"];
+// Only the mailbox can supply the second argument. The IPC bus forwards one JSON parameter.
+type DesktopHandlers = Omit<RpcHandlerRegistry, "session.prompt"> & {
+  "session.prompt": (params: PromptContract["params"], peer?: PeerMessage) => Promise<PromptContract["result"]>;
+};
+
 interface MainSessionRecord {
   summary: SessionSummary;
   messages: ChatMessageItem[];
@@ -501,6 +510,9 @@ interface MainSessionRecord {
     readonly updatedAt: number;
   }[];
   remoteSessionId?: string;
+  peerMessaging?: boolean;
+  hasPeerHistory?: boolean;
+  compacting?: boolean;
   activeAssistantMsgId?: string;
   activeRunToken?: string;
   activeAttemptToolIds?: Set<string>;
@@ -588,7 +600,7 @@ interface PendingQuestionEntry {
   readonly resolve: (answers: Readonly<Record<string, readonly string[]>>) => void;
 }
 
-class DesktopMainRuntime {
+export class DesktopMainRuntime {
   private mainWindow: BrowserWindow | null = null;
   private tray: Tray | null = null;
   private windowState: PersistedWindowState;
@@ -611,6 +623,7 @@ class DesktopMainRuntime {
   private readonly ipcBus: DesktopIpcBus;
 
   private readonly sessions = new Map<string, MainSessionRecord>();
+  private readonly peers: PeerMailbox;
   private readonly pendingRemoteSessions = new Map<string, Promise<string | undefined>>();
   private activeSessionId: string | null = null;
   private readonly sessionBrowserTabs = new Map<string, string>();
@@ -754,6 +767,16 @@ class DesktopMainRuntime {
       onNotification: (method, params) => this.handleSidecarNotification(method, params),
       onServerRequest: (method, params) => this.handleServerRequest(method, params),
       onStatusChange: (status) => {
+        if (status.state !== "ready") {
+          this.routerConfigured = false;
+          for (const rec of this.sessions.values()) {
+            delete rec.remoteSessionId;
+            delete rec.peerMessaging;
+          }
+          this.peers?.disconnect();
+          this.computerController?.endTurn();
+          this.dismissEngineRequests();
+        }
         if (status.lastError) {
           this.updater?.recordError("sidecar", status.lastError);
         }
@@ -817,15 +840,29 @@ class DesktopMainRuntime {
     });
 
     this.computerController = new ComputerController({
+      getAppearance: () => this.workspace.getSettings().appearance,
       onOverlayChange: (overlay) => this.emitEvent({ type: "computer:overlay", payload: overlay }),
       onApprovalRequest: (event) =>
         this.emitEvent({ type: "computer:approval-request", payload: event }),
+      onCancelApprovals: (sessionId) => {
+        for (const [requestId, { item, resolve }] of this.pendingApprovals) {
+          if (sessionId && item.sessionId !== sessionId) continue;
+          if (item.toolName !== "computer" && !item.externalDesktopInput) continue;
+          this.pendingApprovals.delete(requestId);
+          resolve("decline");
+          this.emitEvent({
+            type: "approval:resolved",
+            payload: { requestId, sessionId: item.sessionId, decision: "decline" },
+          });
+        }
+      },
       onStateChange: (snapshot) =>
         this.emitEvent({ type: "computer:state-changed", payload: snapshot }),
     });
 
+    const handlers = this.buildRpcHandlers();
     this.ipcBus = new DesktopIpcBus({
-      handlers: this.buildRpcHandlers(),
+      handlers,
       windowHandler: (req) => this.handleWindowControl(req),
       allowedOrigins: process.env["ELECTRON_RENDERER_URL"]
         ? [new URL(process.env["ELECTRON_RENDERER_URL"]).origin]
@@ -839,18 +876,94 @@ class DesktopMainRuntime {
       this.seedInitialSession();
       this.schedulePersistSessions();
     }
+    this.peers = new PeerMailbox({
+      file: path.join(dataDir, "session-inbox.json"),
+      sessions: () => this.peerSessions(),
+      changed: (sessionIds) => {
+        let retain = false;
+        for (const id of sessionIds) {
+          const rec = this.sessions.get(id);
+          if (rec && !rec.hasPeerHistory) {
+            rec.hasPeerHistory = true;
+            retain = true;
+          }
+        }
+        // An empty scratch conversation may have pending mail before it has a chat row.
+        if (retain) this.flushSessionsIndexSync();
+        this.emitEvent({ type: "peer:changed", payload: { sessionIds } });
+      },
+      prepare: async (id) => {
+        const rec = this.getSessionOrThrow(id);
+        if (!buildEngineRouterPayload(this.workspace.getSettings().routing).hasLiveEndpoint) return false;
+        const remote = await this.ensureRemoteSession(rec);
+        return Boolean(remote && rec.peerMessaging && rec.remoteSessionId === remote);
+      },
+      dispatch: async (message) => {
+        await handlers["session.prompt"]({ sessionId: message.to, prompt: message.text }, message);
+      },
+    });
+  }
+
+  private peerSessions(): PeerSession[] {
+    const projects = new Map(this.workspace.listProjects().map((p) => [p.id, p.name]));
+    const ready = this.sidecar.getStatus().state === "ready";
+    return [...this.sessions.values()].filter((r) => !r.summary.archived).map((rec) => {
+      const { id, title, projectId, cwd, status } = rec.summary;
+      return {
+        id, title, projectId, cwd, status,
+        project: projects.get(projectId) ?? path.basename(cwd),
+        permission: this.workspace.getEffectiveProjectSettings(projectId).execution.policy,
+        online: Boolean(ready && rec.remoteSessionId && rec.peerMessaging),
+        busy: Boolean(rec.activeAssistantMsgId || rec.compacting || status === "working" || status === "waiting" || rec.queuedTurns.length),
+      };
+    });
   }
 
   private emitEvent(event: DesktopEvent): void {
     this.captureRouteTrace(event);
     this.ipcBus.broadcast(event);
+    if (event.type === "session:done" || (event.type === "session:queue" && !event.payload.queuedTurns.length)) {
+      this.peers?.wake(event.payload.sessionId);
+    }
+    if (event.type === "session:updated" && event.payload.session.archived) this.peers?.detach(event.payload.session.id);
+  }
+
+  private async refreshSessionRouting(): Promise<void> {
+    const settings = this.workspace.getSettings();
+    for (const rec of this.sessions.values()) {
+      const current = rec.summary;
+      const next = resolveSessionRouting(
+        settings,
+        current.projectId,
+        current.groupSource === "inherited" ? undefined : current.groupId,
+      );
+      if (
+        next.groupId === current.groupId && next.model === current.model &&
+        next.contextWindowTokens === current.contextWindowTokens
+      ) continue;
+      if (next.groupId !== current.groupId && rec.remoteSessionId && this.sidecar.getStatus().state === "ready") {
+        const sessionId = rec.remoteSessionId;
+        try {
+          await this.sidecar.request("router.setGroup", { sessionId, groupId: next.groupId });
+        } catch {
+          // Re-open from the desktop selection instead of sending on a stale binding.
+          if (rec.remoteSessionId === sessionId) delete rec.remoteSessionId;
+        }
+        if (rec.summary.groupSource !== "inherited" || rec.summary.projectId !== current.projectId) continue;
+      }
+      rec.summary = { ...rec.summary, ...next };
+      this.schedulePersistSessions();
+      this.emitEvent({ type: "session:updated", payload: { session: rec.summary } });
+    }
   }
 
   private async syncRouterToEngine(): Promise<boolean> {
-    if (this.sidecar.getStatus().state !== "ready") return false;
+    if (this.sidecar.getStatus().state !== "ready") {
+      await this.refreshSessionRouting();
+      return false;
+    }
     const routingCfg = this.workspace.getSettings().routing;
     const payload = buildEngineRouterPayload(routingCfg);
-    if (payload.endpoints.length === 0 || payload.groups.length === 0) return false;
     try {
       await this.sidecar.request("router.configure", {
         endpoints: payload.endpoints,
@@ -862,15 +975,29 @@ class DesktopMainRuntime {
         secretMaskingEnabled: Boolean(routingCfg.secretMaskingEnabled),
       });
       this.routerConfigured = true;
+      await this.refreshSessionRouting();
       return payload.hasLiveEndpoint;
     } catch {
+      this.routerConfigured = false;
       return false;
     }
   }
 
+  private async resolvePluginSession(sessionId?: string) {
+    const localId = sessionId ?? this.activeSessionId;
+    if (!localId) return undefined;
+    const rec = this.sessions.get(localId);
+    if (!rec) return undefined;
+    const remoteId = await this.ensureRemoteSession(rec);
+    if (!remoteId || rec.remoteSessionId !== remoteId || this.sessions.get(localId) !== rec) {
+      return undefined;
+    }
+    return { localId, remoteId };
+  }
+
   private async ensureRemoteSession(rec: MainSessionRecord): Promise<string | undefined> {
     if (this.sidecar.getStatus().state !== "ready") return undefined;
-    if (rec.remoteSessionId) return rec.remoteSessionId;
+    if (rec.remoteSessionId && this.routerConfigured) return rec.remoteSessionId;
     const inflight = this.pendingRemoteSessions.get(rec.summary.id);
     if (inflight) return inflight;
 
@@ -884,6 +1011,7 @@ class DesktopMainRuntime {
   private async ensureRemoteSessionInternal(rec: MainSessionRecord): Promise<string | undefined> {
     if (!this.routerConfigured) {
       await this.syncRouterToEngine();
+      if (!this.routerConfigured) return undefined;
     }
     if (rec.remoteSessionId) return rec.remoteSessionId;
 
@@ -893,6 +1021,8 @@ class DesktopMainRuntime {
     try {
       const created = await this.sidecar.request<{
         readonly sessionId: string;
+        readonly model: string;
+        readonly peerMessaging?: boolean;
         readonly mcpStatus?: {
           readonly connectedServers?: readonly string[];
           readonly toolCount?: number;
@@ -937,9 +1067,25 @@ class DesktopMainRuntime {
           enableKnowledgeTools: true,
           enableOrchestrationTools: true,
           enableBrowserTool: true,
+          enablePeerMessaging: true,
+          // Advertise host support. The controller checks live enablement and OS permissions on every request.
+          enableComputerTool: true,
         },
       );
+      // A legacy byte-for-byte duplicate can share its source's store ID.
+      // Never direct a model change or approval to another desktop session.
+      if ([...this.sessions.values()].some((other) => other !== rec && other.remoteSessionId === created.sessionId)) {
+        throw new Error("This transcript has the same ID as another open session. Duplicate it to create an independent copy.");
+      }
+      // A pick can arrive during asynchronous session warm-up.
+      if (created.model !== rec.summary.groupId) {
+        await this.sidecar.request("router.setGroup", {
+          sessionId: created.sessionId, groupId: rec.summary.groupId,
+        });
+      }
       rec.remoteSessionId = created.sessionId;
+      rec.peerMessaging = created.peerMessaging === true;
+      if (rec.peerMessaging) this.emitEvent({ type: "peer:changed", payload: { sessionIds: [rec.summary.id] } });
       this.lastEnsureSessionError = null;
       // Flush any steering/follow-up turns queued before the remote session existed.
       if (rec.queuedTurns.length > 0) {
@@ -1083,11 +1229,29 @@ class DesktopMainRuntime {
     }
   }
 
+  /** A restarted engine cannot inherit decisions or request IDs from the previous one. */
+  private dismissEngineRequests(owner?: string): void {
+    for (const [requestId, entry] of this.pendingApprovals) {
+      const { sessionId } = entry.item;
+      if (owner && sessionId !== owner) continue;
+      this.pendingApprovals.delete(requestId);
+      entry.resolve("decline");
+      this.emitEvent({ type: "approval:resolved", payload: { requestId, sessionId, decision: "decline" } });
+    }
+    for (const [requestId, entry] of this.pendingQuestions) {
+      const { sessionId } = entry.item;
+      if (owner && sessionId !== owner) continue;
+      this.pendingQuestions.delete(requestId);
+      entry.resolve({});
+      this.emitEvent({ type: "question:resolved", payload: { requestId, sessionId } });
+    }
+  }
+
   private async pushExecutionPolicyToActiveSessions(): Promise<void> {
     for (const [requestId, entry] of [...this.pendingApprovals.entries()]) {
       const rec = this.sessions.get(entry.item.sessionId);
       const effective = this.workspace.getEffectiveProjectSettings(rec?.summary.projectId ?? "");
-      if (effective.execution.policy === "always-proceed") {
+      if (!entry.item.oneTimeOnly && effective.execution.policy === "always-proceed") {
         this.pendingApprovals.delete(requestId);
         entry.resolve("accept");
         this.markSessionWaitingForHuman(entry.item.sessionId, false);
@@ -1118,6 +1282,14 @@ class DesktopMainRuntime {
     method: string,
     params: Record<string, unknown>,
   ): Promise<unknown> {
+    if (method === "peer.request") {
+      const id = params["sessionId"];
+      const source = typeof id === "string" && id ? [...this.sessions.values()].find((s) => s.remoteSessionId === id) : undefined;
+      if (!source?.peerMessaging || !source.activeRunToken || source.summary.archived) {
+        return { ok: false, error: "No live sender for this turn." };
+      }
+      return this.peers.request(source.summary.id, params);
+    }
     if (method === "approval.request") {
       const requestId =
         typeof params["requestId"] === "string"
@@ -1133,7 +1305,17 @@ class DesktopMainRuntime {
       const effective = this.workspace.getEffectiveProjectSettings(
         targetRec?.summary.projectId ?? "",
       );
-      if (effective.execution.policy === "always-proceed" && toolName !== "exit_plan_mode") {
+      const peer = targetRec && this.peers.active(targetRec.summary.id);
+      if (params["peerMessageId"] !== undefined && (!peer || params["peerMessageId"] !== peer.id)) {
+        return { decision: "decline" as ApprovalDecisionType };
+      }
+      const externalInput = params["externalDesktopInput"] === true;
+      const canReviewInput = () => Boolean(
+        !peer && targetRec?.activeRunToken && targetRec.activeRunToken === params["computerTurnId"] &&
+        this.computerController.canReviewExternalInput(targetRec.summary.id, targetRec.activeRunToken),
+      );
+      if (externalInput && !canReviewInput()) return { decision: "decline" };
+      if (!externalInput && !peer && effective.execution.policy === "always-proceed" && toolName !== "exit_plan_mode") {
         return { decision: "accept" as ApprovalDecisionType };
       }
       const localSessionId = targetRec?.summary.id ?? this.activeSessionId ?? "sess-main";
@@ -1145,6 +1327,8 @@ class DesktopMainRuntime {
         requestId,
         sessionId: localSessionId,
         toolCallId: typeof params["toolCallId"] === "string" ? params["toolCallId"] : requestId,
+        ...(peer || externalInput ? { oneTimeOnly: true } : {}),
+        ...(externalInput ? { externalDesktopInput: true } : {}),
         toolName,
         argsSummary: summarizeToolArgs(argsObj),
         argsJson: JSON.stringify(argsObj, null, 2),
@@ -1170,7 +1354,9 @@ class DesktopMainRuntime {
       });
       this.markSessionWaitingForHuman(localSessionId, false);
 
-      return { decision };
+      if (peer && this.peers.active(localSessionId)?.id !== peer.id) return { decision: "decline" };
+      if (externalInput && !canReviewInput()) return { decision: "decline" };
+      return { decision: peer && decision === "acceptForSession" ? "accept" : decision };
     }
 
     if (method === "question.request") {
@@ -1265,7 +1451,7 @@ class DesktopMainRuntime {
     }
 
     if (method === "computer.request") {
-      return this.computerController.executeAction(params as unknown as ComputerActionRequest);
+      return dispatchComputerRequest(this.sessions.values(), params, this.computerController);
     }
 
     throw new Error(`Unsupported server request "${method}".`);
@@ -1386,7 +1572,7 @@ class DesktopMainRuntime {
         this.routeTraces[idx] = {
           ...prev,
           targetNode: event.payload.toNode,
-          reason: event.payload.reason,
+          reason: prev.failovers > 0 ? prev.reason : event.payload.reason,
         };
       } else if (event.type === "route:failover") {
         this.routeTraces[idx] = {
@@ -1511,6 +1697,18 @@ class DesktopMainRuntime {
     );
     const localSid = mappedSession?.summary.id;
 
+    if (method === "peer.started") {
+      if (localSid && typeof rawObj["id"] === "string") this.peers.started(localSid, rawObj["id"]);
+      return;
+    }
+
+    if (method === "computer.cancel") {
+      if (localSid && mappedSession?.activeRunToken && mappedSession.activeRunToken === rawObj["turnId"]) {
+        this.computerController.stop(localSid);
+      }
+      return;
+    }
+
     if (method === "route:dispatch") {
       const p = params as RouteDispatchPayload;
       this.emitEvent({
@@ -1548,10 +1746,12 @@ class DesktopMainRuntime {
           ? { estimatedCostUsd: u["estimatedCostUsd"] }
           : {}),
       };
+      const completedTrace = this.routeTraces.find((trace) => trace.reqId === p["reqId"]);
       this.emitEvent({
         type: "route:complete",
         payload: {
           reqId: typeof p["reqId"] === "string" ? p["reqId"] : "",
+          ...(completedTrace?.targetModel ? { targetModel: completedTrace.targetModel } : {}),
           targetNode: typeof p["targetNode"] === "string" ? p["targetNode"] : "",
           ttftMs: typeof p["ttftMs"] === "number" ? p["ttftMs"] : 0,
           durationMs: typeof p["durationMs"] === "number" ? p["durationMs"] : 0,
@@ -2353,6 +2553,13 @@ class DesktopMainRuntime {
       if (evType === "route_selected") {
         const route = ev["route"] as Record<string, unknown> | undefined;
         if (route && typeof route["model"] === "string") {
+          const routeIndex = this.routeTraces.findIndex((trace) =>
+            trace.reqId === route["reqId"] && trace.sourceId === sessionId,
+          );
+          const endpoint = this.workspace.getSettings().routing.endpoints.find((ep) => ep.id === route["nodeId"]);
+          if (routeIndex >= 0 && endpoint && endpoint.model === route["model"]) {
+            this.routeTraces[routeIndex] = { ...this.routeTraces[routeIndex]!, targetModel: endpoint.model };
+          }
           const updatedMsg = { ...activeMsg, model: route["model"] };
           mappedSession.messages[msgIdx] = updatedMsg;
           this.emitEvent({
@@ -2656,12 +2863,13 @@ class DesktopMainRuntime {
         if (!item?.summary?.id) continue;
         const messages = Array.isArray(item.messages) ? item.messages : [];
         // Drop legacy 0-message unpinned placeholder sessions unless user explicitly selected a project
-        if (messages.length === 0 && !item.summary.pinned && !item.summary.projectId) {
+        if (messages.length === 0 && !item.hasPeerHistory && !item.summary.pinned && !item.summary.projectId &&
+            item.summary.groupSource !== "session" && !item.summary.groupId?.startsWith("model/")) {
           continue;
         }
-        const resolvedContextWindow = resolveRoutingGroupContextWindow(
-          this.workspace.getSettings().routing,
-          item.summary.groupId || item.summary.model,
+        const restoredRouting = resolveSessionRouting(
+          this.workspace.getSettings(), item.summary.projectId,
+          item.summary.groupSource === "inherited" ? undefined : item.summary.groupId,
         );
         const wasActiveAtShutdown =
           item.summary.status === "working" || item.summary.status === "waiting";
@@ -2687,7 +2895,7 @@ class DesktopMainRuntime {
           : messages;
         const normalizedSummary: SessionSummary = {
           ...item.summary,
-          contextWindowTokens: resolvedContextWindow,
+          ...restoredRouting,
           messageCount: normalizedMessages.length,
           status: wasActiveAtShutdown ? "idle" : item.summary.status,
         };
@@ -2720,6 +2928,7 @@ class DesktopMainRuntime {
         }
         this.sessions.set(normalizedSummary.id, {
           summary: normalizedSummary,
+          ...(item.hasPeerHistory ? { hasPeerHistory: true } : {}),
           messages: normalizedMessages,
           queuedTurns: Array.isArray(item.queuedTurns) ? item.queuedTurns : [],
           branches:
@@ -2759,12 +2968,15 @@ class DesktopMainRuntime {
         .filter(
           (rec) =>
             rec.messages.length > 0 ||
+            rec.hasPeerHistory ||
+            rec.summary.groupSource === "session" ||
             Boolean(rec.summary.pinned) ||
             Boolean(rec.summary.projectId),
         )
         .slice(0, 80)
         .map((rec) => ({
           summary: rec.summary,
+          ...(rec.hasPeerHistory ? { hasPeerHistory: true } : {}),
           messages: rec.messages.slice(-200),
           queuedTurns: rec.queuedTurns,
           branches: rec.branches,
@@ -2950,15 +3162,12 @@ class DesktopMainRuntime {
   private seedInitialSession(): void {
     const id = "sess-main";
     const fullSettings = this.workspace.getSettings();
-    const routing = fullSettings.routing;
-    const groupId = routing.activeGroupId;
     const summary: SessionSummary = {
       id,
       projectId: "",
       title: "New Conversation",
       cwd: this.resolveScratchDir(),
-      model: groupId,
-      groupId,
+      ...resolveSessionRouting(fullSettings, ""),
       reasoningEffort: fullSettings.appearance.defaultReasoningEffort ?? "medium",
       ...(fullSettings.appearance.defaultPersistentReasoning
         ? { persistentReasoning: true }
@@ -2970,7 +3179,6 @@ class DesktopMainRuntime {
       branchCount: 1,
       updatedAt: Date.now(),
       contextUsedTokens: 0,
-      contextWindowTokens: resolveRoutingGroupContextWindow(routing, groupId),
       cacheHitRatePct: 0,
       estimatedCostUsd: 0,
     };
@@ -3298,8 +3506,17 @@ class DesktopMainRuntime {
     this.emitEvent({ type: "slashCommands:updated", payload: slashCommands });
   }
 
-  private buildRpcHandlers(): RpcHandlerRegistry {
+  private buildRpcHandlers(): DesktopHandlers {
+    const requireInteractiveTurn = (sessionId: string) => {
+      if (!this.peers.active(sessionId)) return;
+      const locale = this.workspace.getSettings().appearance.locale;
+      const language = !locale || locale === "system" ? app.getLocale() : locale;
+      throw new Error(language.startsWith("zh")
+        ? "正在处理会话消息。请等它结束或先停止，草稿已保留。"
+        : "Wait for the incoming message to finish or stop it first. Your draft was kept.");
+    };
     return {
+      "peer.manage": (command) => this.peers.manage(command),
       "system.getBootstrap": async (): Promise<DesktopBootstrapPayload> => {
         const projects = this.workspace.listProjects();
         const activeRec = this.activeSessionId
@@ -3636,11 +3853,14 @@ class DesktopMainRuntime {
       "session.delete": ({ sessionId }) => {
         const existing = this.sessions.get(sessionId);
         if (!existing) return { ok: false };
+        this.computerController.endTurn(sessionId);
         if (existing.remoteSessionId && this.sidecar.getStatus().state === "ready") {
           void this.sidecar
             .request("session.dispose", { sessionId: existing.remoteSessionId })
             .catch(() => undefined);
         }
+        this.dismissEngineRequests(sessionId);
+        this.peers.detach(sessionId, true);
         this.sessions.delete(sessionId);
         this.sessionBrowserTabs.delete(sessionId);
         try {
@@ -3757,13 +3977,7 @@ class DesktopMainRuntime {
         };
         const srcJsonl = path.join(this.sessionsDir, `${src.summary.id}.jsonl`);
         const dstJsonl = path.join(this.sessionsDir, `${newId}.jsonl`);
-        if (fs.existsSync(srcJsonl)) {
-          try {
-            fs.copyFileSync(srcJsonl, dstJsonl);
-          } catch {
-            // Ignore copy error; new session will initialize cleanly on next turn
-          }
-        }
+        if (fs.existsSync(srcJsonl)) duplicateSessionTranscript(srcJsonl, dstJsonl);
         const rec: MainSessionRecord = {
           summary: clonedSummary,
           messages: clonedMessages,
@@ -3879,8 +4093,6 @@ class DesktopMainRuntime {
           : undefined;
         const cwd = params.cwd ?? project?.path ?? this.resolveScratchDir();
         const fullSettings = this.workspace.getSettings();
-        const routing = fullSettings.routing;
-        const groupId = params.groupId ?? routing.activeGroupId;
         const reasoningEffort: ReasoningEffort =
           params.reasoningEffort ?? fullSettings.appearance.defaultReasoningEffort ?? "medium";
         const persistentReasoning =
@@ -3892,8 +4104,7 @@ class DesktopMainRuntime {
           projectId: project?.id ?? "",
           title: params.title?.trim() || "New Conversation",
           cwd,
-          model: groupId,
-          groupId,
+          ...resolveSessionRouting(fullSettings, project?.id ?? "", params.groupId),
           reasoningEffort,
           ...(persistentReasoning ? { persistentReasoning: true } : {}),
           status: "idle",
@@ -3903,7 +4114,6 @@ class DesktopMainRuntime {
           branchCount: 1,
           updatedAt: Date.now(),
           contextUsedTokens: 0,
-          contextWindowTokens: resolveRoutingGroupContextWindow(routing, groupId),
           cacheHitRatePct: 0,
           estimatedCostUsd: 0,
         };
@@ -3931,22 +4141,29 @@ class DesktopMainRuntime {
         return this.toSessionDetail(rec);
       },
 
-      "session.prompt": async ({ sessionId, prompt, attachments }) => {
+      "session.prompt": async ({ sessionId, prompt, attachments }, peer) => {
         const rec = this.getSessionOrThrow(sessionId);
+        const routerState = buildEngineRouterPayload(this.workspace.getSettings().routing);
+        if (peer && (!rec.remoteSessionId || !rec.peerMessaging || !routerState.hasLiveEndpoint ||
+            this.sidecar.getStatus().state !== "ready" || this.peers.active(sessionId)?.id !== peer.id)) {
+          throw new Error("The recipient is no longer available.");
+        }
+        if (!peer) requireInteractiveTurn(sessionId);
         const now = Date.now();
         const prevUiLeafId =
           rec.messages.length > 0 ? rec.messages[rec.messages.length - 1]!.id : null;
         const userMsg: ChatMessageItem = {
           id: `msg-${crypto.randomUUID().slice(0, 8)}`,
           parentId: prevUiLeafId,
-          role: "user",
+          role: peer ? "system" : "user",
+          ...(peer ? { peer: { id: peer.id, from: peer.from, title: peer.fromTitle } } : {}),
           content: prompt,
           ...(attachments && attachments.length > 0 ? { attachments } : {}),
           createdAt: now,
         };
         rec.messages.push(userMsg);
         const title =
-          rec.messages.length === 1
+          !peer && rec.messages.length === 1
             ? prompt.trim().slice(0, 48) || rec.summary.title
             : rec.summary.title;
         rec.summary = {
@@ -3975,8 +4192,7 @@ class DesktopMainRuntime {
         rec.activeRunToken = assistantId;
         this.emitEvent({ type: "session:message", payload: { sessionId, message: assistantMsg } });
 
-        const routerState = buildEngineRouterPayload(this.workspace.getSettings().routing);
-        const remoteSid = routerState.hasLiveEndpoint
+        const remoteSid = peer ? rec.remoteSessionId : routerState.hasLiveEndpoint
           ? await this.ensureRemoteSession(rec)
           : undefined;
 
@@ -3984,12 +4200,13 @@ class DesktopMainRuntime {
           sessionsDir: this.sessionsDir,
           sessionId,
         });
-        const desktopHydratedPrompt = await this.hydrateDesktopMentions(prompt, rec.summary.cwd);
+        const desktopHydratedPrompt = peer ? prompt : await this.hydrateDesktopMentions(prompt, rec.summary.cwd);
         const effectivePrompt = textContextSuffix
           ? `${desktopHydratedPrompt}\n\n${textContextSuffix}`
           : desktopHydratedPrompt;
 
         if (this.sidecar.getStatus().state === "ready" && remoteSid && routerState.hasLiveEndpoint) {
+          if (!peer && rec.activeRunToken === assistantId) this.computerController.beginTurn(sessionId, assistantId);
           rec.needsParagraphBreak = false;
           void this.sidecar
             .request<{
@@ -4001,11 +4218,19 @@ class DesktopMainRuntime {
               readonly usage?: Record<string, unknown>;
             }>("session.prompt", {
               sessionId: remoteSid,
+              ...(peer ? {
+                peer: {
+                  id: peer.id, from: peer.from, title: peer.fromTitle, kind: peer.kind,
+                  ...(peer.replyTo ? { replyTo: peer.replyTo } : {}),
+                  ...(peer.kind === "task" ? { taskConfirmed: true } : {}),
+                },
+              } : { computerTurnId: assistantId }),
               prompt: effectivePrompt,
               ...(images.length > 0 ? { images } : {}),
             })
             .then((runSummary) => {
               const isCurrentRun = rec.activeRunToken === assistantId;
+              if (isCurrentRun && !peer) this.computerController.endTurn(sessionId);
               const finalAssistantId =
                 isCurrentRun && rec.activeAssistantMsgId ? rec.activeAssistantMsgId : assistantId;
               const wasAborted =
@@ -4094,6 +4319,9 @@ class DesktopMainRuntime {
                 !wasAborted &&
                 (endStopReason === "error" || endStopReason === "content_filter");
               const endedTruncated = !wasAborted && endStopReason === "max_tokens";
+              if (peer) this.peers.settle(sessionId, peer.id,
+                wasAborted ? "cancelled" : endedWithFailure || endedTruncated ? "failed" : "success",
+              );
               // Reconcile any orphaned running tool call spinners and compaction segments when the turn settles.
               if (!newerTurnRunning) {
                 for (let mi = 0; mi < rec.messages.length; mi++) {
@@ -4176,7 +4404,6 @@ class DesktopMainRuntime {
                 });
               }
               this.schedulePersistSessions();
-              this.computerController.endTurn(sessionId);
               this.emitEvent({
                 type: "session:done",
                 payload: { sessionId, messageId: assistantId, usage: usagePayload },
@@ -4197,6 +4424,8 @@ class DesktopMainRuntime {
             })
             .catch((err) => {
               const isCurrentRunErr = rec.activeRunToken === assistantId;
+              if (isCurrentRunErr && !peer) this.computerController.endTurn(sessionId);
+              if (peer) this.peers.settle(sessionId, peer.id, "unconfirmed");
               const errAssistantId =
                 isCurrentRunErr && rec.activeAssistantMsgId ? rec.activeAssistantMsgId : assistantId;
               const wasAborted = Boolean(
@@ -4345,7 +4574,6 @@ class DesktopMainRuntime {
                 updatedAt: Date.now(),
               };
               this.schedulePersistSessions();
-              this.computerController.endTurn(sessionId);
               this.emitEvent({ type: "session:done", payload: { sessionId, messageId: assistantId } });
               this.emitEvent({ type: "session:updated", payload: { session: rec.summary } });
               this.maybeNotifyDesktop(rec.summary.title, `Error: ${errText}`, sessionId);
@@ -4449,6 +4677,7 @@ class DesktopMainRuntime {
       },
 
       "session.steer": async ({ sessionId, instruction, attachments, interrupt }) => {
+        requireInteractiveTurn(sessionId);
         const rec = this.getSessionOrThrow(sessionId);
         const item: QueuedTurnItem = {
           id: `q-${crypto.randomUUID().slice(0, 8)}`,
@@ -4481,6 +4710,7 @@ class DesktopMainRuntime {
       },
 
       "session.followUp": async ({ sessionId, instruction, attachments }) => {
+        requireInteractiveTurn(sessionId);
         const rec = this.getSessionOrThrow(sessionId);
         const item: QueuedTurnItem = {
           id: `q-${crypto.randomUUID().slice(0, 8)}`,
@@ -4529,6 +4759,7 @@ class DesktopMainRuntime {
       },
 
       "session.reorderQueued": async ({ sessionId, orderedIds }) => {
+        requireInteractiveTurn(sessionId);
         const rec = this.getSessionOrThrow(sessionId);
         const byId = new Map(rec.queuedTurns.map((t) => [t.id, t]));
         const reordered: QueuedTurnItem[] = [];
@@ -4555,6 +4786,7 @@ class DesktopMainRuntime {
       },
 
       "session.promoteQueued": async ({ sessionId, turnId }) => {
+        requireInteractiveTurn(sessionId);
         const rec = this.getSessionOrThrow(sessionId);
         const idx = rec.queuedTurns.findIndex((t) => t.id === turnId);
         if (idx === -1) {
@@ -4672,6 +4904,8 @@ class DesktopMainRuntime {
 
       "session.abort": async ({ sessionId }) => {
         const rec = this.getSessionOrThrow(sessionId);
+        this.peers.stop(sessionId);
+        this.computerController.endTurn(sessionId);
         rec.activeAttemptToolIds?.clear();
         delete rec.activeRunToken;
         if (rec.activeAssistantMsgId) {
@@ -4688,22 +4922,8 @@ class DesktopMainRuntime {
             payload: { sessionId, queuedTurns: [] },
           });
         }
-        // Release anything the agent is blocked on so the stopped turn cannot hang on a dead prompt.
-        for (const [requestId, entry] of [...this.pendingApprovals.entries()]) {
-          if (entry.item.sessionId !== sessionId) continue;
-          this.pendingApprovals.delete(requestId);
-          entry.resolve("decline");
-          this.emitEvent({
-            type: "approval:resolved",
-            payload: { requestId, sessionId, decision: "decline" },
-          });
-        }
-        for (const [requestId, entry] of [...this.pendingQuestions.entries()]) {
-          if (entry.item.sessionId !== sessionId) continue;
-          this.pendingQuestions.delete(requestId);
-          entry.resolve({});
-          this.emitEvent({ type: "question:resolved", payload: { requestId, sessionId } });
-        }
+        // Resolve pending decisions before waiting for the engine to stop.
+        this.dismissEngineRequests(sessionId);
         if (this.sidecar.getStatus().state === "ready" && rec.remoteSessionId) {
           const targetRemoteId = rec.remoteSessionId;
           let abortTimer: ReturnType<typeof setTimeout> | undefined;
@@ -4765,7 +4985,6 @@ class DesktopMainRuntime {
         }
         rec.summary = { ...rec.summary, status: "idle", updatedAt: Date.now() };
         this.schedulePersistSessions();
-        this.computerController.endTurn(sessionId);
         this.emitEvent({ type: "session:updated", payload: { session: rec.summary } });
         return { ok: true };
       },
@@ -4957,83 +5176,90 @@ class DesktopMainRuntime {
 
       "session.compact": async ({ sessionId, customInstructions }) => {
         const rec = this.getSessionOrThrow(sessionId);
-        if (this.sidecar.getStatus().state === "ready") {
-          const remoteSid = rec.remoteSessionId ?? (await this.ensureRemoteSession(rec));
-          if (remoteSid) {
-            try {
-              const res = await this.sidecar.request<{
-                readonly compacted: boolean;
-                readonly estimatedContextTokens?: number;
-                readonly entry?: {
-                  readonly summary?: string;
-                  readonly tokensBefore?: number;
-                  readonly tokensAfter?: number;
-                  readonly summaryVersion?: number;
-                } | null;
-              }>("session.compact", {
-                sessionId: remoteSid,
-                ...(customInstructions?.trim()
-                  ? { customInstructions: customInstructions.trim() }
-                  : {}),
-              });
-              if (res.compacted && res.entry) {
-                const afterTokens =
-                  res.estimatedContextTokens ??
-                  res.entry.tokensAfter ??
-                  rec.summary.contextUsedTokens;
-                const dividerMsg: ChatMessageItem = {
-                  id: `msg-compact-${crypto.randomUUID().slice(0, 8)}`,
-                  parentId: rec.summary.leafId,
-                  role: "system",
-                  content: res.entry.summary ?? "",
-                  compaction: {
-                    status: "done",
-                    reason: "manual",
-                    ...(res.entry.summary ? { summary: res.entry.summary } : {}),
+        if (rec.compacting || this.peers.active(sessionId)) return { ok: false, compacted: false, summary: "Conversation is busy." };
+        rec.compacting = true;
+        try {
+          if (this.sidecar.getStatus().state === "ready") {
+            const remoteSid = rec.remoteSessionId ?? (await this.ensureRemoteSession(rec));
+            if (remoteSid) {
+              try {
+                const res = await this.sidecar.request<{
+                  readonly compacted: boolean;
+                  readonly estimatedContextTokens?: number;
+                  readonly entry?: {
+                    readonly summary?: string;
+                    readonly tokensBefore?: number;
+                    readonly tokensAfter?: number;
+                    readonly summaryVersion?: number;
+                  } | null;
+                }>("session.compact", {
+                  sessionId: remoteSid,
+                  ...(customInstructions?.trim()
+                    ? { customInstructions: customInstructions.trim() }
+                    : {}),
+                });
+                if (res.compacted && res.entry) {
+                  const afterTokens =
+                    res.estimatedContextTokens ??
+                    res.entry.tokensAfter ??
+                    rec.summary.contextUsedTokens;
+                  const dividerMsg: ChatMessageItem = {
+                    id: `msg-compact-${crypto.randomUUID().slice(0, 8)}`,
+                    parentId: rec.summary.leafId,
+                    role: "system",
+                    content: res.entry.summary ?? "",
+                    compaction: {
+                      status: "done",
+                      reason: "manual",
+                      ...(res.entry.summary ? { summary: res.entry.summary } : {}),
+                      ...(res.entry.tokensBefore !== undefined
+                        ? { tokensBefore: res.entry.tokensBefore }
+                        : {}),
+                      tokensAfter: afterTokens,
+                      ...(res.entry.summaryVersion !== undefined
+                        ? { summaryVersion: res.entry.summaryVersion }
+                        : {}),
+                      ...(customInstructions?.trim()
+                        ? { customInstructions: customInstructions.trim() }
+                        : {}),
+                    },
+                    createdAt: Date.now(),
+                  };
+                  rec.messages.push(dividerMsg);
+                  rec.summary = {
+                    ...rec.summary,
+                    leafId: dividerMsg.id,
+                    messageCount: rec.messages.length,
+                    contextUsedTokens: afterTokens,
+                    updatedAt: Date.now(),
+                  };
+                  this.schedulePersistSessions();
+                  this.emitEvent({
+                    type: "session:message",
+                    payload: { sessionId, message: dividerMsg },
+                  });
+                  this.emitEvent({ type: "session:updated", payload: { session: rec.summary } });
+                  return {
+                    ok: true,
+                    compacted: true,
+                    summary: `Compacted ${res.entry.tokensBefore ?? 0} -> ${afterTokens} tokens.`,
                     ...(res.entry.tokensBefore !== undefined
                       ? { tokensBefore: res.entry.tokensBefore }
                       : {}),
                     tokensAfter: afterTokens,
-                    ...(res.entry.summaryVersion !== undefined
-                      ? { summaryVersion: res.entry.summaryVersion }
-                      : {}),
-                    ...(customInstructions?.trim()
-                      ? { customInstructions: customInstructions.trim() }
-                      : {}),
-                  },
-                  createdAt: Date.now(),
-                };
-                rec.messages.push(dividerMsg);
-                rec.summary = {
-                  ...rec.summary,
-                  leafId: dividerMsg.id,
-                  messageCount: rec.messages.length,
-                  contextUsedTokens: afterTokens,
-                  updatedAt: Date.now(),
-                };
-                this.schedulePersistSessions();
-                this.emitEvent({
-                  type: "session:message",
-                  payload: { sessionId, message: dividerMsg },
-                });
-                this.emitEvent({ type: "session:updated", payload: { session: rec.summary } });
-                return {
-                  ok: true,
-                  compacted: true,
-                  summary: `Compacted ${res.entry.tokensBefore ?? 0} -> ${afterTokens} tokens.`,
-                  ...(res.entry.tokensBefore !== undefined
-                    ? { tokensBefore: res.entry.tokensBefore }
-                    : {}),
-                  tokensAfter: afterTokens,
-                };
+                  };
+                }
+              } catch {
+                // Fall through cleanly if session has zero messages yet
               }
-            } catch {
-              // Fall through cleanly if session has zero messages yet
             }
           }
-        }
 
-        return { ok: true, compacted: false, summary: "No older turns needed compaction." };
+          return { ok: true, compacted: false, summary: "No older turns needed compaction." };
+        } finally {
+          rec.compacting = false;
+          this.peers.wake(sessionId);
+        }
       },
 
       "quickEntry.submit": async ({ prompt }) => {
@@ -5323,6 +5549,8 @@ class DesktopMainRuntime {
 
       "session.setWorkspace": async ({ sessionId, projectId, cwd }) => {
         const rec = this.getSessionOrThrow(sessionId);
+        if (this.peers.active(sessionId)) throw new Error("Stop the current task before moving this conversation.");
+        this.peers.detach(sessionId);
         const project = projectId
           ? this.workspace.listProjects().find((p) => p.id === projectId)
           : undefined;
@@ -5340,6 +5568,8 @@ class DesktopMainRuntime {
           ...rec.summary,
           projectId: project?.id ?? "",
           cwd: nextCwd,
+          ...resolveSessionRouting(this.workspace.getSettings(), project?.id ?? "",
+            rec.summary.groupSource === "inherited" ? undefined : rec.summary.groupId),
           updatedAt: Date.now(),
         };
         this.schedulePersistSessions();
@@ -5349,25 +5579,18 @@ class DesktopMainRuntime {
 
       "session.setGroup": async ({ sessionId, groupId }) => {
         const rec = this.getSessionOrThrow(sessionId);
-        const routing = this.workspace.getSettings().routing;
-        const pinnedEp = groupId.startsWith("model/")
-          ? routing.endpoints.find((e) => `model/${e.id}` === groupId)
-          : undefined;
-        const modelLabel = pinnedEp?.model ?? groupId;
-        const contextWindowTokens = resolveRoutingGroupContextWindow(routing, groupId);
+        const selection = groupId.trim();
+        if (!selection) throw new Error("A model or routing group is required.");
+        await this.pendingRemoteSessions.get(sessionId);
+        if (this.sidecar.getStatus().state === "ready" && rec.remoteSessionId) {
+          await this.sidecar.request("router.setGroup", { sessionId: rec.remoteSessionId, groupId: selection });
+        }
         rec.summary = {
           ...rec.summary,
-          groupId,
-          model: modelLabel,
-          contextWindowTokens,
+          ...resolveSessionRouting(this.workspace.getSettings(), rec.summary.projectId, selection),
           updatedAt: Date.now(),
         };
         this.schedulePersistSessions();
-        if (this.sidecar.getStatus().state === "ready" && rec.remoteSessionId) {
-          await this.sidecar
-            .request("router.setGroup", { sessionId: rec.remoteSessionId, groupId })
-            .catch(() => undefined);
-        }
         this.emitEvent({ type: "session:updated", payload: { session: rec.summary } });
         return rec.summary;
       },
@@ -5447,6 +5670,7 @@ class DesktopMainRuntime {
       "session.respondApproval": ({ requestId, decision }) => {
         const pending = this.pendingApprovals.get(requestId);
         if (!pending) return { ok: false };
+        if (pending.item.oneTimeOnly && decision === "acceptForSession") return { ok: false };
         this.pendingApprovals.delete(requestId);
         pending.resolve(decision);
         this.emitEvent({
@@ -5598,22 +5822,7 @@ class DesktopMainRuntime {
 
       "router.getConfig": () => this.workspace.getPublicSettings().routing,
       "router.updateConfig": async ({ routing }) => {
-        const updatedRouting = this.workspace.updateRoutingConfig(routing);
-        let sessionsMutated = false;
-        for (const rec of this.sessions.values()) {
-          const nextWin = resolveRoutingGroupContextWindow(
-            updatedRouting,
-            rec.summary.groupId || updatedRouting.activeGroupId,
-          );
-          if (rec.summary.contextWindowTokens !== nextWin) {
-            rec.summary = { ...rec.summary, contextWindowTokens: nextWin };
-            sessionsMutated = true;
-            this.emitEvent({ type: "session:updated", payload: { session: rec.summary } });
-          }
-        }
-        if (sessionsMutated) {
-          this.schedulePersistSessions();
-        }
+        this.workspace.updateRoutingConfig(routing);
         await this.syncRouterToEngine();
         return this.workspace.getPublicSettings().routing;
       },
@@ -5720,6 +5929,8 @@ class DesktopMainRuntime {
         this.workspace.updateSettings(patch);
         if (patch.routing) {
           await this.syncRouterToEngine();
+        } else if (patch.projectOverrides) {
+          await this.refreshSessionRouting();
         }
         if (patch.execution) {
           await this.pushExecutionPolicyToActiveSessions();
@@ -5776,11 +5987,13 @@ class DesktopMainRuntime {
         this.workspace.getEffectiveProjectSettings(projectId),
       "settings.updateProjectOverride": async ({ override }) => {
         this.workspace.updateProjectOverride(override);
+        await this.refreshSessionRouting();
         await this.pushExecutionPolicyToActiveSessions();
         return this.workspace.getPublicSettings();
       },
       "settings.resetProjectOverride": async ({ projectId }) => {
         this.workspace.resetProjectOverride(projectId);
+        await this.refreshSessionRouting();
         await this.pushExecutionPolicyToActiveSessions();
         return this.workspace.getPublicSettings();
       },
@@ -5909,12 +6122,11 @@ class DesktopMainRuntime {
           return { actions: [], slots: [], mascots: [] };
         }
         try {
-          const rec = sessionId ? this.sessions.get(sessionId) : undefined;
+          const target = await this.resolvePluginSession(sessionId);
+          if (!target) return { actions: [], slots: [], mascots: [] };
           const res = await this.sidecar.request<
             import("../shared/contracts.js").DesktopRpcMap["plugins.listComposerActions"]["result"]
-          >("plugins.listComposerActions", {
-            ...(rec?.remoteSessionId ? { sessionId: rec.remoteSessionId } : {}),
-          });
+          >("plugins.listComposerActions", { sessionId: target.remoteId });
           return {
             actions: res.actions ?? [],
             slots: res.slots ?? [],
@@ -5929,25 +6141,26 @@ class DesktopMainRuntime {
           return { action: "noop", notice: "Sidecar is not ready." };
         }
         try {
-          const rec = sessionId ? this.sessions.get(sessionId) : undefined;
-          return await this.sidecar.request<{
-            readonly action:
-              | "insert"
-              | "replaceSelection"
-              | "replaceAll"
-              | "setCursor"
-              | "openPanel"
-              | "noop";
-            readonly text?: string;
-            readonly cursor?: number;
-            readonly title?: string;
-            readonly html?: string;
-            readonly notice?: string;
-          }>("plugins.invokeComposerAction", {
-            ...(rec?.remoteSessionId ? { sessionId: rec.remoteSessionId } : {}),
+          const target = await this.resolvePluginSession(sessionId);
+          if (!target || (draft.sessionId !== undefined && draft.sessionId !== target.localId)) {
+            return { action: "noop", notice: "No matching draft session." };
+          }
+          // Plugins compare draft.sessionId to session.getInfo().id. The editor uses the local ID.
+          const result = await this.sidecar.request<
+            import("../shared/contracts.js").DesktopRpcMap["plugins.invokeComposerAction"]["result"]
+          >("plugins.invokeComposerAction", {
+            sessionId: target.remoteId,
             actionId,
-            draft,
+            draft: { ...draft, sessionId: target.remoteId },
           });
+          if (this.sessions.get(target.localId)?.remoteSessionId !== target.remoteId) {
+            return { action: "noop", notice: "Draft session changed." };
+          }
+          if (result.expectedSessionId === undefined) return result;
+          if (result.expectedSessionId !== target.remoteId) {
+            return { action: "noop", notice: "Draft session changed." };
+          }
+          return { ...result, expectedSessionId: target.localId };
         } catch (err) {
           return {
             action: "noop",
@@ -5960,9 +6173,8 @@ class DesktopMainRuntime {
           return { ok: false, error: "Sidecar is not ready." };
         }
         try {
-          const targetRec =
-            (sessionId ? this.sessions.get(sessionId) : undefined) ??
-            (this.activeSessionId ? this.sessions.get(this.activeSessionId) : undefined);
+          const target = await this.resolvePluginSession(sessionId);
+          if (!target) return { ok: false, error: "No matching session." };
           const res = await this.sidecar.request<{
             readonly ok?: boolean;
             readonly result?: unknown;
@@ -5972,7 +6184,7 @@ class DesktopMainRuntime {
             pluginId,
             method,
             ...(payload !== undefined ? { payload } : {}),
-            ...(targetRec?.remoteSessionId ? { sessionId: targetRec.remoteSessionId } : {}),
+            sessionId: target.remoteId,
           });
           const val = res?.result !== undefined ? res.result : res?.value;
           return {
@@ -7228,6 +7440,7 @@ class DesktopMainRuntime {
   }
 
   shutdownSyncCleanup(): void {
+    this.peers.dispose();
     try {
       globalShortcut.unregisterAll();
     } catch {
@@ -7249,6 +7462,7 @@ class DesktopMainRuntime {
   }
 
   async shutdown(): Promise<void> {
+    this.peers.dispose();
     try {
       globalShortcut.unregisterAll();
     } catch {
@@ -7375,7 +7589,7 @@ if (!gotSingleLock) {
   });
 
   app.on("second-instance", () => {
-    const win = BrowserWindow.getAllWindows()[0];
+    const win = BrowserWindow.getAllWindows().find((win) => win.isFocusable());
     if (win && !win.isDestroyed()) {
       if (win.isMinimized()) win.restore();
       if (!win.isVisible()) win.show();
@@ -7406,7 +7620,7 @@ if (!gotSingleLock) {
     }
 
     app.on("activate", () => {
-      const existing = BrowserWindow.getAllWindows()[0];
+      const existing = BrowserWindow.getAllWindows().find((win) => win.isFocusable());
       if (existing && !existing.isDestroyed()) {
         if (!existing.isVisible()) existing.show();
         existing.focus();

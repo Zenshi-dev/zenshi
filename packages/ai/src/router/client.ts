@@ -19,7 +19,7 @@ import {
   type BeforeSendRequestHook,
 } from "./failover.js";
 import { AccountPool } from "./pool.js";
-import { StrategyPlanner } from "./strategies.js";
+import { estimateRequestReservationUsd, StrategyPlanner } from "./strategies.js";
 import { createLocalAwareFetch } from "./transport.js";
 import type {
   ModelEndpoint,
@@ -315,6 +315,37 @@ export class SmartRouter {
     const rawModel = request.model;
     const trimmedModel = rawModel.trim();
 
+    // A pin names exactly one enabled endpoint, even if a stale synthetic group
+    // with the same ID still exists. Never resolve it through the default group.
+    if (trimmedModel.startsWith("model/")) {
+      const id = trimmedModel.slice("model/".length).trim();
+      const endpoint = id ? this.pool.getEndpoint(id) : undefined;
+      if (!endpoint || endpoint.enabled === false) {
+        throw new UnrecognizedModelError(rawModel, this.listValidModelReferences());
+      }
+      if (this.pool.budgetHardBlock &&
+          (endpoint.dailyBudgetUsd !== undefined || endpoint.monthlyBudgetUsd !== undefined)) {
+        const blocked = this.pool.describeBudgetExhaustion(id, estimateRequestReservationUsd(endpoint, request));
+        if (blocked) {
+          return {
+            groupId: trimmedModel,
+            strategy: "direct",
+            selectionReason: `group:${trimmedModel}:budget_exhausted`,
+            candidates: [],
+            decisionSteps: [`Skipped ${id}: ${blocked}`],
+          };
+        }
+      }
+      return {
+        groupId: trimmedModel,
+        strategy: "direct",
+        selectionReason: "direct:endpoint_id",
+        candidates: [endpoint],
+        decisionSteps: [`Direct endpoint match: ${endpoint.id}`],
+        maxAttempts: 1,
+      };
+    }
+
     // 1. Exact routing group match (also supports `auto/<model>` virtual pools directly).
     const directGroup = this.pool.findGroupByReference(trimmedModel);
     if (directGroup) {
@@ -361,7 +392,7 @@ export class SmartRouter {
       };
     }
 
-    // 2. Direct endpoint id match (and `model/<endpoint.id>` in strict mode).
+    // 2. Direct endpoint id match.
     const directEndpoint = this.pool.getEndpoint(trimmedModel);
     if (directEndpoint && directEndpoint.enabled !== false) {
       return {
@@ -372,20 +403,6 @@ export class SmartRouter {
         decisionSteps: [`Direct endpoint match: ${directEndpoint.id}`],
         maxAttempts: 1,
       };
-    }
-    if (strictModelMatch && trimmedModel.startsWith("model/")) {
-      const prefixedId = trimmedModel.slice("model/".length).trim();
-      const prefixedEndpoint = prefixedId ? this.pool.getEndpoint(prefixedId) : undefined;
-      if (prefixedEndpoint && prefixedEndpoint.enabled !== false) {
-        return {
-          groupId: trimmedModel,
-          strategy: "direct",
-          selectionReason: "direct:endpoint_id",
-          candidates: [prefixedEndpoint],
-          decisionSteps: [`Direct endpoint match: ${prefixedEndpoint.id}`],
-          maxAttempts: 1,
-        };
-      }
     }
 
     // 2b. Strict mode: reject unmatched explicit identifier instead of falling back.

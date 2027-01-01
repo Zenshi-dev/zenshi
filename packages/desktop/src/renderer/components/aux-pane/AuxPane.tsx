@@ -75,6 +75,8 @@ export interface AuxPaneProps {
   readonly activeCwd?: string;
   readonly swarm: SwarmOverviewSnapshot;
   readonly subagents: readonly SubagentItem[];
+  readonly subagentSessionTitles?: ReadonlyMap<string, string>;
+  readonly shareAgentsAcrossSessions?: boolean;
   readonly endpoints?: readonly ModelEndpointConfig[];
   readonly streamerMode?: boolean;
   readonly activeSubagentModel?: string;
@@ -231,6 +233,8 @@ export function AuxPane(props: AuxPaneProps) {
     activeCwd,
     swarm,
     subagents,
+    subagentSessionTitles,
+    shareAgentsAcrossSessions = false,
     endpoints = [],
     streamerMode = false,
     activeSubagentModel,
@@ -1374,8 +1378,10 @@ export function AuxPane(props: AuxPaneProps) {
               ) : null}
               {activeTab === "subagents" ? (
                 <SubagentsTab
-                  key={activeSessionId ?? "none"}
+                  key={`${activeSessionId ?? "none"}:${shareAgentsAcrossSessions}`}
                   subagents={subagents}
+                  sessionTitles={subagentSessionTitles}
+                  shareAgentsAcrossSessions={shareAgentsAcrossSessions}
                   endpoints={endpoints}
                   streamerMode={streamerMode}
                   activeSubagentModel={activeSubagentModel}

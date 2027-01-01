@@ -73,6 +73,7 @@ function makeOverlay(overrides: Partial<ComputerOverlayState> = {}): ComputerOve
     accentColor: DEFAULT_COMPUTER_USE_SETTINGS.accentColor,
     usingLabel: "Zenshi is using your computer",
     escLabel: "Esc to stop",
+    escapeRegistered: true,
     pipHidden: false,
     placement: "top-end",
     cursor: { isActive: true, x: 100, y: 200 },
@@ -157,6 +158,9 @@ describe("Computer Use UI (Settings, Approval Card, PIP Badge)", () => {
 
     // Overlay & PIP
     expect(html).toContain("Always hide PIP");
+    expect(html).toContain("Animate screen edges");
+    expect(html).toContain("External scripts may keep running");
+    expect(html).not.toContain("Esc to stop");
     expect(html).toContain('data-testid="computer-pip-preview"');
     expect(html).toContain('data-testid="computer-accent-color-input"');
 
@@ -302,6 +306,25 @@ describe("Computer Use UI (Settings, Approval Card, PIP Badge)", () => {
       ),
     );
     expect(inactiveHtml).toBe("");
+  });
+
+  it("localizes the live action and never advertises an unavailable shortcut", () => {
+    const render = (overlay: ComputerOverlayState) => renderToStaticMarkup(
+      createElement(I18nProvider, { mode: "zh-CN" }, createElement(ComputerUsePipBadge, {
+        overlay,
+        onStop: vi.fn(),
+      })),
+    );
+    const html = render(makeOverlay({ phase: "operating", action: "type_text", escapeRegistered: false }));
+    expect(html).toContain("正在操作");
+    expect(html).toContain("输入文字 · Notes");
+    expect(html).toContain("立即停止");
+    expect(html).not.toContain("Esc");
+    expect(html).not.toContain("aria-keyshortcuts");
+    const thinking = render(makeOverlay({ phase: "thinking", action: "click" }));
+    expect(thinking).toContain("正在思考");
+    expect(thinking).not.toContain("点击");
+    expect(thinking).toContain('aria-keyshortcuts="Escape"');
   });
 
   it("includes computer-use nav entry in SettingsView and renders ComputerUseSettingsTab", () => {

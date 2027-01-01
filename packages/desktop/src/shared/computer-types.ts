@@ -154,6 +154,7 @@ export interface ComputerUseSettings {
   readonly alwaysAllowedAppIds: readonly string[];
   readonly soundMode: ComputerSoundMode;
   readonly alwaysHidePip: boolean;
+  readonly animateOverlay: boolean;
   readonly accentColor: string;
   readonly lockedUseEnabled: boolean;
   readonly appshotsEnabled: boolean;
@@ -168,6 +169,7 @@ export const DEFAULT_COMPUTER_USE_SETTINGS: ComputerUseSettings = {
   alwaysAllowedAppIds: [],
   soundMode: "foregroundClicks",
   alwaysHidePip: false,
+  animateOverlay: true,
   accentColor: "#3a83f7",
   lockedUseEnabled: false,
   appshotsEnabled: false,
@@ -186,14 +188,28 @@ export interface ComputerCursorState {
   readonly y: number;
 }
 
+export type ComputerOverlayPhase =
+  | "idle"
+  | "observing"
+  | "waiting"
+  | "operating"
+  | "thinking"
+  | "stopped"
+  | "ended";
+
 export interface ComputerOverlayState {
   readonly active: boolean;
+  readonly phase?: ComputerOverlayPhase;
+  readonly action?: ComputerActionName;
+  readonly escapeRegistered?: boolean;
+  readonly animate?: boolean;
   readonly sessionId?: string;
   readonly appId?: string;
   readonly appName?: string;
   readonly actionLabel?: string;
   readonly accentColor: string;
   readonly usingLabel: string;
+  readonly customUsingLabel?: string;
   readonly escLabel: string;
   readonly pipHidden: boolean;
   readonly placement: "top-end" | "top-start" | "bottom-end" | "bottom-start";

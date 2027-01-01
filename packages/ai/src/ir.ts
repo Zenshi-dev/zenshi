@@ -131,11 +131,10 @@ export interface GenerationRequest {
    * Enable protocol-adaptive persistent/continuous reasoning:
    * - OpenAI Responses API:
    *   - `"auto"` (default when omitted): starts with hosted `background: true`,
-   *     `reasoning.experimental.persistent`, and hosted `{ type: "clock" }`. On HTTP 400
-   *     rejection of `background`, retries once omitting `background`. On HTTP 400 rejection
-   *     of hosted `clock` or `reasoning.experimental.persistent`, transitions to client-clock
-   *     mode only when a client `clock_sleep`/`sleep` tool is present (otherwise fails loudly
-   *     with `UNSUPPORTED_PERSISTENT_MODE`).
+   *     `reasoning.experimental.persistent`, and hosted `{ type: "clock" }`. Before output,
+   *     an explicit rejection can omit `background`, then try a registered client clock.
+   *     If persistent execution is unavailable, retry once on the same endpoint with the
+   *     configured ordinary effort. This does not change the session preference.
    *   - `"hosted"`: strictly uses hosted persistent reasoning; omits `background` if rejected,
    *     and fails loudly with `UNSUPPORTED_PERSISTENT_MODE` if hosted `clock` or
    *     `reasoning.experimental.persistent` is rejected.
@@ -204,6 +203,8 @@ export interface RouteSelectedEvent {
   readonly dialect: ProtocolDialect;
   readonly strategy?: string;
   readonly attempt: number;
+  /** Use ordinary reasoning for any remaining tool steps of this user request. */
+  readonly persistentReasoningFallback?: true;
   readonly decisionSteps?: readonly string[];
   readonly timestamp: number;
 }

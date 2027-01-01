@@ -49,6 +49,8 @@ import type {
   ToolCallBlock,
 } from "../../../shared/contracts.js";
 import { TurnErrorNoticeCard } from "./TurnErrorNoticeCard.js";
+import { PeerActivity } from "./PeerActivity.js";
+import { peerTimeline, type PeerMailbox } from "../../lib/peer-messages.js";
 import { copyTextToClipboard } from "../../lib/clipboard.js";
 import { formatLocalizedRelativeTime, useI18n } from "../../lib/i18n.js";
 import { formatShortcut } from "../../lib/shortcuts.js";
@@ -82,6 +84,8 @@ import { AgentPulseMatrix, ZenshiInkMark } from "../chrome/TitleBar.js";
 
 export interface ChatCanvasProps {
   readonly session: SessionDetail | null;
+  readonly peerMailbox?: PeerMailbox;
+  readonly onJumpSession?: (sessionId: string) => void;
   readonly userName?: string;
   readonly projectName?: string;
   readonly gitBranch?: string;
@@ -4584,6 +4588,11 @@ function PendingApprovalBanner({
         <span className="truncate font-mono text-[11px] text-zenshi-muted">{item.cwd}</span>
       </div>
 
+      {item.externalDesktopInput && (
+        <p className="mt-2 text-xs leading-relaxed text-zenshi-warning">
+          {isZh ? "此命令可能通过外部脚本控制鼠标或键盘。“立即停止”和 Esc 无法保证终止脚本。" : item.reason}
+        </p>
+      )}
       {item.previewDiff ? (
         <InlineDiffView diff={item.previewDiff} />
       ) : shellCommand ? (
@@ -4610,7 +4619,7 @@ function PendingApprovalBanner({
           >
             {t("approval.decline")}
           </button>
-          <button
+          {!item.oneTimeOnly && <button
             type="button"
             onClick={() => onRespond(item.requestId, "acceptForSession")}
             className="rounded-md border border-zenshi-border px-3 py-1 text-xs font-medium text-zenshi-fg transition-colors duration-150 motion-reduce:transition-none hover:bg-[var(--zenshi-hover)]"
@@ -4618,7 +4627,7 @@ function PendingApprovalBanner({
             {item.approvalScopeLabel
               ? t("approval.allowScope", { scope: item.approvalScopeLabel })
               : t("approval.allowSession")}
-          </button>
+          </button>}
           <button
             type="button"
             onClick={() => onRespond(item.requestId, "accept")}
@@ -5788,6 +5797,8 @@ const STARTER_PROMPTS: readonly string[] = [
 
 export const ChatCanvas = memo(function ChatCanvas({
   session,
+  peerMailbox,
+  onJumpSession,
   userName,
   conversationWidth,
   resolvedTheme = "light",
@@ -6030,6 +6041,7 @@ export const ChatCanvas = memo(function ChatCanvas({
   }, [
     session?.summary.id,
     messageCount,
+    peerMailbox?.snapshot.messages.length,
     lastContentLen,
     lastThinkingLen,
     lastToolsLen,
@@ -6143,6 +6155,10 @@ export const ChatCanvas = memo(function ChatCanvas({
   };
 
   const messages = session?.messages ?? [];
+  const timeline = useMemo(
+    () => peerTimeline(messages, peerMailbox?.snapshot),
+    [messages, peerMailbox?.snapshot],
+  );
   const queuedTurns = session?.queuedTurns ?? [];
   const displayUserName = useMemo(() => {
     const cleaned = (userName ?? "").trim();
@@ -6358,7 +6374,7 @@ export const ChatCanvas = memo(function ChatCanvas({
         </div>
       ) : null}
 
-      {messages.length === 0 ? (
+      {timeline.length === 0 ? (
         <div className="zenshi-stage-enter flex min-h-full flex-1 flex-col px-4 pb-1">
           {/* Optical 32vh Horizon Spacer */}
           <div
@@ -6482,14 +6498,22 @@ export const ChatCanvas = memo(function ChatCanvas({
           ) : null}
 
           <div className="space-y-6">
-            {messages.map((msg, idx) => (
+            {timeline.map((msg) => !("role" in msg) || msg.peer ? (
+              <PeerActivity
+                inline
+                key={`peer:${"role" in msg ? msg.peer?.id : msg.id}`}
+                item={msg}
+                mailbox={peerMailbox}
+                onJumpSession={onJumpSession}
+              />
+            ) : (
               <ChatMessageRow
                 key={msg.id}
                 msg={msg}
-                isLatestMessage={idx === messages.length - 1}
+                isLatestMessage={msg === lastMessage}
                 isActiveStreaming={
                   session?.summary.status === "working" &&
-                  idx === messages.length - 1 &&
+                  msg === lastMessage &&
                   msg.role === "assistant"
                 }
                 copied={copiedMsgId === msg.id}
@@ -6666,7 +6690,7 @@ export const ChatCanvas = memo(function ChatCanvas({
       )}
 
       {/* Semantic Turn-State Bottom Horizon Wash (0 opacity when idle, bound strictly to live turn state) */}
-      {showScrollBottomBtn && messages.length > 0 ? (
+      {showScrollBottomBtn && timeline.length > 0 ? (
         <div className="pointer-events-none sticky inset-x-0 bottom-3 z-20 flex justify-center">
           <button
             type="button"

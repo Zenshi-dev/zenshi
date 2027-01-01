@@ -127,6 +127,54 @@ describe("Issue #96 — core client-clock persistent reasoning tool", () => {
     expect(clientClockReq.persistentReasoningMode).toBe("client-clock");
   });
 
+  it.each([false, true])("#125 scopes ordinary mode to this prompt (pre-registered clock: %s)", async (registeredClock) => {
+    const session = SessionStore.inMemory({ cwd: process.cwd() });
+    const requests: GenerationRequest[] = [];
+    const options = {
+      session,
+      cwd: process.cwd(),
+      model: "gpt-5",
+      prompt: "Check status",
+      ...(registeredClock ? { extraTools: [createPersistentClockSleepTool(Date.now() + 60_000)] } : {}),
+      reasoningEffort: "low" as const,
+      persistentReasoning: true,
+      persistentReasoningDeadline: "2h",
+      persistentReasoningMode: "auto" as const,
+      streamFn: async function* (req: GenerationRequest): AsyncIterable<StreamEvent> {
+        requests.push(req);
+        if (requests.length === 1) {
+          yield {
+            type: "route_selected", reqId: "request", nodeId: "chosen", model: req.model,
+            dialect: "openai-responses", attempt: 1, timestamp: Date.now(), persistentReasoningFallback: true,
+          };
+          yield {
+            type: "tool_call_end", name: CLIENT_CLOCK_SLEEP_TOOL_NAME, id: "clock",
+            argumentsJson: '{"seconds":0}', arguments: { seconds: 0 },
+          };
+          yield { type: "done", stopReason: "tool_use" };
+          return;
+        }
+        yield { type: "text_delta", text: "ok" };
+        yield { type: "done", stopReason: "end_turn" };
+      },
+    };
+    const errors: string[] = [];
+    for await (const event of runAgentLoop(options)) {
+      if (event.type === "tool_execution_end" && event.result.isError) errors.push(event.result.content);
+    }
+    expect(errors[0]).toContain("Unknown tool");
+    expect(requests).toHaveLength(2);
+    const next = requests[1]!;
+    expect(next.reasoningEffort).toBe("low");
+    expect(next.persistentReasoning).toBeUndefined();
+    expect(next.persistentReasoningMode).toBeUndefined();
+    expect(next.persistentReasoningDeadline).toBeUndefined();
+    expect(next.tools?.map((tool) => tool.name)).toEqual(CORE_TOOL_NAMES);
+    for await (const _ of runAgentLoop(options)) { /* drain the next prompt */ }
+    expect(requests[2]!.persistentReasoning).toBe(true);
+    expect(requests[2]!.tools?.some((tool) => tool.name === CLIENT_CLOCK_SLEEP_TOOL_NAME)).toBe(true);
+  });
+
   it("runAgentLoop executes clock_sleep tool calls when persistentReasoning is active", async () => {
     const session = SessionStore.inMemory({ cwd: process.cwd() });
     let turn = 0;

@@ -52,6 +52,7 @@ import {
   type CompactionSummarizer,
   type SessionTreeNode,
 } from "@zenshi/session";
+import { desktopInputGuard, isExternalDesktopInput } from "./desktop-input-guard.js";
 import {
   buildPreApplyUnifiedDiff,
   createPostMutationDiagnosticsGuard,
@@ -115,6 +116,7 @@ import {
   createOrchestrationToolset,
   type BackgroundTaskSnapshot,
   type BrowserInteractionCallback,
+  type ComputerInteractionCallback,
   type OrchestrationToolsetHandle,
   type QuestionInteractionCallback,
   type SubagentTelemetrySnapshot,
@@ -126,6 +128,7 @@ import {
   type WebBackendId,
 } from "./web-tools.js";
 import { createWorkflowExecutionTool } from "./workflow-tool.js";
+import { PEER_BUSY, PeerMessaging, personalTranscript, type PeerBridge, type PeerMessage } from "./peer-messaging.js";
 
 export {
   compactMemoryLines,
@@ -181,6 +184,10 @@ export type {
   BrowserInteractionCallback,
   BrowserToolActionRequest,
   BrowserToolActionResponse,
+  ComputerInteractionCallback,
+  ComputerToolActionName,
+  ComputerToolActionRequest,
+  ComputerToolActionResponse,
   QuestionInteractionCallback,
   QuestionInteractionRequest,
   StructuredQuestionSpec,
@@ -196,6 +203,8 @@ export type ApprovalDecision = "accept" | "acceptForSession" | "decline";
 
 export interface ToolApprovalRequest {
   readonly requestId: string;
+  readonly peerMessageId?: string;
+  readonly externalDesktopInput?: boolean;
   readonly sessionId?: string;
   readonly toolCallId: string;
   readonly toolName: string;
@@ -266,7 +275,7 @@ export interface ExecutionPolicyChangedContext {
   readonly planSummary?: string;
 }
 
-export type ToolApprovalCallback = (request: ToolApprovalRequest) => Promise<ApprovalDecision>;
+export type ToolApprovalCallback = (request: ToolApprovalRequest, signal?: AbortSignal) => Promise<ApprovalDecision>;
 
 export interface SkillSummaryInfo {
   readonly name: string;
@@ -495,6 +504,8 @@ interface LoadedPluginHostAdapter {
     readonly icon?: string;
     readonly placement?: "menu" | "toolbar-left" | "toolbar-right";
     readonly defaultPinned?: boolean;
+    readonly settingsActionId?: string;
+    readonly hideMenuWhenPinned?: boolean;
     readonly shortcut?: string;
     readonly order?: number;
     readonly loadingLabel?: string;
@@ -1177,6 +1188,8 @@ async function loadOptionalLocalPlugins(
                 readonly icon?: string;
                 readonly placement?: "menu" | "toolbar-left" | "toolbar-right";
                 readonly defaultPinned?: boolean;
+                readonly settingsActionId?: string;
+                readonly hideMenuWhenPinned?: boolean;
                 readonly shortcut?: string;
                 readonly order?: number;
                 readonly loadingLabel?: string;
@@ -1608,10 +1621,14 @@ export interface CreateAgentSessionOptions {
   readonly model?: string;
   /** Optional routing group alias overriding `model`. */
   readonly group?: string;
+  /** The supplied route is a server default, so a saved session choice takes precedence. */
+  readonly inheritGroup?: boolean;
   /** Optional path to a durable `.jsonl` session file (opened if existing, else created). */
   readonly sessionFile?: string;
   /** Pre-constructed `SessionStore` (takes precedence over `sessionFile`). */
   readonly session?: SessionStore;
+  /** Reject a conflicting store identity before activating tools or recording a selection. */
+  readonly assertSessionIdentity?: (sessionId: string, filePath: string | null) => void;
   /** Optional extra directories searched by `session_search`. */
   readonly sessionSearchDirs?: readonly string[];
   /** Pre-constructed `@zenshi/ai` `SmartRouter`. */
@@ -1660,6 +1677,8 @@ export interface CreateAgentSessionOptions {
   readonly persistGoalState?: boolean;
   /** Mount high-autonomy orchestration tools (Subagents, Swarm, AskQuestion, Background Tasks, Browser). */
   readonly enableOrchestrationTools?: boolean;
+  /** Optional trusted desktop bridge, available only on an independent main session. */
+  readonly peerMessaging?: PeerBridge;
   /** Live subagent telemetry callback. */
   readonly onSubagentUpdate?: (snapshot: SubagentTelemetrySnapshot) => void;
   /** Bidirectional structured question callback (`ask_question`). */
@@ -1670,6 +1689,8 @@ export interface CreateAgentSessionOptions {
   readonly onSwarmUpdate?: (cwd: string) => void;
   /** Bidirectional built-in browser interaction callback. */
   readonly onBrowserRequest?: BrowserInteractionCallback;
+  /** Opt in to managed desktop actions. The host enforces live settings and approvals. */
+  readonly onComputerRequest?: ComputerInteractionCallback;
   /** Live `todo_list` checklist mutation callback. */
   readonly onTodoUpdate?: (snapshot: TodoSnapshot) => void;
   /** Live standing `/goal` state mutation callback. */
@@ -1756,6 +1777,9 @@ export interface AgentSessionHandle {
     text: string,
     options?: { readonly signal?: AbortSignal; readonly images?: readonly PromptImageInput[] },
   ): AsyncGenerator<AgentEvent, AgentRunSummary, void>;
+  readonly isPeerTurnActive?: boolean;
+  /** Trusted peer delivery bypasses all interactive prompt expansion. */
+  promptPeer?(text: string, peer: PeerMessage): Promise<AgentRunSummary>;
   /** Ask an ephemeral side-question (`/btw`) without mutating session history or interrupting an active turn. */
   askSideQuestion(question: string, options?: { readonly signal?: AbortSignal }): Promise<string>;
   steer(instruction: string, options?: SteerOptions): void;
@@ -1810,6 +1834,8 @@ export interface AgentSessionHandle {
     readonly icon?: string;
     readonly placement?: "menu" | "toolbar-left" | "toolbar-right";
     readonly defaultPinned?: boolean;
+    readonly settingsActionId?: string;
+    readonly hideMenuWhenPinned?: boolean;
     readonly shortcut?: string;
     readonly order?: number;
     readonly loadingLabel?: string;
@@ -1933,7 +1959,9 @@ function inferDefaultRouter(
 
   const telemetry = sharedTelemetry ?? new RouteTelemetryBus();
 
-  if (options.endpoints && options.endpoints.length > 0) {
+  if (options.endpoints !== undefined || (options.group ?? options.model)?.startsWith("model/")) {
+    // An empty catalog or unknown pin must never activate an environment-backed endpoint.
+    const endpoints = options.endpoints ?? [];
     const groups: RoutingGroup[] =
       options.groups && options.groups.length > 0
         ? [...options.groups]
@@ -1941,10 +1969,10 @@ function inferDefaultRouter(
             {
               id: options.group ?? "group/default",
               strategy: "smart",
-              endpointIds: options.endpoints.map((ep) => ep.id),
+              endpointIds: endpoints.map((ep) => ep.id),
             },
           ];
-    const pool = new AccountPool({ endpoints: options.endpoints, groups });
+    const pool = new AccountPool({ endpoints, groups });
     const router = new SmartRouter({
       pool,
       telemetry,
@@ -2187,6 +2215,9 @@ function isMutatingToolInvocation(
   if (toolName === "skill_manage" || toolName === "cronjob_manage") {
     return args["action"] !== "list" && args["action"] !== "get" && args["action"] !== "view";
   }
+  if (toolName === "computer") {
+    return !["list_apps", "list_windows", "get_window", "get_window_state"].includes(String(args["action"]));
+  }
   if (toolName === "browser") {
     const act = typeof args["action"] === "string" ? args["action"] : "";
     return act === "click" || act === "fill" || act === "press";
@@ -2255,6 +2286,7 @@ function createRuntimeExecutionGuard(opts: {
   readonly legacyApprovalPolicy?: "always-proceed" | "ask" | "read-only";
   readonly getExecutionPolicy: () => ExecutionSandboxPolicy | undefined;
   readonly getAutoMemory?: () => boolean;
+  readonly hasDesktopInputGuard?: boolean;
   readonly onApprovalRequest?: ToolApprovalCallback;
 }): ToolGuard {
   const sessionApprovedScopes = new Set<string>();
@@ -2547,6 +2579,8 @@ function createRuntimeExecutionGuard(opts: {
       if ((mode === "request-review" || mode === "strict" || mode === "accept-edits") && mutating) {
         if (ctx.toolName === "bash" && typeof ctx.args["command"] === "string") {
           const cmd = ctx.args["command"];
+          // The final desktop guard asks once for the exact command, including any hook edits.
+          if (opts.hasDesktopInputGuard && isExternalDesktopInput(cmd)) return { action: "allow" };
           const allowedMatch = matchesCommandPattern(cmd, execPolicy?.commandAllowlist);
           if (allowedMatch) {
             return { action: "allow" };
@@ -2729,6 +2763,10 @@ export async function createAgentSession(
   }
 
   const sessionId = session.getHeader().sessionId;
+  options.assertSessionIdentity?.(sessionId, session.getFilePath());
+  const peers = options.peerMessaging && !options.isSubagent && !options.parentSessionId && !session.getHeader().parentSessionId
+    ? new PeerMessaging(options.peerMessaging)
+    : undefined;
   let activeRouter: SmartRouter | undefined;
   let sharedTelemetry: RouteTelemetryBus | undefined;
   let activeModel: string;
@@ -2844,6 +2882,25 @@ export async function createAgentSession(
     activeModel = built.defaultModel;
   }
 
+  // Assistant message models are resolved nodes, not choices. Older sessions can
+  // contain a global refresh after a user pick, so only restore explicit changes.
+  const savedChoice = session.getBranch().findLast(
+    (entry) => entry.kind === "model_change" && entry.reason !== "router.configure",
+  );
+  let inheritsGroup = options.inheritGroup ?? !(options.group || options.model);
+  if (inheritsGroup && savedChoice?.kind === "model_change") {
+    activeModel = savedChoice.model;
+    inheritsGroup = false;
+  } else if (
+    !inheritsGroup && options.sessionFile &&
+    (savedChoice?.kind !== "model_change" || savedChoice.model !== activeModel)
+  ) {
+    await session.appendModelChange({ model: activeModel, reason: "session.create" });
+  }
+
+  let strictSelection = !inheritsGroup && Boolean(
+    options.group || activeModel.startsWith("group/") || activeRouter?.pool.getEndpoint(activeModel),
+  );
   const routerTracksViaBeforeSend = Boolean(
     activeRouter && !options.router,
   );
@@ -2861,7 +2918,12 @@ export async function createAgentSession(
         if (!routerTracksViaBeforeSend) {
           recordModelCall(req.model || currentModelLabel);
         }
-        return activeRouter.stream(req, opts?.signal ? { signal: opts.signal } : undefined);
+        return activeRouter.stream(req, {
+          ...(opts?.signal ? { signal: opts.signal } : {}),
+          // Preserve group strategies and their failover, but don't silently
+          // replace an explicitly selected group after it has been removed.
+          strictModelMatch: strictSelection && req.model === currentModelLabel,
+        });
       };
 
   let currentModelLabel = activeModel;
@@ -2892,6 +2954,7 @@ export async function createAgentSession(
           ctx.toolName === "write" ||
           ctx.toolName === "edit" ||
           ctx.toolName === "notebook_edit" ||
+          (ctx.toolName === "computer" && isMutatingToolInvocation(ctx.toolName, ctx.args)) ||
           ctx.toolName === "skill_manage"
         ) {
           return {
@@ -2990,14 +3053,16 @@ export async function createAgentSession(
   const disabledSet = new Set(options.disabledCapabilities ?? []);
 
   const activeAutoMemory = options.autoMemory !== false;
-  const runtimePolicyGuard = createRuntimeExecutionGuard({
+  const runtimePolicyOptions = {
     sessionId,
     workspaceRoot: cwd,
     ...(options.approvalPolicy !== undefined ? { legacyApprovalPolicy: options.approvalPolicy } : {}),
     getExecutionPolicy: () => activeExecutionPolicy,
     getAutoMemory: () => activeAutoMemory,
+    hasDesktopInputGuard: Boolean(options.onComputerRequest),
     ...(options.onApprovalRequest !== undefined ? { onApprovalRequest: options.onApprovalRequest } : {}),
-  });
+  };
+  const runtimePolicyGuard = createRuntimeExecutionGuard(runtimePolicyOptions);
 
   const recentFilesLru = new Map<string, number>();
   const recordRecentWorkspaceFile = (rawPath: unknown): void => {
@@ -3085,10 +3150,31 @@ export async function createAgentSession(
   guardsToCompose.push(runtimePolicyGuard);
   if (lifecycleHooksGuard) guardsToCompose.push(lifecycleHooksGuard);
   guardsToCompose.push(pluginHooksGuard);
+  if (options.onComputerRequest) {
+    guardsToCompose.push(desktopInputGuard(sessionId, options.onApprovalRequest,
+      () => isPlanReadOnlyLocked() || options.approvalPolicy === "read-only"));
+  }
   guardsToCompose.push(checkpoints.createToolGuard());
   guardsToCompose.push(createPostMutationDiagnosticsGuard());
 
-  const effectiveGuard = guardsToCompose.reduce((acc, next) => composeToolGuards(acc, next));
+  const normalGuard = guardsToCompose.reduce((acc, next) => composeToolGuards(acc, next));
+  // Receiver policies apply after any hook argument changes. Peer approvals never share
+  // session-wide grants, and a declined call never reaches checkpoints or execution.
+  const peerGuard = peers && composeToolGuards(
+    { beforeToolCall: (ctx) => peers.checkAccess(ctx, isPlanReadOnlyLocked()) },
+    planLockGuard, options.toolGuard, lifecycleHooksGuard, pluginHooksGuard,
+    // A peer delivery has no interactive desktop turn, even when the user accepted a task.
+    desktopInputGuard(sessionId, undefined, () => true),
+    {
+      beforeToolCall: (ctx) => peers.authorize(ctx, sessionId, isPlanReadOnlyLocked(),
+        (onApprovalRequest) => createRuntimeExecutionGuard({ ...runtimePolicyOptions, onApprovalRequest })),
+    },
+    checkpoints.createToolGuard(), createPostMutationDiagnosticsGuard(),
+  );
+  const effectiveGuard: ToolGuard = peerGuard ? {
+    beforeToolCall: (ctx) => (peers.current ? peerGuard : normalGuard).beforeToolCall?.(ctx),
+    afterToolCall: (ctx) => (peers.current ? peerGuard : normalGuard).afterToolCall?.(ctx),
+  } : normalGuard;
 
   // 2. Assemble Tools (Search, Web, MCP, Knowledge, Workflow, Local Plugins, Orchestration)
   const combinedExtraTools: CoreTool[] = options.extraTools ? [...options.extraTools] : [];
@@ -3685,6 +3771,7 @@ export async function createAgentSession(
         : {}),
       ...(options.onSwarmUpdate ? { onSwarmUpdate: options.onSwarmUpdate } : {}),
       ...(options.onBrowserRequest ? { onBrowserRequest: options.onBrowserRequest } : {}),
+      ...(options.onComputerRequest ? { onComputerRequest: options.onComputerRequest } : {}),
     });
     const swarmToolNames = new Set(["swarm", "post_message", "read_board", "swarm_wait"]);
     for (const ot of orchestrationHandle.tools) {
@@ -3965,6 +4052,13 @@ export async function createAgentSession(
     combinedExtraTools.push(toolSearchTool);
   }
 
+  // Register after the frozen tool_search preview is built. Its live search still sees
+  // the tools, while enabling messaging alone costs zero stable-prefix tokens.
+  // Preserve an existing extension on name conflicts and withhold the capability handshake.
+  const peerMessaging = peers && !peers.tools.some((tool) =>
+    combinedExtraTools.some((existing) => existing.schema.name === tool.schema.name),
+  ) ? peers : undefined;
+  if (peerMessaging) combinedExtraTools.push(...peerMessaging.tools);
   const coreActiveExtraTools = combinedExtraTools.filter((t) => isCoreActiveExtra(t.schema.name));
   const deferredExtraTools = combinedExtraTools.filter((t) => !isCoreActiveExtra(t.schema.name));
 
@@ -4168,7 +4262,7 @@ export async function createAgentSession(
     const blocks = [
       continuityBlock,
       todoStore.formatForPostCompaction(),
-      goalManager.formatForPostCompaction(),
+      peers?.current ? undefined : goalManager.formatForPostCompaction(),
       planBlock,
       skillBlock,
       unlockedToolsBlock,
@@ -4180,6 +4274,7 @@ export async function createAgentSession(
   };
 
   const handleStopGate = async (ctx: StopGateContext): Promise<StopGateDecision | void> => {
+    if (peers?.current) return;
     if (hookRunner) {
       const stopHook = await hookRunner
         .dispatch({
@@ -4305,6 +4400,9 @@ export async function createAgentSession(
     options.staticInstructions,
     discoveredRulesSection,
     skillCatalogSection,
+    options.enableOrchestrationTools && options.onComputerRequest
+      ? "For requested native desktop work, use `computer` via `tool_search`. Never substitute shell input after a denial or stop. Before any external UI automation, explain that managed Stop/Esc cannot reliably halt it and obtain explicit consent."
+      : undefined,
     multiStepExecutionBlock,
     persistentMemoryBlock,
   ]
@@ -4370,9 +4468,13 @@ export async function createAgentSession(
     if (activeRouter) {
       const endpoints = activeRouter.listEndpoints().filter((e) => e.enabled !== false);
       const groups = activeRouter.listGroups();
-      let candidate = groupOrModelId.startsWith("model/")
-        ? endpoints.find((e) => `model/${e.id}` === groupOrModelId)
-        : undefined;
+      if (groupOrModelId.startsWith("model/")) {
+        const pinned = activeRouter.pool.getEndpoint(groupOrModelId.slice("model/".length));
+        return pinned
+          ? pinned.contextWindow ?? inferModelCapabilities(pinned.model, pinned.baseUrl, pinned.dialect).contextWindow
+          : inferModelCapabilities(groupOrModelId).contextWindow;
+      }
+      let candidate = endpoints.find((e) => e.id === groupOrModelId);
       if (!candidate) {
         const matchedGroup = groups.find((g) => g.id === groupOrModelId) ?? groups[0];
         if (matchedGroup) {
@@ -4401,7 +4503,7 @@ export async function createAgentSession(
     model: activeModel,
     session,
     ...(activeRouter !== undefined ? { router: activeRouter } : {}),
-    streamFn: dynamicStreamFn,
+    streamFn: peers ? (req, opts) => dynamicStreamFn(peers.modelRequest(req), opts) : dynamicStreamFn,
     ...(coreActiveExtraTools.length > 0 ? { extraTools: coreActiveExtraTools } : {}),
     ...(deferredExtraTools.length > 0 ? { deferredTools: deferredExtraTools } : {}),
     toolGuard: effectiveGuard,
@@ -4560,10 +4662,12 @@ export async function createAgentSession(
       };
     });
     pluginHostHandle.setSessionMessageSender(async (text) => {
+      if (peerMessaging?.blocksInput) return { queued: false, reason: PEER_BUSY };
       agent.followUp(text);
       return { queued: true };
     });
-    pluginHostHandle.setSessionInfoProvider(async () => {
+    pluginHostHandle.setSessionInfoProvider(async (requestedId) => {
+      if (requestedId !== undefined && requestedId !== sessionId) return undefined;
       const stats = agent.getStats();
       return {
         id: sessionId,
@@ -4584,6 +4688,7 @@ export async function createAgentSession(
       };
     });
     pluginHostHandle.setSessionMessagesProvider(async (msgOpts) => {
+      if (msgOpts?.sessionId !== undefined && msgOpts.sessionId !== sessionId) return [];
       const limit = Math.max(1, Math.min(500, Math.floor(msgOpts?.limit ?? 50)));
       const branch = session.getBranch();
       const messageEntries = branch.filter(
@@ -4616,6 +4721,7 @@ export async function createAgentSession(
       }));
     });
     pluginHostHandle.setSessionSteerer(async (text, steerOpts) => {
+      if (peerMessaging?.blocksInput) return { queued: false, reason: PEER_BUSY };
       agent.steer(text, {
         ...(steerOpts?.interrupt !== undefined ? { interrupt: steerOpts.interrupt } : {}),
         wakeIfIdle: true,
@@ -4699,6 +4805,9 @@ export async function createAgentSession(
 
   const preActivateDeferredForPrompt = (promptText: string, forceMemory = false): void => {
     const toActivate: string[] = [];
+    if (peerMessaging?.matchesIntent(promptText)) {
+      toActivate.push(...peerMessaging.tools.map((tool) => tool.schema.name));
+    }
     if (forceMemory || MEMORY_CUE_RE.test(promptText)) {
       toActivate.push("memory", "session_search");
     }
@@ -4715,6 +4824,12 @@ export async function createAgentSession(
     }
     if (/\bbrowser\b|内置浏览器|set-of-mark|@e\d+|https?:\/\/(?:localhost|127\.0\.0\.1)/i.test(promptText)) {
       toActivate.push("browser");
+    }
+    if (
+      options.onComputerRequest &&
+      /\b(?:computer(?: use)?|control (?:my |the )?desktop|desktop (?:app|window|automation)|(?:inspect|see|look at|capture) (?:my |the )?screen|mouse|keyboard|list_windows|get_window_state|type_text|press_key)\b|电脑操作|操作电脑|电脑控制|控制电脑|桌面(?:应用|操作|窗口|自动化)|(?:查看|看下|看看|截取|点击)(?:我的|当前)?(?:屏幕|窗口)|鼠标|键盘/i.test(promptText)
+    ) {
+      toActivate.push("computer");
     }
     if (/\.ipynb\b|\bnotebook\b|\bjupyter\b/i.test(promptText)) {
       toActivate.push("notebook_edit");
@@ -4743,8 +4858,9 @@ export async function createAgentSession(
   };
 
   const proactiveLoop = new SessionProactiveLoopManager({
-    isBusy: () => agent.isRunning || goalManager.getSnapshot().status === "active",
+    isBusy: () => Boolean(peerMessaging?.blocksInput) || agent.isRunning || goalManager.getSnapshot().status === "active",
     onFirePrompt: (wakeupPrompt) => {
+      if (peerMessaging?.blocksInput) return;
       if (!agent.isRunning) {
         void agent.prompt(wakeupPrompt).catch(() => undefined);
       } else {
@@ -5332,6 +5448,11 @@ export async function createAgentSession(
     }
   };
 
+  const interactiveAgent = (): ZenshiAgent => {
+    if (peerMessaging?.blocksInput) throw new Error(PEER_BUSY);
+    return agent;
+  };
+
   async function runPromptToCompletion(
     text: string,
     opts?: { readonly signal?: AbortSignal; readonly images?: readonly PromptImageInput[] },
@@ -5347,6 +5468,7 @@ export async function createAgentSession(
     text: string,
     opts?: { readonly signal?: AbortSignal; readonly images?: readonly PromptImageInput[] },
   ): AsyncGenerator<AgentEvent, AgentRunSummary, void> {
+    if (peerMessaging?.blocksInput) throw new Error(PEER_BUSY);
     resetMemoryConsolidationFailures?.();
     const prepared = await prepareSlashOrPrompt(text, opts?.signal);
     if (prepared.mode === "local") {
@@ -5486,12 +5608,7 @@ export async function createAgentSession(
           if (shouldLaunchReview) {
             const memTool = combinedExtraTools.find((t) => t.schema.name === "memory");
             if (memTool) {
-              const recentTranscript = session
-                .getBranch()
-                .filter(
-                  (e): e is Extract<typeof e, { kind: "message" }> =>
-                    e.kind === "message" && (e.role === "user" || e.role === "assistant"),
-                )
+              const recentTranscript = personalTranscript(session.getBranch())
                 .slice(-6)
                 .map((e) => {
                   const txt = e.content
@@ -5608,6 +5725,22 @@ export async function createAgentSession(
     cwd,
     promptStream: (text, opts) => runSessionPromptStream(text, opts),
     prompt: (text, opts) => runPromptToCompletion(text, opts),
+    get isPeerTurnActive() { return peerMessaging?.blocksInput ?? false; },
+    ...(peerMessaging ? {
+      promptPeer: async (text: string, peer: PeerMessage) => {
+        if (agent.isRunning || agent.pendingSteeringCount || agent.pendingFollowUpCount) {
+          throw new Error("Receiving session is busy.");
+        }
+        return peerMessaging.run(peer, text, async (frame) => {
+          checkpoints.beginTurn(`Peer ${peer.id}`, session.getLeafId());
+          try {
+            return await agent.prompt(frame);
+          } finally {
+            if (checkpoints.commitTurn()) options.onCheckpointUpdate?.(checkpoints.listCheckpoints());
+          }
+        });
+      },
+    } : {}),
     askSideQuestion: (question, opts) =>
       runEphemeralSideQuestion({
         question,
@@ -5617,11 +5750,11 @@ export async function createAgentSession(
         streamFn: dynamicStreamFn,
         ...(opts?.signal ? { signal: opts.signal } : {}),
       }),
-    steer: (instruction, steerOpts) => agent.steer(instruction, steerOpts),
-    followUp: (instruction) => agent.followUp(instruction),
+    steer: (instruction, steerOpts) => interactiveAgent().steer(instruction, steerOpts),
+    followUp: (instruction) => interactiveAgent().followUp(instruction),
     listQueuedTurns: () => agent.listQueuedTurns(),
     cancelQueuedTurn: (target) => agent.cancelQueuedTurn(target),
-    replaceQueuedTurns: (next) => agent.replaceQueuedTurns(next),
+    replaceQueuedTurns: (next) => interactiveAgent().replaceQueuedTurns(next),
     abort: () => {
       abortedSinceLastPrompt = true;
       agent.abort();
@@ -5674,12 +5807,16 @@ export async function createAgentSession(
     getTree: () => agent.getTree(),
     compact: async (opts) => await agent.compact(opts),
     setModel: async (model, meta) => {
+      inheritsGroup = false;
+      strictSelection = Boolean(meta?.routingGroup || model.startsWith("group/") || activeRouter?.hasModelReference(model));
       currentModelLabel = model;
       agent.setContextWindow(resolveActiveContextWindow(model));
       await agent.setModel(model, meta);
     },
     listGroups: () => (activeRouter ? activeRouter.listGroups() : agent.listRoutingGroups()),
     setGroup: async (groupId: string) => {
+      inheritsGroup = false;
+      strictSelection = true;
       currentModelLabel = groupId;
       agent.setContextWindow(resolveActiveContextWindow(groupId));
       await agent.setModel(groupId, { routingGroup: groupId, reason: "router.setGroup" });
@@ -5720,7 +5857,7 @@ export async function createAgentSession(
         onAfterRequestError: dispatchAfterRequestError,
         onCompactBeforeRetry: compactBeforeRetry,
       });
-      if (activeGroupId && activeGroupId !== agent.model) {
+      if (inheritsGroup && activeGroupId && activeGroupId !== agent.model) {
         currentModelLabel = activeGroupId;
         await agent.setModel(activeGroupId, {
           routingGroup: activeGroupId,
@@ -5744,7 +5881,10 @@ export async function createAgentSession(
       if (!pluginHostHandle) {
         return { action: "noop", notice: "Plugin host not loaded." };
       }
-      return await pluginHostHandle.invokeComposerAction(actionId, draft);
+      if (draft.sessionId !== undefined && draft.sessionId !== sessionId) {
+        return { action: "noop", notice: "Draft belongs to another session." };
+      }
+      return await pluginHostHandle.invokeComposerAction(actionId, { ...draft, sessionId });
     },
     callPluginRpc: async (pluginId, method, payload) => {
       if (!pluginHostHandle) {

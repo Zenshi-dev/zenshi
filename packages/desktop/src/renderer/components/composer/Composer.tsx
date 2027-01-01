@@ -28,6 +28,7 @@ import {
   Plug,
   Plus,
   Search,
+  Send,
   Settings2,
   Shield,
   ShieldCheck,
@@ -53,7 +54,7 @@ import {
   ModelEndpointConfig,
   type PluginMascotContract,
   type PluginUiSlotContract,
-  type PluginUiToastContract,
+  type DesktopRpcMap,
   ProjectWorkspace,
   QueuedTurnItem,
   ReasoningEffort,
@@ -67,9 +68,11 @@ import {
 } from "../../../shared/contracts.js";
 import { useI18n } from "../../lib/i18n.js";
 import { formatEndpointWithProvider } from "../../lib/model-grouping.js";
+import type { PeerTarget } from "../../lib/peer-messages.js";
 import { ModelBrandIcon } from "../common/ModelBrandIcon.js";
 import { PeriodicModelConsole, type ModelPickerViewMode } from "./PeriodicModelConsole.js";
 import {
+  describeRouteSwitch,
   formatCompactionDoneLabel,
   getCompactionBlockReason,
   QuotaVialPopover,
@@ -373,6 +376,7 @@ export function updateThreadDraft(
   sessionId: string,
   text: string,
   attachments?: readonly ConversationAttachment[],
+  editorVersion = 0,
 ): ThreadDraftMap {
   const existing = map[sessionId] ?? EMPTY_DRAFT;
   return {
@@ -382,7 +386,8 @@ export function updateThreadDraft(
       text,
       attachments: attachments ?? existing.attachments,
       updatedAt: Date.now(),
-      version: (existing.version ?? 0) + 1,
+      // A single debounced commit may include many editor revisions.
+      version: Math.max((existing.version ?? 0) + 1, editorVersion),
     },
   };
 }
@@ -405,18 +410,9 @@ export function updateThreadScroll(
 export function clearThreadDraftText(
   map: ThreadDraftMap,
   sessionId: string,
+  editorVersion = 0,
 ): ThreadDraftMap {
-  const existing = map[sessionId] ?? EMPTY_DRAFT;
-  return {
-    ...map,
-    [sessionId]: {
-      ...existing,
-      text: "",
-      attachments: [],
-      updatedAt: Date.now(),
-      version: (existing.version ?? 0) + 1,
-    },
-  };
+  return updateThreadDraft(map, sessionId, "", [], editorVersion);
 }
 
 /**
@@ -461,6 +457,16 @@ export function getDraftSessionIds(map: ThreadDraftMap): ReadonlySet<string> {
 }
 
 // Mid-Turn Steering vs Queue Logic
+
+export function draftHoldReason(waiting: boolean, peerTurn: boolean, isZh: boolean): string | null {
+  if (waiting) return isZh
+    ? "请先处理待确认项或停止当前任务。草稿已保留。"
+    : "Respond to the pending request or stop this turn. Your draft is saved.";
+  if (peerTurn) return isZh
+    ? "正在处理其他会话的消息，请稍后发送。草稿已保留。"
+    : "A conversation message is being processed. Send your draft when it finishes.";
+  return null;
+}
 
 export function resolveSubmissionAction(input: {
   readonly isStreaming: boolean;
@@ -793,13 +799,14 @@ export function resolveAssociatedSettingsAction<
     readonly settingsActionId?: string;
   },
 >(target: T, allActions: readonly T[]): T | null {
-  if (target.settingsActionId) {
-    const explicit = allActions.find(
+  const settingsId = target.settingsActionId?.trim();
+  if (settingsId) {
+    return allActions.find(
       (a) =>
-        a.id === target.settingsActionId ||
-        a.id === `${target.pluginId}:${target.settingsActionId}`,
-    );
-    if (explicit && explicit.id !== target.id) return explicit;
+        a.pluginId === target.pluginId &&
+        a.id !== target.id &&
+        (a.id === settingsId || a.id === `${target.pluginId}:${settingsId}`),
+    ) ?? null;
   }
   const fallback = allActions.find(
     (a) =>
@@ -808,6 +815,12 @@ export function resolveAssociatedSettingsAction<
       /\bsettings\b|设置/i.test(`${a.id} ${a.label}`),
   );
   return fallback ?? null;
+}
+
+export function resolvePluginSlotActionId(slot: Pick<PluginUiSlotContract, "pluginId" | "actionId">) {
+  const id = slot.actionId?.trim();
+  if (!id) return undefined;
+  return id.startsWith(`${slot.pluginId}:`) ? id : `${slot.pluginId}:${id}`;
 }
 
 export function moveQueuedTurn(
@@ -987,6 +1000,7 @@ export interface ComposerProps {
   readonly attachments: readonly ConversationAttachment[];
   readonly slashCommands: readonly SlashCommandItem[];
   readonly contextCandidates: readonly ContextMentionCandidate[];
+  readonly onOpenPeer?: (target: PeerTarget) => void;
   readonly endpoints?: readonly ModelEndpointConfig[];
   readonly routingGroups: readonly RoutingGroupConfig[];
   readonly activeGroupId: string;
@@ -994,6 +1008,7 @@ export interface ComposerProps {
   readonly persistentReasoning?: boolean;
   readonly sendKey?: "enter" | "ctrl-enter";
   readonly isStreaming: boolean;
+  readonly peerTurnActive?: boolean;
   readonly mascotStyle?: MascotCompanionStyle;
   readonly smoothCaret?: boolean;
   readonly reducedMotion?: boolean;
@@ -1006,7 +1021,7 @@ export interface ComposerProps {
   readonly latestRouteTrace?: RouteTraceRecord | null;
   readonly liveStreamSpeed?: { readonly ttftMs?: number; readonly tps?: number } | null;
   readonly midTurnMode: MidTurnMode;
-  readonly onDraftChange: (text: string) => void;
+  readonly onDraftChange: (text: string, editorVersion?: number) => void;
   readonly onAttachmentsChange: (attachments: readonly ConversationAttachment[]) => void;
   readonly onMidTurnModeChange: (mode: MidTurnMode) => void;
   readonly onQueryMentions: (query: string) => void;
@@ -1050,77 +1065,16 @@ export interface ComposerProps {
     server: string,
     uri: string,
   ) => Promise<{ readonly server: string; readonly uri: string; readonly content: string; readonly mimeType?: string } | null>;
-  readonly onListComposerActions?: () => Promise<
-    readonly {
-      readonly id: string;
-      readonly pluginId: string;
-      readonly label: string;
-      readonly tooltip?: string;
-      readonly panelHtml?: string;
-      readonly icon?: string;
-      readonly placement?: "menu" | "toolbar-left" | "toolbar-right";
-      readonly defaultPinned?: boolean;
-      readonly settingsActionId?: string;
-      readonly hideMenuWhenPinned?: boolean;
-      readonly shortcut?: string;
-      readonly order?: number;
-      readonly loadingLabel?: string;
-      readonly allowConcurrent?: boolean;
-    }[]
-  >;
+  readonly pluginComposerActions?: readonly PluginComposerActionItem[];
   readonly onInvokeComposerAction?: (
     actionId: string,
-    draft: {
-      readonly text: string;
-      readonly selectionStart: number;
-      readonly selectionEnd: number;
-      readonly selectedText: string;
-      readonly sessionId?: string;
-      readonly version?: number;
-    },
-  ) => Promise<{
-    readonly action:
-      | "insert"
-      | "replaceSelection"
-      | "replaceAll"
-      | "setCursor"
-      | "openPanel"
-      | "closePanel"
-      | "noop";
-    readonly text?: string;
-    readonly cursor?: number;
-    readonly title?: string;
-    readonly html?: string;
-    readonly notice?: string;
-    readonly expectedSessionId?: string;
-    readonly expectedVersion?: number;
-    readonly panelId?: string;
-    readonly width?: number;
-    readonly height?: number;
-    readonly placement?: "modal" | "popover" | "drawer-right" | "composer-above";
-    readonly closable?: boolean;
-    readonly toast?: PluginUiToastContract;
-  }>;
+    draft: ComposerLiveDraftSnapshot,
+  ) => Promise<DesktopRpcMap["plugins.invokeComposerAction"]["result"]>;
   readonly pluginSlots?: readonly PluginUiSlotContract[];
   readonly pluginMascots?: readonly PluginMascotContract[];
 }
 
-interface PluginComposerActionItem {
-  readonly id: string;
-  readonly pluginId: string;
-  readonly label: string;
-  readonly tooltip?: string;
-  readonly panelHtml?: string;
-  readonly icon?: string;
-  readonly placement?: "menu" | "toolbar-left" | "toolbar-right";
-  readonly defaultPinned?: boolean;
-  readonly settingsActionId?: string;
-  readonly hideMenuWhenPinned?: boolean;
-  readonly shortcut?: string;
-  readonly order?: number;
-  readonly loadingLabel?: string;
-  readonly allowConcurrent?: boolean;
-}
+type PluginComposerActionItem = DesktopRpcMap["plugins.listComposerActions"]["result"]["actions"][number];
 
 const PINNED_COMPOSER_ACTIONS_KEY = "zenshi.pinnedComposerActions";
 const HIDE_MENU_WHEN_PINNED_KEY = "zenshi.composer.hideMenuWhenPinned";
@@ -1346,6 +1300,7 @@ export function Composer({
   attachments,
   slashCommands,
   contextCandidates,
+  onOpenPeer,
   endpoints = [],
   routingGroups,
   activeGroupId,
@@ -1353,6 +1308,7 @@ export function Composer({
   persistentReasoning = false,
   sendKey = "enter",
   isStreaming,
+  peerTurnActive = false,
   mascotStyle = "obsidian",
   smoothCaret = true,
   reducedMotion = false,
@@ -1395,15 +1351,12 @@ export function Composer({
   onCaptureScreenshot,
   onListMcpResources,
   onReadMcpResource,
-  onListComposerActions,
+  pluginComposerActions = [],
   onInvokeComposerAction,
   pluginSlots = [],
   pluginMascots = [],
 }: ComposerProps) {
   const { t, locale } = useI18n();
-  const [pluginComposerActions, setPluginComposerActions] = useState<
-    readonly PluginComposerActionItem[]
-  >([]);
   const [pinnedActionOverrides, setPinnedActionOverrides] = useState<Record<string, boolean>>(() =>
     readPinnedActionOverrides(),
   );
@@ -1428,6 +1381,11 @@ export function Composer({
   });
 
   const activeDraftSessionKey = session?.id ?? "__default__";
+  const waiting = session?.status === "waiting" || Boolean(session && hasPendingApproval);
+  const holdReason = draftHoldReason(waiting, peerTurnActive, locale.startsWith("zh"));
+  const canStop = isStreaming || waiting || peerTurnActive;
+  const canStopRef = useRef(canStop);
+  canStopRef.current = canStop;
 
   const getCurrentDraftVersion = useCallback((): number => {
     return getSessionDraftVersion(draftVersionMapRef.current, activeDraftSessionKey);
@@ -1488,26 +1446,8 @@ export function Composer({
   }, [pinnedContextMenu]);
 
   useEffect(() => {
-    if (!onListComposerActions) {
-      setPluginComposerActions([]);
-      return;
-    }
-    let cancelled = false;
-    void onListComposerActions()
-      .then((list) => {
-        if (!cancelled) {
-          setPluginComposerActions(
-            [...list].sort((a, b) => (a.order ?? 0) - (b.order ?? 0)),
-          );
-        }
-      })
-      .catch(() => {
-        if (!cancelled) setPluginComposerActions([]);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [onListComposerActions, session?.id]);
+    setPinnedContextMenu(null);
+  }, [session?.id]);
 
   const isActionPinned = useCallback(
     (act: PluginComposerActionItem): boolean => {
@@ -1630,7 +1570,7 @@ export function Composer({
     setLocalDraftText(prevText);
     lastSyncedDraftRef.current = prevText;
     publishDraftSnapshot(prevText, prevText.length, prevText.length, nextVersion);
-    onDraftChange(prevText);
+    onDraftChange(prevText, nextVersion);
     requestAnimationFrame(() => {
       const el = textareaRef.current;
       el?.focus();
@@ -1719,6 +1659,10 @@ export function Composer({
       return;
     }
 
+    if (draftSyncTimerRef.current) {
+      clearTimeout(draftSyncTimerRef.current);
+      draftSyncTimerRef.current = null;
+    }
     const nextVersion = bumpDraftVersion();
     pushPluginDraftUndo(pluginUndoStackRef.current, activeDraftSessionKey, {
       previousText: currentText,
@@ -1735,7 +1679,7 @@ export function Composer({
       outcome.nextSelectionEnd,
       nextVersion,
     );
-    onDraftChange(outcome.nextText);
+    onDraftChange(outcome.nextText, nextVersion);
     requestAnimationFrame(() => {
       el?.focus();
       el?.setSelectionRange(outcome.nextSelectionStart, outcome.nextSelectionEnd);
@@ -1930,7 +1874,7 @@ export function Composer({
     setLocalDraftText(next);
     lastSyncedDraftRef.current = next;
     publishDraftSnapshot(next, next.length, next.length, nextVersion);
-    onDraftChange(next);
+    onDraftChange(next, nextVersion);
   };
 
   const scheduleDraftSync = (next: string, selStart?: number, selEnd?: number) => {
@@ -1941,7 +1885,7 @@ export function Composer({
     draftSyncTimerRef.current = setTimeout(() => {
       draftSyncTimerRef.current = null;
       lastSyncedDraftRef.current = next;
-      onDraftChange(next);
+      onDraftChange(next, nextVersion);
     }, 180);
   };
 
@@ -2178,6 +2122,16 @@ export function Composer({
     [effectiveCommands, slashMatch],
   );
 
+  const mentionRecipients = useMemo(() => {
+    const recipients = new Map<string, SessionSummary>();
+    if (mentionMatch && session && !session.archived && onOpenPeer) {
+      for (const peer of sessions) {
+        if (!peer.archived && peer.id !== session.id) recipients.set(`@conversation:${peer.id}`, peer);
+      }
+    }
+    return recipients;
+  }, [Boolean(mentionMatch), sessions, session?.id, session?.archived, onOpenPeer]);
+
   const mergedMentionCandidates = useMemo((): readonly ContextMentionCandidate[] => {
     if (!mentionMatch) return [];
     const seen = new Set<string>();
@@ -2186,6 +2140,15 @@ export function Composer({
     const pushUnique = (item: ContextMentionCandidate) => {
       if (seen.has(item.id)) return;
       seen.add(item.id);
+      if (item.kind === "conversation") {
+        const target = mentionRecipients.get(item.value);
+        if (target) {
+          const project = projects.find((p) => p.id === target.projectId)?.name;
+          const detail = [project, target.id.slice(-6), item.detail].filter(Boolean).join(" · ");
+          combined.push({ ...item, detail });
+          return;
+        }
+      }
       combined.push(item);
     };
 
@@ -2219,7 +2182,7 @@ export function Composer({
         .toLowerCase()
         .includes(q),
     );
-  }, [mentionMatch, contextCandidates, sessions, session?.id, terminals]);
+  }, [mentionMatch, contextCandidates, sessions, session?.id, terminals, projects, mentionRecipients]);
 
   const activePopoverKind: "slash" | "mention" | null =
     slashMatch && filteredSlash.length > 0
@@ -2370,6 +2333,10 @@ export function Composer({
   };
 
   const triggerSubmit = () => {
+    if (holdReason) {
+      if (canSubmit) onNotice?.(holdReason);
+      return;
+    }
     const firstWord = draftText.trim().split(/\s+/)[0]?.toLowerCase() ?? "";
     if (firstWord === "/compact") {
       const compactBlockReason = getCompactionBlockReason({
@@ -2478,14 +2445,14 @@ export function Composer({
     if (sendKey === "ctrl-enter") {
       if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) {
         event.preventDefault();
-        triggerSubmit();
+        if (!event.repeat) triggerSubmit();
       }
       return;
     }
 
     if (event.key === "Enter" && !event.shiftKey) {
       event.preventDefault();
-      triggerSubmit();
+      if (!event.repeat) triggerSubmit();
     }
   };
 
@@ -2553,7 +2520,7 @@ export function Composer({
     if (activeGroupId.startsWith("model/")) {
       return enabledEndpoints.find((e) => `model/${e.id}` === activeGroupId) ?? null;
     }
-    return enabledEndpoints.length === 1 ? (enabledEndpoints[0] ?? null) : null;
+    return null;
   }, [enabledEndpoints, activeGroupId]);
 
   const activeEndpointDisplay = useMemo(
@@ -2562,23 +2529,19 @@ export function Composer({
   );
 
   const activeGroupLabel = useMemo(() => {
-    if (enabledEndpoints.length === 0) {
-      return t("composer.configureModel");
-    }
     if (activeGroupId.startsWith("model/")) {
-      const hit = enabledEndpoints.find((e) => `model/${e.id}` === activeGroupId);
-      if (hit) return formatEndpointWithProvider(hit).combined;
+      if (activeEndpointDisplay) return activeEndpointDisplay.combined;
+      const missing = endpoints.find((ep) => `model/${ep.id}` === activeGroupId);
+      return `${missing?.model ?? activeGroupId} · ${locale.startsWith("zh") ? "不可用" : "Unavailable"}`;
     }
-    if (enabledEndpoints.length === 1) {
-      const activeGroup = routingGroups.find((g) => g.id === activeGroupId);
-      if (activeGroup?.strategy === "orchestrator") {
-        return activeGroup.label;
-      }
-      return formatEndpointWithProvider(enabledEndpoints[0]!).combined;
-    }
-    return routingGroups.find((g) => g.id === activeGroupId)?.label ?? "Smart Auto-Router";
-  }, [enabledEndpoints, routingGroups, activeGroupId, t]);
+    if (enabledEndpoints.length === 0) return t("composer.configureModel");
+    return routingGroups.find((g) => g.id === activeGroupId)?.label ?? activeGroupId;
+  }, [activeEndpointDisplay, endpoints, enabledEndpoints, routingGroups, activeGroupId, locale, t]);
 
+  const switchReason = describeRouteSwitch(latestRouteTrace, locale.startsWith("zh"));
+  const switchedTo = latestRouteTrace?.status === "complete" && switchReason
+    ? latestRouteTrace.targetModel ?? latestRouteTrace.targetNode
+    : undefined;
   const effortBadgeFor = (effort: ReasoningEffort): string => {
     switch (effort) {
       case "none":
@@ -2718,9 +2681,11 @@ export function Composer({
       if (onTranscribeVoice) {
         const res = await onTranscribeVoice(wavB64, locale);
         if (res.ok && res.text.trim().length > 0) {
+          if (draftSessionIdRef.current !== (session?.id ?? null)) return;
           const clean = res.text.trim();
-          const next = draftText.trim() ? `${draftText.trim()} ${clean}` : clean;
-          if (shouldAutoSend && !isStreaming) {
+          const draft = draftTextRef.current.trim();
+          const next = draft ? `${draft} ${clean}` : clean;
+          if (shouldAutoSend && !canStopRef.current) {
             const nextVersion = bumpDraftVersion();
             clearPluginDraftUndoForSession(pluginUndoStackRef.current, activeDraftSessionKey);
             setCanUndoPluginDraft(false);
@@ -2946,21 +2911,21 @@ export function Composer({
             {mergedMentionCandidates.map((item, idx) => {
               const selected = idx === activeIndex;
               const meta = MENTION_CATEGORY_META[item.kind];
+              const recipient = item.kind === "conversation" && mentionRecipients.get(item.value);
               return (
+                <div key={item.id} className="flex items-center" onMouseEnter={() => setActiveIndex(idx)}>
                 <button
-                  key={item.id}
                   type="button"
                   role="option"
                   aria-selected={selected}
-                  onMouseEnter={() => setActiveIndex(idx)}
                   onClick={() => applyMentionSelection(item)}
-                  className={`flex w-full items-center justify-between gap-3 px-3 py-1.5 text-left text-xs transition-colors duration-150 ease-out motion-reduce:transition-none ${
+                  className={`flex min-w-0 flex-1 items-center justify-between gap-3 px-3 py-1.5 text-left text-xs transition-colors duration-150 ease-out motion-reduce:transition-none ${
                     selected ? "bg-[var(--zenshi-fill-muted)] text-zenshi-fg" : "text-zenshi-fg-secondary"
                   }`}
                 >
                   <span className="flex min-w-0 items-center gap-2">
                     <MentionKindIcon kind={item.kind} />
-                    <span className="shrink-0 font-medium text-zenshi-fg">{item.label}</span>
+                    <span className="max-w-[60%] truncate font-medium text-zenshi-fg">{item.label}</span>
                     <span className="truncate font-mono text-[11px] text-zenshi-muted">
                       {item.detail}
                     </span>
@@ -2969,6 +2934,22 @@ export function Composer({
                     {meta.group}
                   </span>
                 </button>
+                {recipient && onOpenPeer && session ? (
+                  <button
+                    type="button"
+                    data-testid="mention-send-message"
+                    aria-label={isZhLocale ? `向 ${recipient.title} 发送消息` : `Send message to ${recipient.title}`}
+                    title={isZhLocale ? "发送消息" : "Send message"}
+                    className="mr-1 inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-zenshi-muted outline-none hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg focus-visible:ring-2 focus-visible:ring-zenshi-primary"
+                    onClick={() => {
+                      setPopoverDismissed(true);
+                      onOpenPeer({ sessionId: session.id, to: recipient.id });
+                    }}
+                  >
+                    <Send className="h-3.5 w-3.5" aria-hidden="true" />
+                  </button>
+                ) : null}
+                </div>
               );
             })}
           </div>
@@ -3001,12 +2982,9 @@ export function Composer({
               className="mb-1.5 flex flex-wrap items-center gap-1.5 px-1"
             >
               {abovePluginSlots.map((slot) => {
-                const matchedAction = slot.actionId
-                  ? pluginComposerActions.find(
-                      (a) => a.id === slot.actionId || a.id === `${slot.pluginId}:${slot.actionId}`,
-                    )
-                  : undefined;
-                const clickable = Boolean(matchedAction || (slot.actionId && onInvokeComposerAction));
+                const actionId = resolvePluginSlotActionId(slot);
+                const matchedAction = pluginComposerActions.find((a) => a.id === actionId);
+                const clickable = Boolean(actionId && onInvokeComposerAction);
                 const toneClass =
                   slot.tone === "primary"
                     ? "border-zenshi-primary/30 bg-zenshi-primary/10 text-zenshi-primary"
@@ -3024,18 +3002,9 @@ export function Composer({
                     data-testid={`composer-slot-${slot.id}`}
                     title={slot.tooltip ?? slot.label}
                     onClick={() => {
-                      if (matchedAction) {
-                        triggerPluginComposerAction(matchedAction);
-                      } else if (slot.actionId && onInvokeComposerAction) {
-                        const targetId = slot.actionId.includes(":")
-                          ? slot.actionId
-                          : `${slot.pluginId}:${slot.actionId}`;
-                        triggerPluginComposerAction({
-                          id: targetId,
-                          pluginId: slot.pluginId,
-                          label: slot.label,
-                        });
-                      }
+                      if (actionId) triggerPluginComposerAction(
+                        matchedAction ?? { id: actionId, pluginId: slot.pluginId, label: slot.label },
+                      );
                     }}
                     className={`inline-flex h-6 items-center gap-1.5 rounded-full border px-2.5 text-[11px] font-medium outline-none transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none ${toneClass}`}
                   >
@@ -3422,7 +3391,7 @@ export function Composer({
                     clearTimeout(draftSyncTimerRef.current);
                     draftSyncTimerRef.current = null;
                     lastSyncedDraftRef.current = draftTextRef.current;
-                    onDraftChange(draftTextRef.current);
+                    onDraftChange(draftTextRef.current, getCurrentDraftVersion());
                   }
                   if (composerCardRef.current) {
                     composerCardRef.current.style.setProperty("--zenshi-rim-alpha", "0");
@@ -3479,7 +3448,8 @@ export function Composer({
                 onPaste={handlePaste}
                 rows={1}
                 placeholder={
-                  isStreaming ? t("composer.placeholderStreaming") : t("composer.placeholder")
+                  holdReason ? (isZhLocale ? "起草下一条消息…" : "Draft your next message…")
+                    : isStreaming ? t("composer.placeholderStreaming") : t("composer.placeholder")
                 }
                 aria-label="Message composer"
                 data-testid="agent-input-box"
@@ -4039,7 +4009,7 @@ export function Composer({
                     <span
                       className="max-w-56 truncate"
                       data-testid="model-selector-trigger-label"
-                      title={activeGroupLabel}
+                      title={switchedTo ? `${activeGroupLabel} → ${switchedTo} · ${switchReason}` : activeGroupLabel}
                     >
                       {activeEndpointDisplay &&
                       activeEndpointDisplay.provider &&
@@ -4056,6 +4026,7 @@ export function Composer({
                       ) : (
                         activeGroupLabel
                       )}
+                      {switchedTo && <span className="text-zenshi-muted"> → {switchedTo}</span>}
                       {enabledEndpoints.length > 0 && persistentReasoning ? (
                         <span className="ml-1 font-normal text-zenshi-primary">
                           {locale.startsWith("zh") ? "持续" : "Persistent"}
@@ -4230,9 +4201,9 @@ export function Composer({
                   <VoiceMicGlyph className="h-4 w-4" />
                 </button>
 
-                {isStreaming ? (
+                {canStop ? (
                   <div className="ml-0.5 flex items-center gap-1.5">
-                    {canSubmit ? (
+                    {canSubmit && !holdReason ? (
                       <button
                         type="button"
                         onClick={triggerSubmit}
@@ -4259,6 +4230,7 @@ export function Composer({
                     <button
                       type="button"
                       onClick={onAbort}
+                      data-testid="composer-stop-button"
                       aria-label={t("composer.stop")}
                       title={t("composer.stop")}
                       className="inline-flex h-8 w-8 items-center justify-center rounded-full bg-zenshi-fg text-zenshi-card transition-opacity duration-150 ease-out hover:opacity-90 motion-reduce:transition-none"
@@ -4717,12 +4689,9 @@ export function Composer({
               className="mt-1 flex flex-wrap items-center gap-1.5 px-1.5"
             >
               {belowPluginSlots.map((slot) => {
-                const matchedAction = slot.actionId
-                  ? pluginComposerActions.find(
-                      (a) => a.id === slot.actionId || a.id === `${slot.pluginId}:${slot.actionId}`,
-                    )
-                  : undefined;
-                const clickable = Boolean(matchedAction || (slot.actionId && onInvokeComposerAction));
+                const actionId = resolvePluginSlotActionId(slot);
+                const matchedAction = pluginComposerActions.find((a) => a.id === actionId);
+                const clickable = Boolean(actionId && onInvokeComposerAction);
                 const toneClass =
                   slot.tone === "primary"
                     ? "border-zenshi-primary/30 bg-zenshi-primary/10 text-zenshi-primary"
@@ -4740,18 +4709,9 @@ export function Composer({
                     data-testid={`composer-slot-${slot.id}`}
                     title={slot.tooltip ?? slot.label}
                     onClick={() => {
-                      if (matchedAction) {
-                        triggerPluginComposerAction(matchedAction);
-                      } else if (slot.actionId && onInvokeComposerAction) {
-                        const targetId = slot.actionId.includes(":")
-                          ? slot.actionId
-                          : `${slot.pluginId}:${slot.actionId}`;
-                        triggerPluginComposerAction({
-                          id: targetId,
-                          pluginId: slot.pluginId,
-                          label: slot.label,
-                        });
-                      }
+                      if (actionId) triggerPluginComposerAction(
+                        matchedAction ?? { id: actionId, pluginId: slot.pluginId, label: slot.label },
+                      );
                     }}
                     className={`inline-flex h-6 items-center gap-1.5 rounded-full border px-2.5 text-[11px] font-medium outline-none transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none ${toneClass}`}
                   >

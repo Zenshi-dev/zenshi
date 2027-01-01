@@ -1,3 +1,5 @@
+import { AsyncLocalStorage } from "node:async_hooks";
+import { randomUUID } from "node:crypto";
 import { StringDecoder } from "node:string_decoder";
 import type { Readable, Writable } from "node:stream";
 import {
@@ -8,6 +10,7 @@ import {
   type RoutingGroup,
 } from "@zenshi/ai";
 import { buildSessionContext } from "@zenshi/session";
+import { PEER_BUSY, parsePeerMessage } from "./peer-messaging.js";
 import {
   createAgentSession,
   readPersistedPluginConfig,
@@ -16,6 +19,8 @@ import {
   type ApprovalDecision,
   type BrowserToolActionRequest,
   type BrowserToolActionResponse,
+  type ComputerToolActionRequest,
+  type ComputerToolActionResponse,
   type CreateAgentSessionOptions,
   type CreateWebToolsOptions,
   type ExecutionSandboxPolicy,
@@ -82,6 +87,7 @@ const ERR_INTERNAL = -32603;
 
 interface ManagedSession {
   readonly handle: AgentSessionHandle;
+  readonly peerMessaging: boolean;
   readonly unsubscribeEvents: () => void;
   unsubscribeTelemetry?: () => void;
   explicitSubagentModel?: boolean;
@@ -124,6 +130,13 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
   const clientRequestTimeoutMs = options.clientRequestTimeoutMs ?? 120_000;
 
   const sessions = new Map<string, ManagedSession>();
+  // Never borrow the foreground session or a newer prompt's identity for a late tool call.
+  const computerTurns = new AsyncLocalStorage<{
+    sessionId: string;
+    turnId: string;
+    closed: boolean;
+    inputDenied?: boolean;
+  }>();
   let activeSessionId: string | null = null;
   let sharedEndpoints: readonly ModelEndpoint[] | undefined = options.defaultSessionOptions?.endpoints;
   let sharedGroups: readonly RoutingGroup[] | undefined = options.defaultSessionOptions?.groups;
@@ -176,25 +189,39 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
   const sendClientRequest = <T = unknown>(
     method: string,
     params: Record<string, unknown>,
+    signal?: AbortSignal,
   ): Promise<T> => {
+    signal?.throwIfAborted();
     if (output.writableEnded || stopped) {
       return Promise.reject(new Error("RPC client transport closed."));
     }
     const reqId = `srv_${nextServerReqSeq++}`;
-    // Human approvals wait for the user (cancelled only via abort); other calls keep the bounded timeout.
-    const requestTimeoutMs = method.startsWith("approval") ? 24 * 60 * 60 * 1000 : clientRequestTimeoutMs;
+    // A desktop approval can itself take five minutes before native dispatch starts.
+    const requestTimeoutMs = method.startsWith("approval") ? 24 * 60 * 60 * 1000
+      : method === "computer.request" ? (options.clientRequestTimeoutMs ?? 330_000)
+      : clientRequestTimeoutMs;
     return new Promise<T>((resolve, reject) => {
+      const onAbort = () => {
+        const pending = pendingClientCalls.get(reqId);
+        if (!pending) return;
+        pendingClientCalls.delete(reqId);
+        clearTimeout(pending.timer);
+        pending.reject(new Error("Client request cancelled."));
+      };
+      const cleanup = () => signal?.removeEventListener("abort", onAbort);
       const timer = setTimeout(() => {
         pendingClientCalls.delete(reqId);
+        cleanup();
         reject(new Error(`Client request "${method}" timed out after ${requestTimeoutMs}ms.`));
       }, requestTimeoutMs);
       timer.unref();
 
       pendingClientCalls.set(reqId, {
-        resolve: (val) => resolve(val as T),
-        reject,
+        resolve: (val) => { cleanup(); resolve(val as T); },
+        reject: (error) => { cleanup(); reject(error); },
         timer,
       });
+      signal?.addEventListener("abort", onAbort, { once: true });
 
       sendFrame({
         jsonrpc: "2.0",
@@ -218,9 +245,19 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
     }
   };
 
+  const assertSessionIdentity = (id: string, filePath: string | null): void => {
+    const previous = sessions.get(id)?.handle;
+    if (previous && (!filePath || previous.session.getFilePath?.() !== filePath || previous.agent.isRunning)) {
+      throw Object.assign(
+        new Error("Session ID already in use. Duplicate the transcript to create an independent copy."),
+        { rpcCode: ERR_INVALID_PARAMS },
+      );
+    }
+  };
+
   const registerSession = (
     handle: AgentSessionHandle,
-    flags?: { readonly explicitSubagentModel?: boolean; readonly explicitSwarmModel?: boolean },
+    flags?: { readonly explicitSubagentModel?: boolean; readonly explicitSwarmModel?: boolean; readonly peerMessaging?: boolean },
   ): ManagedSession => {
     const unsubscribeEvents = handle.subscribe((event) => {
       sendNotification("session.event", {
@@ -231,6 +268,7 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
 
     const managed: ManagedSession = {
       handle,
+      peerMessaging: flags?.peerMessaging === true && typeof handle.promptPeer === "function",
       unsubscribeEvents,
       ...(flags?.explicitSubagentModel !== undefined
         ? { explicitSubagentModel: flags.explicitSubagentModel }
@@ -262,6 +300,17 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
     return found.handle;
   };
 
+  // Only an omitted ID may target the active session. A stale ID must never select another host.
+  const findPluginSession = (sessionId: unknown = activeSessionId): AgentSessionHandle | undefined =>
+    typeof sessionId === "string" ? sessions.get(sessionId)?.handle : undefined;
+
+  // Check before queue mutation, especially promoteQueued's removal of the original item.
+  const resolveUserInputSession = (params: Record<string, unknown>): AgentSessionHandle => {
+    const handle = resolveSession(params);
+    if (handle.isPeerTurnActive) throw Object.assign(new Error(PEER_BUSY), { rpcCode: ERR_INVALID_REQUEST });
+    return handle;
+  };
+
   const requestClientQuestion = async (
     req: QuestionInteractionRequest,
   ): Promise<Readonly<Record<string, readonly string[]>> | null> => {
@@ -289,11 +338,40 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
     });
   };
 
-  const requestClientApproval = async (req: ToolApprovalRequest): Promise<ApprovalDecision> => {
+  const requestClientComputer = async (
+    req: ComputerToolActionRequest,
+    boundSessionId: string,
+    signal?: AbortSignal,
+  ): Promise<ComputerToolActionResponse> => {
+    const turn = computerTurns.getStore();
+    if (!turn || turn.closed || !boundSessionId || turn.sessionId !== boundSessionId) {
+      throw new Error("Computer Use requires a live interactive prompt.");
+    }
+    const binding = { sessionId: boundSessionId, turnId: turn.turnId };
+    try {
+      const result = await sendClientRequest<ComputerToolActionResponse>("computer.request", { ...req, ...binding }, signal);
+      if (!result.ok && (result.requiresHandoff || result.errorCode === -32001 || result.errorCode === -32002)) {
+        turn.inputDenied = true;
+      }
+      return result;
+    } catch (error) {
+      turn.closed = true;
+      sendNotification("computer.cancel", binding);
+      throw error;
+    }
+  };
+
+  const requestClientApproval = async (req: ToolApprovalRequest, signal?: AbortSignal): Promise<ApprovalDecision> => {
+    const turn = computerTurns.getStore();
+    if (req.externalDesktopInput && (!turn || turn.closed || turn.inputDenied || turn.sessionId !== req.sessionId)) {
+      return "decline";
+    }
     try {
       const res = await sendClientRequest<{ readonly decision?: string }>("approval.request", {
         requestId: req.requestId,
         ...(req.sessionId !== undefined ? { sessionId: req.sessionId } : {}),
+        ...(req.peerMessageId ? { peerMessageId: req.peerMessageId } : {}),
+        ...(req.externalDesktopInput ? { externalDesktopInput: true, computerTurnId: turn?.turnId } : {}),
         toolCallId: req.toolCallId,
         toolName: req.toolName,
         args: req.args,
@@ -303,13 +381,22 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
         ...(req.approvalScopeLabel !== undefined
           ? { approvalScopeLabel: req.approvalScopeLabel }
           : {}),
-      });
+      }, signal);
       const d = res?.decision;
+      if (turn && req.externalDesktopInput && d !== "accept") {
+        // A one-time refusal cannot be retried via a different desktop input path.
+        turn.closed = true;
+        return "decline";
+      }
+      if (turn && req.toolName === "computer" && d !== "accept" && d !== "acceptForSession") {
+        turn.inputDenied = true;
+      }
       if (d === "accept" || d === "acceptForSession" || d === "decline") {
         return d;
       }
       return "decline";
     } catch {
+      if (turn && req.externalDesktopInput) turn.closed = true;
       return "decline";
     }
   };
@@ -413,6 +500,11 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
           params["maxTurns"] >= 1
             ? Math.floor(params["maxTurns"])
             : undefined;
+        const group = typeof params["group"] === "string" ? params["group"].trim() : "";
+        const model = typeof params["model"] === "string" ? params["model"].trim() : "";
+        const sessionDefaults = { ...options.defaultSessionOptions };
+        // An explicit model must outrank the server's group, even on initial creation.
+        if (model) delete sessionDefaults.group;
         const paramEndpoints = Array.isArray(params["endpoints"])
           ? (params["endpoints"] as readonly ModelEndpoint[])
           : sharedEndpoints;
@@ -549,10 +641,34 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
                 onBrowserRequest: (req) => requestClientBrowser(req, sessionBinding.id || undefined),
               }
             : {}),
-          ...options.defaultSessionOptions,
+          ...(params["enableComputerTool"] === true && !params["parentSessionId"] && params["isSubagent"] !== true
+            ? {
+                onComputerRequest: (req, signal) => requestClientComputer(req, sessionBinding.id, signal),
+                onApprovalRequest: requestClientApproval,
+              }
+            : {}),
+          ...sessionDefaults,
+          peerMessaging: params["enablePeerMessaging"] === true && !params["parentSessionId"] && params["isSubagent"] !== true
+            ? {
+                request: async (req, signal) => {
+                  const sessionId = sessionBinding.id;
+                  if (!sessionId || sessions.get(sessionId)?.handle !== handle) {
+                    return { ok: false, error: "Peer sender is no longer connected." };
+                  }
+                  return sendClientRequest("peer.request", { ...req, sessionId }, signal);
+                },
+                approve: async (req, signal) => {
+                  const sessionId = sessionBinding.id;
+                  if (!sessionId || sessions.get(sessionId)?.handle !== handle) return "decline";
+                  return requestClientApproval({ ...req, sessionId }, signal);
+                },
+              }
+            : undefined,
           ...(paramEndpoints !== undefined ? { endpoints: paramEndpoints } : {}),
           ...(paramGroups !== undefined ? { groups: paramGroups } : {}),
-          ...(sharedActiveGroupId !== undefined ? { group: sharedActiveGroupId } : {}),
+          ...(!model && sharedActiveGroupId ? { group: sharedActiveGroupId } : {}),
+          inheritGroup: !group && !model,
+          assertSessionIdentity,
           ...(params["retryPolicy"] && typeof params["retryPolicy"] === "object"
             ? { retryPolicy: params["retryPolicy"] as RetryPolicyConfig }
             : sharedRetryPolicy !== undefined
@@ -565,8 +681,8 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
               ? { auxiliaryEndpointId: sharedAuxiliaryEndpointId }
               : {}),
           ...(typeof params["cwd"] === "string" ? { cwd: params["cwd"] } : {}),
-          ...(typeof params["model"] === "string" ? { model: params["model"] } : {}),
-          ...(typeof params["group"] === "string" ? { group: params["group"] } : {}),
+          ...(model ? { model } : {}),
+          ...(group ? { group } : {}),
           ...(typeof params["sessionFile"] === "string"
             ? { sessionFile: params["sessionFile"] }
             : {}),
@@ -601,9 +717,32 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
               }
             : {}),
         };
+        let catalogAtCreation = sharedEndpoints;
         const handle = await createSession(merged);
+        // A configuration update can arrive while this session is loading,
+        // before router.configure can see it in the registered session list.
+        while (catalogAtCreation !== sharedEndpoints && sharedEndpoints && sharedGroups) {
+          catalogAtCreation = sharedEndpoints;
+          await handle.reconfigureRouter({
+            endpoints: sharedEndpoints,
+            groups: sharedGroups,
+            activeGroupId: sharedActiveGroupId,
+            auxiliaryEndpointId: sharedAuxiliaryEndpointId ?? null,
+            retryPolicy: sharedRetryPolicy ?? null,
+            secretMasker: sharedSecretMasker ?? null,
+          });
+        }
+        // A legacy copy may have the same header ID in a different file. Check
+        // immediately before registration so concurrent opens cannot steal a handle.
+        try {
+          assertSessionIdentity(handle.sessionId, handle.session.getFilePath?.() ?? null);
+        } catch (err) {
+          if (handle !== sessions.get(handle.sessionId)?.handle) await handle.close().catch(() => undefined);
+          throw err;
+        }
         sessionBinding.id = handle.sessionId;
-        registerSession(handle, {
+        const managed = registerSession(handle, {
+          peerMessaging: Boolean(merged.peerMessaging),
           explicitSubagentModel: subagentModel !== undefined,
           explicitSwarmModel: swarmModel !== undefined,
         });
@@ -613,6 +752,7 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
           model: handle.agent.model,
           leafId: handle.session.getLeafId(),
           prefixHash: handle.agent.stablePrefix.prefixHash,
+          ...(managed.peerMessaging ? { peerMessaging: true } : {}),
           ...(typeof handle.getMcpStatus === "function"
             ? { mcpStatus: handle.getMcpStatus() }
             : {}),
@@ -671,6 +811,31 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
       }
 
       case "session.prompt": {
+        if ("peer" in params) {
+          // A delivery must never fall through to the interactive prompt or active session.
+          const sessionId = params["sessionId"];
+          const target = typeof sessionId === "string" ? sessions.get(sessionId) : undefined;
+          const handle = target?.peerMessaging ? target.handle : undefined;
+          const text = params["prompt"];
+          const peer = parsePeerMessage(params["peer"], text);
+          if (!handle?.promptPeer || !peer || typeof text !== "string" || "computerTurnId" in params ||
+              "images" in params || "attachments" in params) {
+            throw Object.assign(new Error("Invalid or disabled peer delivery. Only plain text without slash commands is allowed."), {
+              rpcCode: ERR_INVALID_PARAMS,
+            });
+          }
+          const unsubscribe = handle.subscribe((event) => {
+            if (event.type === "agent_start") {
+              sendNotification("peer.started", { sessionId, id: peer.id, peerMessageId: peer.id });
+              unsubscribe();
+            }
+          });
+          try {
+            return await handle.promptPeer(text, peer);
+          } finally {
+            unsubscribe();
+          }
+        }
         const promptText =
           typeof params["prompt"] === "string"
             ? params["prompt"]
@@ -696,12 +861,20 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
             rpcCode: ERR_INVALID_PARAMS,
           });
         }
-        const handle = resolveSession(params);
-        const summary = await handle.prompt(
-          promptText ?? "",
-          images.length > 0 ? { images } : undefined,
-        );
-        return summary;
+        const handle = resolveUserInputSession(params);
+        const turn = {
+          sessionId: handle.sessionId,
+          turnId: typeof params["computerTurnId"] === "string" ? params["computerTurnId"] : randomUUID(),
+          closed: false,
+        };
+        try {
+          return await computerTurns.run(turn, () => handle.prompt(
+            promptText ?? "",
+            images.length > 0 ? { images } : undefined,
+          ));
+        } finally {
+          turn.closed = true;
+        }
       }
 
       case "session.btw": {
@@ -872,7 +1045,7 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
             rpcCode: ERR_INVALID_PARAMS,
           });
         }
-        const handle = resolveSession(params);
+        const handle = resolveUserInputSession(params);
         handle.steer(effectiveText, {
           ...(params["interrupt"] === true ? { interrupt: true } : {}),
           ...(params["wakeIfIdle"] === true ? { wakeIfIdle: true } : {}),
@@ -891,7 +1064,7 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
             rpcCode: ERR_INVALID_PARAMS,
           });
         }
-        const handle = resolveSession(params);
+        const handle = resolveUserInputSession(params);
         handle.followUp(effectiveText);
         return {
           ok: true,
@@ -908,7 +1081,7 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
             { rpcCode: ERR_INVALID_PARAMS },
           );
         }
-        const handle = resolveSession(params);
+        const handle = resolveUserInputSession(params);
         if (rawText) {
           handle.cancelQueuedTurn({ mode: "queue", text: rawText });
         }
@@ -1013,7 +1186,7 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
       }
 
       case "session.reorderQueued": {
-        const handle = resolveSession(params);
+        const handle = resolveUserInputSession(params);
         if (Array.isArray(params["steering"]) || Array.isArray(params["followUp"])) {
           const next = handle.replaceQueuedTurns({
             ...(Array.isArray(params["steering"])
@@ -1138,7 +1311,7 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
           });
         }
         const handle = resolveSession(params);
-        await handle.setModel(nextModel, { reason: "rpc:session.setModel" });
+        await handle.setModel(nextModel.trim(), { reason: "rpc:session.setModel" });
         return {
           ok: true,
           sessionId: handle.sessionId,
@@ -1178,9 +1351,8 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
             rpcCode: ERR_INVALID_PARAMS,
           });
         }
-        sharedActiveGroupId = groupId;
         const handle = resolveSession(params);
-        await handle.setGroup(groupId);
+        await handle.setGroup(groupId.trim());
         return {
           ok: true,
           sessionId: handle.sessionId,
@@ -1423,17 +1595,11 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
       }
 
       case "plugins.listComposerActions": {
-        const targetSid =
-          typeof params["sessionId"] === "string" && sessions.has(params["sessionId"])
-            ? params["sessionId"]
-            : activeSessionId;
-        const managed =
-          (targetSid && sessions.has(targetSid) ? sessions.get(targetSid) : undefined) ??
-          sessions.values().next().value;
+        const handle = findPluginSession(params["sessionId"]);
         return {
-          actions: managed ? managed.handle.listPluginComposerActions() : [],
-          slots: managed ? managed.handle.listPluginUiSlots() : [],
-          mascots: managed ? managed.handle.listPluginMascots() : [],
+          actions: handle?.listPluginComposerActions() ?? [],
+          slots: handle?.listPluginUiSlots() ?? [],
+          mascots: handle?.listPluginMascots() ?? [],
         };
       }
 
@@ -1446,37 +1612,28 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
         if (!actionId) {
           return { action: "noop", notice: "Missing actionId." };
         }
-        const targetSid =
-          typeof params["sessionId"] === "string" && sessions.has(params["sessionId"])
-            ? params["sessionId"]
-            : activeSessionId;
-        const managed =
-          (targetSid ? sessions.get(targetSid) : undefined) ?? sessions.values().next().value;
-        if (!managed) {
-          return { action: "noop", notice: "No active session." };
+        const handle = findPluginSession(params["sessionId"]);
+        if (!handle) return { action: "noop", notice: "No matching session." };
+        if (rawDraft["sessionId"] !== undefined && rawDraft["sessionId"] !== handle.sessionId) {
+          return { action: "noop", notice: "Draft belongs to another session." };
         }
-        const text = typeof rawDraft["text"] === "string" ? rawDraft["text"] : "";
+        const text = rawDraft["text"];
+        if (typeof text !== "string") return { action: "noop", notice: "Missing draft text." };
         const selectionStart =
           typeof rawDraft["selectionStart"] === "number" ? rawDraft["selectionStart"] : text.length;
         const selectionEnd =
           typeof rawDraft["selectionEnd"] === "number" ? rawDraft["selectionEnd"] : text.length;
-        const selectedText =
-          typeof rawDraft["selectedText"] === "string"
-            ? rawDraft["selectedText"]
-            : text.slice(selectionStart, selectionEnd);
-        const draftSessionId =
-          typeof rawDraft["sessionId"] === "string" ? rawDraft["sessionId"] : undefined;
-        const draftVersion =
-          typeof rawDraft["version"] === "number" && Number.isFinite(rawDraft["version"])
-            ? rawDraft["version"]
-            : undefined;
-        return await managed.handle.invokePluginComposerAction(actionId, {
+        const version = rawDraft["version"];
+        if (version !== undefined && typeof version !== "number") {
+          return { action: "noop", notice: "Invalid draft version." };
+        }
+        return await handle.invokePluginComposerAction(actionId, {
           text,
           selectionStart,
           selectionEnd,
-          selectedText,
-          ...(draftSessionId !== undefined ? { sessionId: draftSessionId } : {}),
-          ...(draftVersion !== undefined ? { version: draftVersion } : {}),
+          selectedText: text.slice(selectionStart, selectionEnd),
+          sessionId: handle.sessionId,
+          ...(version !== undefined ? { version } : {}),
         });
       }
 
@@ -1490,16 +1647,9 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
             { rpcCode: ERR_INVALID_PARAMS },
           );
         }
-        const targetSid =
-          typeof params["sessionId"] === "string" && sessions.has(params["sessionId"])
-            ? params["sessionId"]
-            : activeSessionId;
-        const managed =
-          (targetSid ? sessions.get(targetSid) : undefined) ?? sessions.values().next().value;
-        if (!managed) {
-          return { ok: false, error: "No active session." };
-        }
-        return await managed.handle.callPluginRpc(pluginId, rpcMethod, params["payload"]);
+        const handle = findPluginSession(params["sessionId"]);
+        if (!handle) return { ok: false, error: "No matching session." };
+        return await handle.callPluginRpc(pluginId, rpcMethod, params["payload"]);
       }
 
       case "plugins.getConfig": {

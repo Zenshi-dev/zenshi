@@ -27,6 +27,7 @@ export default defineConfig({
         input: {
           index: path.resolve(rootDir, "src/preload/index.ts"),
           "plugin-view-preload": path.resolve(rootDir, "src/preload/plugin-view-preload.ts"),
+          "computer-overlay": path.resolve(rootDir, "src/preload/computer-overlay.ts"),
         },
         output: {
           format: "cjs",
@@ -55,6 +56,9 @@ export default defineConfig({
             }
             if (id.includes("components/chat/ChatCanvas")) {
               return "chat-canvas";
+            }
+            if (id.includes("components/composer/Composer.tsx")) {
+              return "composer";
             }
             return undefined;
           },

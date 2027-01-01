@@ -7,6 +7,12 @@ import type {
   PluginSettingsPageContract,
 } from "../../../shared/contracts.js";
 import type { ZenshiDesktopClient } from "../../lib/client.js";
+import { useI18n } from "../../lib/i18n.js";
+import {
+  CONFIG_SAVE_TIMEOUT_MS,
+  createPluginConfigSaver,
+  type PluginSaveState,
+} from "../../lib/plugin-config-save.js";
 import { StudioSelect } from "../common/StudioSelect.js";
 
 export interface PluginSettingsPanelProps {
@@ -49,13 +55,29 @@ export function buildSandboxedSettingsHtml(
   var rpcSeq = 0;
   var pendingRpc = Object.create(null);
   var pendingDraft = Object.create(null);
+  var pendingConfig = Object.create(null);
+  var latestConfigCall, confirmedConfigCall;
+  var confirmedConfigSeq = 0;
   window.zenshiPlugin = {
     getProviders: function(){ return Promise.resolve(state.providers.slice()); },
     getConfig: function(){ return Promise.resolve(Object.assign({}, state.config)); },
     setConfig: function(patch){
-      state.config = Object.assign({}, state.config, patch || {});
-      parent.postMessage({ type: "zenshi:plugin-settings:setConfig", patch: patch || {} }, "*");
-      return Promise.resolve(Object.assign({}, state.config));
+      var callId = "config-" + (++rpcSeq) + "-" + Date.now();
+      latestConfigCall = callId;
+      return new Promise(function(resolve, reject){
+        var timer = setTimeout(function(){
+          delete pendingConfig[callId];
+          reject(new Error("Plugin settings save timed out"));
+        }, ${CONFIG_SAVE_TIMEOUT_MS + 1000});
+        pendingConfig[callId] = { resolve: resolve, reject: reject, timer: timer, seq: rpcSeq };
+        try {
+          parent.postMessage({ type: "zenshi:plugin-settings:setConfig", callId: callId, patch: patch || {} }, "*");
+        } catch (error) {
+          clearTimeout(timer);
+          delete pendingConfig[callId];
+          reject(error);
+        }
+      });
     },
     getDraft: function(){
       var callId = "draft-" + (++rpcSeq) + "-" + Date.now();
@@ -130,7 +152,25 @@ export function buildSandboxedSettingsHtml(
   window.addEventListener("message", function(ev){
     var msg = ev.data;
     if (!msg || typeof msg !== "object") return;
-    if (msg.type === "zenshi:plugin-settings:configUpdated" && msg.config) {
+    if (msg.type === "zenshi:plugin-settings:setConfigResult" && ev.source === parent) {
+      var save = pendingConfig[msg.callId];
+      if (!save) return;
+      clearTimeout(save.timer);
+      delete pendingConfig[msg.callId];
+      if (msg.ok !== true || !msg.config) {
+        save.reject(new Error(msg.error || "Plugin settings were not saved"));
+        return;
+      }
+      if (save.seq > confirmedConfigSeq) {
+        confirmedConfigSeq = save.seq;
+        confirmedConfigCall = msg.callId;
+        state.config = Object.assign({}, msg.config);
+      }
+      save.resolve(Object.assign({}, msg.config));
+    }
+    if (msg.type === "zenshi:plugin-settings:configUpdated" && ev.source === parent && msg.config) {
+      if (msg.callId && (msg.callId !== latestConfigCall || msg.callId !== confirmedConfigCall)) return;
+      confirmedConfigCall = undefined;
       state.config = Object.assign({}, msg.config);
       for (var i = 0; i < listeners.length; i++) {
         try { listeners[i](Object.assign({}, state.config)); } catch (e) {}
@@ -174,87 +214,108 @@ export function buildSandboxedSettingsHtml(
   return `<!doctype html><html><head><meta charset="utf-8" />${bridgeScript}</head><body>${rawHtml}</body></html>`;
 }
 
-export function PluginSettingsPanel({
+function usePluginConfig(client: ZenshiDesktopClient, pluginId: string, html?: string) {
+  const [config, setConfig] = useState<Readonly<Record<string, unknown>>>({});
+  const [ready, setReady] = useState(false);
+  const [saveState, setSaveState] = useState<PluginSaveState>("idle");
+  const iframeRef = useRef<HTMLIFrameElement | null>(null);
+  const saver = useRef<ReturnType<typeof createPluginConfigSaver> | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    setReady(false);
+    setSaveState("idle");
+    const current = createPluginConfigSaver({
+      pluginId,
+      write: (patch) => client.invoke("plugins.setConfig", { pluginId, patch }),
+      setState: setSaveState,
+      setConfig,
+      post: (message) => iframeRef.current?.contentWindow?.postMessage(message, "*"),
+    });
+    saver.current = current;
+    const onSave = (ev: MessageEvent) => {
+      if (!iframeRef.current || ev.source !== iframeRef.current.contentWindow) return;
+      const msg = ev.data;
+      if (msg?.type !== "zenshi:plugin-settings:setConfig") return;
+      if (msg.patch && typeof msg.patch === "object" && !Array.isArray(msg.patch)) {
+        current.submit(msg.patch, typeof msg.callId === "string" ? msg.callId : undefined);
+      }
+    };
+    if (html) window.addEventListener("message", onSave);
+    void client.invoke("plugins.getConfig", { pluginId })
+      .then((res) => {
+        if (!cancelled) setConfig(res.config ?? {});
+      })
+      .catch(() => {
+        if (!cancelled) setConfig({});
+      })
+      .finally(() => {
+        if (!cancelled) setReady(true);
+      });
+    return () => {
+      cancelled = true;
+      current.dispose();
+      saver.current = null;
+      window.removeEventListener("message", onSave);
+    };
+  }, [client, pluginId, html]);
+
+  const updateField = (key: string, value: unknown, debounceMs = 0) => {
+    setConfig((prev) => ({ ...prev, [key]: value }));
+    saver.current?.submit({ [key]: value }, undefined, debounceMs);
+  };
+  return { config, ready, saveState, iframeRef, updateField, retry: () => saver.current?.retry() };
+}
+
+function PluginSaveStatus({
+  state,
+  isZh,
+  retry,
+}: {
+  readonly state: PluginSaveState;
+  readonly isZh: boolean;
+  readonly retry: () => void;
+}) {
+  if (state === "idle") return null;
+  if (state === "error") {
+    return (
+      <span role="alert" className="inline-flex shrink-0 items-center gap-1.5 text-xs text-zenshi-danger">
+        {isZh ? "保存失败" : "Save failed"}
+        <button
+          type="button"
+          onClick={retry}
+          className="rounded px-1.5 py-1 text-xs text-zenshi-fg outline-none hover:bg-[var(--zenshi-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--zenshi-focus-ring)]"
+        >
+          {isZh ? "重试" : "Retry"}
+        </button>
+      </span>
+    );
+  }
+  return (
+    <span role="status" className="inline-flex shrink-0 items-center gap-1 text-xs text-zenshi-muted">
+      {state === "saved" ? <Check className="h-3.5 w-3.5" aria-hidden="true" /> : null}
+      {state === "saving" ? (isZh ? "保存中..." : "Saving...") : (isZh ? "已保存" : "Saved")}
+    </span>
+  );
+}
+
+export function PluginSettingsPanel(props: PluginSettingsPanelProps) {
+  return <PluginSettingsEditor key={JSON.stringify([props.page.pluginId, props.page.id])} {...props} />;
+}
+
+function PluginSettingsEditor({
   page,
   providers,
   client,
   isZh,
   onRefreshProviders,
 }: PluginSettingsPanelProps) {
-  const [config, setConfig] = useState<Record<string, unknown>>({});
-  const [loading, setLoading] = useState(true);
-  const [saveState, setSaveState] = useState<"idle" | "saving" | "saved" | "error">("idle");
-  const [saveError, setSaveError] = useState<string | null>(null);
   const [providerSearch, setProviderSearch] = useState("");
-  const iframeRef = useRef<HTMLIFrameElement | null>(null);
-  const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const savedBadgeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  useEffect(() => {
-    let cancelled = false;
-    setLoading(true);
-    setSaveError(null);
-    void client
-      .invoke("plugins.getConfig", { pluginId: page.pluginId })
-      .then((res) => {
-        if (!cancelled) {
-          setConfig({ ...(res.config ?? {}) });
-          setLoading(false);
-        }
-      })
-      .catch(() => {
-        if (!cancelled) {
-          setConfig({});
-          setLoading(false);
-        }
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [client, page.pluginId]);
-
-  useEffect(() => {
-    return () => {
-      if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
-      if (savedBadgeTimerRef.current) clearTimeout(savedBadgeTimerRef.current);
-    };
-  }, []);
-
-  const commitPatch = async (patch: Record<string, unknown>) => {
-    setSaveState("saving");
-    setSaveError(null);
-    try {
-      const res = await client.invoke("plugins.setConfig", {
-        pluginId: page.pluginId,
-        patch,
-      });
-      setConfig({ ...(res.config ?? {}) });
-      if (iframeRef.current?.contentWindow) {
-        iframeRef.current.contentWindow.postMessage(
-          { type: "zenshi:plugin-settings:configUpdated", config: res.config ?? {} },
-          "*",
-        );
-      }
-      setSaveState("saved");
-      if (savedBadgeTimerRef.current) clearTimeout(savedBadgeTimerRef.current);
-      savedBadgeTimerRef.current = setTimeout(() => setSaveState("idle"), 1800);
-    } catch (err) {
-      setSaveState("error");
-      setSaveError(err instanceof Error ? err.message : String(err));
-    }
-  };
-
-  const updateField = (key: string, value: unknown, debounceMs = 0) => {
-    setConfig((prev) => ({ ...prev, [key]: value }));
-    if (debounceMs > 0) {
-      if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
-      saveTimerRef.current = setTimeout(() => {
-        void commitPatch({ [key]: value });
-      }, debounceMs);
-    } else {
-      void commitPatch({ [key]: value });
-    }
-  };
+  const { config, ready, saveState, iframeRef, updateField, retry } = usePluginConfig(
+    client,
+    page.pluginId,
+    page.html,
+  );
 
   useEffect(() => {
     if (!page.html) return;
@@ -262,14 +323,11 @@ export function PluginSettingsPanel({
       if (!iframeRef.current || ev.source !== iframeRef.current.contentWindow) return;
       const msg = ev.data as {
         readonly type?: string;
-        readonly patch?: Record<string, unknown>;
         readonly callId?: string;
         readonly method?: string;
         readonly payload?: unknown;
       } | null;
-      if (msg?.type === "zenshi:plugin-settings:setConfig" && msg.patch && typeof msg.patch === "object") {
-        void commitPatch(msg.patch);
-      } else if (
+      if (
         msg?.type === "zenshi:plugin-settings:rpcCall" &&
         typeof msg.callId === "string" &&
         typeof msg.method === "string"
@@ -334,12 +392,13 @@ export function PluginSettingsPanel({
     return Array.from(grouped.entries());
   }, [page.fields]);
 
+  // Keep the frame mounted during edits. Confirmed changes arrive through postMessage.
   const sandboxedHtml = useMemo(
-    () => (page.html ? buildSandboxedSettingsHtml(page.html, config, providers) : null),
-    [page.html, loading],
+    () => (ready && page.html ? buildSandboxedSettingsHtml(page.html, config, providers) : null),
+    [page.html, ready],
   );
 
-  if (loading) {
+  if (!ready) {
     return (
       <div className="px-2 py-6 text-xs text-zenshi-muted">
         {isZh ? "正在加载插件配置..." : "Loading plugin settings..."}
@@ -359,18 +418,7 @@ export function PluginSettingsPanel({
           ) : null}
         </div>
         <div className="flex items-center gap-2">
-          {saveState === "saving" ? (
-            <span className="text-xs text-zenshi-muted">
-              {isZh ? "保存中..." : "Saving..."}
-            </span>
-          ) : saveState === "saved" ? (
-            <span className="inline-flex items-center gap-1 text-xs font-medium text-zenshi-fg">
-              <Check className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>{isZh ? "已实时生效" : "Applied live"}</span>
-            </span>
-          ) : saveState === "error" && saveError ? (
-            <span className="text-xs text-zenshi-danger">{saveError}</span>
-          ) : null}
+          <PluginSaveStatus state={saveState} isZh={isZh} retry={retry} />
           {onRefreshProviders ? (
             <button
               type="button"
@@ -862,8 +910,12 @@ export interface PluginDockModalProps {
   readonly onClose: () => void;
 }
 
-export function PluginDockModal({
-  open,
+export function PluginDockModal(props: PluginDockModalProps) {
+  if (!props.open || typeof document === "undefined") return null;
+  return <PluginDockContent key={JSON.stringify([props.pluginId, props.panelId])} {...props} />;
+}
+
+function PluginDockContent({
   pluginId,
   title,
   html,
@@ -880,9 +932,8 @@ export function PluginDockModal({
   onToast,
   onClose,
 }: PluginDockModalProps) {
-  const [config, setConfig] = useState<Record<string, unknown>>({});
-  const [ready, setReady] = useState(false);
-  const iframeRef = useRef<HTMLIFrameElement | null>(null);
+  const { isZh } = useI18n();
+  const { config, ready, saveState, iframeRef, retry } = usePluginConfig(client, pluginId, html);
   const onGetDraftRef = useRef(onGetDraft);
   onGetDraftRef.current = onGetDraft;
   const onApplyDraftRef = useRef(onApplyDraft);
@@ -891,30 +942,6 @@ export function PluginDockModal({
   onToastRef.current = onToast;
 
   useEffect(() => {
-    if (!open) return;
-    let cancelled = false;
-    setReady(false);
-    void client
-      .invoke("plugins.getConfig", { pluginId })
-      .then((res) => {
-        if (!cancelled) {
-          setConfig({ ...(res.config ?? {}) });
-          setReady(true);
-        }
-      })
-      .catch(() => {
-        if (!cancelled) {
-          setConfig({});
-          setReady(true);
-        }
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [client, open, pluginId]);
-
-  useEffect(() => {
-    if (!open) return;
     const onKey = (ev: KeyboardEvent) => {
       if (ev.key === "Escape" && closable) {
         ev.preventDefault();
@@ -925,7 +952,6 @@ export function PluginDockModal({
       if (!iframeRef.current || ev.source !== iframeRef.current.contentWindow) return;
       const msg = ev.data as {
         readonly type?: string;
-        readonly patch?: Record<string, unknown>;
         readonly callId?: string;
         readonly method?: string;
         readonly payload?: unknown;
@@ -985,19 +1011,6 @@ export function PluginDockModal({
         });
         return;
       }
-      if (msg.type === "zenshi:plugin-settings:setConfig" && msg.patch && typeof msg.patch === "object") {
-        void client
-          .invoke("plugins.setConfig", { pluginId, patch: msg.patch })
-          .then((res) => {
-            setConfig({ ...(res.config ?? {}) });
-            iframeRef.current?.contentWindow?.postMessage(
-              { type: "zenshi:plugin-settings:configUpdated", config: res.config ?? {} },
-              "*",
-            );
-          })
-          .catch(() => {});
-        return;
-      }
       if (
         msg.type === "zenshi:plugin-settings:rpcCall" &&
         typeof msg.callId === "string" &&
@@ -1042,11 +1055,11 @@ export function PluginDockModal({
       window.removeEventListener("keydown", onKey);
       window.removeEventListener("message", onMessage);
     };
-  }, [client, closable, onClose, open, pluginId, sessionId]);
+  }, [client, closable, onClose, pluginId, sessionId]);
 
   const sandboxedHtml = useMemo(
     () =>
-      open && ready
+      ready
         ? buildSandboxedSettingsHtml(
             html,
             config,
@@ -1054,10 +1067,8 @@ export function PluginDockModal({
             normalizePluginDockDraftSnapshot(onGetDraftRef.current?.(), sessionId),
           )
         : null,
-    [open, ready, html],
+    [ready, html],
   );
-
-  if (!open || typeof document === "undefined") return null;
 
   const clampedWidth =
     typeof width === "number" && Number.isFinite(width)
@@ -1109,7 +1120,8 @@ export function PluginDockModal({
         }}
       >
         <div className="flex shrink-0 items-center justify-between border-b border-zenshi-border px-4 py-3">
-          <h2 className="truncate text-sm font-semibold text-zenshi-fg">{title}</h2>
+          <h2 className="mr-auto truncate pr-2 text-sm font-semibold text-zenshi-fg">{title}</h2>
+          <PluginSaveStatus state={saveState} isZh={isZh} retry={retry} />
           {closable ? (
             <button
               type="button"

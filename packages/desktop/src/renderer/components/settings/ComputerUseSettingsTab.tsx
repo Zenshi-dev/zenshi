@@ -20,6 +20,7 @@ import {
   type ComputerSoundMode,
   type ComputerUseSettings,
 } from "../../../shared/computer-types.js";
+import { computerPhaseLabel } from "../../../shared/computer-overlay.js";
 import { useI18n } from "../../lib/i18n.js";
 
 export interface ComputerUseSettingsTabProps {
@@ -327,7 +328,8 @@ export function ComputerUseSettingsTab({
 
   const previewUsingLabel =
     settings.strings?.usingComputer ?? (isZh ? "Zenshi 正在使用电脑" : "Zenshi is using your computer");
-  const previewEscLabel = settings.strings?.escToCancel ?? (isZh ? "按 Esc 停止" : "Esc to stop");
+  const phase = snapshot?.overlay?.phase ?? (isActive ? "operating" : "idle");
+  const escAvailable = isActive && snapshot?.overlay?.escapeRegistered === true;
 
   return (
     <div className="space-y-6" data-testid="settings-computer-use-view">
@@ -343,8 +345,8 @@ export function ComputerUseSettingsTab({
             </div>
             <p className="mt-1 max-w-[65ch] text-xs text-zenshi-muted">
               {isZh
-                ? "允许智能体在受控权限下查看屏幕状态并操作桌面应用，可随时通过 Esc 键紧急中止。"
-                : "Let agents inspect windows and interact with desktop apps under explicit permissions. Press Esc at any time to stop immediately."}
+                ? "桌面上的「立即停止」只会中止 Zenshi 管理的电脑操作。外部脚本可能继续运行。"
+                : "Stop now ends desktop actions managed by Zenshi. External scripts may keep running."}
             </p>
           </div>
           <div className="flex shrink-0 flex-col items-end gap-1">
@@ -398,8 +400,8 @@ export function ComputerUseSettingsTab({
             label={isZh ? "启用电脑控制" : "Enable Computer Use"}
             description={
               isZh
-                ? "关闭后，所有桌面交互工具调用将被立即拦截。"
-                : "When disabled, all desktop control tool calls are blocked immediately."
+                ? "关闭后，Zenshi 将不再执行受管理的电脑操作。"
+                : "Turn off to prevent Zenshi from running managed desktop actions."
             }
             checked={settings.enabled}
             onChange={(next) => patchSettings({ enabled: next })}
@@ -500,14 +502,23 @@ export function ComputerUseSettingsTab({
         <div className="divide-y divide-zenshi-border rounded-xl border border-zenshi-border bg-zenshi-card">
           <ToggleRow
             testId="computer-always-hide-pip-toggle"
-            label={isZh ? "始终隐藏画中画指示器" : "Always hide PIP"}
+            label={isZh ? "始终隐藏应用内画中画" : "Always hide PIP in Zenshi"}
             description={
               isZh
-                ? "在电脑控制期间默认隐藏右上角悬浮状态胶囊（Esc 紧急停止依然生效）。"
-                : "Keep the floating top-end status badge hidden by default. The Esc emergency stop remains active."
+                ? "桌面状态和「立即停止」按钮仍会显示。"
+                : "The desktop status and Stop now button stay visible."
             }
             checked={settings.alwaysHidePip}
             onChange={(next) => patchSettings({ alwaysHidePip: next })}
+          />
+          <ToggleRow
+            testId="computer-animate-overlay-toggle"
+            label={isZh ? "屏幕边缘流光" : "Animate screen edges"}
+            description={isZh
+              ? "仅在执行操作时流动。关闭或启用减少动态效果后，边缘保持静止。"
+              : "Color moves only during actions. Turn this off or enable reduced motion for a static border."}
+            checked={settings.animateOverlay}
+            onChange={(next) => patchSettings({ animateOverlay: next })}
           />
           <div className="flex flex-wrap items-center justify-between gap-4 px-4 py-3.5">
             <div className="min-w-0">
@@ -573,9 +584,6 @@ export function ComputerUseSettingsTab({
                 aria-hidden="true"
               />
               <span className="font-medium">{previewUsingLabel}</span>
-              <span className="rounded-md bg-[var(--zenshi-fill-subtle)] px-1.5 py-0.5 font-mono text-[11px] text-zenshi-fg-secondary">
-                {previewEscLabel}
-              </span>
             </div>
           </div>
         </div>
@@ -851,8 +859,9 @@ export function ComputerUseSettingsTab({
                 : "bg-[var(--zenshi-fill-subtle)] text-zenshi-muted"
             }`}
           >
-            {isActive ? (isZh ? "运行中" : "Active") : (isZh ? "空闲" : "Idle")}
+            {computerPhaseLabel(phase, isZh)}
           </span>
+          {escAvailable ? <kbd>{isZh ? "按 Esc 停止" : "Esc to stop"}</kbd> : null}
           {windowCount !== null ? (
             <span
               data-testid="computer-windows-count"

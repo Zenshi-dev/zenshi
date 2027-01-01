@@ -387,6 +387,7 @@ export interface RouteCompletePayload {
   readonly reqId: string;
   readonly sessionId?: string;
   readonly targetNode: string;
+  readonly targetModel?: string;
   readonly ttftMs: number;
   readonly durationMs: number;
   readonly usage: DesktopTokenUsage;
@@ -407,6 +408,8 @@ export interface RouteTraceRecord {
   readonly groupId: string;
   readonly strategy: string;
   readonly targetNode?: string;
+  /** Model recorded at request time, even if the endpoint is later edited or removed. */
+  readonly targetModel?: string;
   readonly status: "inflight" | "complete" | "error";
   readonly failovers: number;
   readonly ttftMs?: number;
@@ -687,6 +690,7 @@ export interface SessionCompactionStatus {
 }
 
 export interface ChatMessageItem {
+  readonly peer?: { readonly id: string; readonly from: string; readonly title: string };
   readonly id: string;
   readonly parentId: string | null;
   readonly role: "user" | "assistant" | "system";
@@ -716,6 +720,8 @@ export interface ChatMessageItem {
 export type ApprovalDecisionType = "accept" | "acceptForSession" | "decline";
 
 export interface PendingToolApprovalItem {
+  readonly externalDesktopInput?: boolean;
+  readonly oneTimeOnly?: boolean;
   readonly requestId: string;
   readonly sessionId: string;
   readonly toolCallId: string;
@@ -964,6 +970,7 @@ export function resolveRoutingGroupContextWindow(
     if (pinned) {
       return pinned.contextWindow ?? inferDesktopModelContextWindow(pinned.model, pinned.baseUrl);
     }
+    return inferDesktopModelContextWindow(groupId);
   }
   const group =
     routing.groups.find((g) => g.id === groupId) ??
@@ -1219,6 +1226,8 @@ export interface SessionSummary {
   readonly cwd: string;
   readonly model: string;
   readonly groupId: string;
+  /** Older summaries lack provenance. Keep their recorded selection on restore. */
+  readonly groupSource?: "session" | "inherited";
   readonly reasoningEffort: ReasoningEffort;
   readonly persistentReasoning?: boolean;
   readonly subagentModel?: string;
@@ -1955,6 +1964,25 @@ export interface DesktopSettings {
   readonly projectOverrides: Readonly<Record<string, ProjectSettingsOverride>>;
 }
 
+/** Keep selection separate from the node that served the last request. */
+export function resolveSessionRouting(
+  settings: Pick<DesktopSettings, "routing" | "projectOverrides">,
+  projectId: string,
+  selection?: string,
+): Pick<SessionSummary, "groupId" | "groupSource" | "model" | "contextWindowTokens"> {
+  const { routing, projectOverrides } = settings;
+  const groupId = selection || projectOverrides[projectId]?.activeRoutingGroupId || routing.activeGroupId;
+  const pinned = groupId.startsWith("model/")
+    ? routing.endpoints.find((ep) => `model/${ep.id}` === groupId)
+    : undefined;
+  return {
+    groupId,
+    groupSource: selection ? "session" : "inherited",
+    model: pinned?.model ?? groupId,
+    contextWindowTokens: resolveRoutingGroupContextWindow(routing, groupId),
+  };
+}
+
 export interface EffectiveProjectSettings {
   readonly projectId: string;
   readonly hasOverride: boolean;
@@ -2104,6 +2132,10 @@ export interface DesktopBootstrapPayload {
 // ---------------------------------------------------------------------------
 
 export interface DesktopRpcMap {
+  "peer.manage": {
+    readonly params: import("./peer-messages.js").PeerCommand;
+    readonly result: import("./peer-messages.js").PeerSnapshot;
+  };
   "system.getBootstrap": {
     readonly params: Record<string, never>;
     readonly result: DesktopBootstrapPayload;
@@ -2908,6 +2940,8 @@ export interface DesktopRpcMap {
         readonly icon?: string;
         readonly placement?: "menu" | "toolbar-left" | "toolbar-right";
         readonly defaultPinned?: boolean;
+        readonly settingsActionId?: string;
+        readonly hideMenuWhenPinned?: boolean;
         readonly shortcut?: string;
         readonly order?: number;
         readonly loadingLabel?: string;
@@ -3129,6 +3163,7 @@ export type DesktopRpcResultEnvelope<T = unknown> =
 // ---------------------------------------------------------------------------
 
 export interface DesktopEventMap {
+  readonly "peer:changed": { readonly sessionIds: readonly string[] };
   readonly "window:state": WindowInfo;
   readonly "sidecar:status": SidecarStatusSnapshot;
   readonly "session:updated": { readonly session: SessionSummary };

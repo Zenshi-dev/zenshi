@@ -389,6 +389,8 @@ export type PluginComposerActionPlacement = "menu" | "toolbar-left" | "toolbar-r
 export type PluginPanelPlacement = "modal" | "popover" | "drawer-right" | "composer-above";
 
 export interface PluginComposerDraftSnapshot {
+  /** False on the host's initial placeholder. A synchronized empty draft has `synced: true`. */
+  readonly synced?: boolean;
   readonly text: string;
   readonly selectionStart: number;
   readonly selectionEnd: number;
@@ -487,8 +489,10 @@ export interface PluginUiDraftApplyResult {
 export type PluginUiDraftChangeListener = (draft: PluginComposerDraftSnapshot) => void;
 
 export interface PluginUiDraftFacade {
+  /** Last host snapshot. Composer actions synchronize it before entering `onTrigger`. */
   get(): PluginComposerDraftSnapshot;
   apply(directive: PluginComposerEditDirective): PluginUiDraftApplyResult;
+  /** Observe accepted snapshots and host edits/undo. No initial replay or per-keystroke stream. */
   watch(listener: PluginUiDraftChangeListener): Disposable;
   undo(sessionId?: string): PluginUiDraftApplyResult;
 }
@@ -575,9 +579,9 @@ export interface PluginSessionFacade {
   compact(options?: PluginSessionCompactOptions): Promise<PluginSessionCompactResult>;
   /** Queue a guarded follow-up user message into the active session (e.g. for custom auto-continue plugins). */
   sendMessage?(text: string): Promise<PluginSessionSendMessageResult>;
-  /** Inspect current session metadata, status, and per-provider model call counters. */
+  /** Inspect the current session. A supplied ID must match it or the result is undefined. */
   getInfo?(sessionId?: string): Promise<PluginSessionInfo | undefined>;
-  /** Read recent message snapshots from the session (read-only). */
+  /** Read recent messages from the current session. An unmatched ID returns an empty list. */
   getMessages?(options?: {
     readonly sessionId?: string;
     readonly limit?: number;

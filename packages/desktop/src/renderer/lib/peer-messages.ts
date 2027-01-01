@@ -1,0 +1,144 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { ChatMessageItem, ProjectWorkspace, SessionSummary } from "../../shared/contracts.js";
+import type { PeerCommand, PeerMessage, PeerSnapshot } from "../../shared/peer-messages.js";
+import type { ZenshiDesktopClient } from "./client.js";
+
+export interface PeerTarget {
+  readonly sessionId: string;
+  readonly to?: string;
+  readonly replyTo?: string;
+}
+
+export interface PeerRecipient {
+  readonly id: string;
+  readonly label: string;
+  readonly sameProject: boolean;
+  readonly online: boolean;
+}
+
+export interface PeerMailbox {
+  readonly snapshot: PeerSnapshot;
+  readonly contacts: ReadonlyMap<string, PeerRecipient>;
+  readonly open: (target: PeerTarget) => void;
+  readonly run: (command: PeerCommand) => Promise<void>;
+}
+
+export function peerSessionLabel(session: SessionSummary, projects: readonly ProjectWorkspace[]): string {
+  const project = projects.find((item) => item.id === session.projectId)?.name
+    || session.cwd.split(/[\\/]/).filter(Boolean).at(-1);
+  return [session.title, project, session.id.slice(-6)].filter(Boolean).join(" · ");
+}
+
+export function peerDirectory(
+  snapshot: PeerSnapshot,
+  sessions: readonly SessionSummary[],
+  projects: readonly ProjectWorkspace[],
+): ReadonlyMap<string, PeerRecipient> {
+  const byId = new Map(sessions.map((session) => [session.id, session]));
+  const owner = byId.get(snapshot.sessionId);
+  const contacts = new Map<string, PeerRecipient>();
+  for (const contact of snapshot.contacts) {
+    const session = byId.get(contact.id);
+    if (!session || session.archived || session.id === snapshot.sessionId) continue;
+    contacts.set(session.id, {
+      id: session.id,
+      label: peerSessionLabel(session, projects),
+      sameProject: Boolean(owner?.projectId && owner.projectId === session.projectId),
+      online: contact.online,
+    });
+  }
+  return contacts;
+}
+
+type PeerSend = Extract<PeerCommand, { action: "send" }>;
+
+export function preparePeerSend(input: Omit<PeerSend, "action" | "requestId">, retry?: PeerSend): PeerSend {
+  if (retry && retry.sessionId === input.sessionId && retry.to === input.to && retry.kind === input.kind
+      && retry.message === input.message && retry.replyTo === input.replyTo) return retry;
+  return { ...input, action: "send", requestId: crypto.randomUUID() };
+}
+
+// Match persisted system entries by peer id. Receipts without transcript entries
+// (including held requests and sent messages) keep their place in time.
+export function peerTimeline(
+  chat: readonly ChatMessageItem[],
+  snapshot?: PeerSnapshot,
+): readonly (ChatMessageItem | PeerMessage)[] {
+  if (!snapshot?.messages.length) return chat;
+  const byId = new Map(snapshot.messages.map((message) => [message.id, message]));
+  const persisted = new Set(chat.flatMap((item) => item.peer ? [item.peer.id] : []));
+  const other = snapshot.messages.filter((item) => !persisted.has(item.id));
+  const rows: (ChatMessageItem | PeerMessage)[] = [];
+  let i = 0;
+  for (const item of chat) {
+    while (other[i] && other[i]!.createdAt <= item.createdAt) rows.push(other[i++]!);
+    const match = item.peer && byId.get(item.peer.id);
+    rows.push(match && match.text !== item.content ? { ...match, text: item.content } : match ?? item);
+  }
+  return rows.concat(other.slice(i));
+}
+
+export function hasActivePeerTurn(snapshot: PeerSnapshot | undefined, sessionId: string | null): boolean {
+  return Boolean(snapshot && snapshot.sessionId === sessionId && snapshot.messages.some((message) =>
+    message.to === sessionId && (message.status === "sending" || message.status === "processing"),
+  ));
+}
+
+export function usePeerMailbox(
+  client: ZenshiDesktopClient,
+  activeId: string | null,
+  sessions: readonly SessionSummary[],
+  projects: readonly ProjectWorkspace[],
+) {
+  const [target, setTarget] = useState<PeerTarget | null>(null);
+  const [latest, setLatest] = useState<PeerSnapshot>();
+  const [loadError, setLoadError] = useState<string>();
+  const owner = target && sessions.find((s) => s.id === target.sessionId && !s.archived);
+  const active = sessions.find((s) => s.id === activeId && !s.archived);
+  const sessionId = owner?.id ?? active?.id ?? sessions.find((s) => !s.archived)?.id;
+  const isOpen = target !== null;
+  const sequence = useRef(0);
+  const run = useCallback(async (command: PeerCommand) => {
+    const request = ++sequence.current;
+    const result = await client.invoke("peer.manage", command);
+    if (result?.sessionId !== command.sessionId) throw new Error("PEER_UNAVAILABLE");
+    if (request !== sequence.current) return;
+    setLatest(result);
+    setLoadError(undefined);
+  }, [client]);
+  const refresh = useCallback(() => {
+    if (!sessionId) return;
+    const load = run({ action: "list", sessionId });
+    const request = sequence.current;
+    void load.catch((error: unknown) => {
+      if (sequence.current === request) setLoadError(String(error));
+    });
+  }, [run, sessionId]);
+
+  useEffect(() => {
+    if (target && !owner) setTarget(null);
+  }, [target, owner]);
+  useEffect(() => {
+    if (!sessionId) {
+      setLatest(undefined);
+      return;
+    }
+    setLoadError(undefined);
+    // The snapshot also owns sidebar counts for sessions outside the open chat.
+    const unsubscribe = client.on("peer:changed", refresh);
+    refresh();
+    return () => {
+      ++sequence.current;
+      unsubscribe();
+    };
+  }, [client, sessionId, refresh, isOpen]);
+
+  const mailbox = useMemo<PeerMailbox | undefined>(() => {
+    if (!latest || latest.sessionId !== sessionId) return;
+    return { snapshot: latest, contacts: peerDirectory(latest, sessions, projects), open: setTarget, run };
+  }, [latest, sessionId, sessions, projects, run]);
+  return {
+    target, owner, open: setTarget, mailbox, pending: latest?.pendingBySession,
+    loadError, refresh,
+  };
+}

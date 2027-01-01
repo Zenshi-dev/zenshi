@@ -125,6 +125,17 @@ describe("@ Context mention detection & parsing", () => {
 });
 
 describe("Per-thread draft & scroll position preservation", () => {
+  it("keeps the live revision when committing a debounced draft or clearing it on submit", () => {
+    let drafts = updateThreadDraft(createThreadDraftMap(), "a", "ABC", undefined, 7);
+    expect(getThreadDraft(drafts, "a").version).toBe(7);
+    drafts = updateThreadDraft(drafts, "a", "ABCD", undefined, 8);
+    drafts = updateThreadDraft(drafts, "b", "another draft");
+    expect(getThreadDraft(drafts, "a").version).toBe(8);
+    expect(getThreadDraft(drafts, "b").version).toBe(1);
+    drafts = clearThreadDraftText(drafts, "a", 11);
+    expect(getThreadDraft(drafts, "a")).toMatchObject({ text: "", version: 11 });
+    expect(getThreadDraft(updateThreadDraft(drafts, "a", "next", undefined, 4), "a").version).toBe(12);
+  });
   it("preserves independent text, attachments, and scrollTop across thread switches", () => {
     const imgAttachment: ConversationAttachment = {
       id: "att-1",

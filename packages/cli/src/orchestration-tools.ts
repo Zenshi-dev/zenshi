@@ -213,6 +213,7 @@ export interface ComputerToolActionResponse {
 
 export type ComputerInteractionCallback = (
   request: ComputerToolActionRequest,
+  signal?: AbortSignal,
 ) => Promise<ComputerToolActionResponse>;
 
 export interface OrchestrationToolsetOptions {
@@ -420,6 +421,7 @@ async function loadSwarmBundle(): Promise<LazySwarmModule | null> {
  * - `manage_background_task` (real background daemon processes with live logs)
  * - `swarm`, `post_message`, `read_board`, `swarm_wait` (Git-worktree multi-agent colony)
  * - `browser` (interactive built-in browser automation when connected to Desktop)
+ * - `computer` (opt-in native desktop observation and input)
  */
 export function createOrchestrationToolset(
   options: OrchestrationToolsetOptions,
@@ -1543,7 +1545,7 @@ export function createOrchestrationToolset(
       schema: {
         name: "computer",
         description:
-          "Inspect and interact with desktop applications and windows via observe-act-refresh workflows.",
+          "Use for user-requested native desktop control. Observe, act, then refresh. For type_text, pass the window returned by list_windows, confirm the intended editor has focus, and refresh the window state before any retry. Prefer this managed tool over shell scripts for mouse, keyboard and screen access. Never bypass a stop, denial or missing permission. External automation is outside the managed Stop/Esc controls. Explain that limit and obtain explicit consent before using it.",
         parameters: {
           type: "object",
           properties: {
@@ -1617,8 +1619,8 @@ export function createOrchestrationToolset(
               type: "string",
               description: "X11 keysym combination (e.g. 'Control+c', 'Return', 'KP_Enter').",
             },
-            text: { type: "string", description: "Text payload for type_text." },
-            value: { type: "string", description: "Value payload for set_value." },
+            text: { type: "string", description: "Literal text to insert at focus with type_text. Never blindly retry an uncertain insertion." },
+            value: { type: "string", description: "Replacement for the entire field with set_value." },
             secondary_action: {
               type: "string",
               description: "Accessibility action name (invoke, toggle, expand, collapse, select).",
@@ -1633,13 +1635,14 @@ export function createOrchestrationToolset(
         },
       },
       concurrency: "sequential",
-      async execute(args): Promise<ToolResult> {
+      async execute(args, { signal }): Promise<ToolResult> {
         const action = args["action"] as ComputerToolActionName;
         const winArg =
           args["window"] && typeof args["window"] === "object"
             ? (args["window"] as { app: string; id: number; title?: string })
             : undefined;
         try {
+          signal?.throwIfAborted();
           const res = await computerCallback({
             action,
             sessionId: options.parentSessionId,
@@ -1681,7 +1684,8 @@ export function createOrchestrationToolset(
             ...(typeof args["max_duration_ms"] === "number"
               ? { max_duration_ms: args["max_duration_ms"] }
               : {}),
-          });
+          }, signal);
+          signal?.throwIfAborted();
 
           if (!res.ok) {
             return {
@@ -1695,12 +1699,18 @@ export function createOrchestrationToolset(
             };
           }
 
-          const payloadText =
-            res.data !== undefined ? JSON.stringify(res.data, null, 2).slice(0, 12_000) : "ok";
+          // Keep the observation id and accessibility tree readable. Images travel as attachments.
+          const image = /^data:(image\/(?:png|jpeg|webp));base64,([A-Za-z0-9+/=]+)$/.exec(res.screenshotUrl ?? "");
+          const payloadText = res.data !== undefined
+            ? JSON.stringify(res.data, (key, value) =>
+                key === "url" && typeof value === "string" && value.startsWith("data:image/") ? undefined : value,
+              2).slice(0, 12_000)
+            : "ok";
           return {
+            ...(image ? { images: [{ mimeType: image[1]!, base64: image[2]!, bytes: Buffer.byteLength(image[2]!, "base64") }] } : {}),
             content: [
               `Computer action "${action}" succeeded.`,
-              res.screenshotUrl ? `Screenshot captured (${res.screenshotUrl.length} chars data URL).` : "",
+              image ? "Screenshot attached." : "",
               payloadText,
             ]
               .filter(Boolean)

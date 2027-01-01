@@ -68,6 +68,8 @@ export function normalizeComputerUseSettings(
   const enabled = typeof src["enabled"] === "boolean" ? src["enabled"] : base.enabled;
   const alwaysHidePip =
     typeof src["alwaysHidePip"] === "boolean" ? src["alwaysHidePip"] : base.alwaysHidePip;
+  const animateOverlay =
+    typeof src["animateOverlay"] === "boolean" ? src["animateOverlay"] : base.animateOverlay;
   const lockedUseEnabled =
     typeof src["lockedUseEnabled"] === "boolean" ? src["lockedUseEnabled"] : base.lockedUseEnabled;
   const appshotsEnabled =
@@ -134,6 +136,7 @@ export function normalizeComputerUseSettings(
     alwaysAllowedAppIds,
     soundMode,
     alwaysHidePip,
+    animateOverlay,
     accentColor,
     lockedUseEnabled,
     appshotsEnabled,
@@ -564,8 +567,11 @@ export function classifyComputerActionRisk(
 
     case "type_text":
     case "set_value": {
-      const textPayload = action.text ?? action.value ?? "";
-      if (textPayload && SENSITIVE_HANDOFF_TEXT_RE.test(textPayload)) {
+      // Match the backend's field precedence. A conflicting secondary field
+      // must not dilute the handoff policy for a sensitive payload.
+      const textPayload = action.action === "set_value" ? action.value ?? action.text : action.text;
+      const otherField = action.action === "set_value" ? action.text : action.value;
+      if ([textPayload, otherField].some((text) => text && SENSITIVE_HANDOFF_TEXT_RE.test(text))) {
         return "handoff";
       }
       return "pre_approvable";

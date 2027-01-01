@@ -12,7 +12,13 @@
  * Zenshi's `data-reduced-motion="true"` calm mode is active.
  */
 
-export type RgbTuple = readonly [number, number, number];
+import {
+  DAYLIGHT_WAVE_PALETTE,
+  SAKURA_TO_NIGHT_WAVE_PALETTE,
+  type RgbTuple,
+} from "../../shared/liquid-palette.js";
+
+export { DAYLIGHT_WAVE_PALETTE, SAKURA_TO_NIGHT_WAVE_PALETTE, type RgbTuple };
 export type LiquidThemeVariant = "light" | "sakura" | "dark";
 
 export interface LiquidWaveOptions {
@@ -29,16 +35,6 @@ export interface LiquidWaveOptions {
   readonly totalDur?: number;
 }
 
-export const DAYLIGHT_WAVE_PALETTE: readonly RgbTuple[] = [
-  [37, 99, 201],
-  [56, 189, 248],
-  [14, 165, 233],
-  [96, 205, 250],
-  [59, 130, 246],
-  [125, 211, 252],
-  [30, 106, 225],
-];
-
 export const SAKURA_WAVE_PALETTE: readonly RgbTuple[] = [
   [236, 98, 158],
   [249, 155, 196],
@@ -47,16 +43,6 @@ export const SAKURA_WAVE_PALETTE: readonly RgbTuple[] = [
   [232, 78, 145],
   [252, 214, 231],
   [198, 42, 101],
-];
-
-export const SAKURA_TO_NIGHT_WAVE_PALETTE: readonly RgbTuple[] = [
-  [236, 98, 158],
-  [194, 96, 188],
-  [126, 118, 228],
-  [79, 143, 247],
-  [96, 165, 250],
-  [244, 142, 186],
-  [59, 130, 246],
 ];
 
 export const SAKURA_TO_DAY_WAVE_PALETTE: readonly RgbTuple[] = [

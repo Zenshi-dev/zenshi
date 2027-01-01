@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { createInterface } from "node:readline";
 import { PassThrough } from "node:stream";
 import { afterEach, describe, expect, it } from "vitest";
 import type { StreamEvent } from "@zenshi/ai";
@@ -187,6 +188,137 @@ describe("Issue #54 session.promoteQueued RPC & attachment-only steer/followUp",
 });
 
 describe("Full Plugin SDK end-to-end integration in @zenshi/cli", () => {
+  it("preserves registered action metadata, draft revisions and session identity over JSON-RPC", async () => {
+    const cwd = makeTempDir("zenshi-composer-rpc-");
+    const homeDir = makeTempDir("zenshi-composer-home-");
+    const pluginDir = path.join(cwd, ".zenshi", "plugins", "composer-probe");
+    fs.mkdirSync(pluginDir, { recursive: true });
+    fs.writeFileSync(path.join(pluginDir, "zenshi-plugin.json"), JSON.stringify({
+      schemaVersion: 1, id: "test.composer", name: "Composer probe", version: "1.0.0",
+      apiVersion: "1.0", engines: { zenshi: "*" }, kind: "code", entry: "./index.mjs",
+    }));
+    fs.writeFileSync(path.join(pluginDir, "index.mjs"), `
+      export default {
+        id: "test.composer",
+        activate(ctx) {
+          const changes = [], calls = [];
+          ctx.ui.draft.watch(snapshot => changes.push(snapshot));
+          ctx.ui.registerComposerAction({
+            id: "run", label: "Run", defaultPinned: true,
+            settingsActionId: "prefs", hideMenuWhenPinned: true,
+            onTrigger(draft) {
+              const current = ctx.ui.draft.get();
+              calls.push({ draft, sameSnapshot: current === draft, watched: changes.length });
+              return { action: "noop" };
+            },
+          });
+          ctx.ui.registerComposerAction({
+            id: "prefs", label: "Options", hideMenuWhenPinned: false,
+            onTrigger: draft => ({ action: "openPanel", title: "Options", html: "<p>Preferences</p>" }),
+          });
+          ctx.ui.registerSlot({ id: "status", label: "Run", kind: "button", slot: "statusbar.right", actionId: "run" });
+          ctx.rpc.handle("inspect", async (otherId) => {
+            const info = await ctx.session.getInfo();
+            return {
+              current: ctx.ui.draft.get(), changes, calls, id: info.id,
+              matched: (await ctx.session.getInfo(info.id))?.id,
+              missing: (await ctx.session.getInfo("no-such-session")) === undefined,
+              other: (await ctx.session.getInfo(otherId)) === undefined,
+              messages: (await ctx.session.getMessages({ sessionId: info.id, limit: 1 })).map(m => m.text),
+              otherMessages: await ctx.session.getMessages({ sessionId: otherId }),
+            };
+          });
+        },
+      };
+    `);
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const lines = createInterface({ input: output });
+    const server = startRpcServer({
+      input,
+      output,
+      defaultSessionOptions: {
+        cwd, homeDir, model: "mock-primary", enableLocalPlugins: true,
+        enableSearchTools: false, enableWebTools: false, enableMcpTools: false,
+        enableKnowledgeTools: false, enableOrchestrationTools: false,
+        streamFn: async function* () {
+          yield { type: "text_delta", text: "Known message" };
+          yield { type: "done", stopReason: "end_turn" };
+        },
+      },
+    });
+    let nextId = 0;
+    const call = <T = unknown>(method: string, params: Record<string, unknown> = {}) => {
+      const id = ++nextId;
+      return new Promise<T>((resolve, reject) => {
+        const receive = (line: string) => {
+          const frame = JSON.parse(line);
+          if (frame.id !== id) return;
+          lines.off("line", receive);
+          if (frame.error) reject(new Error(frame.error.message));
+          else resolve(frame.result);
+        };
+        lines.on("line", receive);
+        input.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
+      });
+    };
+    try {
+      const { sessionId } = await call<{ sessionId: string }>("session.create");
+      const { sessionId: otherId } = await call<{ sessionId: string }>("session.create");
+      expect(sessionId).not.toBe(otherId);
+      const inspect = (id: string) => call("plugin.rpcCall", {
+        sessionId: id, pluginId: "test.composer", method: "inspect",
+        payload: id === sessionId ? otherId : sessionId,
+      });
+      const actionId = "test.composer:run";
+      const invoke = (id: string, draft: Record<string, unknown>) =>
+        call("plugins.invokeComposerAction", { sessionId: id, actionId, draft });
+      expect(await call("plugins.listComposerActions", { sessionId })).toMatchObject({
+        actions: [
+          { id: actionId, defaultPinned: true, settingsActionId: "prefs", hideMenuWhenPinned: true },
+          { id: "test.composer:prefs", label: "Options", hideMenuWhenPinned: false },
+        ],
+        slots: [{ pluginId: "test.composer", actionId: "run", slot: "statusbar.right" }],
+      });
+      expect(await inspect(sessionId)).toMatchObject({
+        ok: true, result: { current: { synced: false, text: "", version: 0 }, changes: [], calls: [] },
+      });
+      const first = { text: "ABC", selectionStart: 1, selectionEnd: 2, version: 7 };
+      const second = { ...first, text: "ABCD", version: 8 };
+      expect(await invoke(sessionId, { ...first, selectedText: "wrong" })).toEqual({ action: "noop" });
+      expect(await invoke(sessionId, second)).toEqual({ action: "noop" });
+      await call("session.prompt", { sessionId, prompt: "Hello" });
+      const a = { ...first, sessionId, selectedText: "B", synced: true };
+      const b = { ...second, sessionId, selectedText: "B", synced: true };
+      expect(await inspect(sessionId)).toMatchObject({
+        ok: true,
+        result: {
+          id: sessionId, matched: sessionId, missing: true, other: true,
+          messages: ["Known message"], otherMessages: [], current: b, changes: [a, b],
+          calls: [
+            { draft: a, sameSnapshot: true, watched: 1 },
+            { draft: b, sameSnapshot: true, watched: 2 },
+          ],
+        },
+      });
+      expect(await invoke(sessionId, first)).toMatchObject({ action: "noop", notice: expect.any(String) });
+      expect(await invoke(sessionId, { ...second, sessionId: otherId })).toMatchObject({ action: "noop", notice: expect.any(String) });
+      expect(await invoke("no-such-session", second)).toMatchObject({ action: "noop", notice: expect.any(String) });
+      expect(await inspect("no-such-session")).toMatchObject({ ok: false });
+      expect(await call("plugins.listComposerActions", { sessionId: "no-such-session" })).toMatchObject({ actions: [] });
+      expect(await inspect(otherId)).toMatchObject({ result: { current: { synced: false }, changes: [], calls: [] } });
+      expect(await call("plugins.invokeComposerAction", {
+        sessionId: otherId, actionId: "test.composer:prefs", draft: { text: "", version: 0 },
+      })).toMatchObject({ action: "openPanel", title: "Options" });
+      expect(await inspect(otherId)).toMatchObject({
+        result: { current: { synced: true, text: "", version: 0, sessionId: otherId }, changes: [{ synced: true }] },
+      });
+      expect(await inspect(sessionId)).toMatchObject({ result: { current: b, changes: [a, b], calls: [{ draft: a }, { draft: b }] } });
+    } finally {
+      await server.stop();
+      lines.close();
+    }
+  });
   it("wires step:before, tool:before guard, subagent hooks, session facade, plugin RPC, and openPanel composer actions", async () => {
     const cwd = makeTempDir("zenshi-plugin-e2e-");
     const homeDir = makeTempDir("zenshi-plugin-home-");

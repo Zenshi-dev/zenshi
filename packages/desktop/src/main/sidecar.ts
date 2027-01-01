@@ -5,6 +5,27 @@ import { PassThrough } from "node:stream";
 import { StringDecoder } from "node:string_decoder";
 import { pathToFileURL } from "node:url";
 import type { SidecarStatusSnapshot } from "../shared/contracts.js";
+import type { ComputerActionRequest, ComputerActionResult } from "../shared/computer-types.js";
+
+/** Only a live, interactive desktop turn can direct managed input to this host. */
+export function dispatchComputerRequest(
+  sessions: Iterable<{
+    readonly remoteSessionId?: string;
+    readonly activeRunToken?: string;
+    readonly summary: { readonly id: string };
+  }>,
+  params: Record<string, unknown>,
+  controller: { executeAction(request: ComputerActionRequest): Promise<ComputerActionResult> },
+): Promise<ComputerActionResult> {
+  const request = params as unknown as ComputerActionRequest;
+  const owner = request.sessionId && request.turnId && [...sessions].find(
+    (session) => session.remoteSessionId === request.sessionId && session.activeRunToken === request.turnId,
+  );
+  if (!owner) {
+    return Promise.resolve({ ok: false, action: request.action, error: "Computer Use turn is no longer active." });
+  }
+  return controller.executeAction({ ...request, sessionId: owner.summary.id });
+}
 
 export interface SidecarJsonRpcRequest {
   readonly jsonrpc: "2.0";
@@ -304,7 +325,6 @@ export class SidecarSupervisor {
   private child: ChildProcess | null = null;
   private embedded: EmbeddedAppServerHandle | null = null;
   private embeddedBootPromise: Promise<void> | null = null;
-  private lineBuffer = new JsonRpcLineBuffer();
   private nextId = 1;
   private readonly pending = new Map<number, PendingRpcCall>();
   private restartTimer: ReturnType<typeof setTimeout> | null = null;
@@ -361,22 +381,18 @@ export class SidecarSupervisor {
     this.onStatusChange?.(this.status);
   }
 
-  private writeOutboundWire(wire: string, onError?: (err: Error) => void): void {
-    if (this.embedded && !this.embedded.input.writableEnded) {
-      this.embedded.input.write(wire, "utf8", (err) => {
-        if (err && onError) onError(err);
-      });
+  private writeOutboundWire(
+    wire: string,
+    onError?: (err: Error) => void,
+    source = this.embedded ?? this.child,
+  ): void {
+    const input = source && ("input" in source ? source.input : source.stdin);
+    const output = source && ("output" in source ? source.output : source.stdout);
+    if (this.stopped || source !== (this.embedded ?? this.child) || !input?.writable || !output?.readable) {
+      onError?.(new Error(`App-Server transport not writable (state=${this.status.state}).`));
       return;
     }
-    if (this.child?.stdin && !this.child.stdin.writableEnded) {
-      this.child.stdin.write(wire, "utf8", (err) => {
-        if (err && onError) onError(err);
-      });
-      return;
-    }
-    if (onError) {
-      onError(new Error(`App-Server transport not writable (state=${this.status.state}).`));
-    }
+    input.write(wire, "utf8", (err) => { if (err) onError?.(err); });
   }
 
   start(): SidecarStatusSnapshot {
@@ -401,18 +417,12 @@ export class SidecarSupervisor {
         : null;
 
     if (embeddedIndexPath) {
-      this.lineBuffer = new JsonRpcLineBuffer();
+      const lineBuffer = new JsonRpcLineBuffer();
       const input = new PassThrough();
       const output = new PassThrough();
       let serverStop: (() => Promise<void>) | null = null;
 
-      output.on("data", (chunk: Buffer | string) => {
-        for (const parsed of this.lineBuffer.push(chunk)) {
-          this.handleParsedFrame(parsed);
-        }
-      });
-
-      this.embedded = {
+      const embedded: EmbeddedAppServerHandle = {
         input,
         output,
         async stop() {
@@ -424,6 +434,12 @@ export class SidecarSupervisor {
         },
       };
 
+      this.embedded = embedded;
+      output.on("data", (chunk: Buffer | string) => {
+        if (this.embedded !== embedded) return;
+        for (const parsed of lineBuffer.push(chunk)) this.handleParsedFrame(parsed, embedded);
+      });
+
       this.setStatus({
         state: "ready",
         pid: process.pid,
@@ -434,7 +450,7 @@ export class SidecarSupervisor {
 
       this.embeddedBootPromise = import(pathToFileURL(embeddedIndexPath).href)
         .then((mod: { startRpcServer?: (opts: unknown) => { stop(): Promise<void> } }) => {
-          if (this.stopped || !this.embedded) return;
+          if (this.stopped || this.embedded !== embedded) return;
           if (typeof mod.startRpcServer !== "function") {
             throw new Error("Embedded CLI index does not export startRpcServer.");
           }
@@ -446,6 +462,7 @@ export class SidecarSupervisor {
           serverStop = () => srv.stop();
         })
         .catch((err: unknown) => {
+          if (this.embedded !== embedded) return;
           this.embedded = null;
           this.embeddedBootPromise = null;
           const msg = err instanceof Error ? err.message : String(err);
@@ -466,7 +483,7 @@ export class SidecarSupervisor {
       cliPath: this.cliBinPath,
     });
 
-    this.lineBuffer = new JsonRpcLineBuffer();
+    const lineBuffer = new JsonRpcLineBuffer();
     const resourcesPath = (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath;
     const spawnEnv: NodeJS.ProcessEnv =
       typeof resourcesPath === "string" &&
@@ -499,13 +516,12 @@ export class SidecarSupervisor {
     });
 
     proc.stdout?.on("data", (chunk: Buffer | string) => {
-      const frames = this.lineBuffer.push(chunk);
-      for (const parsed of frames) {
-        this.handleParsedFrame(parsed);
-      }
+      if (this.child !== proc) return;
+      for (const parsed of lineBuffer.push(chunk)) this.handleParsedFrame(parsed, proc);
     });
 
     proc.stderr?.on("data", (chunk: Buffer | string) => {
+      if (this.child !== proc) return;
       const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
       const trimmed = text.trim();
       if (trimmed.length > 0) {
@@ -514,6 +530,8 @@ export class SidecarSupervisor {
     });
 
     proc.once("error", (err) => {
+      if (this.child !== proc) return;
+      this.child = null;
       this.rejectAllPending(new Error(`Sidecar process error: ${err.message}`));
       if (!this.stopped) {
         this.scheduleRestart(err.message);
@@ -521,13 +539,12 @@ export class SidecarSupervisor {
     });
 
     proc.once("exit", (code, signal) => {
-      const flushed = this.lineBuffer.flush();
-      for (const parsed of flushed) {
-        this.handleParsedFrame(parsed);
+      if (this.child !== proc) return;
+      for (const parsed of lineBuffer.flush()) {
+        // A final reply can satisfy an outstanding request, but a dead child cannot request work.
+        if (parsed.kind === "response") this.handleParsedFrame(parsed, proc);
       }
-      if (this.child === proc) {
-        this.child = null;
-      }
+      this.child = null;
       this.rejectAllPending(
         new Error(`Sidecar exited unexpectedly (code=${String(code)}, signal=${String(signal)}).`),
       );
@@ -539,15 +556,19 @@ export class SidecarSupervisor {
     return this.status;
   }
 
-  private handleParsedFrame(parsed: ParsedSidecarFrame): void {
+  private handleParsedFrame(parsed: ParsedSidecarFrame, source: ChildProcess | EmbeddedAppServerHandle): void {
+    if (this.stopped || (this.embedded ?? this.child) !== source) return;
     if (parsed.kind === "notification") {
       this.onNotification?.(parsed.frame.method, parsed.frame.params);
       return;
     }
     if (parsed.kind === "server-request") {
       const reqFrame = parsed.frame;
+      // Reverse RPC ids restart at srv_1 on every engine. Never forward a late approval
+      // or error to a replacement transport, even if it has a request with the same id.
+      const reply = (wire: string) => this.writeOutboundWire(wire, undefined, source);
       if (!this.onServerRequest) {
-        this.writeOutboundWire(
+        reply(
           encodeJsonRpcResponse(reqFrame.id, undefined, {
             code: -32601,
             message: `No client handler registered for "${reqFrame.method}".`,
@@ -557,13 +578,11 @@ export class SidecarSupervisor {
       }
       void this.onServerRequest(reqFrame.method, reqFrame.params ?? {})
         .then((result) => {
-          this.writeOutboundWire(encodeJsonRpcResponse(reqFrame.id, result));
+          reply(encodeJsonRpcResponse(reqFrame.id, result));
         })
         .catch((err: unknown) => {
           const msg = err instanceof Error ? err.message : String(err);
-          this.writeOutboundWire(
-            encodeJsonRpcResponse(reqFrame.id, undefined, { code: -32603, message: msg }),
-          );
+          reply(encodeJsonRpcResponse(reqFrame.id, undefined, { code: -32603, message: msg }));
         });
       return;
     }
@@ -621,7 +640,9 @@ export class SidecarSupervisor {
 
   async request<T = unknown>(method: string, params?: Record<string, unknown>): Promise<T> {
     if (this.embeddedBootPromise) {
+      const source = this.embedded;
       await this.embeddedBootPromise;
+      if (this.embedded !== source) throw new Error("Sidecar changed during startup.");
     }
     const isEmbeddedReady = Boolean(this.embedded && !this.embedded.input.writableEnded);
     const isChildReady = Boolean(this.child?.stdin && !this.child.stdin.writableEnded);

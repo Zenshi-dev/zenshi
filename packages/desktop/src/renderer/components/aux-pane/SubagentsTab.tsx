@@ -19,6 +19,8 @@ import { StatusRing } from "../chrome/TitleBar.js";
 
 export interface SubagentsTabProps {
   readonly subagents: readonly SubagentItem[];
+  readonly sessionTitles?: ReadonlyMap<string, string>;
+  readonly shareAgentsAcrossSessions?: boolean;
   readonly endpoints?: readonly ModelEndpointConfig[];
   readonly streamerMode?: boolean;
   readonly activeSubagentModel?: string;
@@ -64,6 +66,8 @@ function getStatusColor(status: SubagentItem["status"]): string {
 
 export function SubagentsTab({
   subagents,
+  sessionTitles,
+  shareAgentsAcrossSessions = false,
   endpoints = [],
   streamerMode = false,
   activeSubagentModel,
@@ -132,6 +136,11 @@ export function SubagentsTab({
     <div className="flex h-full flex-col overflow-hidden text-zenshi-fg" data-testid="aux-subagents-tab">
       {/* Compact Telemetry Summary */}
       <div className="border-b border-zenshi-border px-4 py-3">
+        {shareAgentsAcrossSessions ? (
+          <div className="mb-2 text-[11px] font-medium text-zenshi-muted" title={t("settings.appearance.shareAgents")}>
+            {isZh ? "所有会话 · 跨会话共享" : "All conversations · Shared"}
+          </div>
+        ) : null}
         <div className="grid grid-cols-3 gap-2">
           <div>
             <div className="text-[11px] text-zenshi-muted">{t("subagents.active")}</div>
@@ -236,11 +245,16 @@ export function SubagentsTab({
           <div className="space-y-3">
             {groupedBySession.map(([sessionId, items]) => {
               const collapsed = Boolean(collapsedSessions[sessionId]);
+              const title = sessionTitles?.get(sessionId)?.trim();
+              const label = title === "New Conversation" ? t("sidebar.newConversation") : title;
+              const id = redactForStreamerMode(sessionId, streamerMode);
               return (
                 <div key={sessionId}>
                   <button
                     type="button"
                     onClick={() => toggleSession(sessionId)}
+                    aria-expanded={!collapsed}
+                    title={id}
                     className="sticky top-0 z-10 -mx-4 flex w-[calc(100%+2rem)] items-center gap-1.5 border-b border-zenshi-border bg-zenshi-card px-4 py-2 text-left text-[11px] font-medium text-zenshi-muted hover:text-zenshi-fg focus-visible:ring-2 focus-visible:ring-[var(--zenshi-focus-ring)]"
                   >
                     {collapsed ? (
@@ -248,8 +262,8 @@ export function SubagentsTab({
                     ) : (
                       <ChevronDown className="h-3.5 w-3.5 shrink-0" />
                     )}
-                    <span className="truncate font-mono">
-                      {t("subagents.session", { id: sessionId })}
+                    <span className="truncate">
+                      {label ? redactForStreamerMode(label, streamerMode) : t("subagents.session", { id })}
                     </span>
                     <span className="ml-auto font-mono tabular-nums">{items.length}</span>
                   </button>

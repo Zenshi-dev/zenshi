@@ -66,6 +66,9 @@ describe("Full Plugin SDK parity (session facade, lifecycle hooks, RPC, composer
       async activate(ctx) {
         capturedInfo = await ctx.session.getInfo?.();
         capturedMsgs = await ctx.session.getMessages?.({ limit: 2 });
+        expect(await ctx.session.getInfo?.("unknown")).toBeUndefined();
+        expect(await ctx.session.getMessages?.({ sessionId: "unknown" })).toEqual([]);
+        expect(await ctx.session.getMessages?.({ sessionId: "sess-1", limit: 1 })).toHaveLength(1);
         capturedSubs = await ctx.session.listSubagents?.();
         steerResult = await ctx.session.steer?.("Wrap up and prepare handoff", { interrupt: true });
         firstCreate = await ctx.session.create?.({

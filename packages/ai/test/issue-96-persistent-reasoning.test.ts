@@ -207,10 +207,11 @@ describe("Issue #96 — OpenAI Responses persistent reasoning modes", () => {
     ).toBe(true);
   });
 
-  it("3a. endpoint rejecting hosted clock with NO client clock tool sends 1 request only and returns UNSUPPORTED_PERSISTENT_MODE", async () => {
+  it("3a. auto mode without a registered client clock continues with the configured ordinary effort", async () => {
     const bodies: Record<string, unknown>[] = [];
-    const { router } = makeRouter(async (_url, init) => {
+    const { router, hops } = makeRouter(async (_url, init) => {
       bodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+      if (bodies.length > 1) return makeResponsesSse("ordinary ok");
       return new Response(
         JSON.stringify({
           error: { message: "Unsupported tool type: clock" },
@@ -223,14 +224,18 @@ describe("Issue #96 — OpenAI Responses persistent reasoning modes", () => {
       model: "group/test",
       messages: [userMessage("Check status")],
       persistentReasoning: true,
+      reasoningEffort: "medium",
     };
 
     expect(hasClientClockTool(req.tools)).toBe(false);
     const res = await collectStreamResponse(router.stream(req));
-    expect(bodies).toHaveLength(1);
-    expect(res.stopReason).toBe("error");
-    expect(res.error?.code).toBe("UNSUPPORTED_PERSISTENT_MODE");
-    expect(res.error?.retryable).toBe(false);
+    expect(bodies).toHaveLength(2);
+    expect(res.text).toBe("ordinary ok");
+    expect(bodies[1]!.reasoning).toEqual({ effort: "medium", summary: "detailed" });
+    expect(bodies[1]!.background).toBeUndefined();
+    expect(bodies[1]!.tools).toBeUndefined();
+    expect(hops.filter((rec) => rec.type === "route:hop" &&
+      rec.payload.reason === "compat_retry:ordinary_reasoning")).toHaveLength(1);
   });
 
   it("3b. explicit persistentReasoningMode='hosted' fails loudly with UNSUPPORTED_PERSISTENT_MODE even when client clock tool exists", async () => {

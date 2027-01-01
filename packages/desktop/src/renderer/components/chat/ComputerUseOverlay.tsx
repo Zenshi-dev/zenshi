@@ -6,6 +6,7 @@ import type {
   ComputerOverlayState,
   ComputerRiskTier,
 } from "../../../shared/computer-types.js";
+import { computerActionLabel, computerOverlayLabels } from "../../../shared/computer-overlay.js";
 import { useI18n } from "../../lib/i18n.js";
 
 const FOCUS_RING_CLASS =
@@ -53,10 +54,14 @@ export function ComputerUseApprovalCard({
   const { locale } = useI18n();
   const isZh = locale.startsWith("zh");
   const risk = getRiskMeta(request.riskTier, isZh);
+  const title = isZh
+    ? `允许 Zenshi 使用 ${request.appDisplayName}？`
+    : `Allow Zenshi to use ${request.appDisplayName}?`;
 
   return (
     <div
       role="alertdialog"
+      aria-label={title}
       aria-live="assertive"
       data-testid="computer-approval-card"
       data-request-id={request.requestId}
@@ -67,9 +72,7 @@ export function ComputerUseApprovalCard({
         <div className="flex min-w-0 items-center gap-2">
           <ShieldAlert className="h-4 w-4 shrink-0 text-zenshi-warning" aria-hidden="true" />
           <span className="truncate text-[13px] font-medium text-zenshi-fg">
-            {isZh
-              ? `允许 Zenshi 使用 ${request.appDisplayName}？`
-              : `Allow Zenshi to use ${request.appDisplayName}?`}
+            {title}
           </span>
         </div>
         <span
@@ -85,12 +88,13 @@ export function ComputerUseApprovalCard({
         <p className="max-w-[65ch] text-xs text-zenshi-fg-secondary">{request.reason}</p>
         <div className="flex flex-wrap items-center gap-2 text-[11px] text-zenshi-muted">
           <span>{isZh ? "操作：" : "Action:"}</span>
-          <code
+          <span
             data-testid="computer-approval-action-name"
-            className="rounded-md bg-[var(--zenshi-fill-subtle)] px-1.5 py-0.5 font-mono text-[11px] text-zenshi-fg-secondary"
+            title={request.action}
+            className="rounded-md bg-[var(--zenshi-fill-subtle)] px-1.5 py-0.5 text-[11px] text-zenshi-fg-secondary"
           >
-            {request.action}
-          </code>
+            {computerActionLabel(request.action, isZh)}
+          </span>
         </div>
       </div>
 
@@ -145,6 +149,7 @@ export function ComputerUsePipBadge({
     return null;
   }
 
+  const labels = computerOverlayLabels(overlay, isZh);
   const validAccent = /^#[0-9a-fA-F]{6}$/.test(overlay.accentColor)
     ? overlay.accentColor
     : undefined;
@@ -154,31 +159,31 @@ export function ComputerUsePipBadge({
       role="status"
       aria-live="polite"
       data-testid="computer-pip-badge"
-      className="fixed top-12 right-4 z-40 inline-flex max-w-md items-center gap-2 rounded-xl border border-zenshi-border-strong bg-zenshi-card px-3 py-1.5 shadow-sm"
+      data-phase={overlay.phase}
+      className="fixed top-12 right-4 z-40 inline-flex max-w-[min(28rem,calc(100vw-2rem))] items-center gap-2 rounded-xl border border-zenshi-border-strong bg-zenshi-card px-3 py-1.5 shadow-sm"
     >
       <span
         aria-hidden="true"
-        className="inline-block h-2 w-2 shrink-0 animate-pulse rounded-full bg-[var(--zenshi-primary)] motion-reduce:animate-none"
+        className={`inline-block h-2 w-2 shrink-0 rounded-full bg-[var(--zenshi-primary)] ${
+          overlay.phase === "operating" && overlay.animate ? "animate-pulse motion-reduce:animate-none" : ""
+        }`}
         style={validAccent ? { backgroundColor: validAccent } : undefined}
       />
       <Monitor className="h-3.5 w-3.5 shrink-0 text-zenshi-muted" aria-hidden="true" />
-      <div className="flex min-w-0 items-center gap-1.5 text-xs text-zenshi-fg">
-        <span className="truncate font-medium">{overlay.usingLabel}</span>
-        {overlay.appName ? (
-          <span
-            data-testid="computer-pip-app-name"
-            className="truncate text-zenshi-muted"
-          >
-            · {overlay.appName}
-          </span>
-        ) : null}
+      <div className="flex min-w-0 flex-col text-xs text-zenshi-fg">
+        <span className="truncate font-medium">{labels.label}</span>
+        <span data-testid="computer-pip-app-name" className="truncate text-zenshi-muted">
+          {labels.detail}
+        </span>
       </div>
-      <kbd
-        data-testid="computer-pip-esc-label"
-        className="shrink-0 rounded-md border border-zenshi-border bg-[var(--zenshi-fill-subtle)] px-1.5 py-0.5 font-mono text-[11px] text-zenshi-fg-secondary"
-      >
-        {overlay.escLabel}
-      </kbd>
+      {labels.esc ? (
+        <kbd
+          data-testid="computer-pip-esc-label"
+          className="shrink-0 rounded-md border border-zenshi-border bg-[var(--zenshi-fill-subtle)] px-1.5 py-0.5 font-mono text-[11px] text-zenshi-fg-secondary"
+        >
+          {labels.esc}
+        </kbd>
+      ) : null}
       {onHidePip ? (
         <button
           type="button"
@@ -195,13 +200,14 @@ export function ComputerUsePipBadge({
         <button
           type="button"
           data-testid="computer-pip-stop-btn"
-          aria-label={isZh ? "停止电脑控制" : "Stop Computer Use"}
-          title={isZh ? "停止电脑控制" : "Stop Computer Use"}
+          aria-label={labels.stopTitle}
+          aria-keyshortcuts={labels.esc ? "Escape" : undefined}
+          title={labels.stopTitle}
           onClick={onStop}
-          className={`inline-flex h-6 items-center gap-1 rounded-md border border-zenshi-danger bg-[var(--zenshi-danger-soft)] px-2 text-[11px] font-medium text-zenshi-danger transition-colors duration-150 hover:opacity-90 motion-reduce:transition-none ${FOCUS_RING_CLASS}`}
+          className={`inline-flex h-8 shrink-0 items-center gap-1 rounded-md border border-zenshi-danger bg-[var(--zenshi-danger-soft)] px-2 text-xs font-medium text-zenshi-danger transition-colors duration-150 hover:opacity-90 motion-reduce:transition-none ${FOCUS_RING_CLASS}`}
         >
           <Square className="h-3 w-3" aria-hidden="true" />
-          <span>{isZh ? "停止" : "Stop"}</span>
+          <span>{labels.stop}</span>
         </button>
       ) : null}
     </div>

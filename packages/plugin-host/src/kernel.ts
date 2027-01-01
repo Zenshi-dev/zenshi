@@ -310,14 +310,16 @@ export class MicroSeamKernel {
     { readonly panelId: string; readonly pluginId: string; readonly options: PluginPanelOpenOptions }
   >();
   private readonly draftWatchers = new Set<PluginUiDraftChangeListener>();
+  private readonly draftSnapshots = new Map<string | undefined, PluginComposerDraftSnapshot>();
   private currentDraft: PluginComposerDraftSnapshot = Object.freeze({
+    synced: false,
     text: "",
     selectionStart: 0,
     selectionEnd: 0,
     selectedText: "",
     version: 0,
   });
-  private readonly draftUndoStacks = new Map<string, PluginComposerDraftSnapshot[]>();
+  private readonly draftUndoStacks = new Map<string | undefined, PluginComposerDraftSnapshot[]>();
   private toastSeq = 0;
   private panelSeq = 0;
   private readonly rpcHandlers = new Map<
@@ -700,6 +702,10 @@ export class MicroSeamKernel {
         ...(entry.action.defaultPinned !== undefined
           ? { defaultPinned: entry.action.defaultPinned }
           : {}),
+        ...(entry.action.settingsActionId ? { settingsActionId: entry.action.settingsActionId } : {}),
+        ...(entry.action.hideMenuWhenPinned !== undefined
+          ? { hideMenuWhenPinned: entry.action.hideMenuWhenPinned }
+          : {}),
         ...(entry.action.shortcut ? { shortcut: entry.action.shortcut } : {}),
         ...(entry.action.order !== undefined ? { order: entry.action.order } : {}),
         ...(entry.action.loadingLabel ? { loadingLabel: entry.action.loadingLabel } : {}),
@@ -739,30 +745,60 @@ export class MicroSeamKernel {
   updateDraftSnapshot(
     next: Partial<PluginComposerDraftSnapshot> & { readonly text: string },
   ): PluginComposerDraftSnapshot {
-    const text = next.text;
-    const selectionStart = Math.max(0, Math.min(text.length, next.selectionStart ?? text.length));
-    const selectionEnd = Math.max(selectionStart, Math.min(text.length, next.selectionEnd ?? selectionStart));
-    const sessionId = next.sessionId !== undefined ? next.sessionId : this.currentDraft.sessionId;
-    const version =
-      typeof next.version === "number" && Number.isFinite(next.version)
-        ? next.version
-        : (this.currentDraft.version ?? 0) + 1;
-    this.currentDraft = Object.freeze({
+    const accepted = this.acceptDraftSnapshot(next);
+    if (accepted) return accepted;
+    return this.draftSnapshots.get(next.sessionId ?? this.currentDraft.sessionId) ?? this.currentDraft;
+  }
+
+  private acceptDraftSnapshot(
+    next: Partial<PluginComposerDraftSnapshot> & { readonly text: string },
+  ): PluginComposerDraftSnapshot | undefined {
+    const { text } = next;
+    const sessionId = next.sessionId ?? this.currentDraft.sessionId;
+    const previous = this.draftSnapshots.get(sessionId);
+    const previousVersion = previous?.version ?? 0;
+    const version = next.version ?? previousVersion + 1;
+    // Selection can move without a text revision. Never roll a session's content back.
+    if (
+      !Number.isSafeInteger(version) ||
+      version < previousVersion ||
+      (previous && version === previousVersion && text !== previous.text)
+    ) {
+      return undefined;
+    }
+    const clamp = (offset: number | undefined, fallback: number) =>
+      typeof offset === "number" && Number.isFinite(offset)
+        ? Math.max(0, Math.min(text.length, Math.floor(offset)))
+        : fallback;
+    const selectionStart = clamp(next.selectionStart, text.length);
+    const selectionEnd = Math.max(selectionStart, clamp(next.selectionEnd, selectionStart));
+    if (
+      previous === this.currentDraft &&
+      previous.version === version &&
+      previous.selectionStart === selectionStart &&
+      previous.selectionEnd === selectionEnd
+    ) {
+      return previous;
+    }
+    const snapshot = Object.freeze({
+      synced: true,
       text,
       selectionStart,
       selectionEnd,
-      selectedText: next.selectedText ?? text.slice(selectionStart, selectionEnd),
+      selectedText: text.slice(selectionStart, selectionEnd),
       ...(sessionId !== undefined ? { sessionId } : {}),
       version,
     });
+    this.draftSnapshots.set(sessionId, snapshot);
+    this.currentDraft = snapshot;
     for (const watcher of Array.from(this.draftWatchers)) {
       try {
-        watcher(this.currentDraft);
+        void Promise.resolve(watcher(snapshot)).catch(() => undefined);
       } catch {
-        // Isolate watcher errors
+        // Isolate watcher errors.
       }
     }
-    return this.currentDraft;
+    return snapshot;
   }
 
   applyDraftDirective(
@@ -823,7 +859,7 @@ export class MicroSeamKernel {
     }
 
     const prev = this.currentDraft;
-    const stackKey = prev.sessionId ?? "__default__";
+    const stackKey = prev.sessionId;
     let stack = this.draftUndoStacks.get(stackKey);
     if (!stack) {
       stack = [];
@@ -861,8 +897,10 @@ export class MicroSeamKernel {
   }
 
   undoDraftEdit(sessionId?: string): PluginUiDraftApplyResult {
-    const stackKey = sessionId ?? this.currentDraft.sessionId ?? "__default__";
-    const stack = this.draftUndoStacks.get(stackKey);
+    if (sessionId !== undefined && sessionId !== this.currentDraft.sessionId) {
+      return { applied: false, reason: "Draft sessionId mismatch.", draft: this.currentDraft };
+    }
+    const stack = this.draftUndoStacks.get(this.currentDraft.sessionId);
     if (!stack || stack.length === 0) {
       return { applied: false, reason: "Nothing to undo.", draft: this.currentDraft };
     }
@@ -982,7 +1020,11 @@ export class MicroSeamKernel {
     const guarded = await executeGuarded(
       entry.pluginId,
       `ui.composerAction:${entry.action.id}`,
-      async () => await entry.action.onTrigger(draft),
+      async () => {
+        const snapshot = this.acceptDraftSnapshot(draft);
+        if (!snapshot) return { action: "noop" as const, notice: "Stale or invalid draft version." };
+        return await entry.action.onTrigger(snapshot);
+      },
       {
         timeoutMs: Math.max(entry.timeoutMs, 30_000),
         failurePolicy: "fail-open",
@@ -1059,7 +1101,8 @@ export class MicroSeamKernel {
         quarantine: this.quarantine,
       },
     );
-    return guarded.ok ? guarded.value : undefined;
+    if (!guarded.ok || (sessionId !== undefined && guarded.value?.id !== sessionId)) return undefined;
+    return guarded.value;
   }
 
   private async runGuardedSessionGetMessages(
@@ -1076,11 +1119,17 @@ export class MicroSeamKernel {
     const guarded = await executeGuarded(
       pluginId,
       "session.getMessages",
-      async () =>
-        await this.sessionMessagesProvider!({
-          ...(options?.sessionId !== undefined ? { sessionId: options.sessionId } : {}),
+      async () => {
+        const sessionId = options?.sessionId;
+        if (sessionId !== undefined && this.sessionInfoProvider) {
+          const current = await this.sessionInfoProvider();
+          if (current?.id !== sessionId) return [];
+        }
+        return await this.sessionMessagesProvider!({
+          ...(sessionId !== undefined ? { sessionId } : {}),
           ...(clampedLimit !== undefined ? { limit: clampedLimit } : {}),
-        }),
+        });
+      },
       {
         timeoutMs: 10_000,
         failurePolicy: "fail-open",

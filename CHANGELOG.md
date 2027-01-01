@@ -3,6 +3,21 @@
 All notable changes to Zenshi are documented in this file.
 Full release downloads and platform installers are published on [GitHub Releases](https://github.com/Zenshi-dev/zenshi/releases).
 
+## [0.1.44] - 2027-01-02
+
+### Added
+- Conversations on the same desktop can exchange messages and tasks. Open **Session collaboration** from the sidebar to review requests, pause delivery, or manage trusted and blocked senders. Tasks and cross-project messages always ask first. A task never grants permission to run a command or edit a file (#93).
+- Computer Use now connects the desktop agent to the native controller. The screen border shows when Zenshi is observing, waiting or operating. **Stop now** cancels managed input for the rest of that turn. Esc appears only when available. External automation may continue independently (#124).
+
+### Fixed
+- A provider refresh keeps the model selected for each conversation. The details show the endpoint that answered. Unavailable pinned endpoints require a new choice (#123).
+- Automatic reasoning mode can retry with standard reasoning on the same endpoint after an explicit compatibility rejection, preserving the configured effort and avoiding replay after output begins (#125).
+- Text entry checks the focused control and sends literal text without modifying the clipboard or assuming a keyboard layout (#126).
+- The subagent panel shows conversation names and marks the shared view when enabled (#121).
+- Pinned plugin actions honor custom settings IDs and default menu visibility. User overrides still take precedence (#114).
+- Plugin settings wait for a successful save before showing confirmation. Failed edits remain available for retry (#127).
+- Plugin actions and draft readers share the latest accepted revision. Session lookups reject unrelated IDs (#128, #129).
+
 ## [0.1.43] - 2027-01-01
 
 ### Added

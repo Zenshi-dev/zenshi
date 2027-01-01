@@ -26,7 +26,7 @@ import {
   PendingQuestionRequest,
   PendingToolApprovalItem,
   PluginCatalogItem,
-  type PluginMascotContract,
+  type DesktopRpcMap,
   type PluginUiSlotContract,
   type PluginUiToastContract,
   ProjectWorkspace,
@@ -56,11 +56,13 @@ import type {
   ComputerUseSettings,
 } from "../shared/computer-types.js";
 import { getDesktopClient, type ZenshiDesktopClient } from "./lib/client.js";
+import { ordinaryReasoningNotice } from "./lib/reasoning-notice.js";
 import {
   mergeGlobalSwarmSnapshot,
   mergeSwarmSnapshotBySession,
   resolveVisibleSwarm,
 } from "./lib/swarm-state.js";
+import { resolveVisibleSubagents } from "./lib/subagent-scope.js";
 import {
   getLocaleDescriptor,
   I18nProvider,
@@ -108,11 +110,13 @@ import {
   Composer,
   createThreadDraftMap,
   DEFAULT_SLASH_COMMANDS,
+  draftHoldReason,
   getCompactionBlockReason,
   getDraftSessionIds,
   getThreadDraft,
   applyComposerDraftDirective,
   normalizeDraftSelection,
+  resolvePluginSlotActionId,
   resolveSubmissionAction,
   restoreThreadDraftIfUnchanged,
   updateThreadDraft,
@@ -122,6 +126,7 @@ import {
   type ThreadDraftMap,
 } from "./components/composer/Composer.js";
 import { TooltipLayer } from "./components/common/TooltipLayer.js";
+import { hasActivePeerTurn, peerSessionLabel, usePeerMailbox } from "./lib/peer-messages.js";
 import { ErrorBoundary, lazyWithRetry } from "./components/ErrorBoundary.js";
 import { OnboardingGate } from "./components/onboarding/OnboardingGate.js";
 import {
@@ -147,6 +152,7 @@ const LazySettingsView = lazyWithRetry(async () => {
   const m = await import("./components/settings/SettingsView.js");
   return { default: m.SettingsView };
 });
+const LazyPeerDialog = lazyWithRetry(() => import("./components/chat/PeerDialog.js"));
 const LazyCommandPalette = lazy(async () => {
   const m = await import("./components/command-palette/CommandPalette.js");
   return { default: m.CommandPalette };
@@ -268,6 +274,7 @@ export function App({ client: injectedClient }: AppProps = {}) {
   const [artifacts, setArtifacts] = useState<readonly ArtifactSummary[]>([]);
   const [scrollToBottomNonce, setScrollToBottomNonce] = useState(0);
   const [pluginPanelModal, setPluginPanelModal] = useState<{
+    readonly sessionId: string;
     readonly pluginId: string;
     readonly title: string;
     readonly html: string;
@@ -277,10 +284,12 @@ export function App({ client: injectedClient }: AppProps = {}) {
     readonly placement?: "modal" | "popover" | "drawer-right" | "composer-above";
     readonly closable?: boolean;
   } | null>(null);
-  const composerActionPluginMapRef = useRef<Map<string, string>>(new Map());
   const liveComposerSnapshotRef = useRef<ComposerLiveDraftSnapshot | null>(null);
-  const [pluginSlots, setPluginSlots] = useState<readonly PluginUiSlotContract[]>([]);
-  const [pluginMascots, setPluginMascots] = useState<readonly PluginMascotContract[]>([]);
+  const [pluginHostReady, setPluginHostReady] = useState<boolean>();
+  const [pluginCatalog, setPluginCatalog] = useState<{
+    sessionId: string;
+    snapshot: DesktopRpcMap["plugins.listComposerActions"]["result"];
+  } | null>(null);
   const [gitStatus, setGitStatus] = useState<WorkspaceGitStatus | null>(null);
   const [routeTraces, setRouteTraces] = useState<readonly RouteTraceRecord[]>([]);
   const [browserState, setBrowserState] = useState<BrowserSnapshotState | null>(null);
@@ -470,6 +479,8 @@ export function App({ client: injectedClient }: AppProps = {}) {
   const activeSessionId = activeSession?.summary.id ?? null;
   const activeSessionIdRef = useRef<string | null>(null);
   activeSessionIdRef.current = activeSessionId;
+  const peers = usePeerMailbox(client, activeSessionId, sessions, projects);
+  const peerTurnActive = hasActivePeerTurn(peers.mailbox?.snapshot, activeSessionId);
 
   const activeProject = useMemo(() => {
     const sessProjectId =
@@ -598,33 +609,32 @@ export function App({ client: injectedClient }: AppProps = {}) {
     setSettingsModalOpen(false);
   }, []);
 
-  // Load declarative plugin UI slots & custom plugin mascots whenever plugins or active session change
+  // All action surfaces share one session-scoped list, independent of draft updates.
+  const pluginUi = pluginCatalog?.sessionId === activeSessionId ? pluginCatalog.snapshot : undefined;
+  const pluginSlots = pluginUi?.slots ?? [];
+  const pluginMascots = pluginUi?.mascots ?? [];
   useEffect(() => {
+    setPluginPanelModal(null);
+  }, [activeSessionId]);
+
+  useEffect(() => {
+    if (!activeSessionId || !pluginHostReady) {
+      setPluginCatalog(null);
+      return;
+    }
     let cancelled = false;
     void client
-      .invoke("plugins.listComposerActions", {
-        ...(activeSessionId ? { sessionId: activeSessionId } : {}),
-      })
-      .then((res) => {
-        if (cancelled) return;
-        const nextMap = new Map<string, string>();
-        for (const act of res.actions) {
-          nextMap.set(act.id, act.pluginId);
-        }
-        composerActionPluginMapRef.current = nextMap;
-        setPluginSlots(res.slots ?? []);
-        setPluginMascots(res.mascots ?? []);
+      .invoke("plugins.listComposerActions", { sessionId: activeSessionId })
+      .then((snapshot) => {
+        if (!cancelled) setPluginCatalog({ sessionId: activeSessionId, snapshot });
       })
       .catch(() => {
-        if (!cancelled) {
-          setPluginSlots([]);
-          setPluginMascots([]);
-        }
+        if (!cancelled) setPluginCatalog(null);
       });
     return () => {
       cancelled = true;
     };
-  }, [activeSessionId, client, plugins]);
+  }, [activeSessionId, client, pluginHostReady, plugins]);
 
   // Pause background CSS shimmer & halo animations when window loses OS focus
   useEffect(() => {
@@ -728,6 +738,7 @@ export function App({ client: injectedClient }: AppProps = {}) {
       if (typeof boot.settings.appearance.defaultPersistentReasoning === "boolean") {
         setIdlePersistentReasoning(boot.settings.appearance.defaultPersistentReasoning);
       }
+      setPluginHostReady((ready) => ready ?? boot.sidecar.state === "ready");
       setPlugins(boot.plugins);
       setSlashCommands(
         boot.slashCommands.length > 0 ? boot.slashCommands : DEFAULT_SLASH_COMMANDS,
@@ -837,6 +848,7 @@ export function App({ client: injectedClient }: AppProps = {}) {
     };
 
     const unsubscribers: Array<() => void> = [
+      client.on("sidecar:status", ({ state }) => setPluginHostReady(state === "ready")),
       client.on("window:state", (info) => {
         setWindowInfo(info);
       }),
@@ -1422,7 +1434,7 @@ export function App({ client: injectedClient }: AppProps = {}) {
         if (payload.reqId.startsWith("sim-") || payload.sourceId === "route-simulator") {
           return;
         }
-        const sid = payload.sourceId ?? activeSessionIdRef.current ?? "workbench";
+        const sid = payload.sourceId ?? payload.sessionId ?? "workbench";
         liveStreamSpeedRef.current.set(sid, {
           dispatchAt: payload.timestamp || Date.now(),
           firstDeltaAt: null,
@@ -1445,7 +1457,14 @@ export function App({ client: injectedClient }: AppProps = {}) {
       }),
       client.on("route:hop", (payload) => {
         if (payload.reqId.startsWith("sim-")) return;
+        setRouteTraces((prev) => prev.map((r) => r.reqId === payload.reqId
+          ? { ...r, targetNode: payload.toNode, reason: r.failovers > 0 ? r.reason : payload.reason }
+          : r));
         const sid = payload.sessionId ?? activeSessionIdRef.current;
+        const notice = ordinaryReasoningNotice(
+          payload, activeSessionIdRef.current, resolveLocale(settingsRef.current?.appearance.locale ?? "system"),
+        );
+        if (notice) showToast(notice);
         if (
           sid &&
           payload.reason.startsWith("transient_retry_") &&
@@ -1471,7 +1490,7 @@ export function App({ client: injectedClient }: AppProps = {}) {
         setRouteTraces((prev) =>
           prev.map((r) =>
             r.reqId === payload.reqId
-              ? { ...r, failovers: r.failovers + 1, reason: payload.reason }
+              ? { ...r, targetNode: payload.nextNode, failovers: r.failovers + 1, reason: payload.reason }
               : r,
           ),
         );
@@ -1485,6 +1504,7 @@ export function App({ client: injectedClient }: AppProps = {}) {
             return {
               ...r,
               targetNode: payload.targetNode,
+              ...(payload.targetModel ? { targetModel: payload.targetModel } : {}),
               status: "complete" as const,
               ttftMs: payload.ttftMs,
               durationMs: payload.durationMs,
@@ -1931,7 +1951,6 @@ export function App({ client: injectedClient }: AppProps = {}) {
             const created = await client.invoke("session.create", {
               projectId: ws.id,
               cwd: ws.path,
-              ...(settings ? { groupId: settings.routing.activeGroupId } : {}),
               reasoningEffort: idleReasoningEffort,
               persistentReasoning: idlePersistentReasoning,
             });
@@ -2176,7 +2195,6 @@ export function App({ client: injectedClient }: AppProps = {}) {
         void client
           .invoke("session.create", {
             ...(activeProject ? { projectId: activeProject.id, cwd: activeProject.path } : {}),
-            ...(settings ? { groupId: settings.routing.activeGroupId } : {}),
             reasoningEffort: idleReasoningEffort,
             persistentReasoning: idlePersistentReasoning,
           })
@@ -2198,7 +2216,7 @@ export function App({ client: injectedClient }: AppProps = {}) {
         .then((detail) => setSplitSession(detail))
         .catch(() => {});
     },
-    [activeProject, client, settings],
+    [activeProject, client, idleReasoningEffort, idlePersistentReasoning],
   );
 
   const handleRenameSession = useCallback(
@@ -2317,7 +2335,6 @@ export function App({ client: injectedClient }: AppProps = {}) {
       void client
         .invoke("session.create", {
           ...(targetProject ? { projectId: targetProject.id, cwd: targetProject.path } : {}),
-          ...(settings ? { groupId: settings.routing.activeGroupId } : {}),
           reasoningEffort: idleReasoningEffort,
           persistentReasoning: idlePersistentReasoning,
         })
@@ -2571,10 +2588,86 @@ export function App({ client: injectedClient }: AppProps = {}) {
     };
   }, [activeSessionId]);
 
+  const invokeComposerAction = useCallback(async (
+    actionId: string,
+    draft: ComposerLiveDraftSnapshot,
+  ): Promise<DesktopRpcMap["plugins.invokeComposerAction"]["result"]> => {
+    if (!activeSessionId || draft.sessionId !== activeSessionId) return { action: "noop" };
+    const res = await client.invoke("plugins.invokeComposerAction", {
+      sessionId: activeSessionId, actionId, draft,
+    });
+    if (activeSessionIdRef.current !== activeSessionId) return { action: "noop" };
+    if (res.toast) handlePluginToast(res.toast);
+    else if (res.notice) showNotice(res.notice);
+    if (res.action === "closePanel") {
+      setPluginPanelModal(null);
+    } else if (res.action === "openPanel" && res.html) {
+      const action = pluginUi?.actions.find((entry) => entry.id === actionId);
+      setPluginPanelModal({
+        sessionId: activeSessionId,
+        pluginId: action?.pluginId ?? actionId.split(":")[0]!,
+        title: res.title || action?.label || actionId,
+        html: res.html,
+        ...(res.panelId ? { panelId: res.panelId } : {}),
+        ...(res.width !== undefined ? { width: res.width } : {}),
+        ...(res.height !== undefined ? { height: res.height } : {}),
+        ...(res.placement ? { placement: res.placement } : {}),
+        ...(res.closable !== undefined ? { closable: res.closable } : {}),
+      });
+    }
+    return {
+      ...res,
+      expectedSessionId: res.expectedSessionId ?? activeSessionId,
+      expectedVersion: res.expectedVersion ?? draft.version,
+    };
+  }, [activeSessionId, client, handlePluginToast, pluginUi, showNotice]);
+
+  const applyPluginDraft = useCallback((directive: PluginDockModalDraftDirective) => {
+    if (directive.notice) showNotice(directive.notice);
+    if (directive.action === "closePanel") {
+      setPluginPanelModal(null);
+      return { applied: true };
+    }
+    if (directive.expectedSessionId !== undefined && directive.expectedSessionId !== activeSessionId) {
+      return { applied: false, reason: "session_mismatch" };
+    }
+    if (!activeSessionId) return { applied: false, reason: "no_active_session" };
+    const snapshot = getLatestComposerDraftSnapshot();
+    const outcome = applyComposerDraftDirective(snapshot, directive);
+    if (!outcome.applied) return { applied: false, reason: outcome.reason ?? "noop" };
+    const nextDrafts = updateThreadDraft(
+      threadDraftsRef.current, activeSessionId, outcome.nextText, undefined, snapshot.version + 1,
+    );
+    threadDraftsRef.current = nextDrafts;
+    setThreadDrafts(nextDrafts);
+    liveComposerSnapshotRef.current = {
+      text: outcome.nextText,
+      selectionStart: outcome.nextSelectionStart,
+      selectionEnd: outcome.nextSelectionEnd,
+      selectedText: outcome.nextText.slice(outcome.nextSelectionStart, outcome.nextSelectionEnd),
+      sessionId: activeSessionId,
+      version: nextDrafts[activeSessionId]?.version ?? snapshot.version + 1,
+    };
+    return { applied: true };
+  }, [activeSessionId, getLatestComposerDraftSnapshot, showNotice]);
+
+  const invokePluginSlot = (slot: PluginUiSlotContract) => {
+    const actionId = resolvePluginSlotActionId(slot);
+    if (!actionId) return;
+    void invokeComposerAction(actionId, getLatestComposerDraftSnapshot())
+      .then((res) => {
+        if (res.action === "noop" || res.action === "openPanel" || res.action === "closePanel") return;
+        if (activeSessionIdRef.current === activeSessionId) {
+          applyPluginDraft({ ...res, notice: undefined });
+        }
+      })
+      .catch(() => {});
+  };
+
   const handleDraftChange = useCallback(
-    (text: string) => {
+    (text: string, editorVersion?: number) => {
       if (!activeSessionId) return;
-      setThreadDrafts((prev) => updateThreadDraft(prev, activeSessionId, text));
+      setThreadDrafts((prev) => updateThreadDraft(prev, activeSessionId, text, undefined, editorVersion));
     },
     [activeSessionId],
   );
@@ -2849,6 +2942,16 @@ export function App({ client: injectedClient }: AppProps = {}) {
         return;
       }
 
+      const holdReason = draftHoldReason(
+        targetSession.summary.status === "waiting" || pendingApprovals.some((a) => a.sessionId === sid)
+          || pendingQuestions.some((q) => q.sessionId === sid),
+        peerTurnActive && sid === activeSessionId,
+        activeLocale.startsWith("zh"),
+      );
+      if (holdReason) {
+        showNotice(holdReason);
+        return;
+      }
       const action = resolveSubmissionAction({
         isStreaming,
         midTurnMode,
@@ -2858,7 +2961,10 @@ export function App({ client: injectedClient }: AppProps = {}) {
 
       if (action === "noop") return;
 
-      const clearedDrafts = clearThreadDraftText(threadDraftsRef.current, sid);
+      const submitted = liveComposerSnapshotRef.current;
+      const clearedDrafts = clearThreadDraftText(
+        threadDraftsRef.current, sid, submitted?.sessionId === sid ? submitted.version : 0,
+      );
       const expectedDraftVersion = clearedDrafts[sid]?.version ?? 1;
       threadDraftsRef.current = clearedDrafts;
       setThreadDrafts(clearedDrafts);
@@ -2935,6 +3041,8 @@ export function App({ client: injectedClient }: AppProps = {}) {
       activeSessionId,
       client,
       midTurnMode,
+      peerTurnActive,
+      activeLocale,
       pendingApprovals,
       pendingQuestions,
       settings,
@@ -3279,11 +3387,20 @@ export function App({ client: injectedClient }: AppProps = {}) {
 
   const shareAgentsAcrossSessions = settings?.appearance.shareAgentsAcrossSessions === true;
 
-  const visibleSubagents = useMemo(() => {
-    if (shareAgentsAcrossSessions) return subagents;
-    if (!activeSessionId) return [];
-    return subagents.filter((s) => s.parentSessionId === activeSessionId);
-  }, [shareAgentsAcrossSessions, subagents, activeSessionId]);
+  const visibleSubagents = useMemo(
+    () => resolveVisibleSubagents(subagents, activeSessionId, shareAgentsAcrossSessions),
+    [shareAgentsAcrossSessions, subagents, activeSessionId],
+  );
+  const subagentSessionTitles = useMemo(() => {
+    const titles = new Map<string, string>();
+    if (shareAgentsAcrossSessions) {
+      for (const session of sessions) titles.set(session.id, session.title);
+    }
+    if (activeSessionId && activeSession?.summary.title) {
+      titles.set(activeSessionId, activeSession.summary.title);
+    }
+    return titles;
+  }, [sessions, shareAgentsAcrossSessions, activeSessionId, activeSession?.summary.title]);
 
   const visibleArtifacts = useMemo(() => {
     if (!activeSessionId) return [];
@@ -3368,11 +3485,13 @@ export function App({ client: injectedClient }: AppProps = {}) {
     return workingSessions;
   }, [sessions, visibleSubagents, visibleSwarm]);
 
-  const activeGroupId =
-    activeSession?.summary.groupId ?? settings?.routing.activeGroupId ?? "";
+  const activeGroupId = activeSession?.summary.groupId ??
+    settings?.projectOverrides[activeProject?.id ?? ""]?.activeRoutingGroupId ??
+    settings?.routing.activeGroupId ?? "";
   const activeRoutingGroupLabel = useMemo(() => {
+    const pinned = settings?.routing.endpoints.find((ep) => `model/${ep.id}` === activeGroupId);
     const found = settings?.routing.groups.find((g) => g.id === activeGroupId);
-    return found?.label ?? "Smart Router";
+    return pinned?.model ?? found?.label ?? activeGroupId;
   }, [settings, activeGroupId]);
 
   const enabledPluginsCount = useMemo(
@@ -3882,6 +4001,8 @@ export function App({ client: injectedClient }: AppProps = {}) {
             activeProjectId={activeProjectId}
             sessions={sessions}
             activeSessionId={activeSessionId}
+            onOpenPeer={peers.open}
+            peerPending={peers.pending}
             splitSessionId={splitPane?.sessionId ?? null}
             activeSection={activeSection}
             activeRoutingGroupLabel={activeRoutingGroupLabel}
@@ -4106,6 +4227,8 @@ export function App({ client: injectedClient }: AppProps = {}) {
               ) : null}
               <ChatCanvas
                 session={activeSession}
+                peerMailbox={peers.mailbox?.snapshot.sessionId === activeSessionId ? peers.mailbox : undefined}
+                onJumpSession={handleSelectSession}
                 userName={settings.appearance.displayName ?? userName}
                 {...(activeProject?.name ? { projectName: activeProject.name } : {})}
                 {...(activeProject?.gitBranch ? { gitBranch: activeProject.gitBranch } : {})}
@@ -4226,6 +4349,7 @@ export function App({ client: injectedClient }: AppProps = {}) {
                   </div>
                   <ChatCanvas
                     session={splitSession}
+                    onJumpSession={handleSelectSession}
                     userName={settings.appearance.displayName ?? userName}
                     conversationWidth="full"
                     resolvedTheme={windowInfo.resolvedTheme}
@@ -4342,6 +4466,7 @@ export function App({ client: injectedClient }: AppProps = {}) {
 
               <Composer
                 session={activeSession?.summary ?? null}
+                onOpenPeer={peers.open}
                 sessions={sessions}
                 terminals={terminals}
                 projects={projects}
@@ -4367,6 +4492,7 @@ export function App({ client: injectedClient }: AppProps = {}) {
                 }
                 sendKey={settings.appearance.sendKey ?? "enter"}
                 isStreaming={activeSession?.summary.status === "working"}
+                peerTurnActive={peerTurnActive}
                 mascotStyle={settings.appearance.mascotStyle ?? "obsidian"}
                 smoothCaret={settings.appearance.smoothCaret ?? true}
                 reducedMotion={settings.appearance.reducedMotion}
@@ -4413,11 +4539,7 @@ export function App({ client: injectedClient }: AppProps = {}) {
                   visibleSubagents.filter((s) => s.status === "running").length
                 }
                 latestRouteTrace={
-                  routeTraces.find(
-                    (r) => !activeSessionId || r.sourceId === activeSessionId,
-                  ) ??
-                  routeTraces[0] ??
-                  null
+                  routeTraces.find((r) => r.sourceId === activeSessionId && r.groupId === activeGroupId) ?? null
                 }
                 liveStreamSpeed={
                   activeSessionId ? (liveSpeedBySession[activeSessionId] ?? null) : null
@@ -4431,14 +4553,19 @@ export function App({ client: injectedClient }: AppProps = {}) {
                   void executeSlashOrPrompt(text, atts);
                 }}
                 onAbort={() => {
-                  if (!activeSessionId) return;
-                  void client.invoke("session.abort", { sessionId: activeSessionId });
+                  if (activeSessionId && activeSessionId === activeSessionIdRef.current) handleStopSession(activeSessionId);
                 }}
                 onChangeGroup={(groupId) => {
                   if (!activeSessionId) {
-                    const nextRouting = { ...settings.routing, activeGroupId: groupId };
-                    setSettings({ ...settings, routing: nextRouting });
-                    void client.updateRouting(nextRouting).catch(() => {});
+                    void client.invoke("session.create", {
+                      ...(activeProject ? { projectId: activeProject.id, cwd: activeProject.path } : {}),
+                      groupId,
+                      reasoningEffort: idleReasoningEffort,
+                      persistentReasoning: idlePersistentReasoning,
+                    }).then((detail) => {
+                      setActiveSession(detail);
+                      setSessions((prev) => mergeSessionSummary(prev, detail.summary));
+                    }).catch((err: unknown) => showNotice(String(err)));
                     return;
                   }
                   void client
@@ -4448,7 +4575,8 @@ export function App({ client: injectedClient }: AppProps = {}) {
                       setActiveSession((prev) =>
                         prev && prev.summary.id === summary.id ? { ...prev, summary } : prev,
                       );
-                    });
+                    })
+                    .catch((err: unknown) => showNotice(String(err)));
                 }}
                 onChangeReasoningEffort={(reasoningEffort: ReasoningEffort) => {
                   setIdleReasoningEffort(reasoningEffort);
@@ -4572,52 +4700,8 @@ export function App({ client: injectedClient }: AppProps = {}) {
                 }
                 pluginSlots={pluginSlots}
                 pluginMascots={pluginMascots}
-                onListComposerActions={() =>
-                  client
-                    .invoke("plugins.listComposerActions", {
-                      ...(activeSessionId ? { sessionId: activeSessionId } : {}),
-                    })
-                    .then((res) => {
-                      const nextMap = new Map<string, string>();
-                      for (const act of res.actions) {
-                        nextMap.set(act.id, act.pluginId);
-                      }
-                      composerActionPluginMapRef.current = nextMap;
-                      setPluginSlots(res.slots ?? []);
-                      setPluginMascots(res.mascots ?? []);
-                      return res.actions;
-                    })
-                }
-                onInvokeComposerAction={async (actionId, draft) => {
-                  const res = await client.invoke("plugins.invokeComposerAction", {
-                    ...(activeSessionId ? { sessionId: activeSessionId } : {}),
-                    actionId,
-                    draft,
-                  });
-                  if (res.toast) {
-                    handlePluginToast(res.toast);
-                  } else if (res.notice) {
-                    showNotice(res.notice);
-                  }
-                  if (res.action === "closePanel") {
-                    setPluginPanelModal(null);
-                  } else if (res.action === "openPanel" && res.html) {
-                    const pluginId =
-                      composerActionPluginMapRef.current.get(actionId) ??
-                      (actionId.includes(":") ? actionId.split(":")[0]! : actionId);
-                    setPluginPanelModal({
-                      pluginId,
-                      title: res.title || actionId,
-                      html: res.html,
-                      ...(res.panelId ? { panelId: res.panelId } : {}),
-                      ...(res.width !== undefined ? { width: res.width } : {}),
-                      ...(res.height !== undefined ? { height: res.height } : {}),
-                      ...(res.placement ? { placement: res.placement } : {}),
-                      ...(res.closable !== undefined ? { closable: res.closable } : {}),
-                    });
-                  }
-                  return res;
-                }}
+                pluginComposerActions={pluginUi?.actions}
+                onInvokeComposerAction={invokeComposerAction}
                 onOpenProjectPath={handleOpenProjectPath}
                 onCreateWorktree={handleCreateWorktree}
                 onChangeExecutionPolicy={handleChangeExecutionPolicy}
@@ -4835,6 +4919,8 @@ export function App({ client: injectedClient }: AppProps = {}) {
             activeSessionId={activeSessionId}
             swarm={visibleSwarm}
             subagents={visibleSubagents}
+            subagentSessionTitles={subagentSessionTitles}
+            shareAgentsAcrossSessions={shareAgentsAcrossSessions}
             endpoints={settings?.routing.endpoints ?? []}
             streamerMode={settings?.appearance?.streamerMode === true}
             activeSubagentModel={activeSession?.summary.subagentModel}
@@ -5084,6 +5170,25 @@ export function App({ client: injectedClient }: AppProps = {}) {
         </Suspense>
       ) : null}
 
+      {peers.target && peers.owner ? (
+        <Suspense fallback={null}>
+          <LazyPeerDialog
+            key={`${peers.owner.id}:${peers.target.to ?? ""}:${peers.target.replyTo ?? ""}`}
+            ownerLabel={peerSessionLabel(peers.owner, projects)}
+            target={peers.target}
+            mailbox={peers.mailbox}
+            error={peers.loadError}
+            onRetry={peers.refresh}
+            onClose={() => peers.open(null)}
+            onJumpSession={(id) => {
+              peers.open(null);
+              handleSelectSession(id);
+              if (isCompactSidebar) setSidebarOpen(false);
+            }}
+          />
+        </Suspense>
+      ) : null}
+
       {/* Global Cmd/Ctrl+K & Ctrl+P Command Palette */}
       {commandPaletteOpen ? (
         <Suspense fallback={null}>
@@ -5142,54 +5247,7 @@ export function App({ client: injectedClient }: AppProps = {}) {
                 key={`${slot.pluginId}:${slot.id}`}
                 type="button"
                 title={slot.tooltip ?? slot.label}
-                onClick={() => {
-                  if (!slot.actionId) return;
-                  const curText = activeSessionId
-                    ? getThreadDraft(threadDrafts, activeSessionId).text
-                    : "";
-                  void client
-                    .invoke("plugins.invokeComposerAction", {
-                      ...(activeSessionId ? { sessionId: activeSessionId } : {}),
-                      actionId: slot.actionId,
-                      draft: {
-                        text: curText,
-                        selectionStart: curText.length,
-                        selectionEnd: curText.length,
-                        selectedText: "",
-                      },
-                    })
-                    .then((res) => {
-                      if (res.toast) handlePluginToast(res.toast);
-                      else if (res.notice) showNotice(res.notice);
-                      if (res.action === "closePanel") {
-                        setPluginPanelModal(null);
-                      } else if (res.action === "openPanel" && res.html) {
-                        setPluginPanelModal({
-                          pluginId: slot.pluginId,
-                          title: res.title || slot.label,
-                          html: res.html,
-                          ...(res.panelId ? { panelId: res.panelId } : {}),
-                          ...(res.width !== undefined ? { width: res.width } : {}),
-                          ...(res.height !== undefined ? { height: res.height } : {}),
-                          ...(res.placement ? { placement: res.placement } : {}),
-                          ...(res.closable !== undefined ? { closable: res.closable } : {}),
-                        });
-                      } else if (
-                        activeSessionId &&
-                        typeof res.text === "string" &&
-                        (res.action === "insert" ||
-                          res.action === "replaceAll" ||
-                          res.action === "replaceSelection")
-                      ) {
-                        const nextText =
-                          res.action === "insert" ? `${curText}${res.text}` : res.text;
-                        setThreadDrafts((prev) =>
-                          updateThreadDraft(prev, activeSessionId, nextText),
-                        );
-                      }
-                    })
-                    .catch(() => {});
-                }}
+                onClick={() => invokePluginSlot(slot)}
                 className="inline-flex h-7 items-center gap-1 rounded-md border border-zenshi-border bg-zenshi-card px-2 text-xs text-zenshi-fg-secondary outline-none transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none"
               >
                 <span>{slot.label}</span>
@@ -5216,42 +5274,7 @@ export function App({ client: injectedClient }: AppProps = {}) {
                 key={`${slot.pluginId}:${slot.id}`}
                 type="button"
                 title={slot.tooltip ?? slot.label}
-                onClick={() => {
-                  if (!slot.actionId) return;
-                  const curText = activeSessionId
-                    ? getThreadDraft(threadDrafts, activeSessionId).text
-                    : "";
-                  void client
-                    .invoke("plugins.invokeComposerAction", {
-                      ...(activeSessionId ? { sessionId: activeSessionId } : {}),
-                      actionId: slot.actionId,
-                      draft: {
-                        text: curText,
-                        selectionStart: curText.length,
-                        selectionEnd: curText.length,
-                        selectedText: "",
-                      },
-                    })
-                    .then((res) => {
-                      if (res.toast) handlePluginToast(res.toast);
-                      else if (res.notice) showNotice(res.notice);
-                      if (res.action === "closePanel") {
-                        setPluginPanelModal(null);
-                      } else if (res.action === "openPanel" && res.html) {
-                        setPluginPanelModal({
-                          pluginId: slot.pluginId,
-                          title: res.title || slot.label,
-                          html: res.html,
-                          ...(res.panelId ? { panelId: res.panelId } : {}),
-                          ...(res.width !== undefined ? { width: res.width } : {}),
-                          ...(res.height !== undefined ? { height: res.height } : {}),
-                          ...(res.placement ? { placement: res.placement } : {}),
-                          ...(res.closable !== undefined ? { closable: res.closable } : {}),
-                        });
-                      }
-                    })
-                    .catch(() => {});
-                }}
+                onClick={() => invokePluginSlot(slot)}
                 className="inline-flex h-6 items-center gap-1 rounded-full border border-zenshi-border bg-zenshi-card px-2.5 text-[11px] text-zenshi-fg-secondary outline-none transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none"
                 style={{ boxShadow: "var(--zenshi-shadow-sm)" }}
               >
@@ -5319,7 +5342,7 @@ export function App({ client: injectedClient }: AppProps = {}) {
         onConfirm={handleConfirmRevert}
       />
       <PluginDockModal
-        open={Boolean(pluginPanelModal)}
+        open={pluginPanelModal?.sessionId === activeSessionId}
         pluginId={pluginPanelModal?.pluginId ?? ""}
         title={pluginPanelModal?.title ?? ""}
         html={pluginPanelModal?.html ?? ""}
@@ -5328,7 +5351,7 @@ export function App({ client: injectedClient }: AppProps = {}) {
         {...(pluginPanelModal?.height !== undefined ? { height: pluginPanelModal.height } : {})}
         {...(pluginPanelModal?.placement ? { placement: pluginPanelModal.placement } : {})}
         {...(pluginPanelModal?.closable !== undefined ? { closable: pluginPanelModal.closable } : {})}
-        sessionId={activeSessionId}
+        sessionId={pluginPanelModal?.sessionId ?? null}
         providers={(settings?.routing.endpoints ?? []).map((ep) => ({
           id: ep.id,
           name: ep.label?.trim() || ep.id,
@@ -5339,52 +5362,7 @@ export function App({ client: injectedClient }: AppProps = {}) {
         }))}
         client={client}
         onGetDraft={() => getLatestComposerDraftSnapshot()}
-        onApplyDraft={(directive: PluginDockModalDraftDirective) => {
-          if (directive.notice) {
-            showNotice(directive.notice);
-          }
-          if (directive.action === "closePanel") {
-            setPluginPanelModal(null);
-            return { applied: true };
-          }
-          if (
-            directive.expectedSessionId !== undefined &&
-            directive.expectedSessionId !== (activeSessionId ?? undefined)
-          ) {
-            return { applied: false, reason: "session_mismatch" };
-          }
-          if (!activeSessionId) {
-            return { applied: false, reason: "no_active_session" };
-          }
-          const snapshot = getLatestComposerDraftSnapshot();
-          const outcome = applyComposerDraftDirective(snapshot, directive);
-          if (!outcome.applied) {
-            return { applied: false, reason: outcome.reason ?? "noop" };
-          }
-          const nextDrafts = updateThreadDraft(
-            threadDraftsRef.current,
-            activeSessionId,
-            outcome.nextText,
-          );
-          const nextVersion = Math.max(
-            snapshot.version + 1,
-            nextDrafts[activeSessionId]?.version ?? 0,
-          );
-          threadDraftsRef.current = nextDrafts;
-          setThreadDrafts(nextDrafts);
-          liveComposerSnapshotRef.current = {
-            text: outcome.nextText,
-            selectionStart: outcome.nextSelectionStart,
-            selectionEnd: outcome.nextSelectionEnd,
-            selectedText: outcome.nextText.slice(
-              outcome.nextSelectionStart,
-              outcome.nextSelectionEnd,
-            ),
-            sessionId: activeSessionId,
-            version: nextVersion,
-          };
-          return { applied: true };
-        }}
+        onApplyDraft={applyPluginDraft}
         onToast={handlePluginToast}
         onClose={() => setPluginPanelModal(null)}
       />

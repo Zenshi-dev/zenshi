@@ -204,6 +204,50 @@ describe("Plugin SDK v2 capabilities (Issue #65)", () => {
     expect(seenVersions).toEqual([2, 3]);
   });
 
+  it("publishes only accepted revisions and selection changes, with separate undo histories", async () => {
+    const kernel = new MicroSeamKernel();
+    const changes: string[] = [];
+    const triggers: string[] = [];
+    await kernel.mountPlugin(definePlugin({
+      id: "draft-probe",
+      activate(ctx) {
+        ctx.ui!.draft.watch(() => { throw new Error("unrelated listener"); });
+        ctx.ui!.draft.watch((draft) => {
+          changes.push(`${draft.sessionId}:${draft.version}:${draft.selectedText}`);
+        });
+        ctx.ui!.registerComposerAction({
+          id: "run",
+          label: "Run",
+          onTrigger(draft) {
+            triggers.push(`${draft.text}:${ctx.ui!.draft.get().selectedText}`);
+          },
+        });
+      },
+    }));
+    const draft = {
+      sessionId: "a", version: 7, text: "ABC", selectionStart: -1, selectionEnd: 99, selectedText: "stale",
+    };
+    const invoke = (patch: Partial<typeof draft> = {}) =>
+      kernel.invokeComposerAction("draft-probe:run", { ...draft, ...patch });
+    await invoke();
+    await invoke();
+    await invoke({ selectionStart: 1, selectionEnd: 2 });
+    await invoke({ version: 6 });
+    await invoke({ text: "conflicting" });
+    expect(changes).toEqual(["a:7:ABC", "a:7:B"]);
+    expect(triggers).toEqual(["ABC:ABC", "ABC:ABC", "ABC:B"]);
+    expect(Object.isFrozen(kernel.getDraftSnapshot())).toBe(true);
+    expect(kernel.applyDraftDirective({ action: "replaceSelection", text: "X" }).applied).toBe(true);
+    await invoke({ sessionId: "b", text: "", version: 0 });
+    expect(kernel.undoDraftEdit("a").applied).toBe(false);
+    await invoke();
+    expect(kernel.getDraftSnapshot()).toMatchObject({ sessionId: "b", text: "", version: 0 });
+    expect(changes).toEqual(["a:7:ABC", "a:7:B", "a:8:", "b:0:"]);
+    await kernel.dispose();
+    kernel.updateDraftSnapshot({ text: "after dispose" });
+    expect(changes).toHaveLength(4);
+  });
+
   it("Item 5: tracks programmatic openPanel / closePanel and closePanel directives", async () => {
     const kernel = new MicroSeamKernel();
 

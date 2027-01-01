@@ -420,6 +420,79 @@ describe("sidecar: JSON-RPC 2.0 framing, notification demux & cleanup", () => {
     expect(supervisor.getStatus().state).toBe("stopped");
   });
 
+  it.each(["stdio", "process-error", "embedded"] as const)(
+    "discards late reverse RPC results and errors after %s replacement, even with reused ids",
+    async (mode) => {
+      const dir = makeTempDir("zenshi-sidecar-restart-");
+      const fakeBin = path.join(dir, "bin.js");
+      fs.writeFileSync(fakeBin, "// stub\n");
+      fs.writeFileSync(path.join(dir, "index.js"), "export function startRpcServer() { return { async stop() {} }; }\n");
+      const children: Array<EventEmitter & { stdin: PassThrough; stdout: PassThrough; stderr: PassThrough }> = [];
+      const spawnImpl = () => {
+        const proc = Object.assign(new EventEmitter(), {
+          pid: undefined, exitCode: null, killed: false,
+          stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(),
+        });
+        children.push(proc);
+        return proc as unknown as ChildProcess;
+      };
+      const pending: Array<{ resolve(value: unknown): void; reject(error: Error): void }> = [];
+      const supervisor = new SidecarSupervisor({
+        cliBinPath: fakeBin,
+        ...(mode === "embedded" ? { preferEmbedded: true } : { spawnImpl }),
+        onServerRequest: () => new Promise((resolve, reject) => pending.push({ resolve, reject })),
+      });
+      const streams = async () => {
+        if (mode === "embedded") {
+          const internal = supervisor as unknown as {
+            embeddedBootPromise: Promise<void>;
+            embedded: { input: PassThrough; output: PassThrough };
+          };
+          await internal.embeddedBootPromise;
+          expect(supervisor.getStatus().mode).toBe("embedded-app-server");
+          return internal.embedded;
+        }
+        const { stdin, stdout } = children.at(-1)!;
+        return { input: stdin, output: stdout };
+      };
+      try {
+        supervisor.start();
+        const first = await streams();
+        first.output.write(encodeJsonRpcRequest("srv_1", "approval.request"));
+        first.output.write(encodeJsonRpcRequest("srv_2", "computer.request"));
+        expect(pending).toHaveLength(2);
+        if (mode === "process-error") children[0]!.emit("error", new Error("engine lost"));
+        await supervisor.restart();
+        const second = await streams();
+        const responses: unknown[] = [];
+        second.input.on("data", (chunk: Buffer) => responses.push(JSON.parse(chunk.toString("utf8"))));
+        second.output.write(encodeJsonRpcRequest("srv_1", "approval.request"));
+        if (mode !== "embedded") {
+          // Old stream events must not enter or invalidate the new transport.
+          first.output.write(encodeJsonRpcRequest("srv_3", "computer.request"));
+          children[0]!.emit("exit", 1, null);
+        }
+        pending[0]!.resolve({ decision: "accept" });
+        pending[1]!.reject(new Error("old request failed"));
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        expect(supervisor.getStatus().state).toBe("ready");
+        expect(pending).toHaveLength(3);
+        expect(responses).toEqual([]);
+        pending[2]!.resolve({ decision: "decline" });
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        expect(responses).toEqual([{ jsonrpc: "2.0", id: "srv_1", result: { decision: "decline" } }]);
+        // An output stream can close before the host sees an exit or starts the next engine.
+        second.output.write(encodeJsonRpcRequest("srv_2", "approval.request"));
+        second.output.destroy();
+        pending[3]!.resolve({ decision: "accept" });
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        expect(responses).toHaveLength(1);
+      } finally {
+        await supervisor.stop();
+      }
+    },
+  );
+
   it("enters graceful fallback mode when CLI binary does not exist", () => {
     const supervisor = new SidecarSupervisor({
       cliBinPath: path.join(os.tmpdir(), "nonexistent-zenshi-cli-bin.js"),

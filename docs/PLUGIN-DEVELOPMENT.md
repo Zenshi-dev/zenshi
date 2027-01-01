@@ -110,6 +110,13 @@ export default definePlugin({
 
 All registrations created on `ctx` are automatically tracked in the plugin's `EffectScope` and disposed deterministically when unloaded or reloaded.
 
+#### Composer actions and session snapshots
+
+- On a pinned action, `settingsActionId: "prefs"` opens the same plugin's `prefs` action even if its label is `Options`. `hideMenuWhenPinned: true` hides the duplicate `+` entry by default. User choices take precedence, and unpinning restores the entry.
+- The host synchronizes the session's text, selection and version before `onTrigger(draft)`. `ctx.ui.draft.get()` returns the last accepted snapshot. Before the first sync it returns an empty placeholder with `synced: false`. A real empty draft has `synced: true`, even at version `0`.
+- `ctx.ui.draft.watch(listener)` observes the first sync, subsequent version or selection changes, and successful host draft edits and undo. It does not replay on subscription or stream keystrokes. Repeating the same snapshot does not notify again. Older versions and conflicting text at the same version are ignored. Dispose the subscription to stop listening.
+- For asynchronous edits, return `expectedSessionId: draft.sessionId` and `expectedVersion: draft.version` with the edit directive. `ctx.session.getInfo()` and `ctx.session.getMessages()` read only the current session. A supplied ID must match `getInfo()`'s `id`, otherwise the results are `undefined` and `[]`, respectively.
+
 ### 4. Local Discovery Precedence, Trust Gate & Hot `/reload`
 
 `discoverLocalPlugins()` scans in deterministic priority order (higher priority wins on ID collision):

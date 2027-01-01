@@ -10,7 +10,8 @@
 import { execFile, spawn } from "node:child_process";
 import crypto from "node:crypto";
 import { createRequire } from "node:module";
-import type { BrowserWindow as ElectronBrowserWindow } from "electron";
+import { ComputerDesktopOverlay } from "./computer-overlay.js";
+import { computerActionLabel, computerPhaseLabel } from "../shared/computer-overlay.js";
 import {
   COMPUTER_APPROVAL_TIMEOUT_MS,
   COMPUTER_ERROR_CODES,
@@ -43,6 +44,14 @@ import {
   saveComputerUseSettings,
   validateKeyCombo,
 } from "./computer-policy.js";
+import {
+  DARWIN_LIST_WINDOWS,
+  DARWIN_TYPE_TEXT,
+  LINUX_TYPE_TEXT,
+  parseX11Windows,
+  validComputerText,
+  WIN32_TYPE_TEXT_PS,
+} from "./computer-text-input.js";
 
 // ---------------------------------------------------------------------------
 // Lazy Electron Runtime Loader (safe in headless / unit test contexts)
@@ -60,7 +69,7 @@ interface ElectronDesktopCapturerSource {
 }
 
 interface ElectronRuntime {
-  readonly BrowserWindow?: new (options: Electron.BrowserWindowConstructorOptions) => ElectronBrowserWindow;
+  readonly BrowserWindow?: typeof Electron.BrowserWindow;
   readonly desktopCapturer?: {
     getSources(opts: {
       types: ("window" | "screen")[];
@@ -72,18 +81,14 @@ interface ElectronRuntime {
     unregister(accelerator: string): void;
     isRegistered(accelerator: string): boolean;
   };
-  readonly screen?: {
-    getPrimaryDisplay(): {
-      readonly workArea: { x: number; y: number; width: number; height: number };
-      readonly bounds: { x: number; y: number; width: number; height: number };
-    };
-  };
+  readonly screen?: Electron.Screen;
   readonly systemPreferences?: {
     getMediaAccessStatus?(mediaType: string): string;
     isTrustedAccessibilityClient?(prompt: boolean): boolean;
   };
   readonly app?: {
     isReady?(): boolean;
+    getLocale?(): string;
   };
 }
 
@@ -154,113 +159,6 @@ function runPowerShell(
 }
 
 // ---------------------------------------------------------------------------
-// Overlay HTML Builder
-// ---------------------------------------------------------------------------
-
-function escapeHtml(value: string): string {
-  return value
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#39;");
-}
-
-function buildOverlayHtml(state: ComputerOverlayState): string {
-  const accent = /^#[0-9a-fA-F]{6}$/.test(state.accentColor) ? state.accentColor : "#3a83f7";
-  const usingText = escapeHtml(state.usingLabel);
-  const escText = escapeHtml(state.escLabel);
-  const actionSuffix = state.actionLabel ? ` · ${escapeHtml(state.actionLabel)}` : "";
-  const showPill = state.active && !state.pipHidden;
-  const cursorVisible = state.active && state.cursor.isActive;
-  const cx = Math.round(state.cursor.x);
-  const cy = Math.round(state.cursor.y);
-
-  return `<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8" />
-<style>
-  html, body {
-    margin: 0;
-    padding: 0;
-    width: 100vw;
-    height: 100vh;
-    overflow: hidden;
-    background: transparent;
-    pointer-events: none;
-    user-select: none;
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif;
-  }
-  .frame {
-    position: fixed;
-    inset: 0;
-    box-sizing: border-box;
-    border: 3px solid ${state.active ? accent : "transparent"};
-    box-shadow: ${state.active ? `inset 0 0 24px ${accent}55` : "none"};
-    transition: border-color 140ms ease;
-  }
-  .pill {
-    position: fixed;
-    top: 14px;
-    right: 16px;
-    display: ${showPill ? "inline-flex" : "none"};
-    align-items: center;
-    gap: 8px;
-    padding: 6px 12px;
-    border-radius: 999px;
-    background: rgba(18, 19, 22, 0.88);
-    color: #f2f3f5;
-    font-size: 12px;
-    line-height: 1.2;
-    font-weight: 500;
-    border: 1px solid ${accent}88;
-    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.35);
-    backdrop-filter: blur(10px);
-  }
-  .dot {
-    width: 8px;
-    height: 8px;
-    border-radius: 999px;
-    background: ${accent};
-    box-shadow: 0 0 8px ${accent};
-  }
-  .esc {
-    color: #a1a6b3;
-    font-size: 11px;
-    padding: 2px 6px;
-    border-radius: 5px;
-    background: rgba(255, 255, 255, 0.08);
-    border: 1px solid rgba(255, 255, 255, 0.12);
-  }
-  .cursor-ring {
-    position: fixed;
-    width: 24px;
-    height: 24px;
-    margin-left: -12px;
-    margin-top: -12px;
-    left: ${cx}px;
-    top: ${cy}px;
-    border-radius: 999px;
-    border: 2px solid ${accent};
-    box-shadow: 0 0 10px ${accent}aa;
-    display: ${cursorVisible ? "block" : "none"};
-  }
-</style>
-</head>
-<body>
-  <div id="frame" class="frame"></div>
-  <div id="pill" class="pill">
-    <span id="dot" class="dot"></span>
-    <span id="label">${usingText}${actionSuffix}</span>
-    <span id="esc" class="esc">${escText}</span>
-  </div>
-  <div id="cursor" class="cursor-ring"></div>
-</body>
-</html>`;
-}
-
-// ---------------------------------------------------------------------------
 // Cross-platform OS Backend Helpers
 // ---------------------------------------------------------------------------
 
@@ -302,6 +200,7 @@ public class ZenshiWinEnum {
   }
 }
 "@
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 [ZenshiWinEnum]::List() | ConvertTo-Json -Compress
 `;
 
@@ -420,6 +319,26 @@ for ($i = 1; $i -le $steps; $i++) {
 Write-Output "ok"
 `;
 
+// A killed native helper cannot run a finally block. This independent cleanup only
+// emits releases for the button or keys owned by the interrupted action.
+const WIN32_RELEASE_INPUT_PS = `
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public class ZenshiRelease {
+  [DllImport("user32.dll")] public static extern void mouse_event(uint flags, int dx, int dy, int data, UIntPtr extra);
+  [DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
+}
+"@
+if ($env:ZENSHI_CU_BUTTON_UP) {
+  [ZenshiRelease]::mouse_event([uint32]$env:ZENSHI_CU_BUTTON_UP, 0, 0, 0, [UIntPtr]::Zero)
+} else {
+  foreach ($vk in ($env:ZENSHI_CU_KEYS_UP -split ',')) {
+    [ZenshiRelease]::keybd_event([byte]$vk, 0, 2, [UIntPtr]::Zero)
+  }
+}
+`;
+
 const WIN32_KEY_COMBO_PS = `
 Add-Type @"
 using System;
@@ -439,28 +358,21 @@ for ($i = $vks.Count - 1; $i -ge 0; $i--) {
 Write-Output "ok"
 `;
 
-const WIN32_TYPE_TEXT_PS = `
-Add-Type -AssemblyName System.Windows.Forms
-$text = $env:ZENSHI_CU_TEXT
-if ($text) {
-  $escaped = [System.Text.RegularExpressions.Regex]::Replace($text, '([+^%~(){}\\[\\]])', '{$1}')
-  [System.Windows.Forms.SendKeys]::SendWait($escaped)
-}
-Write-Output "ok"
-`;
-
 const WIN32_SET_VALUE_PS = `
-Add-Type -AssemblyName UIAutomationClient -ErrorAction SilentlyContinue
-Add-Type -AssemblyName UIAutomationTypes -ErrorAction SilentlyContinue
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName UIAutomationClient
+Add-Type -AssemblyName UIAutomationTypes
 $hwnd = [IntPtr]::new([Int64]$env:ZENSHI_CU_HWND)
 $idx = [int]$env:ZENSHI_CU_IDX
-$val = $env:ZENSHI_CU_VALUE
+$val = [string]$env:ZENSHI_CU_VALUE
 $root = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
 $els = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
 if ($idx -lt 0 -or $idx -ge $els.Count) { throw "Element index out of bounds" }
 $el = $els.Item($idx)
 $vp = $el.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
-if ($vp -ne $null) { $vp.SetValue($val); Write-Output "ok" } else { throw "Element does not support ValuePattern" }
+if ($el.Current.IsPassword -or !$el.Current.IsEnabled -or !$vp -or $vp.Current.IsReadOnly) { return 'unsupported' }
+$vp.SetValue($val)
+Write-Output 'ok'
 `;
 
 const WIN32_SECONDARY_ACTION_PS = `
@@ -509,6 +421,8 @@ export interface ComputerControllerOptions {
   readonly configPath?: string;
   readonly platform?: ComputerPlatform;
   readonly approvalTimeoutMs?: number;
+  readonly onCancelApprovals?: (sessionId?: string) => void;
+  readonly getAppearance?: () => { locale?: string; reducedMotion?: boolean };
   readonly onOverlayChange?: (overlay: ComputerOverlayState) => void;
   readonly onApprovalRequest?: (event: ComputerApprovalRequestEvent) => void;
   readonly onStateChange?: (snapshot: ComputerRuntimeSnapshot) => void;
@@ -536,6 +450,7 @@ export class ComputerController {
   private readonly configPath: string;
   private readonly platform: ComputerPlatform;
   private readonly approvalTimeoutMs: number;
+  private readonly onCancelApprovals?: (sessionId?: string) => void;
   private readonly onOverlayChange: ((overlay: ComputerOverlayState) => void) | undefined;
   private readonly onApprovalRequest: ((event: ComputerApprovalRequestEvent) => void) | undefined;
   private readonly onStateChange: ((snapshot: ComputerRuntimeSnapshot) => void) | undefined;
@@ -549,9 +464,12 @@ export class ComputerController {
   private busy = false;
   private activeSessionId: string | undefined;
   private activeAbortController: AbortController | null = null;
+  private readonly turns = new Map<string, string>();
+  private readonly stoppedSessions = new Set<string>();
+  private inputDrained: Promise<void> = Promise.resolve();
   private escapeRegistered = false;
-  private overlayWindow: ElectronBrowserWindow | null = null;
-  private overlayLoaded = false;
+  private readonly getAppearance: ComputerControllerOptions["getAppearance"];
+  private desktopOverlay?: ComputerDesktopOverlay;
   private overlayState: ComputerOverlayState;
   private audioRecording = false;
   private audioTimer: ReturnType<typeof setTimeout> | null = null;
@@ -565,6 +483,8 @@ export class ComputerController {
         ? process.platform
         : "win32");
     this.approvalTimeoutMs = options.approvalTimeoutMs ?? COMPUTER_APPROVAL_TIMEOUT_MS;
+    this.onCancelApprovals = options.onCancelApprovals;
+    this.getAppearance = options.getAppearance;
     this.onOverlayChange = options.onOverlayChange;
     this.onApprovalRequest = options.onApprovalRequest;
     this.onStateChange = options.onStateChange;
@@ -572,9 +492,11 @@ export class ComputerController {
     this.settings = loadComputerUseSettings(this.configPath);
     this.overlayState = {
       active: false,
+      phase: "idle",
       accentColor: this.settings.accentColor,
       usingLabel: this.settings.strings?.usingComputer ?? "Zenshi is using your computer",
-      escLabel: this.settings.strings?.escToCancel ?? "Esc to cancel",
+      escapeRegistered: false,
+      escLabel: "",
       pipHidden: this.settings.alwaysHidePip,
       placement: "top-end",
       cursor: { isActive: false, x: 0, y: 0 },
@@ -597,17 +519,14 @@ export class ComputerController {
   updateSettings(partial: Partial<ComputerUseSettings>): ComputerRuntimeSnapshot {
     const next = normalizeComputerUseSettings(partial, this.settings);
     this.settings = saveComputerUseSettings(next, this.configPath);
-    this.overlayState = {
-      ...this.overlayState,
-      accentColor: this.settings.accentColor,
-      usingLabel: this.settings.strings?.usingComputer ?? "Zenshi is using your computer",
-      escLabel: this.settings.strings?.escToCancel ?? "Esc to cancel",
-      pipHidden: this.settings.alwaysHidePip,
-    };
-    this.syncOverlayWindow();
-    if (!this.settings.enabled && this.active) {
-      this.stop();
+    if (!this.settings.enabled) {
+      if (this.active) return this.stop();
+      this.onCancelApprovals?.();
     }
+    this.updateOverlay({
+      accentColor: this.settings.accentColor,
+      pipHidden: this.settings.alwaysHidePip,
+    });
     this.emitStateChanged();
     return this.getSnapshot();
   }
@@ -621,9 +540,7 @@ export class ComputerController {
   }
 
   setOverlayVisibility(hidden: boolean): ComputerRuntimeSnapshot {
-    this.overlayState = { ...this.overlayState, pipHidden: Boolean(hidden) };
-    this.syncOverlayWindow();
-    this.emitOverlayChanged();
+    this.updateOverlay({ pipHidden: Boolean(hidden) });
     this.emitStateChanged();
     return this.getSnapshot();
   }
@@ -686,6 +603,7 @@ export class ComputerController {
   // -------------------------------------------------------------------------
 
   async requestApproval(params: {
+    readonly signal?: AbortSignal;
     readonly sessionId?: string;
     readonly appId: string;
     readonly appDisplayName?: string;
@@ -740,6 +658,8 @@ export class ComputerController {
       this.emitStateChanged();
     });
 
+    // A stop can win after the user clicked Allow but before this continuation runs.
+    if (params.signal?.aborted) return "deny";
     if (decision === "allow_once" && params.sessionId && normalizedApp) {
       let set = this.sessionAllowedApps.get(params.sessionId);
       if (!set) {
@@ -779,7 +699,7 @@ export class ComputerController {
   private rejectAllPendingApprovals(sessionId?: string): void {
     let changed = false;
     for (const [requestId, entry] of [...this.pendingApprovals.entries()]) {
-      if (sessionId && entry.event.sessionId && entry.event.sessionId !== sessionId) {
+      if (sessionId && entry.event.sessionId !== sessionId) {
         continue;
       }
       clearTimeout(entry.timer);
@@ -797,17 +717,16 @@ export class ComputerController {
   // -------------------------------------------------------------------------
 
   private registerEscapeHotkey(): void {
-    if (this.escapeRegistered) return;
+    if (this.escapeRegistered || process.env["ZENSHI_DISABLE_GLOBAL_SHORTCUTS"] === "1") return;
     const gs = getElectronRuntime()?.globalShortcut;
     if (!gs) return;
     try {
-      if (gs.register("Escape", () => {
-        this.stop();
-      })) {
-        this.escapeRegistered = true;
-      }
+      this.escapeRegistered = gs.register("Escape", () => {
+        if (this.escapeRegistered) this.stop();
+      });
     } catch {
-      // Ignore hotkey registration errors in headless contexts
+      // The desktop button is independent of OS shortcut availability.
+      this.escapeRegistered = false;
     }
   }
 
@@ -823,86 +742,52 @@ export class ComputerController {
     }
   }
 
-  private ensureOverlayWindow(): ElectronBrowserWindow | null {
-    if (this.disposed) return null;
-    if (this.overlayWindow && !this.overlayWindow.isDestroyed()) {
-      return this.overlayWindow;
-    }
-    const electron = getElectronRuntime();
-    if (!electron?.BrowserWindow || !electron.screen || electron.app?.isReady?.() === false) {
-      return null;
-    }
-    try {
-      const display = electron.screen.getPrimaryDisplay();
-      const bounds = display.bounds;
-      const win = new electron.BrowserWindow({
-        x: bounds.x,
-        y: bounds.y,
-        width: bounds.width,
-        height: bounds.height,
-        transparent: true,
-        frame: false,
-        alwaysOnTop: true,
-        skipTaskbar: true,
-        focusable: false,
-        resizable: false,
-        movable: false,
-        hasShadow: false,
-        show: false,
-        webPreferences: {
-          contextIsolation: true,
-          nodeIntegration: false,
-          sandbox: true,
-        },
-      });
-      win.setIgnoreMouseEvents(true, { forward: true });
-      win.setAlwaysOnTop(true, "screen-saver");
-      win.on("closed", () => {
-        this.overlayWindow = null;
-        this.overlayLoaded = false;
-      });
-      this.overlayWindow = win;
-      this.overlayLoaded = false;
-      return win;
-    } catch {
-      return null;
-    }
-  }
-
-  private syncOverlayWindow(): void {
-    if (!this.overlayState.active) {
-      if (this.overlayWindow && !this.overlayWindow.isDestroyed()) {
-        this.overlayWindow.hide();
-      }
-      return;
-    }
-    const win = this.ensureOverlayWindow();
-    if (!win) return;
-    const html = buildOverlayHtml(this.overlayState);
-    const dataUrl = `data:text/html;charset=utf-8,${encodeURIComponent(html)}`;
-    if (!this.overlayLoaded) {
-      this.overlayLoaded = true;
-      void win.loadURL(dataUrl).then(() => {
-        if (!win.isDestroyed() && this.overlayState.active) {
-          win.showInactive();
-        }
-      }).catch(() => undefined);
-    } else {
-      void win.loadURL(dataUrl).then(() => {
-        if (!win.isDestroyed() && this.overlayState.active) {
-          win.showInactive();
-        }
-      }).catch(() => undefined);
-    }
+  private waitForOverlay(): Promise<boolean> {
+    // Node-only tests and non-Electron callers have no native windows.
+    return this.desktopOverlay?.waitUntilVisible()
+      ?? Promise.resolve(!process.versions.electron && !getElectronRuntime());
   }
 
   private updateOverlay(patch: Partial<ComputerOverlayState>): void {
+    const runtime = getElectronRuntime();
+    const appearance = this.getAppearance?.();
+    const locale = appearance?.locale && appearance.locale !== "system"
+      ? appearance.locale : runtime?.app?.getLocale?.();
+    const isZh = locale?.startsWith("zh") ?? false;
+    const active = patch.active ?? this.overlayState.active;
+    const phase = patch.phase ?? this.overlayState.phase ?? (active ? "operating" : "idle");
+    const action = active ? patch.action ?? this.overlayState.action : undefined;
+    const escapeRegistered = active && this.escapeRegistered;
     this.overlayState = {
       ...this.overlayState,
       ...patch,
+      phase,
+      action,
+      actionLabel: action && phase !== "thinking" ? computerActionLabel(action, isZh) : undefined,
+      animate: this.settings.animateOverlay && !appearance?.reducedMotion,
+      escapeRegistered,
+      usingLabel: phase === "operating" && this.settings.strings?.usingComputer
+        ? this.settings.strings.usingComputer : `Zenshi · ${computerPhaseLabel(phase, isZh)}`,
+      customUsingLabel: this.settings.strings?.usingComputer,
+      escLabel: escapeRegistered
+        ? this.settings.strings?.escToCancel ?? (isZh ? "按 Esc 停止" : "Esc to stop") : "",
       cursor: patch.cursor ?? this.overlayState.cursor,
+      ...(!active ? {
+        appName: undefined, appId: undefined, sessionId: undefined,
+        pipHidden: this.settings.alwaysHidePip,
+      } : {}),
     };
-    this.syncOverlayWindow();
+    if (!active || this.disposed) {
+      this.desktopOverlay?.destroy();
+      this.desktopOverlay = undefined;
+    } else if (runtime && runtime.app?.isReady?.() !== false && runtime.BrowserWindow && runtime.screen) {
+      this.desktopOverlay ??= new ComputerDesktopOverlay(
+        { BrowserWindow: runtime.BrowserWindow, screen: runtime.screen },
+        this.platform,
+        () => this.stop(),
+      );
+      this.desktopOverlay.update(this.overlayState, isZh);
+    }
     this.emitOverlayChanged();
   }
 
@@ -921,49 +806,71 @@ export class ComputerController {
   // Lifecycle: stop / endTurn / dispose
   // -------------------------------------------------------------------------
 
+  /** Only the desktop prompt owner may open a new turn, never a tool invocation. */
+  beginTurn(sessionId: string, turnId: string): void {
+    if (this.disposed || this.turns.get(sessionId) === turnId) return;
+    this.endTurn(sessionId);
+    this.turns.set(sessionId, turnId);
+  }
+
+  canReviewExternalInput(sessionId: string, turnId: string): boolean {
+    return !this.disposed && this.settings.enabled && this.getPermissionState() === "granted" &&
+      (!this.active || this.activeSessionId === sessionId) &&
+      this.turns.get(sessionId) === turnId && !this.stoppedSessions.has(sessionId);
+  }
+
   stop(sessionId?: string): ComputerRuntimeSnapshot {
-    if (sessionId && this.activeSessionId && this.activeSessionId !== sessionId) {
-      this.rejectAllPendingApprovals(sessionId);
-      return this.getSnapshot();
+    const owner = sessionId ?? this.activeSessionId;
+    if (owner) this.stoppedSessions.add(owner);
+    for (const { event } of this.pendingApprovals.values()) {
+      if (event.sessionId && (!sessionId || event.sessionId === sessionId)) {
+        this.stoppedSessions.add(event.sessionId);
+      }
     }
-    if (this.activeAbortController) {
-      this.activeAbortController.abort();
-      this.activeAbortController = null;
-    }
+    this.closeActivity(sessionId, "stopped");
+    return this.getSnapshot();
+  }
+
+  private closeActivity(sessionId: string | undefined, phase: "stopped" | "ended"): void {
+    if (sessionId) this.sessionAllowedApps.delete(sessionId);
+    else this.sessionAllowedApps.clear();
+    this.rejectAllPendingApprovals(sessionId);
+    this.onCancelApprovals?.(phase === "stopped" ? sessionId ?? this.activeSessionId : sessionId);
+    if (sessionId && this.activeSessionId !== sessionId) return;
+    this.activeAbortController?.abort();
+    this.activeAbortController = null;
     this.stopAudioTimer();
     this.audioRecording = false;
     this.busy = false;
     this.active = false;
     this.activeSessionId = undefined;
-    this.rejectAllPendingApprovals(sessionId);
+    this.observationTracker.clear();
     this.unregisterEscapeHotkey();
     this.updateOverlay({
       active: false,
+      phase,
       cursor: { isActive: false, x: 0, y: 0 },
     });
     this.emitStateChanged();
-    return this.getSnapshot();
   }
 
   endTurn(sessionId?: string): void {
     if (sessionId) {
-      this.sessionAllowedApps.delete(sessionId);
+      this.turns.delete(sessionId);
+      this.stoppedSessions.delete(sessionId);
     } else {
-      this.sessionAllowedApps.clear();
+      this.turns.clear();
+      this.stoppedSessions.clear();
     }
-    this.stop(sessionId);
+    this.closeActivity(sessionId, "ended");
   }
 
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
-    this.stop();
-    this.sessionAllowedApps.clear();
-    this.observationTracker.clear();
-    if (this.overlayWindow && !this.overlayWindow.isDestroyed()) {
-      this.overlayWindow.destroy();
-      this.overlayWindow = null;
-    }
+    this.endTurn();
+    this.desktopOverlay?.destroy();
+    this.desktopOverlay = undefined;
   }
 
   private stopAudioTimer(): void {
@@ -1022,8 +929,22 @@ export class ComputerController {
       req.action === "list_apps" ||
       req.action === "get_window";
 
-    // Gate 1: Enabled check for non-discovery actions
-    if (!isReadOnlyDiscovery && !this.settings.enabled) {
+    // Only user-initiated discovery in Settings is allowed before opt-in.
+    const managed = Boolean(req.sessionId || req.turnId);
+    const needsAccess = managed || !isReadOnlyDiscovery;
+    if (
+      this.disposed ||
+      (req.sessionId && this.stoppedSessions.has(req.sessionId)) ||
+      (req.turnId && (!req.sessionId || this.turns.get(req.sessionId) !== req.turnId))
+    ) {
+      return {
+        ok: false,
+        action: req.action,
+        errorCode: COMPUTER_ERROR_CODES.DENIED,
+        error: "Computer Use stopped for this turn. Do not retry or switch to external automation.",
+      };
+    }
+    if (needsAccess && !this.settings.enabled) {
       return {
         ok: false,
         action: req.action,
@@ -1033,7 +954,7 @@ export class ComputerController {
     }
 
     // Gate 2: Single-active-request mutex
-    if (this.busy) {
+    if (this.busy || (this.active && this.activeSessionId !== req.sessionId)) {
       return {
         ok: false,
         action: req.action,
@@ -1043,9 +964,9 @@ export class ComputerController {
     }
 
     // Gate 3: Permission check (darwin Screen Recording + Accessibility)
-    if (!isReadOnlyDiscovery) {
+    if (needsAccess) {
       const permission = this.getPermissionState();
-      if (permission === "denied") {
+      if (permission === "denied" || permission === "unsupported") {
         return {
           ok: false,
           action: req.action,
@@ -1138,28 +1059,54 @@ export class ComputerController {
       }
     }
 
-    // Gate 8: Risk classification & approval bridge
+    // Lock before the first await. Stop must own requests even while approval or the HUD is pending.
     const riskTier = classifyComputerActionRisk(req, targetApp);
-    if (!isReadOnlyDiscovery) {
-      if (riskTier === "handoff") {
-        return {
-          ok: false,
+    if (riskTier === "handoff") {
+      return {
+        ok: false,
+        action: req.action,
+        errorCode: COMPUTER_ERROR_CODES.DENIED,
+        error: "This action requires manual handoff to the user",
+        riskTier,
+        requiresHandoff: true,
+      };
+    }
+    const abortCtrl = new AbortController();
+    const { signal } = abortCtrl;
+    this.busy = true;
+    this.activeAbortController = abortCtrl;
+    this.activeSessionId = req.sessionId;
+    const needsApproval = riskTier === "always_confirm" || riskTier === "pre_approvable";
+    const phase = isReadOnlyDiscovery || req.action === "get_window_state" ? "observing" : "operating";
+    try {
+      if (needsAccess) {
+        this.active = true;
+        this.registerEscapeHotkey();
+        const x = req.x ?? req.to_x;
+        const y = req.y ?? req.to_y;
+        this.updateOverlay({
+          active: true,
+          phase: needsApproval ? "waiting" : phase,
           action: req.action,
-          errorCode: COMPUTER_ERROR_CODES.DENIED,
-          error: "This action requires manual handoff to the user",
-          riskTier,
-          requiresHandoff: true,
-        };
+          sessionId: req.sessionId,
+          appId: targetApp || undefined,
+          appName: targetApp || undefined,
+          cursor: { isActive: x !== undefined && y !== undefined, x: x ?? 0, y: y ?? 0 },
+        });
       }
-      if (riskTier === "always_confirm" || riskTier === "pre_approvable") {
+      this.emitStateChanged();
+      signal.throwIfAborted();
+      if (needsApproval) {
         const decision = await this.requestApproval({
-          ...(req.sessionId ? { sessionId: req.sessionId } : {}),
+          signal,
+          sessionId: req.sessionId,
           appId: targetApp || "desktop",
           ...(targetTitle ? { appDisplayName: `${targetApp || "Desktop"} (${targetTitle})` } : {}),
           action: req.action,
           riskTier,
           reason: `Allow Zenshi to perform "${req.action}" on ${targetApp || "your desktop"}?`,
         });
+        signal.throwIfAborted();
         if (decision === "deny") {
           return {
             ok: false,
@@ -1169,33 +1116,35 @@ export class ComputerController {
             riskTier,
           };
         }
+        this.updateOverlay({ phase });
+        this.emitStateChanged();
       }
-    }
-
-    // Acquire mutex and enter active execution state
-    this.busy = true;
-    const shouldActivateOverlay = !isReadOnlyDiscovery;
-    const abortCtrl = new AbortController();
-    this.activeAbortController = abortCtrl;
-    if (shouldActivateOverlay) {
-      this.active = true;
-      this.activeSessionId = req.sessionId;
-      this.registerEscapeHotkey();
-      this.updateOverlay({
-        active: true,
-        ...(req.sessionId ? { sessionId: req.sessionId } : {}),
-        ...(targetApp ? { appId: targetApp, appName: targetApp } : {}),
-        actionLabel: req.action.replace(/_/g, " "),
-        cursor:
-          typeof req.x === "number" && typeof req.y === "number"
-            ? { isActive: true, x: req.x, y: req.y }
-            : this.overlayState.cursor,
+      if (needsAccess) {
+        await this.inputDrained;
+        signal.throwIfAborted();
+        const ready = await this.waitForOverlay();
+        signal.throwIfAborted();
+        if (!ready || !this.settings.enabled || this.getPermissionState() !== "granted") {
+          this.stop(req.sessionId);
+          return {
+            ok: false,
+            action: req.action,
+            errorCode: COMPUTER_ERROR_CODES.DENIED,
+            error: ready ? "Computer Use access was revoked" : "Computer Use stop control is unavailable",
+            riskTier,
+          };
+        }
+      }
+      // Some OS capture APIs cannot be interrupted. Release the caller immediately and
+      // ignore late results while the native operation drains in the background.
+      const result = await new Promise<ComputerActionResult>((resolve, reject) => {
+        const cancel = () => reject(signal.reason);
+        signal.addEventListener("abort", cancel, { once: true });
+        void this.dispatchBackendAction(req, signal).then(resolve, reject).finally(() => {
+          signal.removeEventListener("abort", cancel);
+        });
       });
-    }
-    this.emitStateChanged();
-
-    try {
-      const result = await this.dispatchBackendAction(req, abortCtrl.signal);
+      signal.throwIfAborted();
       if (result.ok && MUTATING_ACTIONS.has(req.action)) {
         // Observe -> Act -> Refresh rule: invalidate stale observation state
         this.observationTracker.invalidate(targetWinId);
@@ -1218,11 +1167,17 @@ export class ComputerController {
         riskTier,
       };
     } finally {
-      this.busy = false;
+      // A late completion must not unlock or update another turn's controller.
       if (this.activeAbortController === abortCtrl) {
+        this.busy = false;
         this.activeAbortController = null;
+        if (this.active && !managed && !this.audioRecording) {
+          this.closeActivity(undefined, "ended");
+        } else {
+          if (this.active) this.updateOverlay({ phase: "thinking" });
+          this.emitStateChanged();
+        }
       }
-      this.emitStateChanged();
     }
   }
 
@@ -1307,10 +1262,12 @@ export class ComputerController {
         const screenshots: ComputerScreenshot[] = includeScreenshot
           ? await this.backendCaptureScreenshots(targetWin)
           : [];
+        signal.throwIfAborted();
         const accessibility: ComputerAccessibilityState | null = includeText
           ? await this.backendReadAccessibility(targetWin, signal)
           : null;
 
+        signal.throwIfAborted();
         const primaryScreenshot = screenshots[0];
         if (primaryScreenshot) {
           const elementCount = accessibility?.tree
@@ -1338,7 +1295,6 @@ export class ComputerController {
         const button = normalizeMouseButton(req.mouse_button);
         const count = Math.max(1, Math.min(3, Math.round(req.click_count ?? 1)));
         await this.backendClick(x, y, button, count, signal);
-        this.updateOverlay({ cursor: { isActive: true, x, y } });
         return { ok: true, action: req.action, data: { x, y, button, count } };
       }
 
@@ -1357,7 +1313,6 @@ export class ComputerController {
         const tx = Math.round(req.to_x ?? 0);
         const ty = Math.round(req.to_y ?? 0);
         await this.backendDrag(fx, fy, tx, ty, signal);
-        this.updateOverlay({ cursor: { isActive: true, x: tx, y: ty } });
         return { ok: true, action: req.action, data: { from_x: fx, from_y: fy, to_x: tx, to_y: ty } };
       }
 
@@ -1366,8 +1321,7 @@ export class ComputerController {
         if (!text) {
           return { ok: false, action: req.action, error: "Parameter 'text' is required" };
         }
-        await this.backendTypeText(text, signal);
-        return { ok: true, action: req.action, data: { length: text.length } };
+        return this.backendTypeText(req, text, signal);
       }
 
       case "press_key": {
@@ -1431,7 +1385,8 @@ export class ComputerController {
         this.audioTimer = setTimeout(() => {
           this.audioRecording = false;
           this.audioTimer = null;
-          this.emitStateChanged();
+          if (!this.activeSessionId && !this.busy) this.closeActivity(undefined, "ended");
+          else this.emitStateChanged();
         }, maxDurationMs);
         if (typeof this.audioTimer.unref === "function") {
           this.audioTimer.unref();
@@ -1468,7 +1423,7 @@ export class ComputerController {
   // Platform Implementations
   // -------------------------------------------------------------------------
 
-  private async backendListWindows(signal: AbortSignal): Promise<ComputerWindow[]> {
+  private async backendListWindows(signal: AbortSignal, nativeOnly = false): Promise<ComputerWindow[]> {
     try {
       if (this.platform === "win32") {
         const stdout = await runPowerShell(WIN32_ENUM_WINDOWS_PS, {}, 8_000, signal);
@@ -1489,30 +1444,23 @@ export class ComputerController {
           if (results.length > 0) return results;
         }
       } else if (this.platform === "darwin") {
-        const script =
-          'tell application "System Events" to get {name, id} of every window of (every process whose background only is false)';
-        const out = await execFileText("osascript", ["-e", script], { timeoutMs: 8_000, signal });
-        if (out.trim()) {
-          return [{ app: "desktop", id: 1, title: out.trim().slice(0, 200) }];
-        }
-      } else {
-        const out = await execFileText("wmctrl", ["-l", "-p"], { timeoutMs: 8_000, signal });
-        const lines = out
-          .split(/\r?\n/)
-          .map((l) => l.trim())
-          .filter(Boolean);
-        return lines.map((line, idx) => {
-          const parts = line.split(/\s+/);
-          const hexId = parts[0] ?? String(idx + 1);
-          const id = Number.parseInt(hexId, 16) || idx + 1;
-          const title = parts.slice(4).join(" ") || hexId;
-          return { app: parts[3] ?? "x11", id, title };
+        const out = await execFileText("osascript", ["-l", "JavaScript", "-e", DARWIN_LIST_WINDOWS], {
+          timeoutMs: 8_000, signal,
         });
+        const windows = JSON.parse(out) as ComputerWindow[];
+        if (Array.isArray(windows) && windows.length) return windows;
+      } else {
+        const out = await execFileText("wmctrl", ["-l", "-p", "-x"], { timeoutMs: 8_000, signal });
+        const windows = parseX11Windows(out);
+        if (windows.length) return windows;
       }
     } catch {
       // Fall through to Electron desktopCapturer window list
     }
 
+    signal.throwIfAborted();
+    // A display name or synthetic capture index cannot identify an input target.
+    if (nativeOnly) return [];
     const dc = getElectronRuntime()?.desktopCapturer;
     if (!dc) return [];
     try {
@@ -1646,6 +1594,25 @@ export class ComputerController {
     return { tree: "" };
   }
 
+  private async trackHeldInput(
+    operation: Promise<unknown>,
+    release: () => Promise<unknown>,
+  ): Promise<void> {
+    const completed = operation.catch(async (error: unknown) => {
+      if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") {
+        try {
+          await release();
+        } catch (cause) {
+          throw new Error("Could not confirm release of interrupted desktop input.", { cause });
+        }
+      }
+      throw error;
+    });
+    // Stop hides the HUD immediately. A new owner must wait for prior native cleanup.
+    this.inputDrained = completed.then(() => undefined, () => undefined);
+    await completed;
+  }
+
   private async backendClick(
     x: number,
     y: number,
@@ -1654,16 +1621,15 @@ export class ComputerController {
     signal: AbortSignal,
   ): Promise<void> {
     if (this.platform === "win32") {
-      await runPowerShell(
-        WIN32_MOUSE_CLICK_PS,
-        {
+      const up = button === "right" ? 16 : button === "middle" ? 64 : 4;
+      await this.trackHeldInput(
+        runPowerShell(WIN32_MOUSE_CLICK_PS, {
           ZENSHI_CU_X: String(x),
           ZENSHI_CU_Y: String(y),
           ZENSHI_CU_BTN: button,
           ZENSHI_CU_COUNT: String(count),
-        },
-        8_000,
-        signal,
+        }, 8_000, signal),
+        () => runPowerShell(WIN32_RELEASE_INPUT_PS, { ZENSHI_CU_BUTTON_UP: String(up) }, 4_000),
       );
       return;
     }
@@ -1685,10 +1651,10 @@ export class ComputerController {
       return;
     }
     const xBtn = button === "right" ? "3" : button === "middle" ? "2" : "1";
-    await execFileText(
-      "xdotool",
-      ["mousemove", String(x), String(y), "click", "--repeat", String(count), xBtn],
-      { timeoutMs: 8_000, signal },
+    await this.trackHeldInput(
+      execFileText("xdotool", ["mousemove", String(x), String(y), "click", "--repeat", String(count), xBtn],
+        { timeoutMs: 8_000, signal }),
+      () => execFileText("xdotool", ["mouseup", xBtn], { timeoutMs: 2_000 }),
     );
   }
 
@@ -1732,45 +1698,98 @@ export class ComputerController {
     signal: AbortSignal,
   ): Promise<void> {
     if (this.platform === "win32") {
-      await runPowerShell(
-        WIN32_MOUSE_DRAG_PS,
-        {
+      await this.trackHeldInput(
+        runPowerShell(WIN32_MOUSE_DRAG_PS, {
           ZENSHI_CU_FX: String(fx),
           ZENSHI_CU_FY: String(fy),
           ZENSHI_CU_TX: String(tx),
           ZENSHI_CU_TY: String(ty),
-        },
-        10_000,
-        signal,
+        }, 10_000, signal),
+        () => runPowerShell(WIN32_RELEASE_INPUT_PS, { ZENSHI_CU_BUTTON_UP: "4" }, 4_000),
       );
       return;
     }
     if (this.platform === "linux") {
-      await execFileText(
-        "xdotool",
-        ["mousemove", String(fx), String(fy), "mousedown", "1", "mousemove", String(tx), String(ty), "mouseup", "1"],
-        { timeoutMs: 10_000, signal },
+      await this.trackHeldInput(
+        execFileText("xdotool",
+          ["mousemove", String(fx), String(fy), "mousedown", "1", "mousemove", String(tx), String(ty), "mouseup", "1"],
+          { timeoutMs: 10_000, signal }),
+        () => execFileText("xdotool", ["mouseup", "1"], { timeoutMs: 2_000 }),
       );
     }
   }
 
-  private async backendTypeText(text: string, signal: AbortSignal): Promise<void> {
-    if (this.platform === "win32") {
-      await runPowerShell(WIN32_TYPE_TEXT_PS, { ZENSHI_CU_TEXT: text }, 10_000, signal);
-      return;
+  private async backendTypeText(
+    req: ComputerActionRequest,
+    text: string,
+    signal: AbortSignal,
+  ): Promise<ComputerActionResult> {
+    const stale = {
+      ok: false, action: req.action, errorCode: COMPUTER_ERROR_CODES.STALE_STATE,
+      error: "Confirm the target window and editable focus with get_window_state before typing.",
+    };
+    const unsupported = {
+      ok: false, action: req.action, errorCode: COMPUTER_ERROR_CODES.UNSUPPORTED, requiresHandoff: true,
+      error: "Literal input is unavailable for this field or text. Ask the user to enter it manually.",
+    };
+    const id = req.window?.id ?? req.id;
+    const app = req.window?.app ?? req.app;
+    if (typeof app !== "string" || !app.trim() || !id || !Number.isSafeInteger(id) || id < 0) return stale;
+    if (!validComputerText(text) || /[\x01-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/u.test(text)) return unsupported;
+    if (req.element_index !== undefined && this.platform !== "win32") return unsupported;
+
+    signal.throwIfAborted();
+    const target = (await this.backendListWindows(signal, true)).find((win) => win.id === id);
+    signal.throwIfAborted();
+    if (!target || target.app.toLowerCase() !== app.toLowerCase() ||
+        (req.window?.title && target.title !== req.window.title)) return stale;
+    const extension = this.platform === "win32" ? ".exe" : this.platform === "darwin" ? ".app" : "";
+    const identity = `${target.app}${extension}`;
+    const locked = isLockScreenWindow(identity, target.title);
+    if (locked || isBlockedAppOrWindow(identity, target.title)) {
+      return {
+        ...unsupported, errorCode: locked ? COMPUTER_ERROR_CODES.LOCKED : COMPUTER_ERROR_CODES.BLOCKED_APP,
+        error: "Text input is blocked for this window.",
+      };
     }
-    if (this.platform === "darwin") {
-      await execFileText(
-        "osascript",
-        ["-e", "on run argv", "-e", 'tell application "System Events" to keystroke (item 1 of argv)', "-e", "end run", text],
-        { timeoutMs: 10_000, signal },
-      );
-      return;
+    if (this.getPermissionState() !== "granted") {
+      return { ...unsupported, errorCode: COMPUTER_ERROR_CODES.DENIED, error: "Computer Use permission was revoked." };
     }
-    await execFileText("xdotool", ["type", "--clearmodifiers", "--", text], {
-      timeoutMs: 10_000,
-      signal,
-    });
+
+    const env = {
+      ZENSHI_CU_HWND: String(id), ZENSHI_CU_APP: target.app, ZENSHI_CU_TEXT: text,
+      ZENSHI_CU_IDX: req.element_index === undefined ? "" : String(req.element_index),
+    };
+    // A timeout or cancellation can follow a completed insertion. Consume the
+    // observation before dispatch and never try a second method on uncertainty.
+    this.observationTracker.invalidate(id);
+    let result: string;
+    try {
+      if (this.platform === "win32") {
+        result = await runPowerShell(WIN32_TYPE_TEXT_PS, env, 10_000, signal);
+      } else if (this.platform === "darwin") {
+        result = await execFileText("osascript", ["-l", "JavaScript", "-e", DARWIN_TYPE_TEXT], {
+          env, timeoutMs: 10_000, signal,
+        });
+      } else {
+        result = await execFileText("python3", ["-I", "-c", LINUX_TYPE_TEXT], { env, timeoutMs: 10_000, signal });
+      }
+    } catch (error) {
+      signal.throwIfAborted();
+      const code = (error as NodeJS.ErrnoException)?.code;
+      if (code === "ENOENT" || code === "E2BIG") return unsupported;
+      result = "unknown";
+    }
+    signal.throwIfAborted();
+    switch (result.trim()) {
+      case "ok": return { ok: true, action: req.action, data: { length: text.length } };
+      case "focus": return stale;
+      case "unsupported": return unsupported;
+      default: return {
+        ok: false, action: req.action, requiresHandoff: true,
+        error: "Text input may be incomplete. Inspect the field before deciding whether to retry.",
+      };
+    }
   }
 
   private async backendPressKey(tokens: readonly string[], signal: AbortSignal): Promise<void> {
@@ -1779,11 +1798,9 @@ export class ComputerController {
       if (vks.some((vk) => vk === null)) {
         throw new Error(`Unsupported key token in "${tokens.join("+")}" on Win32`);
       }
-      await runPowerShell(
-        WIN32_KEY_COMBO_PS,
-        { ZENSHI_CU_VKS: vks.join(",") },
-        8_000,
-        signal,
+      await this.trackHeldInput(
+        runPowerShell(WIN32_KEY_COMBO_PS, { ZENSHI_CU_VKS: vks.join(",") }, 8_000, signal),
+        () => runPowerShell(WIN32_RELEASE_INPUT_PS, { ZENSHI_CU_KEYS_UP: [...vks].reverse().join(",") }, 4_000),
       );
       return;
     }
@@ -1811,10 +1828,10 @@ export class ComputerController {
       );
       return;
     }
-    await execFileText("xdotool", ["key", "--clearmodifiers", tokens.join("+")], {
-      timeoutMs: 8_000,
-      signal,
-    });
+    await this.trackHeldInput(
+      execFileText("xdotool", ["key", "--clearmodifiers", tokens.join("+")], { timeoutMs: 8_000, signal }),
+      () => execFileText("xdotool", ["keyup", tokens.join("+")], { timeoutMs: 2_000 }),
+    );
   }
 
   private async backendSetValue(
@@ -1824,16 +1841,30 @@ export class ComputerController {
     signal: AbortSignal,
   ): Promise<void> {
     if (this.platform === "win32") {
-      await runPowerShell(
-        WIN32_SET_VALUE_PS,
-        {
-          ZENSHI_CU_HWND: String(winId),
-          ZENSHI_CU_IDX: String(elementIndex),
-          ZENSHI_CU_VALUE: value,
-        },
-        10_000,
-        signal,
-      );
+      signal.throwIfAborted();
+      if (!validComputerText(value) || !Number.isSafeInteger(winId) || winId <= 0 ||
+          !Number.isSafeInteger(elementIndex) || elementIndex < 0) {
+        throw new Error("Invalid value or target for set_value");
+      }
+      this.observationTracker.invalidate(winId);
+      let status: string;
+      try {
+        status = await runPowerShell(
+          WIN32_SET_VALUE_PS,
+          {
+            ZENSHI_CU_HWND: String(winId),
+            ZENSHI_CU_IDX: String(elementIndex),
+            ZENSHI_CU_VALUE: value,
+          },
+          10_000,
+          signal,
+        );
+      } catch {
+        signal.throwIfAborted();
+        throw new Error("Could not confirm the value change. Inspect the field before deciding whether to retry.");
+      }
+      signal.throwIfAborted();
+      if (status.trim() !== "ok") throw new Error("The target does not support setting this value");
       return;
     }
     throw new Error(`set_value is not supported natively on ${this.platform}`);

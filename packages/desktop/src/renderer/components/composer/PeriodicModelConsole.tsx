@@ -536,11 +536,7 @@ export function PeriodicModelConsole({
             >
               {filteredEndpoints.map((ep) => {
                 const pinId = `model/${ep.id}`;
-                const selected =
-                  activeGroupId === pinId ||
-                  (enabledEndpoints.length === 1 &&
-                    !activeGroupId.startsWith("model/") &&
-                    !routingGroups.some((g) => g.id === activeGroupId && g.strategy === "orchestrator"));
+                const selected = activeGroupId === pinId;
                 const ctxTokens =
                   ep.contextWindow ?? inferDesktopModelContextWindow(ep.model, ep.baseUrl);
                 const remSub =

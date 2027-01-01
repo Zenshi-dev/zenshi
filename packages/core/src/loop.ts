@@ -871,19 +871,19 @@ export async function* runAgentLoop(
         t.schema.name.toLowerCase() === CLIENT_CLOCK_SLEEP_TOOL_NAME ||
         t.schema.name.toLowerCase() === "sleep",
     );
+  // A compatibility fallback lasts through tool steps for this prompt only.
+  let usePersistentReasoning = Boolean(config.persistentReasoning);
   const persistentClockTool =
-    config.persistentReasoning &&
+    usePersistentReasoning &&
     config.persistentReasoningMode !== "hosted" &&
     !hasCallerSleepTool
       ? createPersistentClockSleepTool(
           parsePersistentDeadlineMs(config.persistentReasoningDeadline),
         )
       : undefined;
-  const toolRegistry = createToolRegistry([
-    ...(config.extraTools ?? []),
-    ...deferredList,
-    ...(persistentClockTool ? [persistentClockTool] : []),
-  ]);
+  const toolRegistry = new Map(coreToolRegistry);
+  for (const tool of deferredList) toolRegistry.set(tool.schema.name, tool);
+  if (persistentClockTool) toolRegistry.set(persistentClockTool.schema.name, persistentClockTool);
   const toolGuard = config.toolGuard ?? createLocalTrustGuard();
   const contextWindow =
     config.contextWindow ?? inferModelCapabilities(model).contextWindow;
@@ -926,14 +926,17 @@ export async function* runAgentLoop(
         }
       }
     }
-    if (persistentClockTool) {
+    if (persistentClockTool && usePersistentReasoning) {
       extras.push({
         name: persistentClockTool.schema.name,
         description: persistentClockTool.schema.description,
         parameters: persistentClockTool.schema.parameters,
       });
     }
-    return extras.length > 0 ? [...coreAiTools, ...extras] : coreAiTools;
+    const tools = extras.length > 0 ? [...coreAiTools, ...extras] : coreAiTools;
+    return config.persistentReasoning && !usePersistentReasoning
+      ? tools.filter((t) => t.name.toLowerCase() !== CLIENT_CLOCK_SLEEP_TOOL_NAME)
+      : tools;
   };
 
   const sessionId = session.getHeader().sessionId;
@@ -1232,11 +1235,11 @@ export async function* runAgentLoop(
       ...(clampedMaxOut !== undefined ? { maxOutputTokens: clampedMaxOut } : {}),
       ...(config.temperature !== undefined ? { temperature: config.temperature } : {}),
       ...(config.reasoningEffort !== undefined ? { reasoningEffort: config.reasoningEffort } : {}),
-      ...(config.persistentReasoning ? { persistentReasoning: true } : {}),
-      ...(config.persistentReasoning && config.persistentReasoningMode !== undefined
+      ...(usePersistentReasoning ? { persistentReasoning: true } : {}),
+      ...(usePersistentReasoning && config.persistentReasoningMode !== undefined
         ? { persistentReasoningMode: config.persistentReasoningMode }
         : {}),
-      ...(config.persistentReasoning && config.persistentReasoningDeadline !== undefined
+      ...(usePersistentReasoning && config.persistentReasoningDeadline !== undefined
         ? { persistentReasoningDeadline: config.persistentReasoningDeadline }
         : {}),
       metadata: {
@@ -1328,6 +1331,12 @@ export async function* runAgentLoop(
         switch (event.type) {
           case "route_selected":
             resolvedModel = event.model;
+            if (event.persistentReasoningFallback && usePersistentReasoning) {
+              usePersistentReasoning = false;
+              for (const name of toolRegistry.keys()) {
+                if (name.toLowerCase() === CLIENT_CLOCK_SLEEP_TOOL_NAME) toolRegistry.delete(name);
+              }
+            }
             yield { type: "route_selected", route: event };
             break;
           case "retry_reset":

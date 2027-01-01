@@ -18,6 +18,7 @@ import {
   pushPluginDraftUndo,
   readHideMenuWhenPinnedOverrides,
   resolveAssociatedSettingsAction,
+  resolvePluginSlotActionId,
   syncSessionExternalDraftVersion,
   writeHideMenuWhenPinnedOverrides,
   type PluginDraftUndoEntry,
@@ -359,7 +360,12 @@ describe("Issue #114: hideMenuWhenPinned and pinned toolbar host context menu", 
     ).toBe(false);
 
     const { store } = installMockLocalStorage();
-    writeHideMenuWhenPinnedOverrides({ "demo:enhance": true });
+    const forceHide = { "demo:enhance": true };
+    expect(isComposerActionHiddenInMenu({
+      action: { ...action, hideMenuWhenPinned: false }, isPinned: true, hideMenuOverrides: forceHide,
+    })).toBe(true);
+    expect(isComposerActionHiddenInMenu({ action, isPinned: false, hideMenuOverrides: forceHide })).toBe(false);
+    writeHideMenuWhenPinnedOverrides(forceHide);
     expect(store.size).toBe(1);
     expect(readHideMenuWhenPinnedOverrides()).toEqual({ "demo:enhance": true });
   });
@@ -367,13 +373,25 @@ describe("Issue #114: hideMenuWhenPinned and pinned toolbar host context menu", 
   it("resolves explicit settingsActionId and plugin settings fallback cleanly", () => {
     const actions = [
       { id: "p1:run", pluginId: "p1", label: "Optimize", settingsActionId: "prefs" },
-      { id: "p1:prefs", pluginId: "p1", label: "Preferences" },
+      { id: "p1:prefs", pluginId: "p1", label: "Options" },
       { id: "p2:run", pluginId: "p2", label: "Translate" },
       { id: "p2:settings", pluginId: "p2", label: "插件设置" },
     ];
     expect(resolveAssociatedSettingsAction(actions[0]!, actions)?.id).toBe("p1:prefs");
     expect(resolveAssociatedSettingsAction(actions[2]!, actions)?.id).toBe("p2:settings");
     expect(resolveAssociatedSettingsAction(actions[1]!, actions)).toBeNull();
+    const qualified = { ...actions[0]!, settingsActionId: "p1:prefs" };
+    expect(resolveAssociatedSettingsAction(qualified, actions)).toBe(actions[1]);
+    const other = { ...actions[0]!, settingsActionId: "p2:settings" };
+    expect(resolveAssociatedSettingsAction(other, actions)).toBeNull();
+    expect(resolveAssociatedSettingsAction({ ...actions[0]!, settingsActionId: "run" }, actions)).toBeNull();
+  });
+
+  it("resolves a slot's local or qualified action inside its own plugin", () => {
+    expect(resolvePluginSlotActionId({ pluginId: "p1", actionId: "prefs" })).toBe("p1:prefs");
+    expect(resolvePluginSlotActionId({ pluginId: "p1", actionId: "p1:prefs" })).toBe("p1:prefs");
+    expect(resolvePluginSlotActionId({ pluginId: "p1", actionId: "p2:prefs" })).not.toBe("p2:prefs");
+    expect(resolvePluginSlotActionId({ pluginId: "p1" })).toBeUndefined();
   });
 
   it("wires right-click and Shift+F10 context menu on pinned toolbar buttons and renders cleanly", () => {
@@ -392,6 +410,11 @@ describe("Issue #114: hideMenuWhenPinned and pinned toolbar host context menu", 
           conversationWidth: "760px",
           draftText: "",
           draftVersion: 0,
+          pluginComposerActions: [
+            { id: "p1:run", pluginId: "p1", label: "Run", defaultPinned: true, settingsActionId: "prefs", hideMenuWhenPinned: true },
+            { id: "p1:prefs", pluginId: "p1", label: "Options" },
+          ],
+          onInvokeComposerAction: async () => ({ action: "noop" }),
           attachments: [],
           slashCommands: DEFAULT_SLASH_COMMANDS,
           contextCandidates: [],
@@ -415,5 +438,7 @@ describe("Issue #114: hideMenuWhenPinned and pinned toolbar host context menu", 
       ),
     );
     expect(html).toContain('data-testid="agent-input-box"');
+    expect(html).toContain('data-testid="composer-pinned-action-p1:run"');
+    expect(html).not.toContain('data-testid="composer-pinned-action-p1:prefs"');
   });
 });

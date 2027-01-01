@@ -81,6 +81,8 @@ export const CLIENT_CLOCK_SLEEP_TOOL_DEF: ToolDefinition = {
 export type ResponsesPersistentRejectKind =
   | "background"
   | "hosted_clock"
+  | "client_clock"
+  | "persistent_mode"
   | "persistent_param"
   | null;
 
@@ -158,26 +160,39 @@ export function hasClientClockTool(tools?: readonly ToolDefinition[]): boolean {
   });
 }
 
-/**
- * Classify an OpenAI Responses persistent reasoning rejection so callers can
- * precisely omit `background`, switch to client-clock mode, or fail loudly
- * without blindly resending rejected parameters.
- */
-export function classifyResponsesPersistentReject(err: {
+interface RejectionDetails {
   readonly code?: string;
   readonly message: string;
   readonly statusCode?: number;
-}): ResponsesPersistentRejectKind {
-  if (
-    err.statusCode !== undefined &&
-    err.statusCode !== 400 &&
-    err.statusCode !== 422
-  ) {
-    return null;
-  }
+}
+
+/** Detect capability refusals without mistaking an outage or quota error for one. */
+export function isReasoningValidationError(err: RejectionDetails): boolean {
+  if (err.statusCode !== undefined && ![200, 400, 422].includes(err.statusCode)) return false;
   const text = `${err.code ?? ""} ${err.message}`;
+  return !/\b(?:aborted|network_error|request_timeout|ttft_timeout|auth_error|authentication_error|invalid_api_key|unauthorized|permission_denied|quota_exhausted|insufficient_quota|rate[ _-]?limit(?:ed|_exceeded|_error)?|server_error|upstream_server_error|server_overloaded|overloaded_error|service_unavailable|too[ _]many[ _]requests)\b/i.test(text) &&
+    !/^(?:401|402|403|429|5\d\d)$/.test(err.code ?? "") &&
+    !/\bHTTP\s+(?:401|402|403|429|5\d\d)\b/i.test(err.message);
+}
+
+/** Distinguish a rejected hosted field from a rejected client clock or mode. */
+export function classifyResponsesPersistentReject(
+  err: RejectionDetails,
+  usingClientClock = false,
+): ResponsesPersistentRejectKind {
+  if (!isReasoningValidationError(err)) return null;
+  const text = `${err.code ?? ""} ${err.message}`;
+  const refused = /\b(?:unsupported|unknown|invalid|unrecognized|forbidden|disabled|unavailable|not\s+(?:supported|allowed|permitted|available|recognized)|(?:does\s+not|doesn't|cannot)\s+support)\b|unsupported_(?:parameter|value|persistent_mode)|extra_forbidden|不支持|不可用/i.test(text);
   if (
-    /(?:unsupported|unknown|invalid|unrecognized)\s+(?:tool(?:\s+type)?|type)\s*[:'"\s]*clock\b/i.test(text) ||
+    refused &&
+    (/\b(?:clock[._]sleep|client[-_ ]clock)\b/i.test(text) ||
+      (usingClientClock && /\bdeveloper\b[^.\n]{0,30}\b(?:role|messages?)|\brole\b[^.\n]{0,30}\bdeveloper\b/i.test(text)))
+  ) {
+    return "client_clock";
+  }
+  if (
+    (refused && /\b(?:hosted\s+clock|clock\s+tool|tool\s+type\s*[:'"`\s]*clock)\b/i.test(text)) ||
+    /(?:unsupported|unknown|invalid|unrecognized)\s+(?:tool(?:\s+type)?|type|value)\s*[:'"`\s]*clock\b/i.test(text) ||
     /(?:hosted\s+clock|clock\s+tool)[^.\n]{0,80}(?:not\s+supported|unsupported|unavailable|disabled|rejected|invalid)/i.test(text) ||
     /(?:requires?|must\s+include|needs?)\s+(?:a\s+|the\s+)?(?:hosted\s+)?clock\b/i.test(text) ||
     /\btool\s+type\s+['"`]?clock['"`]?\s+(?:is\s+)?(?:not\s+supported|unsupported|invalid)/i.test(text) ||
@@ -186,14 +201,20 @@ export function classifyResponsesPersistentReject(err: {
     return "hosted_clock";
   }
   if (
-    /reasoning\.experimental\.persistent/i.test(text) ||
-    /experimental\.persistent/i.test(text) ||
-    /(?:unsupported|unknown|unrecognized|invalid)\s+(?:parameter|argument|field|option)[^.\n]{0,60}\bpersistent\b/i.test(text) ||
-    /\bpersistent\b[^.\n]{0,40}(?:not\s+supported|unsupported|not\s+allowed)/i.test(text)
+    refused &&
+    /\bpersistent(?:[ _-]?(?:reasoning|mode))\b|\breasoning\.persistent\b|unsupported_persistent_mode|持续推理/i.test(text)
+  ) {
+    return "persistent_mode";
+  }
+  if (
+    (refused && /\b(?:reasoning\.experimental(?:\.persistent)?|experimental\.persistent)\b/i.test(text)) ||
+    /\bpersistent\b["'`\s:]*(?:is\s+)?(?:not\s+supported|unsupported|not\s+allowed)/i.test(text) ||
+    /(?:unsupported|unknown|unrecognized|invalid)\s+(?:parameter|argument|field|option)[^.\n]{0,60}\bpersistent\b/i.test(text)
   ) {
     return "persistent_param";
   }
   if (
+    (refused && /(?:["']param["']\s*:\s*["']background["']|\(background\))/i.test(text)) ||
     /(?:unsupported|unknown|unrecognized|invalid)\s+(?:parameter|argument|field|option)[^.\n]{0,60}\bbackground\b/i.test(text) ||
     /extra\s+inputs?\s+are\s+not\s+permitted[^.\n]{0,60}\bbackground\b/i.test(text) ||
     /\bbackground\b[^.\n]{0,40}(?:not\s+supported|unsupported|not\s+allowed|disabled|cannot\s+be\s+used)/i.test(text)
@@ -201,6 +222,17 @@ export function classifyResponsesPersistentReject(err: {
     return "background";
   }
   return null;
+}
+
+function responseErrorStatus(error: Record<string, unknown>): number | undefined {
+  return asNumber(error.status_code) ?? asNumber(error.statusCode) ??
+    asNumber(error.status) ?? asNumber(error.code);
+}
+
+function responseErrorMessage(error: Record<string, unknown>, fallback: string): string {
+  const message = asString(error.message) ?? fallback;
+  const param = asString(error.param);
+  return param && !message.includes(param) ? `${message} (${param})` : message;
 }
 
 const INTERNAL_CONTROL_HEADERS = new Set([
@@ -383,12 +415,13 @@ export async function* pollBackgroundResponse(
     if (status === "failed") {
       const errObj = isRecord(body.error) ? body.error : undefined;
       const code = asString(errObj?.code) ?? asString(errObj?.type) ?? "RESPONSES_ERROR";
-      const message = asString(errObj?.message) ?? "Background response failed";
+      const message = responseErrorMessage(errObj ?? {}, "Background response failed");
       yield {
         type: "error",
         error: {
           code,
           message,
+          statusCode: responseErrorStatus(errObj ?? {}),
           retryable: false,
         },
       };
@@ -1061,14 +1094,17 @@ export const openaiResponsesTranslator: ProtocolTranslator = {
             ? payload.error
             : isRecord(resp?.error)
               ? resp.error
-              : undefined;
-          const code = asString(errObj?.code) ?? asString(errObj?.type) ?? "RESPONSES_ERROR";
-          const message = asString(errObj?.message) ?? "Upstream responses stream failed";
+              : payload;
+          const code = asString(errObj.code) ??
+            (errObj !== payload ? asString(errObj.type) : undefined) ?? "RESPONSES_ERROR";
+          const message = responseErrorMessage(errObj, "Upstream responses stream failed");
+          const statusCode = responseErrorStatus(errObj) ?? responseErrorStatus(payload);
           yield {
             type: "error",
             error: {
               code,
               message,
+              ...(statusCode !== undefined ? { statusCode } : {}),
               retryable: isRetryableStreamError(code, message),
             },
           };
@@ -1204,6 +1240,19 @@ export const openaiResponsesTranslator: ProtocolTranslator = {
     }
 
     const status = asString(body.status)?.toLowerCase();
+    if (status === "failed" || isRecord(body.error)) {
+      const error = isRecord(body.error) ? body.error : {};
+      events.push({
+        type: "error",
+        error: {
+          code: asString(error.code) ?? asString(error.type) ?? "RESPONSES_ERROR",
+          message: responseErrorMessage(error, "Upstream response failed"),
+          statusCode: responseErrorStatus(error),
+          retryable: false,
+        },
+      });
+      return events;
+    }
     let stopReason: StopReason = sawToolCalls ? "tool_use" : "end_turn";
     if (status === "incomplete") {
       const details = isRecord(body.incomplete_details) ? body.incomplete_details : undefined;

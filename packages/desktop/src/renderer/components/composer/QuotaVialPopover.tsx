@@ -147,6 +147,25 @@ function useSmoothRate(target: number | null): number | null {
   return display;
 }
 
+export function describeRouteSwitch(trace: RouteTraceRecord | null | undefined, isZh: boolean): string | null {
+  if (!trace) return null;
+  if (trace.failovers > 0) {
+    // Provider errors can include request details. Surface a reason category only.
+    const reason = trace.reason ?? "";
+    const cause = /ttft|first (?:token|response)/i.test(reason)
+      ? (isZh ? "首响应超时" : "First response timeout")
+      : /timed?\s*out/i.test(reason)
+        ? (isZh ? "请求超时" : "Request timeout")
+        : /429|rate.?limit/i.test(reason)
+          ? (isZh ? "请求限流" : "Rate limit")
+          : /quota|402/i.test(reason)
+            ? (isZh ? "额度耗尽" : "Quota exhausted")
+            : (isZh ? "节点不可用" : "Endpoint unavailable");
+    return `${isZh ? "故障切换" : "Failover"} · ${cause}`;
+  }
+  return trace.reason?.startsWith("cache-affinity:") ? (isZh ? "缓存亲和" : "Cache affinity") : null;
+}
+
 export interface QuotaVialPopoverProps {
   readonly open: boolean;
   readonly onToggle: () => void;
@@ -251,11 +270,16 @@ export function QuotaVialPopover({
   const matchedTraceEp = latestRouteTrace?.targetNode
     ? enabledEndpoints.find((e) => e.id === latestRouteTrace.targetNode)
     : undefined;
-  const routedModelDisplay =
-    matchedTraceEp?.model ??
-    latestRouteTrace?.targetNode ??
-    enabledEndpoints[0]?.model ??
-    null;
+  const targetModel = latestRouteTrace?.targetModel ?? matchedTraceEp?.model;
+  const targetLabel = matchedTraceEp?.model === targetModel && matchedTraceEp?.label
+    ? matchedTraceEp.label
+    : latestRouteTrace?.targetNode;
+  const routedModelDisplay = targetModel && targetLabel && targetModel !== targetLabel
+    ? `${targetModel} · ${targetLabel}`
+    : targetModel ?? targetLabel;
+  const routeReason = latestRouteTrace?.reason;
+  const reasonLabel = describeRouteSwitch(latestRouteTrace, isZh) ??
+    (routeReason === "direct:endpoint_id" ? (isZh ? "指定节点" : "Pinned endpoint") : latestRouteTrace?.strategy);
 
   // ONLY show 5h subscription quota pools when real OAuth subscription endpoints exist
   const subscriptionEndpoints = enabledEndpoints.filter(
@@ -389,11 +413,21 @@ export function QuotaVialPopover({
                     {exactPctLabel}
                   </span>
                 </div>
-                <div className="mt-0.5 truncate font-mono text-[11px] text-zenshi-muted">
-                  {routedModelDisplay && routedModelDisplay !== activeGroupLabel
-                    ? `${activeGroupLabel} → ${routedModelDisplay}`
-                    : activeGroupLabel}
+                <div className="mt-0.5 truncate font-mono text-[11px] text-zenshi-muted" title={activeGroupLabel}>
+                  {isZh ? "已选" : "Selected"} · {activeGroupLabel}
                 </div>
+                {routedModelDisplay && latestRouteTrace && (
+                  <div className="mt-0.5 text-[11px] text-zenshi-muted" data-testid="composer-route-target">
+                    <div className="truncate" title={routedModelDisplay}>
+                      {latestRouteTrace.status === "complete"
+                        ? (isZh ? "上次响应" : "Last response")
+                        : latestRouteTrace.status === "error"
+                          ? (isZh ? "上次尝试" : "Last attempt")
+                          : (isZh ? "正在请求" : "Requesting")} · {routedModelDisplay}
+                    </div>
+                    {reasonLabel && <div className="truncate" title={reasonLabel}>{reasonLabel}</div>}
+                  </div>
+                )}
               </div>
               <button
                 type="button"

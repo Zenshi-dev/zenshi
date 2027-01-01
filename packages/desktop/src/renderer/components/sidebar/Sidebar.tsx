@@ -22,6 +22,7 @@ import {
   Pin,
   PinOff,
   Plus,
+  Send,
   Settings,
   ShieldAlert,
   SlidersHorizontal,
@@ -40,6 +41,7 @@ import type {
 } from "../../../shared/contracts.js";
 import { useI18n } from "../../lib/i18n.js";
 import { formatShortcut } from "../../lib/shortcuts.js";
+import type { PeerTarget } from "../../lib/peer-messages.js";
 import { AgentPulseMatrix } from "../chrome/TitleBar.js";
 import {
   AutomationsView,
@@ -62,6 +64,7 @@ export {
 };
 
 export type SplitDirection = "horizontal" | "vertical";
+type SidebarSession = SessionSummary & { readonly pendingPeers?: number };
 
 export interface SidebarProps {
   readonly open: boolean;
@@ -85,6 +88,8 @@ export interface SidebarProps {
   readonly onOpenProjectPath: (path: string) => void;
   readonly onCreateProject?: () => void;
   readonly onSelectSession: (sessionId: string) => void;
+  readonly onOpenPeer?: (target: PeerTarget) => void;
+  readonly peerPending?: Readonly<Record<string, number>>;
   readonly onTogglePinSession?: (sessionId: string) => void;
   readonly onToggleArchiveSession?: (sessionId: string, archived?: boolean) => void;
   readonly onToggleUnreadSession?: (sessionId: string, unread?: boolean) => void;
@@ -198,7 +203,7 @@ export const Sidebar = memo(function Sidebar({
   isDraggingSash = false,
   projects,
   activeProjectId,
-  sessions,
+  sessions: sessionSummaries,
   activeSessionId,
   splitSessionId = null,
   activeSection,
@@ -209,6 +214,8 @@ export const Sidebar = memo(function Sidebar({
   onNewConversation,
   onCreateProject,
   onSelectSession,
+  onOpenPeer,
+  peerPending,
   onTogglePinSession,
   onToggleArchiveSession,
   onToggleUnreadSession,
@@ -408,6 +415,14 @@ export const Sidebar = memo(function Sidebar({
     return getSessionBucketKey(source) === getSessionBucketKey(target);
   };
 
+  const sessions = useMemo<readonly SidebarSession[]>(() => {
+    if (!peerPending || !Object.keys(peerPending).length) return sessionSummaries;
+    return sessionSummaries.map((session) => {
+      const pendingPeers = !session.archived && peerPending[session.id];
+      return pendingPeers ? { ...session, pendingPeers } : session;
+    });
+  }, [sessionSummaries, peerPending]);
+
   const visibleSessions = useMemo(() => {
     const filtered = sessions.filter((s) => {
       if (viewPrefs.archivedOnly) {
@@ -415,6 +430,7 @@ export const Sidebar = memo(function Sidebar({
       } else if (!viewPrefs.showEmpty) {
         const keep =
           s.messageCount > 0 ||
+          Boolean(s.pendingPeers) ||
           Boolean(s.pinned) ||
           Boolean(s.archived) ||
           threadDraftIds?.has(s.id);
@@ -423,7 +439,7 @@ export const Sidebar = memo(function Sidebar({
       if (viewPrefs.filterMode === "project" && activeProjectId && s.projectId !== activeProjectId) {
         return false;
       }
-      if (viewPrefs.filterMode === "unread" && !(s.unreadCount > 0)) return false;
+      if (viewPrefs.filterMode === "unread" && !(s.unreadCount > 0 || s.pendingPeers)) return false;
       if (viewPrefs.filterMode === "working" && s.status !== "working") return false;
       if (viewPrefs.filterMode === "waiting" && s.status !== "waiting") return false;
       return true;
@@ -556,7 +572,9 @@ export const Sidebar = memo(function Sidebar({
     ? sessions.find((s) => s.id === contextMenu.sessionId) ?? null
     : null;
 
-  const renderSessionRow = (session: SessionSummary) => {
+  const peerSender = sessions.find((s) => s.id === activeSessionId && !s.archived);
+  const renderSessionRow = (session: SidebarSession) => {
+    const pending = session.pendingPeers ?? 0;
     const isSelected = activeSection === "chat" && session.id === activeSessionId;
     const hasDraft = Boolean(threadDraftIds?.has(session.id)) && !isSelected;
     const isCompacting = compactionStatusBySession?.[session.id]?.phase === "running";
@@ -683,7 +701,7 @@ export const Sidebar = memo(function Sidebar({
         onContextMenu={(e) => {
           e.preventDefault();
           const menuX = Math.max(12, Math.min(e.clientX, window.innerWidth - 220));
-          const menuY = Math.max(12, Math.min(e.clientY, window.innerHeight - 310));
+          const menuY = Math.max(12, Math.min(e.clientY, window.innerHeight - 390));
           setConfirmDeleteSessionId(null);
           setOpenSubmenu(null);
           setContextMenu({ sessionId: session.id, x: menuX, y: menuY });
@@ -705,6 +723,18 @@ export const Sidebar = memo(function Sidebar({
               dropPosition === "before" ? "-top-px" : "-bottom-px"
             }`}
           />
+        ) : null}
+        {pending > 0 && onOpenPeer ? (
+          <button
+            type="button"
+            data-testid="peer-inbox-count"
+            aria-label={isZh ? `${session.title} 有 ${pending} 条待查看消息` : `${pending} pending ${pending === 1 ? "message" : "messages"} in ${session.title}`}
+            onClick={() => onOpenPeer({ sessionId: session.id })}
+            className="ml-1 inline-flex h-7 shrink-0 items-center gap-1 rounded-md px-1 text-xs font-medium tabular-nums text-zenshi-primary outline-none hover:bg-[var(--zenshi-hover)] focus-visible:ring-2 focus-visible:ring-zenshi-primary"
+          >
+            <MessageSquareDot className="h-3.5 w-3.5" aria-hidden="true" />
+            {pending}
+          </button>
         ) : null}
         <button
           type="button"
@@ -820,7 +850,7 @@ export const Sidebar = memo(function Sidebar({
               setContextMenu({
                 sessionId: session.id,
                 x: Math.max(12, Math.min(rect.left, window.innerWidth - 220)),
-                y: Math.max(12, Math.min(rect.bottom + 4, window.innerHeight - 310)),
+                y: Math.max(12, Math.min(rect.bottom + 4, window.innerHeight - 390)),
               });
             }}
             aria-label={isZh ? "更多选项" : "More options"}
@@ -1785,6 +1815,28 @@ export const Sidebar = memo(function Sidebar({
                 </button>
               ) : null}
 
+              {onOpenPeer ? (
+                <button
+                  type="button"
+                  role="menuitem"
+                  data-testid="conversation-peer-menu-item"
+                  onMouseEnter={() => setOpenSubmenu(null)}
+                  onClick={() => {
+                    onOpenPeer(peerSender && peerSender.id !== contextTarget.id
+                      ? { sessionId: peerSender.id, to: contextTarget.id }
+                      : { sessionId: contextTarget.id });
+                    setContextMenu(null);
+                  }}
+                  className="flex h-8 w-full items-center gap-2.5 rounded-md px-2.5 text-left text-zenshi-fg-secondary outline-none hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg focus-visible:ring-2 focus-visible:ring-zenshi-primary"
+                >
+                  {peerSender && peerSender.id !== contextTarget.id ? (
+                    <><Send className="h-4 w-4 text-zenshi-muted" aria-hidden="true" />{isZh ? "发送消息" : "Send message"}</>
+                  ) : (
+                    <><MessageSquare className="h-4 w-4 text-zenshi-muted" aria-hidden="true" />{isZh ? "会话协作" : "Session collaboration"}</>
+                  )}
+                </button>
+              ) : null}
+
               {/* Group 2: Open in Folder · Copy > · Fork > · Split > */}
               <div className="my-1 border-t border-zenshi-border" role="separator" />
 
@@ -2045,7 +2097,7 @@ export const Sidebar = memo(function Sidebar({
               {/* Group 3: [Stop] · Archive · Delete */}
               <div className="my-1 border-t border-zenshi-border" role="separator" />
 
-              {contextTarget.status === "working" && onStopSession ? (
+              {(contextTarget.status === "working" || contextTarget.status === "waiting") && onStopSession ? (
                 <button
                   type="button"
                   role="menuitem"
@@ -2153,6 +2205,11 @@ export const Sidebar = memo(function Sidebar({
             <div className="mt-1.5 truncate rounded-md bg-zenshi-surface px-2 py-1.5 font-mono text-[11px] text-zenshi-fg-secondary">
               {apr.argsSummary || apr.reason}
             </div>
+            {apr.externalDesktopInput && (
+              <p className="mt-1.5 text-xs leading-relaxed text-zenshi-warning">
+                {isZh ? "外部脚本可能控制鼠标或键盘。“立即停止”和 Esc 无法保证终止脚本。" : apr.reason}
+              </p>
+            )}
             {apr.approvalScopeLabel ? (
               <div className="mt-1 truncate font-mono text-[11px] text-zenshi-muted">
                 Covers: {apr.approvalScopeLabel}

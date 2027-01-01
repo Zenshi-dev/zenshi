@@ -142,6 +142,21 @@ describe("computer-policy: blocked apps & lock screen", () => {
 });
 
 describe("computer-policy: 4-tier risk taxonomy", () => {
+  it("requires handoff for sensitive values even when both text fields are present", () => {
+    for (const action of ["set_value", "type_text"] as const) {
+      for (const payload of [
+        { value: "password", text: "draft" },
+        { value: "notes", text: "one-time code" },
+        { text: "passcode" },
+        { value: "otp" },
+      ]) {
+        expect(classifyComputerActionRisk({ action, ...payload }, "notes")).toBe("handoff");
+      }
+      expect(classifyComputerActionRisk({ action, value: "draft", text: "note" }, "notes"))
+        .toBe("pre_approvable");
+    }
+  });
+
   it("classifies actions into handoff, always_confirm, pre_approvable, and always_allow", () => {
     expect(classifyComputerActionRisk({ action: "list_windows" }, "")).toBe("always_allow");
     expect(classifyComputerActionRisk({ action: "list_apps" }, "")).toBe("always_allow");

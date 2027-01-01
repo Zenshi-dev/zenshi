@@ -803,26 +803,27 @@ export function App({ client: injectedClient }: AppProps = {}) {
           }
         }
         const existing = pendingDeltasRef.current.get(key);
+        const effectiveThinkingDelta = thinkingDelta ?? "";
         if (existing) {
-          // If a new thinking block starts after buffered text, flush the text first so segment order is preserved.
-          if (thinkingDelta && existing.delta.length > 0) {
+          // If a new non-whitespace thinking block starts after buffered text, flush the text first so segment order is preserved.
+          if (effectiveThinkingDelta.trim().length > 0 && existing.delta.length > 0) {
             flushPendingDeltaFor(sessionId, messageId);
             pendingDeltasRef.current.set(key, {
               sessionId,
               messageId,
               delta,
-              thinkingDelta,
+              thinkingDelta: effectiveThinkingDelta,
             });
           } else {
             existing.delta += delta;
-            if (thinkingDelta) existing.thinkingDelta += thinkingDelta;
+            if (effectiveThinkingDelta) existing.thinkingDelta += effectiveThinkingDelta;
           }
         } else {
           pendingDeltasRef.current.set(key, {
             sessionId,
             messageId,
             delta,
-            thinkingDelta: thinkingDelta ?? "",
+            thinkingDelta: effectiveThinkingDelta,
           });
         }
 

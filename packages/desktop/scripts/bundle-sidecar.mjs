@@ -82,10 +82,34 @@ for (const pkg of ["skills", "plugin-host"]) {
 }
 
 // Isolated smoke test: copy sidecar to an empty temp directory outside the repo
-// and verify startRpcServer + router.configure + session.create boot cleanly!
+// and verify startRpcServer + router.configure + session.create + plugin-host Composer Action loading!
 const smokeDir = fs.mkdtempSync(path.join(os.tmpdir(), "zenshi-sidecar-smoke-"));
 try {
   fs.cpSync(outRoot, smokeDir, { recursive: true });
+  const smokePluginDir = path.join(smokeDir, "smoke-plugin");
+  fs.mkdirSync(smokePluginDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(smokePluginDir, "zenshi-plugin.json"),
+    `${JSON.stringify({
+      schemaVersion: 1,
+      id: "zenshi-smoke-composer",
+      name: "Smoke Composer",
+      version: "1.0.0",
+      apiVersion: "1.0",
+      engines: { zenshi: "*" },
+      kind: "code",
+      entry: "./index.mjs",
+    })}\n`,
+    "utf8",
+  );
+  fs.writeFileSync(
+    path.join(smokePluginDir, "index.mjs"),
+    `export function activate(ctx) {
+      ctx.ui?.registerComposerAction({ id: "smoke-a", label: "Smoke A", onTrigger: () => ({ action: "noop" }) });
+      ctx.ui?.registerComposerAction({ id: "smoke-b", label: "Smoke B", onTrigger: () => ({ action: "noop" }) });
+    }\n`,
+    "utf8",
+  );
   const { PassThrough } = await import("node:stream");
   const entryUrl = pathToFileURL(path.join(smokeDir, "cli", "dist", "index.js")).href;
   const mod = await import(entryUrl);
@@ -137,22 +161,40 @@ try {
       jsonrpc: "2.0",
       id: 2,
       method: "session.create",
-      params: { cwd: smokeDir, group: "group/smart-default" },
+      params: { cwd: smokeDir, group: "group/smart-default", localPluginDirs: [smokePluginDir] },
     })}\n`,
   );
-  await new Promise((r) => setTimeout(r, 400));
+  await new Promise((r) => setTimeout(r, 700));
+  const r2 = responses.find((r) => r.id === 2);
+  let actionCount = 0;
+  if (r2?.result?.sessionId) {
+    input.write(
+      `${JSON.stringify({
+        jsonrpc: "2.0",
+        id: 3,
+        method: "plugins.listComposerActions",
+        params: { sessionId: r2.result.sessionId },
+      })}\n`,
+    );
+    await new Promise((r) => setTimeout(r, 300));
+    const r3 = responses.find((r) => r.id === 3);
+    actionCount = Array.isArray(r3?.result?.actions) ? r3.result.actions.length : 0;
+  }
   await srv.stop();
   const r1 = responses.find((r) => r.id === 1);
-  const r2 = responses.find((r) => r.id === 2);
   if (!r1 || r1.error) {
     throw new Error(`Smoke test router.configure failed: ${JSON.stringify(r1)}`);
   }
   if (!r2 || r2.error || !r2.result?.sessionId) {
     throw new Error(`Smoke test session.create failed: ${JSON.stringify(r2)}`);
   }
+  if (actionCount !== 2) {
+    throw new Error(`Smoke test packaged plugin-host failed to load composer actions: expected 2, got ${actionCount}`);
+  }
   console.log("[bundle-sidecar] ISOLATED SMOKE TEST PASS:", {
     sessionId: r2.result.sessionId,
     cliBundleBytes: fs.statSync(path.join(cliOutDir, "index.js")).size,
+    composerActionsLoaded: actionCount,
   });
 } finally {
   fs.rmSync(smokeDir, { recursive: true, force: true });

@@ -6,7 +6,11 @@ import { afterEach, describe, expect, it } from "vitest";
 import type { StreamEvent } from "@zenshi/ai";
 import type { CoreTool, StreamGeneratorFn } from "@zenshi/core";
 import { startRpcServer } from "../src/rpc-server.js";
-import { createAgentSession } from "../src/sdk.js";
+import {
+  createAgentSession,
+  resolveBundleEntryCandidates,
+  resolveSidecarPackageCandidates,
+} from "../src/sdk.js";
 
 const tempDirs: string[] = [];
 
@@ -398,5 +402,30 @@ export default {
     });
 
     await handle.close();
+  });
+
+  it("Issue #55: resolves packaged sidecar plugin-host, skills, and bundle paths from esbuild chunks/ dir", () => {
+    const chunksDir = path.join("C:", "Program Files", "Zenshi", "resources", "sidecar", "cli", "dist", "chunks");
+    const resourcesDir = path.join("C:", "Program Files", "Zenshi", "resources");
+
+    const pluginHostFromChunks = resolveSidecarPackageCandidates("plugin-host", chunksDir, undefined);
+    expect(pluginHostFromChunks).toContain(
+      path.join(resourcesDir, "sidecar", "plugin-host", "dist", "index.js"),
+    );
+
+    const pluginHostFromResources = resolveSidecarPackageCandidates("plugin-host", os.tmpdir(), resourcesDir);
+    expect(pluginHostFromResources).toContain(
+      path.join(resourcesDir, "sidecar", "plugin-host", "dist", "index.js"),
+    );
+
+    const skillsFromChunks = resolveSidecarPackageCandidates("skills", chunksDir, undefined);
+    expect(skillsFromChunks).toContain(
+      path.join(resourcesDir, "sidecar", "skills", "dist", "index.js"),
+    );
+
+    const swarmFromChunks = resolveBundleEntryCandidates("swarm", chunksDir, undefined);
+    expect(swarmFromChunks).toContain(
+      path.join(resourcesDir, "bundles", "swarm", "dist", "index.js"),
+    );
   });
 });

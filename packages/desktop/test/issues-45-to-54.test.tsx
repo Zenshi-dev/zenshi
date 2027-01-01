@@ -21,8 +21,11 @@ import {
 } from "../src/renderer/components/aux-pane/SwarmTab.js";
 import {
   ChatCanvas,
+  coalesceSegmentRun,
+  partitionTurnSegments,
   resolveInlineMediaTarget,
 } from "../src/renderer/components/chat/ChatCanvas.js";
+import { appendSegmentThinkingDelta } from "../src/shared/contracts.js";
 import { buildSandboxedSettingsHtml } from "../src/renderer/components/sidebar/PluginSettingsPanel.js";
 import { Sidebar } from "../src/renderer/components/sidebar/Sidebar.js";
 import { createDesktopClient } from "../src/renderer/lib/client.js";
@@ -643,5 +646,103 @@ describe("Issues #45–#54 desktop regressions", () => {
       method: "ping",
     });
     expect(rpcRes.ok).toBe(false);
+  });
+
+  it("folding invariant: never folds tool-less interleaved thinking+text into worked-summary-group or shreds prose", () => {
+    // 1. Whitespace-only thinking chunk outside an open thinking block is ignored
+    const afterBlank = appendSegmentThinkingDelta(
+      [{ id: "t1", kind: "text", content: "对。" }],
+      "m1",
+      "\n\n  ",
+      1000,
+    );
+    expect(afterBlank).toEqual([{ id: "t1", kind: "text", content: "对。" }]);
+
+    // 2. Exact repro: tool-less message with interleaved micro-thinking blocks
+    const fragmentedNoTools = [
+      { id: "th1", kind: "thinking" as const, thinking: "step 1", startedAt: 1000, durationMs: 800 },
+      { id: "tx1", kind: "text" as const, content: "对。" },
+      { id: "tx2", kind: "text" as const, content: "在这个" },
+      { id: "th2", kind: "thinking" as const, thinking: "step 2", startedAt: 1200, durationMs: 800 },
+      { id: "tx3", kind: "text" as const, content: "仓库" },
+      { id: "th3", kind: "thinking" as const, thinking: "step 3", startedAt: 1400, durationMs: 800 },
+      { id: "tx4", kind: "text" as const, content: "里、在这个会话中，我的身份就是 Zenshi。" },
+    ];
+    const part = partitionTurnSegments(fragmentedNoTools, {
+      isActiveStreaming: false,
+      hasRunningWorkTool: false,
+    });
+    expect(part.hasActionStep).toBe(false);
+    expect(part.workSegments).toHaveLength(0);
+    expect(part.tailSegments).toHaveLength(2);
+    expect(part.tailSegments[0]?.kind).toBe("thinking");
+    expect(part.tailSegments[1]).toEqual({
+      id: "tx1",
+      kind: "text",
+      content: "对。在这个仓库里、在这个会话中，我的身份就是 Zenshi。",
+    });
+
+    const htmlNoTools = renderToStaticMarkup(
+      createElement(
+        I18nProvider,
+        { mode: "zh-CN" },
+        createElement(ChatCanvas, {
+          conversationWidth: "760px",
+          savedScrollTop: 0,
+          session: {
+            summary: makeSessionSummary({ id: "sess-fold-notool", status: "idle" }),
+            branches: [],
+            queuedTurns: [],
+            messages: [
+              { id: "u1", parentId: null, role: "user", content: "你是谁", createdAt: 1000 },
+              {
+                id: "a1",
+                parentId: "u1",
+                role: "assistant",
+                content: "对。在这个仓库里、在这个会话中，我的身份就是 Zenshi。",
+                thinking: "step 1\n\nstep 2\n\nstep 3",
+                segments: fragmentedNoTools,
+                createdAt: 1000,
+              },
+            ],
+          },
+          onScrollPositionChange: () => {},
+          onForkMessage: () => {},
+          onOpenArtifact: () => {},
+          onCancelQueued: () => {},
+          onReorderQueued: () => {},
+          onQuickPrompt: () => {},
+        }),
+      ),
+    );
+    expect(htmlNoTools).not.toContain('data-testid="worked-summary-group"');
+    expect(htmlNoTools).not.toContain("已工作");
+    expect((htmlNoTools.match(/data-testid="thinking-disclosure"/g) ?? [])).toHaveLength(1);
+    expect(htmlNoTools).not.toContain("0.8");
+    expect(htmlNoTools).toContain("对。在这个仓库里、在这个会话中，我的身份就是 Zenshi。");
+
+    // 3. Post-tool interleaved thinking+text keeps ALL final prose intact and unbroken outside the fold
+    const withToolAndFragmentedTail = [
+      { id: "th0", kind: "thinking" as const, thinking: "init", startedAt: 1000, durationMs: 900 },
+      { id: "tl1", kind: "tools" as const, toolCallIds: ["tc-1"] },
+      { id: "th1", kind: "thinking" as const, thinking: "tail a", startedAt: 2000, durationMs: 800 },
+      { id: "tx1", kind: "text" as const, content: "前半句" },
+      { id: "th2", kind: "thinking" as const, thinking: "tail b", startedAt: 2200, durationMs: 800 },
+      { id: "tx2", kind: "text" as const, content: "后半句" },
+    ];
+    const toolPart = partitionTurnSegments(withToolAndFragmentedTail, {
+      isActiveStreaming: false,
+      hasRunningWorkTool: false,
+      hasVisibleTool: (id) => id === "tc-1",
+    });
+    expect(toolPart.hasActionStep).toBe(true);
+    expect(toolPart.workSegments.map((s) => s.kind)).toEqual(["thinking", "tools"]);
+    expect(toolPart.tailSegments).toHaveLength(2);
+    expect(toolPart.tailSegments[1]).toEqual({
+      id: "tx1",
+      kind: "text",
+      content: "前半句后半句",
+    });
+    expect(coalesceSegmentRun(toolPart.tailSegments)).toHaveLength(2);
   });
 });

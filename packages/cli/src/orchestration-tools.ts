@@ -303,6 +303,7 @@ let lastSwarmBundleError: string | null = null;
 async function loadSwarmBundle(): Promise<LazySwarmModule | null> {
   const resourcesPath = (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath;
   const candidates = [
+    path.resolve(currentDir, "../../../../bundles/swarm/dist/index.js"),
     path.resolve(currentDir, "../../../bundles/swarm/dist/index.js"),
     path.resolve(currentDir, "../../bundles/swarm/dist/index.js"),
     ...(resourcesPath

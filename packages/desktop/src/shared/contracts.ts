@@ -579,6 +579,9 @@ export function appendSegmentThinkingDelta(
     };
     return list;
   }
+  if (thinkingChunk.trim().length === 0) {
+    return list;
+  }
   list.push({
     id: `${messageId}-seg-${list.length + 1}`,
     kind: "thinking",

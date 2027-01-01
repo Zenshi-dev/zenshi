@@ -626,15 +626,38 @@ export function writePersistedPluginConfig(
 
 const currentDir = path.dirname(fileURLToPath(import.meta.url));
 
-function resolveBundleEntryCandidates(bundleName: string): readonly string[] {
-  const resourcesPath = (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath;
+export function resolveBundleEntryCandidates(
+  bundleName: string,
+  baseDir = currentDir,
+  resourcesPath = (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath,
+): readonly string[] {
   return [
-    path.resolve(currentDir, `../../../bundles/${bundleName}/dist/index.js`),
-    path.resolve(currentDir, `../../bundles/${bundleName}/dist/index.js`),
+    path.resolve(baseDir, `../../../../bundles/${bundleName}/dist/index.js`),
+    path.resolve(baseDir, `../../../bundles/${bundleName}/dist/index.js`),
+    path.resolve(baseDir, `../../bundles/${bundleName}/dist/index.js`),
     ...(resourcesPath
       ? [
           path.resolve(resourcesPath, `bundles/${bundleName}/dist/index.js`),
           path.resolve(resourcesPath, `app.asar.unpacked/bundles/${bundleName}/dist/index.js`),
+        ]
+      : []),
+  ];
+}
+
+export function resolveSidecarPackageCandidates(
+  packageName: "plugin-host" | "skills",
+  baseDir = currentDir,
+  resourcesPath = (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath,
+): readonly string[] {
+  return [
+    path.resolve(baseDir, `../../../${packageName}/dist/index.js`),
+    path.resolve(baseDir, `../../${packageName}/dist/index.js`),
+    path.resolve(baseDir, `../${packageName}/dist/index.js`),
+    ...(resourcesPath
+      ? [
+          path.resolve(resourcesPath, `sidecar/${packageName}/dist/index.js`),
+          path.resolve(resourcesPath, `packages/${packageName}/dist/index.js`),
+          path.resolve(resourcesPath, `app.asar.unpacked/packages/${packageName}/dist/index.js`),
         ]
       : []),
   ];
@@ -879,17 +902,7 @@ async function loadOptionalWorkspaceHooks(
     return null;
   }
 
-  const resourcesPath = (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath;
-  const candidates = [
-    path.resolve(currentDir, "../../skills/dist/index.js"),
-    path.resolve(currentDir, "../skills/dist/index.js"),
-    ...(resourcesPath
-      ? [
-          path.resolve(resourcesPath, "packages/skills/dist/index.js"),
-          path.resolve(resourcesPath, "app.asar.unpacked/packages/skills/dist/index.js"),
-        ]
-      : []),
-  ];
+  const candidates = resolveSidecarPackageCandidates("skills");
   for (const candidate of candidates) {
     if (fs.existsSync(candidate)) {
       try {
@@ -973,17 +986,7 @@ async function loadOptionalLocalPlugins(
     return null;
   }
 
-  const resourcesPath = (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath;
-  const candidates = [
-    path.resolve(currentDir, "../../plugin-host/dist/index.js"),
-    path.resolve(currentDir, "../plugin-host/dist/index.js"),
-    ...(resourcesPath
-      ? [
-          path.resolve(resourcesPath, "packages/plugin-host/dist/index.js"),
-          path.resolve(resourcesPath, "app.asar.unpacked/packages/plugin-host/dist/index.js"),
-        ]
-      : []),
-  ];
+  const candidates = resolveSidecarPackageCandidates("plugin-host");
   for (const candidate of candidates) {
     if (fs.existsSync(candidate)) {
       try {
@@ -1474,18 +1477,7 @@ let cachedSkillsModPromise: Promise<CachedSkillsPackageModule | null> | null = n
 function loadSkillsPackageModule(): Promise<CachedSkillsPackageModule | null> {
   if (!cachedSkillsModPromise) {
     cachedSkillsModPromise = (async () => {
-      const resourcesPath = (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath;
-      const candidates = [
-        path.resolve(currentDir, "../../skills/dist/index.js"),
-        path.resolve(currentDir, "../skills/dist/index.js"),
-        ...(resourcesPath
-          ? [
-              path.resolve(resourcesPath, "sidecar/skills/dist/index.js"),
-              path.resolve(resourcesPath, "packages/skills/dist/index.js"),
-              path.resolve(resourcesPath, "app.asar.unpacked/packages/skills/dist/index.js"),
-            ]
-          : []),
-      ];
+      const candidates = resolveSidecarPackageCandidates("skills");
       for (const candidate of candidates) {
         if (fs.existsSync(candidate)) {
           try {

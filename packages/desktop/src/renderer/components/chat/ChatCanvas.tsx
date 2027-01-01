@@ -1668,12 +1668,131 @@ function formatThinkingDurationSeconds(
   if (durationMs !== undefined && Number.isFinite(durationMs) && durationMs > 0) {
     const sec = durationMs / 1000;
     if (sec < 10) {
-      const fixed = Math.max(0.8, sec).toFixed(1);
-      return fixed.endsWith(".0") ? Math.round(sec) : fixed;
+      const fixed = Math.max(1, sec).toFixed(1);
+      return fixed.endsWith(".0") ? Math.round(Number(fixed)) : fixed;
     }
     return Math.round(sec);
   }
-  return fallbackSec;
+  return Math.max(1, fallbackSec);
+}
+
+/**
+ * Coalesce fragmented prose/thinking segments within a contiguous run (no tool/compaction
+ * boundary between them) so interleaved reasoning chunks never shred a single answer into
+ * broken paragraphs or repeat micro-duration thinking headers.
+ */
+export function coalesceSegmentRun(segments: readonly ChatTurnSegment[]): readonly ChatTurnSegment[] {
+  if (segments.length <= 1) return segments;
+  const out: ChatTurnSegment[] = [];
+  let pendingThinking: Extract<ChatTurnSegment, { readonly kind: "thinking" }>[] = [];
+  let pendingTexts: Extract<ChatTurnSegment, { readonly kind: "text" }>[] = [];
+
+  const flushRun = (): void => {
+    if (pendingThinking.length > 0) {
+      const nonEmptyBodies = pendingThinking
+        .map((s) => s.thinking.trim())
+        .filter((s) => s.length > 0);
+      const anyLive = pendingThinking.some((s) => s.durationMs === undefined);
+      const firstThink = pendingThinking[0]!;
+      const totalDurationMs = anyLive
+        ? undefined
+        : pendingThinking.reduce((sum, s) => sum + (s.durationMs ?? 0), 0);
+      if (nonEmptyBodies.length > 0 || anyLive) {
+        out.push({
+          id: firstThink.id,
+          kind: "thinking",
+          thinking: nonEmptyBodies.join("\n\n"),
+          startedAt: firstThink.startedAt,
+          ...(totalDurationMs !== undefined && totalDurationMs > 0
+            ? { durationMs: totalDurationMs }
+            : {}),
+        });
+      }
+      pendingThinking = [];
+    }
+    if (pendingTexts.length > 0) {
+      const mergedText = pendingTexts.map((s) => s.content).join("");
+      if (mergedText.length > 0) {
+        out.push({
+          id: pendingTexts[0]!.id,
+          kind: "text",
+          content: mergedText,
+        });
+      }
+      pendingTexts = [];
+    }
+  };
+
+  for (const seg of segments) {
+    if (seg.kind === "thinking") {
+      pendingThinking.push(seg);
+    } else if (seg.kind === "text") {
+      pendingTexts.push(seg);
+    } else {
+      flushRun();
+      out.push(seg);
+    }
+  }
+  flushRun();
+  return out;
+}
+
+/**
+ * Partition assistant turn segments into collapsible work steps and visible answer prose.
+ * Only work preceding (and including) the last real tool or compaction step can enter the
+ * collapsed summary group — thinking-only + text responses NEVER fold answer prose away.
+ */
+export function partitionTurnSegments(
+  resolvedSegments: readonly ChatTurnSegment[],
+  options: {
+    readonly isActiveStreaming: boolean;
+    readonly hasRunningWorkTool: boolean;
+    readonly hasVisibleTool?: (toolCallId: string) => boolean;
+  },
+): {
+  readonly workSegments: readonly ChatTurnSegment[];
+  readonly tailSegments: readonly ChatTurnSegment[];
+  readonly hasActionStep: boolean;
+} {
+  let lastActionIdx = -1;
+  for (let i = resolvedSegments.length - 1; i >= 0; i -= 1) {
+    const seg = resolvedSegments[i]!;
+    if (seg.kind === "compaction") {
+      lastActionIdx = i;
+      break;
+    }
+    if (seg.kind === "tools") {
+      const hasTool = seg.toolCallIds.some((id) =>
+        options.hasVisibleTool ? options.hasVisibleTool(id) : true,
+      );
+      if (hasTool) {
+        lastActionIdx = i;
+        break;
+      }
+    }
+  }
+
+  if (lastActionIdx === -1) {
+    return {
+      workSegments: [],
+      tailSegments: coalesceSegmentRun(resolvedSegments),
+      hasActionStep: false,
+    };
+  }
+
+  if (options.isActiveStreaming && options.hasRunningWorkTool) {
+    return {
+      workSegments: coalesceSegmentRun(resolvedSegments),
+      tailSegments: [],
+      hasActionStep: true,
+    };
+  }
+
+  return {
+    workSegments: coalesceSegmentRun(resolvedSegments.slice(0, lastActionIdx + 1)),
+    tailSegments: coalesceSegmentRun(resolvedSegments.slice(lastActionIdx + 1)),
+    hasActionStep: true,
+  };
 }
 
 export function extractLatestThinkingHeadline(raw: string): string | null {
@@ -4183,18 +4302,22 @@ const ChatMessageRow = memo(function ChatMessageRow({
                   )
                 : msg.thinkingDurationMs ?? 1000;
 
-            const renderSegment = (seg: ChatTurnSegment, segIdx: number) => {
-              const isTailSeg = segIdx === resolvedSegments.length - 1;
+            const renderSegment = (
+              seg: ChatTurnSegment,
+              segIdx: number,
+              isTailOfMessage: boolean,
+              keyPrefix: string,
+            ) => {
               if (seg.kind === "thinking") {
                 const segIsLive =
-                  isActiveStreaming && isTailSeg && seg.durationMs === undefined;
+                  isActiveStreaming && isTailOfMessage && seg.durationMs === undefined;
                 return (
                   <ThinkingDisclosure
                     key={seg.id}
                     thinking={seg.thinking ?? ""}
                     isLive={segIsLive}
                     startedAt={seg.startedAt ?? msg.createdAt}
-                    phaseHint={segIdx > 0 ? "post-tool" : "initial"}
+                    phaseHint={keyPrefix === "work" && segIdx > 0 ? "post-tool" : "initial"}
                     streamerMode={streamerMode}
                     {...(streamerTerms ? { streamerTerms } : {})}
                     {...(seg.durationMs !== undefined ? { thinkingDurationMs: seg.durationMs } : {})}
@@ -4226,13 +4349,13 @@ const ChatMessageRow = memo(function ChatMessageRow({
                 <MarkdownBody
                   key={seg.id}
                   content={redactForStreamerMode(seg.content, streamerMode)}
-                  messageId={`${msg.id}-${segIdx}`}
+                  messageId={`${msg.id}-${keyPrefix}-${segIdx}`}
                   resolvedTheme={resolvedTheme}
                   {...(sessionCwd ? { sessionCwd } : {})}
                   streamerMode={streamerMode}
                   streamerBlurOutputs={streamerBlurOutputs}
                   {...(streamerTerms ? { streamerTerms } : {})}
-                  showStreamingCaret={isActiveStreaming && isTailSeg && !reducedMotion}
+                  showStreamingCaret={isActiveStreaming && isTailOfMessage && !reducedMotion}
                   onOpenArtifact={onOpenArtifact}
                   {...(onOpenWorkspaceFile ? { onOpenWorkspaceFile } : {})}
                   {...(onOpenExternalUrl ? { onOpenExternalUrl } : {})}
@@ -4242,31 +4365,22 @@ const ChatMessageRow = memo(function ChatMessageRow({
               ) : null;
             };
 
-            // Collapse intermediate multi-step work BOTH while streaming AND after completion.
-            // Final streaming prose (`text`) and single-line collapsed live thinking (`正在思考…`)
-            // stay visible below `已工作 Xs >`, while running tool cards NEVER pop in and out
-            // below a collapsed work group — instead a calm single-line shimmer status displays the active tool.
+            // Group intermediate work ONLY when at least one real tool/compaction step exists:
+            // work up through the last action step folds into `已工作 Xs >`, while all post-action
+            // thinking and answer prose stay coalesced and unbroken outside the fold.
             const workToolCalls = (msg.toolCalls ?? []).filter((tc) => !isStepOrFocusToolName(tc.name));
             const runningToolCall = isActiveStreaming
               ? [...workToolCalls].reverse().find((tc) => tc.status === "running") ?? null
               : null;
-            const tailIsStreamingText =
-              resolvedSegments.length > 0 &&
-              resolvedSegments[resolvedSegments.length - 1]?.kind === "text";
-            const tailIsLiveThinking =
-              isActiveStreaming &&
-              tailSeg?.kind === "thinking" &&
-              tailSeg.durationMs === undefined;
-            const keepTailOutsideFold =
-              (tailIsStreamingText && !(isActiveStreaming && runningToolCall !== null)) ||
-              tailIsLiveThinking;
-            const splitIdx = keepTailOutsideFold
-              ? resolvedSegments.length - 1
-              : resolvedSegments.length;
-            const workSegments = resolvedSegments.slice(0, splitIdx);
-            const trailingLiveSeg = keepTailOutsideFold
-              ? resolvedSegments[resolvedSegments.length - 1]
-              : null;
+            const { workSegments, tailSegments, hasActionStep } = partitionTurnSegments(
+              resolvedSegments,
+              {
+                isActiveStreaming,
+                hasRunningWorkTool: runningToolCall !== null,
+                hasVisibleTool: (id) => toolById.has(id),
+              },
+            );
+            const hasTailText = tailSegments.some((s) => s.kind === "text");
             let runningToolStatusText: string | null = null;
             if (runningToolCall) {
               const { verb, target } = formatToolCallHeading(runningToolCall);
@@ -4280,9 +4394,11 @@ const ChatMessageRow = memo(function ChatMessageRow({
               return acc;
             }, 0);
             const workErrorCount = workToolCalls.filter(isRealToolError).length;
-            const shouldGroupWork = isActiveStreaming
-              ? workSegments.length >= 1 && workStepCount >= 1
-              : workSegments.length >= 2 && workStepCount >= 2;
+            const shouldGroupWork =
+              hasActionStep &&
+              (isActiveStreaming
+                ? workSegments.length >= 1 && workStepCount >= 1
+                : workSegments.length >= 2 && workStepCount >= 2);
             const effectiveDurationMs = isActiveStreaming
               ? Math.max(totalTurnDurationMs, Math.max(1000, liveWorkNowMs - msg.createdAt))
               : totalTurnDurationMs;
@@ -4341,7 +4457,9 @@ const ChatMessageRow = memo(function ChatMessageRow({
                     />
                     {workSummaryExpanded ? (
                       <div className="ml-2 mt-1 space-y-1.5 border-l border-zenshi-border pl-3">
-                        {workSegments.map((seg, i) => renderSegment(seg, i))}
+                        {workSegments.map((seg, i) =>
+                          renderSegment(seg, i, tailSegments.length === 0 && i === workSegments.length - 1, "work"),
+                        )}
                       </div>
                     ) : null}
                   </div>
@@ -4369,19 +4487,25 @@ const ChatMessageRow = memo(function ChatMessageRow({
                         {workSummaryButton}
                         {workSummaryExpanded ? (
                           <div className="ml-2 mt-1 space-y-1.5 border-l border-zenshi-border pl-3">
-                            {workSegments.map((seg, i) => renderSegment(seg, i))}
+                            {workSegments.map((seg, i) =>
+                              renderSegment(seg, i, tailSegments.length === 0 && i === workSegments.length - 1, "work"),
+                            )}
                           </div>
                         ) : null}
                       </div>
                     ) : (
-                      workSegments.map((seg, i) => renderSegment(seg, i))
+                      workSegments.map((seg, i) =>
+                        renderSegment(seg, i, tailSegments.length === 0 && i === workSegments.length - 1, "work"),
+                      )
                     )}
                   </>
                 )}
 
-                {trailingLiveSeg ? renderSegment(trailingLiveSeg, resolvedSegments.length - 1) : null}
+                {tailSegments.map((seg, i) =>
+                  renderSegment(seg, i, i === tailSegments.length - 1, "tail"),
+                )}
 
-                {shouldGroupWork && !workSummaryExpanded && isActiveStreaming && !tailIsStreamingText && runningToolStatusText ? (
+                {shouldGroupWork && !workSummaryExpanded && isActiveStreaming && !hasTailText && runningToolStatusText ? (
                   <div
                     data-testid="collapsed-live-step-status"
                     className="flex min-h-6 items-center gap-1.5 text-xs text-zenshi-muted"

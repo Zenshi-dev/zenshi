@@ -3,6 +3,12 @@
 All notable changes to Zenshi are documented in this file.
 Full release downloads and platform installers are published on [GitHub Releases](https://github.com/Zenshi-dev/zenshi/releases).
 
+## [0.1.26] - 2027-01-01
+
+### Fixed
+- **Strict Work-Fold Boundary & Interleaved Thinking Coalescing:** Restricted collapsed `Worked for` / `已工作` groups strictly to turns that actually contain tool or compaction steps (preventing thinking-only + text replies from swallowing opening prose into a work group). Coalesced fragmented prose and interleaved micro-thinking segments within contiguous runs so sentences stay intact and unbroken without repeated sub-second thinking headers; ignored stray whitespace-only thinking chunks outside an active thinking block; clamped sub-second thinking durations to 1s while keeping decimal precision for 1s–9.9s thoughts.
+- **Packaged Sidecar Resolution for `plugin-host`, `skills`, and Bundles (#55):** Added chunk-relative (`../../../plugin-host/dist/index.js`, `../../../skills/dist/index.js`, `../../../../bundles/<name>/dist/index.js`) and `resourcesPath/sidecar/*` candidate paths across the CLI loader so installed desktop builds reliably load plugins and Composer Actions without `process.resourcesPath`, backed by an isolated sidecar smoke test asserting 2 loaded Composer Actions.
+
 ## [0.1.25] - 2027-01-01
 
 ### Added

@@ -18,7 +18,7 @@ const messages: Readonly<Record<string, string>> = Object.freeze({
   "titlebar.forward": "前进",
   "titlebar.moreControls": "快捷选项",
   "sidebar.newConversation": "發起新對話",
-  "sidebar.projects": "工作區",
+  "sidebar.projects": "專案",
   "sidebar.openFolder": "開啟",
   "sidebar.add": "新增",
   "sidebar.noThreads": "—",

@@ -440,6 +440,14 @@ export function classifyThrownFailure(
   };
 }
 
+function formatConciseRetryReason(error: StreamErrorInfo): string {
+  const code = error.code?.trim() || "ERROR";
+  if (error.statusCode !== undefined) {
+    return `HTTP ${error.statusCode} ${code.toLowerCase()}`;
+  }
+  return code;
+}
+
 function isSubstantiveCommitEvent(event: StreamEvent): boolean {
   return (
     event.type === "text_delta" ||
@@ -1324,11 +1332,12 @@ export async function* executeWithFailover(
             transientRetriesUsed += 1;
           }
           const nextEndpoint = orderedCandidates[(attemptIdx + 1) % orderedCandidates.length]!;
-          telemetry.emit("route:hop", {
+          const hopPayload = {
             reqId,
             fromNode: endpoint.id,
             toNode: nextEndpoint.id,
-            reason: `transient_retry_${retryNumber}:${attemptError.code}`,
+            reason: `transient_retry_${retryNumber}:${formatConciseRetryReason(attemptError)}`,
+            errorCode: attemptError.code,
             attempt: retryNumber,
             maxAttempts: retryBudget,
             ...(isInfiniteRetry ? { infinite: true } : {}),
@@ -1337,7 +1346,8 @@ export async function* executeWithFailover(
               : {}),
             retryDelayMs: waitMs,
             timestamp: pool.now(),
-          });
+          };
+          telemetry.emit("route:hop", hopPayload);
           const okToProceed = await waitWithAbort(waitMs, callerSignal);
           if (!okToProceed) {
             const abortedInfo = classifyThrownFailure(callerSignal?.reason, callerSignal);

@@ -61,6 +61,7 @@ import {
   VoiceTranscriptionResult,
 } from "../../../shared/contracts.js";
 import { useI18n } from "../../lib/i18n.js";
+import { formatEndpointWithProvider } from "../../lib/model-grouping.js";
 import { ModelBrandIcon } from "../common/ModelBrandIcon.js";
 import { PeriodicModelConsole, type ModelPickerViewMode } from "./PeriodicModelConsole.js";
 import { QuotaVialPopover } from "./QuotaVialPopover.js";
@@ -164,6 +165,7 @@ export interface ThreadDraftRecord {
   readonly attachments: readonly ConversationAttachment[];
   readonly scrollTop: number;
   readonly updatedAt: number;
+  readonly version?: number;
 }
 
 export type ThreadDraftMap = Readonly<Record<string, ThreadDraftRecord>>;
@@ -176,6 +178,7 @@ const EMPTY_DRAFT: ThreadDraftRecord = Object.freeze({
   attachments: [],
   scrollTop: 0,
   updatedAt: 0,
+  version: 0,
 });
 
 /**
@@ -267,17 +270,50 @@ export function classifyMentionKind(value: string): ContextMentionCandidate["kin
   return "file";
 }
 
+const MENTION_TRAILING_PUNCT_RE = /[,;!?，。；：！？、》」』】）”’]$/;
+
+function stripMentionTrailingPunctuation(raw: string): string {
+  let out = raw;
+  while (out.length > 1) {
+    if (MENTION_TRAILING_PUNCT_RE.test(out)) {
+      out = out.slice(0, -1);
+      continue;
+    }
+    if (out.endsWith(")")) {
+      const openCount = (out.match(/\(/g) ?? []).length;
+      const closeCount = (out.match(/\)/g) ?? []).length;
+      if (closeCount > openCount) {
+        out = out.slice(0, -1);
+        continue;
+      }
+    }
+    if (out.endsWith("]")) {
+      const openCount = (out.match(/\[/g) ?? []).length;
+      const closeCount = (out.match(/\]/g) ?? []).length;
+      if (closeCount > openCount) {
+        out = out.slice(0, -1);
+        continue;
+      }
+    }
+    break;
+  }
+  return out;
+}
+
 /**
  * Extract all `@` context mentions from a composer prompt while ignoring email addresses.
+ * Preserves CJK paths, `(group)` / `[param]` route segments, `+page.svelte`, and
+ * extensionless filenames while stripping unambiguous trailing punctuation.
  */
 export function extractContextMentions(text: string): readonly ParsedContextMention[] {
   const mentions: ParsedContextMention[] = [];
-  const mentionRe = /(^|\s)(@[A-Za-z0-9._:/\\-]+)/g;
+  const mentionRe = /(^|\s)(@[^\s@]+)/g;
   let match: RegExpExecArray | null;
 
   while ((match = mentionRe.exec(text)) !== null) {
     const leadingLen = match[1]?.length ?? 0;
-    const raw = match[2]!;
+    const raw = stripMentionTrailingPunctuation(match[2]!);
+    if (raw.length <= 1) continue;
     const startIndex = match.index + leadingLen;
     mentions.push({
       raw,
@@ -336,6 +372,7 @@ export function updateThreadDraft(
       text,
       attachments: attachments ?? existing.attachments,
       updatedAt: Date.now(),
+      version: (existing.version ?? 0) + 1,
     },
   };
 }
@@ -367,6 +404,38 @@ export function clearThreadDraftText(
       text: "",
       attachments: [],
       updatedAt: Date.now(),
+      version: (existing.version ?? 0) + 1,
+    },
+  };
+}
+
+/**
+ * Restore a previously cleared draft only if the thread draft is still at
+ * `expectedVersion` and currently empty. Never overwrites a newer draft or
+ * attachment the user added while a send request was in flight.
+ */
+export function restoreThreadDraftIfUnchanged(
+  map: ThreadDraftMap,
+  sessionId: string,
+  expectedVersion: number,
+  text: string,
+  attachments: readonly ConversationAttachment[],
+): ThreadDraftMap {
+  const existing = map[sessionId] ?? EMPTY_DRAFT;
+  const currentVersion = existing.version ?? 0;
+  const isCurrentlyEmpty =
+    existing.text.trim().length === 0 && existing.attachments.length === 0;
+  if (currentVersion !== expectedVersion || !isCurrentlyEmpty) {
+    return map;
+  }
+  return {
+    ...map,
+    [sessionId]: {
+      ...existing,
+      text,
+      attachments,
+      updatedAt: Date.now(),
+      version: currentVersion + 1,
     },
   };
 }
@@ -1716,24 +1785,6 @@ export function Composer({
     [endpoints],
   );
 
-  const activeGroupLabel = useMemo(() => {
-    if (enabledEndpoints.length === 0) {
-      return t("composer.configureModel");
-    }
-    if (activeGroupId.startsWith("model/")) {
-      const hit = enabledEndpoints.find((e) => `model/${e.id}` === activeGroupId);
-      if (hit) return hit.label || hit.model;
-    }
-    if (enabledEndpoints.length === 1) {
-      const activeGroup = routingGroups.find((g) => g.id === activeGroupId);
-      if (activeGroup?.strategy === "orchestrator") {
-        return activeGroup.label;
-      }
-      return enabledEndpoints[0]!.label || enabledEndpoints[0]!.model;
-    }
-    return routingGroups.find((g) => g.id === activeGroupId)?.label ?? "Smart Auto-Router";
-  }, [enabledEndpoints, routingGroups, activeGroupId, t]);
-
   const activeEndpoint = useMemo(() => {
     if (enabledEndpoints.length === 0) return null;
     if (activeGroupId.startsWith("model/")) {
@@ -1741,6 +1792,29 @@ export function Composer({
     }
     return enabledEndpoints.length === 1 ? (enabledEndpoints[0] ?? null) : null;
   }, [enabledEndpoints, activeGroupId]);
+
+  const activeEndpointDisplay = useMemo(
+    () => (activeEndpoint ? formatEndpointWithProvider(activeEndpoint) : null),
+    [activeEndpoint],
+  );
+
+  const activeGroupLabel = useMemo(() => {
+    if (enabledEndpoints.length === 0) {
+      return t("composer.configureModel");
+    }
+    if (activeGroupId.startsWith("model/")) {
+      const hit = enabledEndpoints.find((e) => `model/${e.id}` === activeGroupId);
+      if (hit) return formatEndpointWithProvider(hit).combined;
+    }
+    if (enabledEndpoints.length === 1) {
+      const activeGroup = routingGroups.find((g) => g.id === activeGroupId);
+      if (activeGroup?.strategy === "orchestrator") {
+        return activeGroup.label;
+      }
+      return formatEndpointWithProvider(enabledEndpoints[0]!).combined;
+    }
+    return routingGroups.find((g) => g.id === activeGroupId)?.label ?? "Smart Auto-Router";
+  }, [enabledEndpoints, routingGroups, activeGroupId, t]);
 
   const effortBadgeFor = (effort: ReasoningEffort): string => {
     switch (effort) {
@@ -2969,8 +3043,26 @@ export function Composer({
                       baseUrl={activeEndpoint?.baseUrl}
                       className="h-4 w-4"
                     />
-                    <span className="max-w-52 truncate" data-testid="model-selector-trigger-label">
-                      {activeGroupLabel}
+                    <span
+                      className="max-w-56 truncate"
+                      data-testid="model-selector-trigger-label"
+                      title={activeGroupLabel}
+                    >
+                      {activeEndpointDisplay &&
+                      activeEndpointDisplay.provider &&
+                      activeEndpointDisplay.provider.toLowerCase() !==
+                        activeEndpointDisplay.model.toLowerCase() &&
+                      activeGroupLabel === activeEndpointDisplay.combined ? (
+                        <>
+                          <span className="font-normal text-zenshi-muted">
+                            {activeEndpointDisplay.provider}
+                          </span>
+                          <span className="mx-1 font-normal text-zenshi-muted/70">·</span>
+                          <span>{activeEndpointDisplay.model}</span>
+                        </>
+                      ) : (
+                        activeGroupLabel
+                      )}
                       {enabledEndpoints.length > 0 && persistentReasoning ? (
                         <span className="ml-1 font-normal text-zenshi-primary">
                           {locale.startsWith("zh") ? "持续" : "Persistent"}

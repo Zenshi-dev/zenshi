@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowDown,
   ArrowUp,
@@ -34,6 +34,131 @@ import { getDesktopClient, type ZenshiDesktopClient } from "../../lib/client.js"
 import { useI18n } from "../../lib/i18n.js";
 import { adaptShortcutCopy, formatShortcut } from "../../lib/shortcuts.js";
 import { inferLanguageFromPath, tokenizeCodeLine } from "../../lib/syntax-highlight.js";
+import { MarkdownBody } from "../common/MarkdownBody.js";
+
+export interface IndentEditResult {
+  readonly replaceStart: number;
+  readonly replaceEnd: number;
+  readonly replacement: string;
+  readonly nextSelectionStart: number;
+  readonly nextSelectionEnd: number;
+}
+
+export function computeIndentEdit(
+  value: string,
+  selectionStart: number,
+  selectionEnd: number,
+  outdent: boolean,
+  indentUnit = "  ",
+): IndentEditResult | null {
+  const start = Math.max(0, Math.min(selectionStart, value.length));
+  const end = Math.max(start, Math.min(selectionEnd, value.length));
+  const selectedText = value.slice(start, end);
+
+  if (!outdent && !selectedText.includes("\n")) {
+    return {
+      replaceStart: start,
+      replaceEnd: end,
+      replacement: indentUnit,
+      nextSelectionStart: start + indentUnit.length,
+      nextSelectionEnd: start + indentUnit.length,
+    };
+  }
+
+  const lineStart = start === 0 ? 0 : value.lastIndexOf("\n", start - 1) + 1;
+  const endsAtLineStart = end > start && value[end - 1] === "\n";
+  const effectiveEnd = endsAtLineStart ? end - 1 : end;
+  const nextNewline = value.indexOf("\n", effectiveEnd);
+  const lineEnd = nextNewline === -1 ? value.length : nextNewline;
+  const block = value.slice(lineStart, lineEnd);
+  const blockLines = block.split("\n");
+
+  if (!outdent) {
+    const replacement = blockLines.map((line) => `${indentUnit}${line}`).join("\n");
+    return {
+      replaceStart: lineStart,
+      replaceEnd: lineEnd,
+      replacement,
+      nextSelectionStart: start + indentUnit.length,
+      nextSelectionEnd: end + blockLines.length * indentUnit.length,
+    };
+  }
+
+  const removedPerLine: number[] = [];
+  const nextLines = blockLines.map((line) => {
+    if (line.startsWith("\t")) {
+      removedPerLine.push(1);
+      return line.slice(1);
+    }
+    let spaces = 0;
+    while (spaces < indentUnit.length && line[spaces] === " ") {
+      spaces += 1;
+    }
+    removedPerLine.push(spaces);
+    return line.slice(spaces);
+  });
+
+  const totalRemoved = removedPerLine.reduce((sum, n) => sum + n, 0);
+  if (totalRemoved === 0) return null;
+
+  const firstRemoved = removedPerLine[0] ?? 0;
+  const startCol = start - lineStart;
+  const nextSelectionStart = start - Math.min(startCol, firstRemoved);
+
+  let nextSelectionEnd: number;
+  if (endsAtLineStart) {
+    nextSelectionEnd = end - totalRemoved;
+  } else {
+    const lastIdx = blockLines.length - 1;
+    let lastLineStartOffset = 0;
+    for (let i = 0; i < lastIdx; i += 1) {
+      lastLineStartOffset += (blockLines[i]?.length ?? 0) + 1;
+    }
+    const removedBeforeLast = totalRemoved - (removedPerLine[lastIdx] ?? 0);
+    const endCol = end - (lineStart + lastLineStartOffset);
+    nextSelectionEnd = end - (removedBeforeLast + Math.min(endCol, removedPerLine[lastIdx] ?? 0));
+  }
+
+  return {
+    replaceStart: lineStart,
+    replaceEnd: lineEnd,
+    replacement: nextLines.join("\n"),
+    nextSelectionStart: Math.max(lineStart, nextSelectionStart),
+    nextSelectionEnd: Math.max(lineStart, nextSelectionStart, nextSelectionEnd),
+  };
+}
+
+export function applyUndoSafeTextareaEdit(
+  ta: HTMLTextAreaElement,
+  edit: IndentEditResult,
+): boolean {
+  const { replaceStart, replaceEnd, replacement, nextSelectionStart, nextSelectionEnd } = edit;
+  if (typeof ta.focus === "function") {
+    ta.focus();
+  }
+  ta.setSelectionRange(replaceStart, replaceEnd);
+  let usedExecCommand = false;
+  if (typeof document !== "undefined" && typeof document.execCommand === "function") {
+    try {
+      usedExecCommand = document.execCommand("insertText", false, replacement);
+    } catch {
+      usedExecCommand = false;
+    }
+  }
+  if (!usedExecCommand) {
+    if (typeof ta.setRangeText === "function") {
+      ta.setRangeText(replacement, replaceStart, replaceEnd, "end");
+    } else {
+      const val = ta.value;
+      ta.value = `${val.slice(0, replaceStart)}${replacement}${val.slice(replaceEnd)}`;
+    }
+    if (typeof Event === "function") {
+      ta.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+  }
+  ta.setSelectionRange(nextSelectionStart, nextSelectionEnd);
+  return usedExecCommand;
+}
 
 export interface CodeEditorTabProps {
   readonly cwd?: string;
@@ -118,6 +243,9 @@ export function CodeEditorTab(props: CodeEditorTabProps) {
   const codeScrollRef = useRef<HTMLDivElement | null>(null);
   const editGutterRef = useRef<HTMLDivElement | null>(null);
   const editTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const wrapMirrorRef = useRef<HTMLDivElement | null>(null);
+  const [textareaWidth, setTextareaWidth] = useState(0);
+  const [wrappedLineHeights, setWrappedLineHeights] = useState<readonly number[]>([]);
 
   const activeBuffer = useMemo(
     () => buffers.find((b) => b.relPath === activeRelPath) ?? null,
@@ -472,6 +600,50 @@ export function CodeEditorTab(props: CodeEditorTabProps) {
     [activeBuffer],
   );
 
+  // Measure wrapped logical line heights in edit mode only when word wrap is enabled.
+  useEffect(() => {
+    if (!editMode || !wordWrap) {
+      setTextareaWidth((prev) => (prev === 0 ? prev : 0));
+      setWrappedLineHeights((prev) => (prev.length === 0 ? prev : []));
+      return;
+    }
+    const ta = editTextareaRef.current;
+    if (!ta) return;
+    const syncWidth = (): void => {
+      const nextWidth = ta.clientWidth;
+      setTextareaWidth((prev) => (prev === nextWidth ? prev : nextWidth));
+    };
+    syncWidth();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(syncWidth);
+    observer.observe(ta);
+    return () => {
+      observer.disconnect();
+    };
+  }, [editMode, wordWrap, activeBuffer?.relPath]);
+
+  useLayoutEffect(() => {
+    if (!editMode || !wordWrap) return;
+    const mirror = wrapMirrorRef.current;
+    if (!mirror) return;
+    const ta = editTextareaRef.current;
+    if (ta && ta.clientWidth !== textareaWidth) {
+      setTextareaWidth(ta.clientWidth);
+    }
+    const nextHeights = Array.from(mirror.children, (child) =>
+      Math.max(20, child.getBoundingClientRect().height),
+    );
+    setWrappedLineHeights((prev) => {
+      if (
+        prev.length === nextHeights.length &&
+        prev.every((h, idx) => Math.abs(h - (nextHeights[idx] ?? 0)) < 0.25)
+      ) {
+        return prev;
+      }
+      return nextHeights;
+    });
+  }, [editMode, wordWrap, textareaWidth, lines]);
+
   const findMatchLines = useMemo(() => {
     const q = findQuery.trim().toLowerCase();
     if (!q || lines.length === 0) return [];
@@ -659,9 +831,11 @@ export function CodeEditorTab(props: CodeEditorTabProps) {
       onKeyDown={(ev) => {
         if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "s") {
           ev.preventDefault();
+          ev.stopPropagation();
           void handleSave();
         } else if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "f" && activeBuffer) {
           ev.preventDefault();
+          ev.stopPropagation();
           setFindOpen(true);
           requestAnimationFrame(() => findInputRef.current?.focus());
         }
@@ -968,9 +1142,11 @@ export function CodeEditorTab(props: CodeEditorTabProps) {
               onKeyDown={(e) => {
                 if (e.key === "Enter") {
                   e.preventDefault();
+                  e.stopPropagation();
                   jumpToFindMatch(e.shiftKey ? -1 : 1);
                 } else if (e.key === "Escape") {
                   e.preventDefault();
+                  e.stopPropagation();
                   setFindOpen(false);
                 }
               }}
@@ -1202,47 +1378,38 @@ export function CodeEditorTab(props: CodeEditorTabProps) {
               </div>
 
               {markdownPreview && isMarkdownFile && !editMode ? (
-                <div className="min-h-0 flex-1 space-y-2 overflow-auto p-4 text-xs leading-relaxed text-zenshi-fg">
-                  {lines.map((ln, idx) => {
-                    const trimmed = ln.trim();
-                    if (!trimmed) return <div key={idx} className="h-2" />;
-                    if (trimmed.startsWith("# ")) {
-                      return (
-                        <h2 key={idx} className="pt-2 text-base font-semibold text-zenshi-fg">
-                          {trimmed.slice(2)}
-                        </h2>
-                      );
-                    }
-                    if (trimmed.startsWith("## ")) {
-                      return (
-                        <h3 key={idx} className="pt-1.5 text-sm font-semibold text-zenshi-fg">
-                          {trimmed.slice(3)}
-                        </h3>
-                      );
-                    }
-                    if (trimmed.startsWith("- ") || trimmed.startsWith("* ")) {
-                      return (
-                        <div key={idx} className="pl-3 text-zenshi-fg-secondary">
-                          • {trimmed.slice(2)}
-                        </div>
-                      );
-                    }
-                    return (
-                      <p key={idx} className="max-w-[68ch] text-zenshi-fg-secondary">
-                        {ln}
-                      </p>
-                    );
-                  })}
+                <div
+                  data-testid="editor-markdown-preview"
+                  className="min-h-0 flex-1 overflow-auto p-5 text-xs leading-relaxed text-zenshi-fg"
+                >
+                  <MarkdownBody
+                    content={activeBuffer.draftContent}
+                    onOpenExternalUrl={(url) => {
+                      void client.invoke("shell.openExternal", { url }).catch(() => undefined);
+                    }}
+                    onOpenWorkspaceFile={(filePath, line) => {
+                      void openFile(filePath, line ?? 1);
+                    }}
+                  />
                 </div>
               ) : editMode ? (
-                <div className="flex min-h-0 flex-1 overflow-hidden font-mono text-xs leading-5">
+                <div className="relative flex min-h-0 flex-1 overflow-hidden font-mono text-xs leading-5">
                   <div
                     ref={editGutterRef}
                     aria-hidden="true"
                     className="select-none overflow-hidden border-r border-zenshi-border bg-[var(--zenshi-fill-subtle)] px-2.5 py-2 text-right tabular-nums text-zenshi-muted"
                   >
                     {lines.map((_, idx) => (
-                      <div key={idx}>{idx + 1}</div>
+                      <div
+                        key={idx}
+                        style={
+                          wordWrap && wrappedLineHeights[idx]
+                            ? { height: `${wrappedLineHeights[idx]}px` }
+                            : undefined
+                        }
+                      >
+                        {idx + 1}
+                      </div>
                     ))}
                   </div>
                   <textarea
@@ -1271,25 +1438,45 @@ export function CodeEditorTab(props: CodeEditorTabProps) {
                       if (ev.key === "Tab") {
                         ev.preventDefault();
                         const ta = ev.currentTarget;
-                        const start = ta.selectionStart;
-                        const end = ta.selectionEnd;
-                        const val = activeBuffer.draftContent;
-                        const nextText = `${val.slice(0, start)}  ${val.slice(end)}`;
-                        setBuffers((prev) =>
-                          prev.map((b) =>
-                            b.relPath === activeBuffer.relPath
-                              ? { ...b, draftContent: nextText }
-                              : b,
-                          ),
+                        const edit = computeIndentEdit(
+                          ta.value,
+                          ta.selectionStart,
+                          ta.selectionEnd,
+                          ev.shiftKey,
                         );
-                        requestAnimationFrame(() => {
-                          ta.selectionStart = start + 2;
-                          ta.selectionEnd = start + 2;
-                        });
+                        if (!edit) return;
+                        const usedExecCommand = applyUndoSafeTextareaEdit(ta, edit);
+                        if (!usedExecCommand) {
+                          const syncedText = ta.value;
+                          setBuffers((prev) =>
+                            prev.map((b) =>
+                              b.relPath === activeBuffer.relPath
+                                ? { ...b, draftContent: syncedText }
+                                : b,
+                            ),
+                          );
+                        }
                       }
                     }}
-                    className="zenshi-bare-input h-full min-w-0 flex-1 resize-none overflow-auto bg-transparent p-2 font-mono text-xs leading-5 text-zenshi-fg"
+                    className={`zenshi-bare-input box-border h-full min-w-0 flex-1 resize-none overflow-auto bg-transparent p-2 font-mono text-xs leading-5 text-zenshi-fg ${
+                      wordWrap ? "whitespace-pre-wrap break-words" : "whitespace-pre"
+                    }`}
                   />
+                  {wordWrap ? (
+                    <div
+                      ref={wrapMirrorRef}
+                      aria-hidden="true"
+                      data-testid="editor-wrap-mirror"
+                      style={textareaWidth > 0 ? { width: `${textareaWidth}px` } : undefined}
+                      className="pointer-events-none invisible fixed top-0 left-[-9999px] box-border overflow-hidden whitespace-pre-wrap break-words p-2 font-mono text-xs leading-5"
+                    >
+                      {lines.map((lineText, idx) => (
+                        <div key={idx} className="min-h-5 whitespace-pre-wrap break-words">
+                          {lineText.length > 0 ? lineText : "\u00A0"}
+                        </div>
+                      ))}
+                    </div>
+                  ) : null}
                 </div>
               ) : (
                 <div

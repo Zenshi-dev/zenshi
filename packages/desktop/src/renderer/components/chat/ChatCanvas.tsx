@@ -122,6 +122,8 @@ export interface ChatCanvasProps {
     readonly maxAttempts: number;
     readonly infinite?: boolean;
     readonly statusCode?: number;
+    readonly errorCode?: string;
+    readonly reason?: string;
     readonly retryDelayMs?: number;
     readonly receivedAt?: number;
   } | null;
@@ -134,7 +136,18 @@ export interface ChatCanvasProps {
 const toolExpandOverrides = new Map<string, boolean>();
 const workSummaryExpandOverrides = new Map<string, boolean>();
 
-const ReconnectingStatusLine = memo(function ReconnectingStatusLine({
+function formatReconnectingReason(reason: string | undefined): string | null {
+  if (!reason) return null;
+  const cleaned = reason
+    .trim()
+    .replace(/^transient_retry_/i, "")
+    .replace(/[\r\n]+/g, " ")
+    .replace(/\s+/g, " ");
+  if (!cleaned) return null;
+  return cleaned;
+}
+
+export const ReconnectingStatusLine = memo(function ReconnectingStatusLine({
   notice,
   reducedMotion = false,
 }: {
@@ -143,6 +156,8 @@ const ReconnectingStatusLine = memo(function ReconnectingStatusLine({
     readonly maxAttempts: number;
     readonly infinite?: boolean;
     readonly statusCode?: number;
+    readonly errorCode?: string;
+    readonly reason?: string;
     readonly retryDelayMs?: number;
     readonly receivedAt?: number;
   };
@@ -174,7 +189,32 @@ const ReconnectingStatusLine = memo(function ReconnectingStatusLine({
     : isZh
       ? `第 ${notice.attempt}/${notice.maxAttempts} 次`
       : `${notice.attempt}/${notice.maxAttempts}`;
-  const reasonPart = notice.statusCode ? `HTTP ${notice.statusCode}` : null;
+  const cleanedErrorCode = notice.errorCode?.trim().replace(/[\r\n]+/g, " ") || null;
+  const cleanedReason = formatReconnectingReason(notice.reason);
+  const showReason =
+    cleanedReason !== null &&
+    cleanedReason.toLowerCase() !== (cleanedErrorCode?.toLowerCase() ?? "") &&
+    cleanedReason.toLowerCase() !== (notice.statusCode ? `http ${notice.statusCode}` : "");
+  const shortReason = showReason
+    ? cleanedReason.length > 60
+      ? `${cleanedReason.slice(0, 59)}…`
+      : cleanedReason
+    : null;
+  const detailTokens = [
+    notice.statusCode ? `HTTP ${notice.statusCode}` : null,
+    cleanedErrorCode,
+    shortReason,
+  ].filter((v): v is string => Boolean(v));
+  const reasonPart = detailTokens.length > 0 ? detailTokens.join(" ") : null;
+  const fullTooltip = [
+    isZh ? "服务繁忙" : "Service busy",
+    notice.statusCode ? `HTTP ${notice.statusCode}` : null,
+    cleanedErrorCode,
+    cleanedReason,
+    attemptLabel,
+  ]
+    .filter((v): v is string => Boolean(v))
+    .join(" · ");
   const timingPart =
     remainingSec > 0
       ? isZh
@@ -189,6 +229,7 @@ const ReconnectingStatusLine = memo(function ReconnectingStatusLine({
       data-testid="reconnecting-status-banner"
       role="status"
       aria-live="polite"
+      title={fullTooltip}
       className="mt-2.5 flex items-center gap-2 text-[13px] leading-5 text-zenshi-muted"
     >
       <RefreshCw
@@ -3010,7 +3051,7 @@ function formatWorkedDuration(ms: number, isZh: boolean): string {
   return `${hrs}h ${mins % 60}m`;
 }
 
-const ConsolidatedStepsHeaderAndCard = memo(function ConsolidatedStepsHeaderAndCard({
+export const ConsolidatedStepsHeaderAndCard = memo(function ConsolidatedStepsHeaderAndCard({
   plan,
   isRunning,
   durationMs,
@@ -3025,7 +3066,6 @@ const ConsolidatedStepsHeaderAndCard = memo(function ConsolidatedStepsHeaderAndC
   const isZh = locale.startsWith("zh");
   const [planOpen, setPlanOpen] = useState(isRunning);
   const planCardRef = useRef<HTMLDivElement | null>(null);
-  const didMountPlanRef = useRef(false);
   const prevIsRunningRef = useRef(isRunning);
 
   useEffect(() => {
@@ -3036,10 +3076,6 @@ const ConsolidatedStepsHeaderAndCard = memo(function ConsolidatedStepsHeaderAndC
   }, [isRunning]);
 
   useEffect(() => {
-    if (!didMountPlanRef.current) {
-      didMountPlanRef.current = true;
-      return;
-    }
     if (!planOpen) return;
     const timer = setTimeout(() => {
       const card = planCardRef.current;
@@ -5246,6 +5282,10 @@ export const ChatCanvas = memo(function ChatCanvas({
   const lastContentLen = lastMessage?.content.length ?? 0;
   const lastThinkingLen = lastMessage?.thinking?.length ?? 0;
   const lastToolsLen = lastMessage?.toolCalls?.length ?? 0;
+  const lastConsolidatedPlan = extractConsolidatedTurnPlan(lastMessage?.toolCalls);
+  const lastPlanKey = lastConsolidatedPlan
+    ? `${lastConsolidatedPlan.steps.length}:${lastConsolidatedPlan.steps.map((s) => s.status).join(",")}`
+    : "";
   const messageCount = session?.messages.length ?? 0;
   const queuedCount = session?.queuedTurns.length ?? 0;
 
@@ -5259,6 +5299,7 @@ export const ChatCanvas = memo(function ChatCanvas({
     lastContentLen,
     lastThinkingLen,
     lastToolsLen,
+    lastPlanKey,
     queuedCount,
     pendingApprovals.length,
     pendingQuestions.length,

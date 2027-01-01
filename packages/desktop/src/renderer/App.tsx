@@ -94,6 +94,7 @@ import {
   getDraftSessionIds,
   getThreadDraft,
   resolveSubmissionAction,
+  restoreThreadDraftIfUnchanged,
   updateThreadDraft,
   updateThreadScroll,
   type MidTurnMode,
@@ -273,6 +274,8 @@ export function App({ client: injectedClient }: AppProps = {}) {
           readonly maxAttempts: number;
           readonly infinite?: boolean;
           readonly statusCode?: number;
+          readonly errorCode?: string;
+          readonly reason?: string;
           readonly retryDelayMs?: number;
           readonly receivedAt: number;
         }
@@ -326,13 +329,19 @@ export function App({ client: injectedClient }: AppProps = {}) {
   const [selectedArtifactId, setSelectedArtifactId] = useState<string | null>(null);
   const [selectedAuxPluginId, setSelectedAuxPluginId] = useState<string | null>(null);
   const [activeSection, setActiveSection] = useState<SidebarSectionId>("chat");
+  const activeSectionRef = useRef<SidebarSectionId>("chat");
+  activeSectionRef.current = activeSection;
   const [selectedScheduledTaskId, setSelectedScheduledTaskId] = useState<string | null>(null);
   const [pluginsTopTab, setPluginsTopTab] = useState<PluginsTopTabId>("browse");
   const [selectedPluginId, setSelectedPluginId] = useState<string | null>(null);
   const [settingsModalOpen, setSettingsModalOpen] = useState(false);
+  const settingsModalOpenRef = useRef(false);
+  settingsModalOpenRef.current = settingsModalOpen;
   const [settingsTab, setSettingsTab] = useState<SettingsTabId>("general");
   const [floatingRouteHudOpen, setFloatingRouteHudOpen] = useState(false);
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
+  const commandPaletteOpenRef = useRef(false);
+  commandPaletteOpenRef.current = commandPaletteOpen;
   const [commandPaletteCategory, setCommandPaletteCategory] = useState<
     "all" | CommandPaletteCategory
   >("all");
@@ -349,6 +358,8 @@ export function App({ client: injectedClient }: AppProps = {}) {
   const [threadDrafts, setThreadDrafts] = useState<ThreadDraftMap>(() =>
     createThreadDraftMap(),
   );
+  const threadDraftsRef = useRef<ThreadDraftMap>(threadDrafts);
+  threadDraftsRef.current = threadDrafts;
   const [revertConversationOnly, setRevertConversationOnly] = useState<boolean>(() => {
     try {
       return typeof localStorage !== "undefined" &&
@@ -1274,6 +1285,8 @@ export function App({ client: injectedClient }: AppProps = {}) {
               maxAttempts: payload.maxAttempts ?? 0,
               ...(payload.infinite ? { infinite: true } : {}),
               ...(payload.statusCode !== undefined ? { statusCode: payload.statusCode } : {}),
+              ...(payload.errorCode ? { errorCode: payload.errorCode } : {}),
+              ...(payload.reason ? { reason: payload.reason } : {}),
               ...(payload.retryDelayMs !== undefined ? { retryDelayMs: payload.retryDelayMs } : {}),
               receivedAt: Date.now(),
             },
@@ -1405,6 +1418,7 @@ export function App({ client: injectedClient }: AppProps = {}) {
   // Global keyboard shortcuts (Cmd/Ctrl+K, Cmd/Ctrl+P, Cmd/Ctrl+B, Cmd/Ctrl+J)
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented) return;
       const mod = event.ctrlKey || event.metaKey;
       if (!mod) return;
       const key = event.key.toLowerCase();
@@ -1430,12 +1444,18 @@ export function App({ client: injectedClient }: AppProps = {}) {
         setSettingsTab("general");
         setSettingsModalOpen((v) => !v);
       } else if (key === "f" && !event.shiftKey && !event.altKey) {
-        event.preventDefault();
-        setFindBarOpen(true);
-        requestAnimationFrame(() => {
-          findInputRef.current?.focus();
-          findInputRef.current?.select();
-        });
+        if (
+          activeSectionRef.current === "chat" &&
+          !settingsModalOpenRef.current &&
+          !commandPaletteOpenRef.current
+        ) {
+          event.preventDefault();
+          setFindBarOpen(true);
+          requestAnimationFrame(() => {
+            findInputRef.current?.focus();
+            findInputRef.current?.select();
+          });
+        }
       } else if (key === "a" && event.shiftKey && !event.altKey) {
         event.preventDefault();
         setActiveSection("scheduled");
@@ -2435,6 +2455,31 @@ export function App({ client: injectedClient }: AppProps = {}) {
       const sid = targetSession.summary.id;
       const isStreaming = targetSession.summary.status === "working";
 
+      if (firstWord === "/goal") {
+        try {
+          const res = await client.invoke("session.goalCommand", {
+            sessionId: sid,
+            command: trimmed,
+          });
+          if (res.goal !== undefined) {
+            setGoalBySession((prev) => {
+              const next = { ...prev };
+              if (res.goal) next[sid] = res.goal;
+              else delete next[sid];
+              return next;
+            });
+          }
+          if (res.handled) {
+            setThreadDrafts((prev) => clearThreadDraftText(prev, sid));
+            if (res.message) showNotice(res.message);
+            return;
+          }
+        } catch (err) {
+          showNotice(err instanceof Error ? err.message : tApp("notice.sendFailed"));
+          return;
+        }
+      }
+
       if (firstWord === "/compact" && !isStreaming) {
         const res = await client.invoke("session.compact", {
           sessionId: sid,
@@ -2471,7 +2516,10 @@ export function App({ client: injectedClient }: AppProps = {}) {
 
       if (action === "noop") return;
 
-      setThreadDrafts((prev) => clearThreadDraftText(prev, sid));
+      const clearedDrafts = clearThreadDraftText(threadDraftsRef.current, sid);
+      const expectedDraftVersion = clearedDrafts[sid]?.version ?? 1;
+      threadDraftsRef.current = clearedDrafts;
+      setThreadDrafts(clearedDrafts);
       setScrollToBottomNonce((n) => n + 1);
 
       try {
@@ -2505,9 +2553,38 @@ export function App({ client: injectedClient }: AppProps = {}) {
           ...(attachments.length > 0 ? { attachments } : {}),
         });
       } catch (err) {
-        // Keep the user's words: put the draft back and say why the send failed.
-        setThreadDrafts((prev) => updateThreadDraft(prev, sid, text, attachments));
-        showNotice(err instanceof Error ? err.message : tApp("notice.sendFailed"));
+        // Restore the failed send draft only if the user hasn't started typing a newer draft.
+        const currentSnap = threadDraftsRef.current[sid];
+        const canRestore =
+          (currentSnap?.version ?? 0) === expectedDraftVersion &&
+          (currentSnap?.text.trim().length ?? 0) === 0 &&
+          (currentSnap?.attachments.length ?? 0) === 0;
+        const nextDrafts = restoreThreadDraftIfUnchanged(
+          threadDraftsRef.current,
+          sid,
+          expectedDraftVersion,
+          text,
+          attachments,
+        );
+        threadDraftsRef.current = nextDrafts;
+        setThreadDrafts((prev) =>
+          restoreThreadDraftIfUnchanged(
+            prev,
+            sid,
+            expectedDraftVersion,
+            text,
+            attachments,
+          ),
+        );
+        const errMsg = err instanceof Error ? err.message : tApp("notice.sendFailed");
+        const isZh = resolveLocale(settings?.appearance.locale ?? "system") === "zh-CN";
+        showNotice(
+          canRestore
+            ? errMsg
+            : isZh
+              ? `${errMsg}（已保留你正在输入的新草稿）`
+              : `${errMsg} (kept your newer draft)`,
+        );
       }
     },
     [

@@ -275,7 +275,7 @@ export function SessionProgressBar({
                         <input
                           type="number"
                           min={0}
-                          max={9999}
+                          max={999}
                           data-testid="goal-max-custom-input"
                           value={customMaxDraft}
                           onChange={(e) => setCustomMaxDraft(e.target.value)}

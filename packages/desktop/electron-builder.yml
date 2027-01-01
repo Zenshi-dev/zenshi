@@ -17,6 +17,11 @@ files:
   - "!test/**"
   - "!dist/**"
   - "!*.tsbuildinfo"
+  - "!**/*.map"
+  - "!**/*.d.ts"
+  - "!**/*.development.js"
+  - "!**/*.ts"
+  - "!**/*.tsx"
 
 extraResources:
   - from: build/sidecar/cli

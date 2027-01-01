@@ -185,9 +185,17 @@ export const TurnErrorNoticeCard = memo(function TurnErrorNoticeCard({
         data-error-category={notice.category}
         className="mt-2 flex w-full max-w-[480px] flex-col items-start gap-1 text-xs"
       >
-        <div className="flex max-w-full min-w-0 items-center gap-1.5 text-zenshi-muted">
+        <div className="flex max-w-full min-w-0 flex-wrap items-center gap-1.5 text-zenshi-muted">
           <Icon className={`h-3.5 w-3.5 shrink-0 ${iconTone}`} aria-hidden="true" />
           <span className="min-w-0 break-words">{copy.headline}</span>
+          {detailMetaParts.length > 0 ? (
+            <span
+              data-testid="turn-error-code-badge"
+              className="shrink-0 rounded-md border border-zenshi-border bg-zenshi-surface px-1.5 py-0.5 font-mono text-[11px] font-normal leading-none tabular-nums text-zenshi-muted"
+            >
+              {detailMetaParts.join(" · ")}
+            </span>
+          ) : null}
           {notice.rawMessage ? (
             <button
               type="button"
@@ -232,8 +240,16 @@ export const TurnErrorNoticeCard = memo(function TurnErrorNoticeCard({
           <Icon className={`h-3.5 w-3.5 ${iconTone}`} aria-hidden="true" />
         </span>
         <div className="min-w-0 flex-1">
-          <div className="text-[13px] font-medium leading-snug text-zenshi-fg break-words">
-            {copy.headline}
+          <div className="flex flex-wrap items-center gap-2 text-[13px] font-medium leading-snug text-zenshi-fg break-words">
+            <span>{copy.headline}</span>
+            {detailMetaParts.length > 0 ? (
+              <span
+                data-testid="turn-error-code-badge"
+                className="shrink-0 rounded-md border border-zenshi-border bg-zenshi-surface px-1.5 py-0.5 font-mono text-[11px] font-normal leading-none tabular-nums text-zenshi-muted"
+              >
+                {detailMetaParts.join(" · ")}
+              </span>
+            ) : null}
           </div>
           <p className="mt-0.5 text-xs leading-relaxed text-zenshi-muted break-words">
             {copy.hint}
@@ -282,7 +298,7 @@ export const TurnErrorNoticeCard = memo(function TurnErrorNoticeCard({
                   <span>{copied ? (isZh ? "已复制" : "Copied") : isZh ? "复制" : "Copy"}</span>
                 </button>
               </div>
-              <pre className="max-h-36 overflow-auto font-mono text-[11px] leading-relaxed text-zenshi-fg-secondary whitespace-pre-wrap break-words">
+              <pre className="max-h-60 overflow-auto font-mono text-[11px] leading-relaxed text-zenshi-fg-secondary whitespace-pre-wrap break-words">
                 {notice.rawMessage}
               </pre>
             </div>

@@ -992,6 +992,43 @@ export class AccountPool {
   }
 
   /**
+   * Clear transient `errorStreak` and `cooldownUntil` windows across the pool
+   * (preserving hard auth failures such as HTTP 401 / 403) so aborting a retry
+   * storm does not leave endpoints poisoned when the user immediately continues.
+   */
+  resetTransientCooldowns(): number {
+    const isHardAuthFailure = (code: number | string | undefined): boolean =>
+      code === 401 || code === 403 || code === "AUTH_ERROR";
+
+    let cleared = 0;
+    for (const state of this.states.values()) {
+      const endpointHardAuth = isHardAuthFailure(state.lastErrorCode);
+      let clearedAnyKey = false;
+      for (const ks of state.keyStates.values()) {
+        if (isHardAuthFailure(ks.lastErrorCode)) continue;
+        if (ks.errorStreak > 0 || ks.cooldownUntil > 0) {
+          ks.errorStreak = 0;
+          ks.cooldownUntil = 0;
+          clearedAnyKey = true;
+        }
+      }
+      if (!endpointHardAuth) {
+        if (state.errorStreak > 0 || state.cooldownUntil > 0 || clearedAnyKey) {
+          state.errorStreak = 0;
+          state.cooldownUntil = 0;
+          cleared += 1;
+        }
+      } else if (clearedAnyKey) {
+        // A multi-key endpoint had at least one non-auth key cleared, so clear the aggregate gate.
+        state.errorStreak = 0;
+        state.cooldownUntil = 0;
+        cleared += 1;
+      }
+    }
+    return cleared;
+  }
+
+  /**
    * Export a JSON-serializable runtime health, EWMA latency, cooldown, and spend
    * snapshot suitable for desktop persistence across restarts (never exposes raw API keys).
    */

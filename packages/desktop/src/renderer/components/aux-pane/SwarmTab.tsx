@@ -3,6 +3,8 @@ import {
   AlertTriangle,
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   Circle,
   CircleDot,
   Copy,
@@ -31,13 +33,324 @@ import type {
 } from "../../../shared/contracts.js";
 import { useI18n } from "../../lib/i18n.js";
 import { formatModelDisplayName } from "../../lib/model-display.js";
+import {
+  buildOrderedProviderGroups,
+  formatEndpointWithProvider,
+} from "../../lib/model-grouping.js";
+import { ModelBrandIcon } from "../common/ModelBrandIcon.js";
 
 export interface SwarmTabProps {
   readonly swarm: SwarmOverviewSnapshot;
   readonly endpoints?: readonly ModelEndpointConfig[];
+  readonly providerOrder?: readonly string[];
   readonly activeSwarmModel?: string;
   readonly onUpdateSwarmModel?: (model: string | null) => void;
   readonly onRefresh?: () => void;
+}
+
+export function SwarmModelPicker({
+  endpoints,
+  providerOrder,
+  activeSwarmModel,
+  onSelect,
+  followMainLabel,
+  ariaLabel,
+}: {
+  readonly endpoints: readonly ModelEndpointConfig[];
+  readonly providerOrder?: readonly string[];
+  readonly activeSwarmModel?: string;
+  readonly onSelect: (model: string | null) => void;
+  readonly followMainLabel: string;
+  readonly ariaLabel: string;
+}) {
+  const [open, setOpen] = useState(false);
+  const [focusedLevel, setFocusedLevel] = useState<"providers" | "models">("providers");
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
+
+  const enabledEndpoints = useMemo(
+    () => endpoints.filter((ep) => ep.enabled),
+    [endpoints],
+  );
+  const groups = useMemo(
+    () => buildOrderedProviderGroups(enabledEndpoints, providerOrder),
+    [enabledEndpoints, providerOrder],
+  );
+
+  const matchedEndpoint = useMemo(() => {
+    if (!activeSwarmModel) return null;
+    const rawId = activeSwarmModel.startsWith("model/")
+      ? activeSwarmModel.slice("model/".length)
+      : activeSwarmModel;
+    return enabledEndpoints.find((ep) => ep.id === rawId) ?? null;
+  }, [activeSwarmModel, enabledEndpoints]);
+
+  const activeProviderKey = useMemo(() => {
+    if (matchedEndpoint) {
+      const hit = groups.find((g) => g.endpoints.some((e) => e.id === matchedEndpoint.id));
+      if (hit) return hit.key;
+    }
+    return groups[0]?.key ?? null;
+  }, [matchedEndpoint, groups]);
+
+  const [selectedProviderKey, setSelectedProviderKey] = useState<string | null>(
+    activeProviderKey,
+  );
+  const [selectedModelIdx, setSelectedModelIdx] = useState(0);
+
+  useEffect(() => {
+    if (open) {
+      setSelectedProviderKey(activeProviderKey);
+      setFocusedLevel("providers");
+      const targetGroup = groups.find((g) => g.key === activeProviderKey) ?? groups[0];
+      const modelIdx =
+        matchedEndpoint && targetGroup
+          ? Math.max(0, targetGroup.endpoints.findIndex((e) => e.id === matchedEndpoint.id))
+          : 0;
+      setSelectedModelIdx(modelIdx);
+    }
+  }, [open, activeProviderKey, groups, matchedEndpoint]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onPointerDown = (ev: PointerEvent) => {
+      if (containerRef.current && !containerRef.current.contains(ev.target as Node)) {
+        setOpen(false);
+      }
+    };
+    window.addEventListener("pointerdown", onPointerDown);
+    return () => window.removeEventListener("pointerdown", onPointerDown);
+  }, [open]);
+
+  const activeGroup =
+    groups.find((g) => g.key === selectedProviderKey) ?? groups[0] ?? null;
+
+  const triggerDisplay = matchedEndpoint
+    ? formatEndpointWithProvider(matchedEndpoint)
+    : null;
+
+  const handleKeyDown = (e: React.KeyboardEvent) => {
+    if (!open) {
+      if (e.key === "Enter" || e.key === " " || e.key === "ArrowDown") {
+        e.preventDefault();
+        setOpen(true);
+      }
+      return;
+    }
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      setOpen(false);
+      triggerRef.current?.focus();
+      return;
+    }
+    if (groups.length === 0) return;
+
+    const currentGroupIdx = Math.max(
+      0,
+      groups.findIndex((g) => g.key === activeGroup?.key),
+    );
+    if (focusedLevel === "providers") {
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        const nextIdx = (currentGroupIdx + 1) % groups.length;
+        setSelectedProviderKey(groups[nextIdx]!.key);
+        setSelectedModelIdx(0);
+      } else if (e.key === "ArrowUp") {
+        e.preventDefault();
+        const prevIdx = (currentGroupIdx - 1 + groups.length) % groups.length;
+        setSelectedProviderKey(groups[prevIdx]!.key);
+        setSelectedModelIdx(0);
+      } else if (e.key === "ArrowRight" || e.key === "Enter") {
+        e.preventDefault();
+        setFocusedLevel("models");
+        setSelectedModelIdx(0);
+      }
+    } else if (activeGroup && activeGroup.endpoints.length > 0) {
+      const len = activeGroup.endpoints.length;
+      if (e.key === "ArrowLeft") {
+        e.preventDefault();
+        setFocusedLevel("providers");
+      } else if (e.key === "ArrowDown") {
+        e.preventDefault();
+        setSelectedModelIdx((i) => (i + 1) % len);
+      } else if (e.key === "ArrowUp") {
+        e.preventDefault();
+        setSelectedModelIdx((i) => (i - 1 + len) % len);
+      } else if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        const picked = activeGroup.endpoints[selectedModelIdx];
+        if (picked) {
+          onSelect(`model/${picked.id}`);
+          setOpen(false);
+          triggerRef.current?.focus();
+        }
+      }
+    }
+  };
+
+  return (
+    <div
+      ref={containerRef}
+      className="relative"
+      onKeyDown={handleKeyDown}
+    >
+      <button
+        ref={triggerRef}
+        type="button"
+        data-testid="swarm-model-picker-trigger"
+        aria-label={ariaLabel}
+        aria-haspopup="listbox"
+        aria-expanded={open}
+        onClick={() => setOpen((v) => !v)}
+        className="inline-flex h-6 max-w-[208px] items-center gap-1.5 rounded-md border border-zenshi-border bg-zenshi-card px-2 text-[11px] text-zenshi-fg outline-none transition-colors duration-150 hover:bg-[var(--zenshi-hover)] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none"
+      >
+        {matchedEndpoint ? (
+          <ModelBrandIcon
+            model={matchedEndpoint.model}
+            label={matchedEndpoint.label}
+            baseUrl={matchedEndpoint.baseUrl}
+            className="h-3.5 w-3.5 shrink-0"
+          />
+        ) : null}
+        <span className="min-w-0 truncate">
+          {triggerDisplay ? triggerDisplay.combined : followMainLabel}
+        </span>
+        <ChevronDown className="h-3 w-3 shrink-0 text-zenshi-muted" aria-hidden="true" />
+      </button>
+
+      {open ? (
+        <div
+          role="dialog"
+          aria-label={ariaLabel}
+          data-testid="swarm-model-picker-popover"
+          className="absolute right-0 z-40 mt-1 w-[304px] max-w-[90vw] overflow-hidden rounded-xl border border-zenshi-border-strong bg-zenshi-card text-[11px]"
+          style={{ boxShadow: "var(--zenshi-shadow-md)" }}
+        >
+          {/* Top option: Follow main conversation */}
+          <button
+            type="button"
+            data-testid="swarm-model-follow-main"
+            onClick={() => {
+              onSelect(null);
+              setOpen(false);
+              triggerRef.current?.focus();
+            }}
+            className={`flex w-full items-center justify-between gap-2 border-b border-zenshi-border px-2.5 py-2 text-left transition-colors duration-150 hover:bg-[var(--zenshi-hover)] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none ${
+              !activeSwarmModel ? "font-medium text-zenshi-fg" : "text-zenshi-fg-secondary"
+            }`}
+          >
+            <span className="truncate">{followMainLabel}</span>
+            {!activeSwarmModel ? (
+              <Check className="h-3.5 w-3.5 shrink-0 text-zenshi-primary" aria-hidden="true" />
+            ) : null}
+          </button>
+
+          {/* 2-level Provider -> Model selector */}
+          <div className="grid max-h-60 grid-cols-[minmax(112px,1fr)_minmax(140px,1.25fr)] divide-x divide-zenshi-border">
+            <div
+              role="listbox"
+              aria-label="Providers"
+              data-testid="swarm-model-provider-list"
+              className="overflow-y-auto p-1"
+            >
+              {groups.map((grp) => {
+                const isActive = activeGroup?.key === grp.key;
+                const firstEp = grp.endpoints[0];
+                return (
+                  <button
+                    key={grp.key}
+                    type="button"
+                    role="option"
+                    aria-selected={isActive}
+                    data-testid={`swarm-provider-option-${grp.key}`}
+                    onMouseEnter={() => {
+                      setSelectedProviderKey(grp.key);
+                      setSelectedModelIdx(0);
+                    }}
+                    onClick={() => {
+                      setSelectedProviderKey(grp.key);
+                      setFocusedLevel("models");
+                      setSelectedModelIdx(0);
+                    }}
+                    className={`flex w-full items-center justify-between gap-1.5 rounded-md px-2 py-1.5 text-left transition-colors duration-150 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none ${
+                      isActive
+                        ? "bg-[var(--zenshi-fill-muted)] font-medium text-zenshi-fg"
+                        : "text-zenshi-fg-secondary hover:bg-[var(--zenshi-hover)]"
+                    }`}
+                  >
+                    <span className="flex min-w-0 items-center gap-1.5">
+                      {firstEp ? (
+                        <ModelBrandIcon
+                          model={firstEp.model}
+                          label={grp.label}
+                          baseUrl={firstEp.baseUrl}
+                          className="h-3.5 w-3.5 shrink-0"
+                        />
+                      ) : null}
+                      <span className="truncate">{grp.label}</span>
+                    </span>
+                    <span className="flex shrink-0 items-center gap-0.5 text-zenshi-muted tabular-nums">
+                      <span>{grp.endpoints.length}</span>
+                      <ChevronRight className="h-3 w-3" aria-hidden="true" />
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+
+            <div
+              role="listbox"
+              aria-label="Models"
+              data-testid="swarm-model-option-list"
+              className="overflow-y-auto p-1"
+            >
+              {activeGroup ? (
+                activeGroup.endpoints.map((ep, idx) => {
+                  const isSelected = activeSwarmModel === `model/${ep.id}`;
+                  const isKeyboardFocus =
+                    focusedLevel === "models" && idx === selectedModelIdx;
+                  return (
+                    <button
+                      key={ep.id}
+                      type="button"
+                      role="option"
+                      aria-selected={isSelected}
+                      data-testid={`swarm-model-option-${ep.id}`}
+                      onMouseEnter={() => {
+                        setFocusedLevel("models");
+                        setSelectedModelIdx(idx);
+                      }}
+                      onClick={() => {
+                        onSelect(`model/${ep.id}`);
+                        setOpen(false);
+                        triggerRef.current?.focus();
+                      }}
+                      className={`flex w-full items-center justify-between gap-1.5 rounded-md px-2 py-1.5 text-left font-mono transition-colors duration-150 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none ${
+                        isSelected
+                          ? "bg-[var(--zenshi-fill-muted)] font-medium text-zenshi-fg"
+                          : isKeyboardFocus
+                            ? "bg-[var(--zenshi-hover)] text-zenshi-fg"
+                            : "text-zenshi-fg-secondary hover:bg-[var(--zenshi-hover)]"
+                      }`}
+                    >
+                      <span className="min-w-0 truncate">{ep.model || ep.label}</span>
+                      {isSelected ? (
+                        <Check
+                          className="h-3.5 w-3.5 shrink-0 text-zenshi-primary"
+                          aria-hidden="true"
+                        />
+                      ) : null}
+                    </button>
+                  );
+                })
+              ) : null}
+            </div>
+          </div>
+        </div>
+      ) : null}
+    </div>
+  );
 }
 
 export interface SwarmThreadSummary {
@@ -962,6 +1275,7 @@ type RawFileId = "members.json" | "board.jsonl" | "plan.json";
 export function SwarmTab({
   swarm,
   endpoints = [],
+  providerOrder,
   activeSwarmModel,
   onUpdateSwarmModel,
   onRefresh,
@@ -1263,24 +1577,17 @@ export function SwarmTab({
                 </div>
               ) : (
                 <div className="space-y-1.5">
-                  {onUpdateSwarmModel && endpoints.length > 0 ? (
+                  {onUpdateSwarmModel && endpoints.some((ep) => ep.enabled) ? (
                     <div className="flex items-center justify-between gap-2 pb-0.5 text-[11px] text-zenshi-muted">
                       <span>{t("swarm.sessionModel")}</span>
-                      <select
-                        value={activeSwarmModel ?? ""}
-                        onChange={(e) => onUpdateSwarmModel(e.target.value || null)}
-                        aria-label={t("swarm.sessionModel")}
-                        className="h-6 max-w-[180px] rounded-md border border-zenshi-border bg-zenshi-card px-1.5 font-mono text-[11px] text-zenshi-fg focus-visible:ring-2 focus-visible:ring-[var(--zenshi-focus-ring)]"
-                      >
-                        <option value="">{t("swarm.followMain")}</option>
-                        {endpoints
-                          .filter((ep) => ep.enabled)
-                          .map((ep) => (
-                            <option key={ep.id} value={`model/${ep.id}`}>
-                              {ep.model || ep.label}
-                            </option>
-                          ))}
-                      </select>
+                      <SwarmModelPicker
+                        endpoints={endpoints}
+                        {...(providerOrder ? { providerOrder } : {})}
+                        {...(activeSwarmModel ? { activeSwarmModel } : {})}
+                        onSelect={onUpdateSwarmModel}
+                        followMainLabel={t("swarm.followMain")}
+                        ariaLabel={t("swarm.sessionModel")}
+                      />
                     </div>
                   ) : null}
                   <div className="divide-y divide-zenshi-border overflow-hidden rounded-md border border-zenshi-border bg-[var(--zenshi-fill-subtle)]">

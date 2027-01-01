@@ -334,6 +334,7 @@ export interface RoutingPoolConfig {
   readonly activeGroupId: string;
   readonly groups: readonly RoutingGroupConfig[];
   readonly endpoints: readonly ModelEndpointConfig[];
+  readonly providerOrder?: readonly string[];
   readonly secretMaskingEnabled: boolean;
   readonly localGatewayEnabled?: boolean;
   readonly localGatewayPort?: number;
@@ -365,6 +366,7 @@ export interface RouteHopPayload {
   readonly maxAttempts?: number;
   readonly infinite?: boolean;
   readonly statusCode?: number;
+  readonly errorCode?: string;
   readonly retryDelayMs?: number;
   readonly decisionSteps?: readonly string[];
   readonly timestamp: number;
@@ -2344,6 +2346,15 @@ export interface DesktopRpcMap {
   "session.abort": {
     readonly params: { readonly sessionId: string };
     readonly result: { readonly ok: boolean };
+  };
+  "session.goalCommand": {
+    readonly params: { readonly sessionId: string; readonly command: string };
+    readonly result: {
+      readonly ok: boolean;
+      readonly handled: boolean;
+      readonly message?: string;
+      readonly goal?: DesktopGoalSnapshot | null;
+    };
   };
   "session.fork": {
     readonly params: { readonly sessionId: string; readonly entryId: string | null };

@@ -2800,15 +2800,40 @@ class DesktopMainRuntime {
     }
     if (sessionCwd) {
       const seenPaths = new Set<string>();
-      for (const m of rawPrompt.matchAll(/(?:^|\s)@([A-Za-z0-9._/\\-]+\.[A-Za-z0-9]+)(?::(\d+)(?:-(\d+))?)?/g)) {
-        const rel = m[1];
-        if (!rel || rel.includes("://") || seenPaths.has(rel) || seenPaths.size >= 5) continue;
+      const reservedPrefixRe = /^(?:terminal|conversation|thread|rule|mcp):/i;
+      const unambiguousTrailingPunctRe = /[,;!?，。；：！？、》」』】）”’"'`]+$/u;
+      const stripTrailingPunct = (raw: string): string => {
+        let token = raw.trim();
+        while (token.length > 0) {
+          const prev = token;
+          token = token.replace(unambiguousTrailingPunctRe, "");
+          if (token.endsWith(")")) {
+            const opens = (token.match(/\(/g) ?? []).length;
+            const closes = (token.match(/\)/g) ?? []).length;
+            if (closes > opens) token = token.slice(0, -1);
+          } else if (token.endsWith("]")) {
+            const opens = (token.match(/\[/g) ?? []).length;
+            const closes = (token.match(/\]/g) ?? []).length;
+            if (closes > opens) token = token.slice(0, -1);
+          }
+          if (token === prev) break;
+        }
+        return token;
+      };
+      for (const m of rawPrompt.matchAll(/(?<=^|[\s(\[{"'`,;!?，。；：！？、》」』】）”’\u4e00-\u9fff])@([^\s@，。；：！？、》」』】）”’]+)/gu)) {
+        const rawMatched = m[1];
+        if (!rawMatched || seenPaths.size >= 5) continue;
+        const cleaned = stripTrailingPunct(rawMatched);
+        if (!cleaned || cleaned.includes("://") || reservedPrefixRe.test(cleaned)) continue;
+        const rangeMatch = /:(\d+)(?:-(\d+))?$/.exec(cleaned);
+        const rel = rangeMatch ? cleaned.slice(0, rangeMatch.index) : cleaned;
+        if (!rel || seenPaths.has(rel)) continue;
         seenPaths.add(rel);
         try {
           const doc = await this.workspace.readWorkspaceFile(sessionCwd, rel);
           if (!doc.isBinary && doc.content.trim()) {
-            const startLn = m[2] ? Math.max(1, Number.parseInt(m[2], 10)) : null;
-            const endLn = m[3] ? Math.max(startLn ?? 1, Number.parseInt(m[3], 10)) : startLn;
+            const startLn = rangeMatch?.[1] ? Math.max(1, Number.parseInt(rangeMatch[1], 10)) : null;
+            const endLn = rangeMatch?.[2] ? Math.max(startLn ?? 1, Number.parseInt(rangeMatch[2], 10)) : startLn;
             let body = doc.content;
             if (startLn !== null) {
               const allLines = doc.content.split(/\r?\n/);
@@ -4161,12 +4186,42 @@ class DesktopMainRuntime {
                 return;
               }
               const errText = err instanceof Error ? err.message : String(err);
+              const errObj =
+                err && typeof err === "object" ? (err as Record<string, unknown>) : undefined;
+              const errData =
+                errObj?.["data"] && typeof errObj["data"] === "object"
+                  ? (errObj["data"] as Record<string, unknown>)
+                  : undefined;
+              const errCode =
+                typeof errObj?.["code"] === "string"
+                  ? errObj["code"]
+                  : typeof errData?.["code"] === "string"
+                    ? errData["code"]
+                    : typeof errObj?.["code"] === "number"
+                      ? String(errObj["code"])
+                      : undefined;
+              const errHttpStatus =
+                typeof errObj?.["httpStatus"] === "number" && Number.isFinite(errObj["httpStatus"])
+                  ? errObj["httpStatus"]
+                  : typeof errObj?.["statusCode"] === "number" && Number.isFinite(errObj["statusCode"])
+                    ? errObj["statusCode"]
+                    : typeof errData?.["httpStatus"] === "number" && Number.isFinite(errData["httpStatus"])
+                      ? errData["httpStatus"]
+                      : typeof errData?.["statusCode"] === "number" && Number.isFinite(errData["statusCode"])
+                        ? errData["statusCode"]
+                        : undefined;
               const errIdx = rec.messages.findIndex((m) => m.id === assistantId);
               if (errIdx !== -1) {
                 const cur = rec.messages[errIdx]!;
                 const updatedErrMsg: ChatMessageItem = {
                   ...cur,
-                  turnError: cur.turnError ?? classifyTurnError({ message: errText }),
+                  turnError:
+                    cur.turnError ??
+                    classifyTurnError({
+                      message: errText,
+                      ...(errCode ? { code: errCode } : {}),
+                      ...(errHttpStatus !== undefined ? { httpStatus: errHttpStatus } : {}),
+                    }),
                   toolCalls: cur.toolCalls?.map((tc) =>
                     tc.status === "running"
                       ? {
@@ -4200,7 +4255,7 @@ class DesktopMainRuntime {
             });
         } else {
           // Local slash commands (/context, /mcp, /hooks, /doctor, /tree, /reload, /verify, /loop, /rollback, /undo) can run via sidecar even without an upstream API key!
-          const localOnlySlash = /^\/(?:context|mcp|hooks|doctor|tree|reload|verify|loop|rollback|undo|goal\s+status|swarm\s+status)\b/i.test(
+          const localOnlySlash = /^\/(?:context|mcp|hooks|doctor|tree|reload|verify|loop|rollback|undo|goal\b|swarm\s+status)\b/i.test(
             prompt.trim(),
           );
           const localRemoteSid =
@@ -4521,6 +4576,7 @@ class DesktopMainRuntime {
       "session.abort": async ({ sessionId }) => {
         const rec = this.getSessionOrThrow(sessionId);
         rec.activeAttemptToolIds?.clear();
+        delete rec.activeRunToken;
         if (rec.activeAssistantMsgId) {
           if (!rec.abortedAssistantMsgIds) {
             rec.abortedAssistantMsgIds = new Set();
@@ -4552,9 +4608,17 @@ class DesktopMainRuntime {
           this.emitEvent({ type: "question:resolved", payload: { requestId, sessionId } });
         }
         if (this.sidecar.getStatus().state === "ready" && rec.remoteSessionId) {
-          await this.sidecar
-            .request("session.abort", { sessionId: rec.remoteSessionId })
-            .catch(() => undefined);
+          let abortTimer: ReturnType<typeof setTimeout> | undefined;
+          await Promise.race([
+            this.sidecar
+              .request("session.abort", { sessionId: rec.remoteSessionId })
+              .catch(() => undefined),
+            new Promise<void>((resolve) => {
+              abortTimer = setTimeout(resolve, 1800);
+              if (typeof abortTimer.unref === "function") abortTimer.unref();
+            }),
+          ]);
+          if (abortTimer !== undefined) clearTimeout(abortTimer);
         }
         for (let mi = 0; mi < rec.messages.length; mi++) {
           const msg = rec.messages[mi]!;
@@ -4580,6 +4644,65 @@ class DesktopMainRuntime {
         this.schedulePersistSessions();
         this.emitEvent({ type: "session:updated", payload: { session: rec.summary } });
         return { ok: true };
+      },
+
+      "session.goalCommand": async ({ sessionId, command }) => {
+        const rec = this.getSessionOrThrow(sessionId);
+        const cleanCommand = command.trim();
+        if (!cleanCommand) {
+          return { ok: false, handled: false, message: "Empty goal command." };
+        }
+        if (this.sidecar.getStatus().state !== "ready") {
+          return { ok: false, handled: false, message: "Engine sidecar is not ready." };
+        }
+        const remoteSid = rec.remoteSessionId ?? (await this.ensureRemoteSession(rec));
+        if (!remoteSid) {
+          return { ok: false, handled: false, message: "No active engine session." };
+        }
+        const res = await this.sidecar.request<{
+          readonly ok: boolean;
+          readonly handled: boolean;
+          readonly message?: string;
+          readonly goal?: Record<string, unknown> | null;
+        }>("session.goalCommand", {
+          sessionId: remoteSid,
+          command: cleanCommand,
+        });
+        let mappedGoal: DesktopGoalSnapshot | null | undefined;
+        if (res.goal && typeof res.goal === "object") {
+          const g = res.goal;
+          const rawStatus = g["status"];
+          const status: DesktopGoalSnapshot["status"] =
+            rawStatus === "active" ||
+            rawStatus === "paused" ||
+            rawStatus === "done" ||
+            rawStatus === "blocked"
+              ? rawStatus
+              : "idle";
+          const lastVerdict = g["lastVerdict"] as Record<string, unknown> | undefined;
+          mappedGoal = {
+            sessionId,
+            status,
+            goalText: typeof g["goalText"] === "string" ? g["goalText"] : "",
+            subgoals: Array.isArray(g["subgoals"])
+              ? g["subgoals"].filter((s): s is string => typeof s === "string")
+              : [],
+            qualityGateCount: Array.isArray(g["qualityGates"]) ? g["qualityGates"].length : 0,
+            iterationsUsed: typeof g["iterationsUsed"] === "number" ? g["iterationsUsed"] : 0,
+            maxIterations: typeof g["maxIterations"] === "number" ? g["maxIterations"] : 12,
+            ...(typeof lastVerdict?.["reason"] === "string"
+              ? { lastReason: lastVerdict["reason"] }
+              : {}),
+            updatedAt: typeof g["updatedAt"] === "number" ? g["updatedAt"] : Date.now(),
+          };
+          this.emitEvent({ type: "goal:updated", payload: mappedGoal });
+        }
+        return {
+          ok: Boolean(res.ok),
+          handled: Boolean(res.handled),
+          ...(res.message !== undefined ? { message: res.message } : {}),
+          ...(mappedGoal !== undefined ? { goal: mappedGoal } : {}),
+        };
       },
 
       "session.fork": async ({ sessionId, entryId }) => {

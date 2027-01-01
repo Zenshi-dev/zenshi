@@ -522,14 +522,32 @@ export class ZenshiAgent {
     this.#steeringQueue.length = 0;
     this.#followUpQueue.length = 0;
     this.#wakeIfIdlePending = false;
-    this.#stepAbort?.abort();
-    this.#activeAbort?.abort();
+    try {
+      this.#stepAbort?.abort();
+    } finally {
+      this.#activeAbort?.abort();
+    }
   }
 
-  /** Wait until any active prompt run finishes. */
-  async waitForIdle(): Promise<void> {
-    if (this.#runningPromise) {
-      await this.#runningPromise;
+  /** Wait until any active prompt run finishes. Returns `false` if `timeoutMs` elapses first. */
+  async waitForIdle(timeoutMs = 3000): Promise<boolean> {
+    const running = this.#runningPromise;
+    if (!running) return true;
+    if (timeoutMs <= 0 || !Number.isFinite(timeoutMs)) {
+      await running;
+      return true;
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        running.then(() => true),
+        new Promise<boolean>((resolve) => {
+          timer = setTimeout(() => resolve(false), timeoutMs);
+          if (typeof timer.unref === "function") timer.unref();
+        }),
+      ]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
     }
   }
 

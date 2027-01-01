@@ -3,6 +3,25 @@
 All notable changes to Zenshi are documented in this file.
 Full release downloads and platform installers are published on [GitHub Releases](https://github.com/Zenshi-dev/zenshi/releases).
 
+## [0.1.34] - 2027-01-01
+
+### Added
+- **Provider & Model Ordering + Provider Display Names (#72):** Added manual Up/Down reordering controls for provider cards (`routing.providerOrder`) and models within each provider in Settings, and displayed `provider · model` on the bottom-left model picker trigger so identically named models across providers are always distinguishable.
+- **Two-Level Swarm Model Picker (#78):** Replaced the flat Swarm model dropdown with a cascading two-level Provider → Model selector sharing the unified provider grouping helper, with brand icons, model counts, and `provider · model` trigger labels.
+- **Full Code Editor Markdown Preview & Multi-Line Indentation (#79):** Extracted a lightweight shared `MarkdownBody` component (h1–h6, fenced code blocks with copy button, GFM tables, blockquotes, alerts, task/ordered/unordered lists, and inline formatting) for `CodeEditorTab` preview mode without coupling the chat chunk, and added multi-line `Tab` indent and `Shift+Tab` outdent.
+
+### Fixed
+- **Inline Error Codes in Retry Banner & Error Cards (#68):** Surfaced concise HTTP status, error code, and single-line retry reason directly on the live reconnecting banner (with full hover tooltip) and displayed error code badges inline next to active and historical error card headlines while keeping raw stacks collapsible; forwarded structured error codes/statuses from RPC catch fallbacks.
+- **Non-Destructive Failed Send Draft Recovery (#69):** Added monotonic per-thread draft versioning and `restoreThreadDraftIfUnchanged()` so a failed `session.prompt`, `steer`, or `followUp` RPC never overwrites newer text or attachments typed while the request was in flight.
+- **Steps Card Auto-Scroll on First Appearance (#70):** Removed the initial-mount guard blocking live `Steps` card reveal scrolling and tracked plan signature updates in the chat auto-follow effect so newly appearing checklists stay visible above the composer.
+- **Abort/Retry Race & Transient Cooldown Cleanup (#71):** Added `agent.waitForIdle()`, ensured `abort()` signals both step and active controllers, cleared `activeRunToken` on abort, awaited brief idle settle before rejecting new prompts with `ZenshiAgent is already running`, and reset non-auth transient endpoint cooldowns when aborting retry storms.
+- **Immediate `/goal` Turn Cap & Control Commands While Running (#73):** Added a dedicated `session.goalCommand` RPC (and widened local slash handling) so `/goal max`, `pause`, `resume`, `clear`, and `edit` execute immediately even during active autonomous runs instead of being queued as `steer`/`followUp` chat messages, and aligned the custom turn-cap input max to `999`.
+- **Scoped `Ctrl+F` Shortcuts & Modal Guards (#74):** Stopped propagation on `CodeEditorTab` `Ctrl/Cmd+S`, `Ctrl/Cmd+F`, and find-bar `Enter`/`Escape` handlers; added `defaultPrevented` short-circuiting and active-section/modal guards to global `Ctrl/Cmd+F` and `Ctrl/Cmd+K` listeners.
+- **Unicode, Route Brackets & Extensionless `@` Mentions (#75):** Unified mention extraction and hydration across the composer, desktop main process, and CLI SDK to support CJK characters, `()`, `[]`, `+`, and extensionless filenames (`Dockerfile`, `Makefile`), stripping unambiguous trailing punctuation and unbalanced trailing `)`/`]` while preserving reserved prefixes and URLs.
+- **Word-Wrap Gutter Alignment & Undo-Safe `Tab` Indentation (#76):** Added a `ResizeObserver`-backed mirror measurement pass when `editMode && wordWrap` so line numbers align accurately with wrapped lines, and switched `Tab`/`Shift+Tab` edits to `execCommand("insertText")` (with `setRangeText` fallback) to preserve native `Ctrl+Z` undo history.
+- **Slimmer Desktop `app.asar` Package (#77):** Moved bundled frontend-only packages (`@fontsource-variable/inter`, `@fontsource-variable/jetbrains-mono`, `lucide-react`, `react`, `react-dom`) from `dependencies` to `devDependencies` (zero runtime imports in main/preload) and excluded `**/*.map`, `**/*.d.ts`, `**/*.development.js`, `**/*.ts`, and `**/*.tsx` in `electron-builder.yml`.
+- **Sidebar Label Polish:** Updated the Chinese sidebar project-section heading from `工作区` to `项目` (`zh-TW`: `專案`).
+
 ## [0.1.33] - 2027-01-01
 
 ### Added

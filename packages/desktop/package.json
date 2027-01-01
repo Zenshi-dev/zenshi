@@ -1,6 +1,6 @@
 {
   "name": "@zenshi/desktop",
-  "version": "0.1.33",
+  "version": "0.1.34",
   "private": true,
   "description": "Zenshi clean-room Electron desktop workbench shell and renderer runtime",
   "author": "koko <kokozenshii0308@gmail.com>",
@@ -27,14 +27,10 @@
     "test": "vitest run --config ../../vitest.config.ts --root .",
     "start": "electron ./out/main/index.js"
   },
-  "dependencies": {
+  "dependencies": {},
+  "devDependencies": {
     "@fontsource-variable/inter": "^6.0.2",
     "@fontsource-variable/jetbrains-mono": "^6.0.2",
-    "lucide-react": "^0.511.0",
-    "react": "^19.1.0",
-    "react-dom": "^19.1.0"
-  },
-  "devDependencies": {
     "@tailwindcss/vite": "^4.1.0",
     "@types/react": "^19.1.0",
     "@types/react-dom": "^19.1.0",
@@ -42,6 +38,9 @@
     "electron": "^35.2.0",
     "electron-builder": "^26.18.0",
     "electron-vite": "^5.0.0",
+    "lucide-react": "^0.511.0",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0",
     "tailwindcss": "^4.1.0",
     "vite": "^7.3.0"
   }

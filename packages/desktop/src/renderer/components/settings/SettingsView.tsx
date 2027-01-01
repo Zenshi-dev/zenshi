@@ -121,6 +121,7 @@ import { McpSettingsTab } from "./McpSettingsTab.js";
 import { ProjectSettingsTab } from "./ProjectSettingsTab.js";
 import { AboutAppTab } from "./AboutAppTab.js";
 import { parseCurlProviderSnippet } from "../../lib/curl-import.js";
+import { buildOrderedProviderGroups, reorderIds } from "../../lib/model-grouping.js";
 
 export interface SettingsViewProps {
   readonly open?: boolean;
@@ -323,7 +324,9 @@ interface ProviderGroupView {
 
 function buildProviderGroups(
   endpoints: readonly ModelEndpointConfig[],
+  providerOrder?: readonly string[],
 ): readonly ProviderGroupView[] {
+  const orderedGroups = buildOrderedProviderGroups(endpoints, providerOrder);
   const map = new Map<
     string,
     {
@@ -333,15 +336,14 @@ function buildProviderGroups(
     }
   >();
 
-  for (const ep of endpoints) {
-    const normUrl = normalizeProviderUrl(ep.baseUrl);
-    const key = `${ep.dialect}::${normUrl}`;
-    const existing = map.get(key);
-    if (existing) {
-      existing.list.push(ep);
-    } else {
-      map.set(key, { dialect: ep.dialect, baseUrl: ep.baseUrl.trim(), list: [ep] });
-    }
+  for (const grp of orderedGroups) {
+    const first = grp.endpoints[0];
+    if (!first) continue;
+    map.set(grp.key, {
+      dialect: first.dialect,
+      baseUrl: first.baseUrl.trim(),
+      list: [...grp.endpoints],
+    });
   }
 
   const groups: ProviderGroupView[] = [];
@@ -3794,10 +3796,58 @@ export function SettingsView({
           {currentTab === "models-routing" ? (
             <div className="space-y-6">
               {(() => {
-                const providerGroups = buildProviderGroups(settings.routing.endpoints);
+                const providerGroups = buildProviderGroups(
+                  settings.routing.endpoints,
+                  settings.routing.providerOrder,
+                );
                 const sortedEndpoints = [...settings.routing.endpoints].sort(
                   (a, b) => a.priority - b.priority,
                 );
+
+                const moveProviderGroup = (groupKey: string, delta: -1 | 1) => {
+                  const keys = providerGroups.map((g) => g.key);
+                  const idx = keys.indexOf(groupKey);
+                  const target = idx + delta;
+                  if (idx < 0 || target < 0 || target >= keys.length) return;
+                  const nextOrder = reorderIds(keys, idx, target);
+                  void commitRouting({
+                    ...latestSettingsRef.current.routing,
+                    providerOrder: nextOrder,
+                  });
+                };
+
+                const moveProviderModel = (
+                  groupEndpoints: readonly ModelEndpointConfig[],
+                  epId: string,
+                  delta: -1 | 1,
+                ) => {
+                  const localIdx = groupEndpoints.findIndex((e) => e.id === epId);
+                  const targetLocalIdx = localIdx + delta;
+                  if (
+                    localIdx < 0 ||
+                    targetLocalIdx < 0 ||
+                    targetLocalIdx >= groupEndpoints.length
+                  ) {
+                    return;
+                  }
+                  const targetEpId = groupEndpoints[targetLocalIdx]!.id;
+                  const all = [...latestSettingsRef.current.routing.endpoints];
+                  const fromIdx = all.findIndex((e) => e.id === epId);
+                  const toIdx = all.findIndex((e) => e.id === targetEpId);
+                  if (fromIdx < 0 || toIdx < 0) return;
+                  const swapped = [...all];
+                  const tmp = swapped[fromIdx]!;
+                  swapped[fromIdx] = swapped[toIdx]!;
+                  swapped[toIdx] = tmp;
+                  const renumbered = swapped.map((ep, i) => ({
+                    ...ep,
+                    priority: i + 1,
+                  }));
+                  void commitRouting({
+                    ...latestSettingsRef.current.routing,
+                    endpoints: renumbered,
+                  });
+                };
 
                 const applyProviderKeyEntries = (
                   grp: ProviderGroupView,
@@ -4557,7 +4607,7 @@ export function SettingsView({
                         {/* Connected Provider Cards (Default Collapsed Single-Row List, Expand Inline with Multi-Key Pool & Deduplicated Models) */}
                         {providerGroups.length > 0 ? (
                           <div className="space-y-2.5">
-                            {providerGroups.map((grp) => {
+                            {providerGroups.map((grp, grpIdx) => {
                               const firstEp = grp.endpoints[0]!;
                               const isExpanded = expandedProviderKeys.has(grp.key);
                               const isProbing = probingProviderKey === grp.key;
@@ -4651,6 +4701,30 @@ export function SettingsView({
                                     </button>
 
                                     <div className="flex shrink-0 items-center gap-1.5">
+                                      <div className="flex items-center gap-0.5">
+                                        <button
+                                          type="button"
+                                          data-testid="provider-move-up-btn"
+                                          disabled={grpIdx === 0}
+                                          aria-label={`${t("settings.models.moveUp")} ${grp.title}`}
+                                          title={t("settings.models.moveUp")}
+                                          onClick={() => moveProviderGroup(grp.key, -1)}
+                                          className="inline-flex h-7 w-6 items-center justify-center rounded-md text-zenshi-muted transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg disabled:opacity-35 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none"
+                                        >
+                                          <ArrowUp className="h-3.5 w-3.5" aria-hidden="true" />
+                                        </button>
+                                        <button
+                                          type="button"
+                                          data-testid="provider-move-down-btn"
+                                          disabled={grpIdx === providerGroups.length - 1}
+                                          aria-label={`${t("settings.models.moveDown")} ${grp.title}`}
+                                          title={t("settings.models.moveDown")}
+                                          onClick={() => moveProviderGroup(grp.key, 1)}
+                                          className="inline-flex h-7 w-6 items-center justify-center rounded-md text-zenshi-muted transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg disabled:opacity-35 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none"
+                                        >
+                                          <ArrowDown className="h-3.5 w-3.5" aria-hidden="true" />
+                                        </button>
+                                      </div>
                                       <button
                                         type="button"
                                         data-testid="provider-edit-btn"
@@ -5672,7 +5746,7 @@ export function SettingsView({
 
                                       {/* Deduplicated Models List with Editable Context Window Badge */}
                                       <div className="divide-y divide-zenshi-border">
-                                        {grp.endpoints.map((ep) => {
+                                        {grp.endpoints.map((ep, epIdx) => {
                                           const ctxTokens =
                                             ep.contextWindow ??
                                             inferDesktopModelContextWindow(ep.model, ep.baseUrl);
@@ -5767,6 +5841,36 @@ export function SettingsView({
                                                 </div>
 
                                                 <div className="flex shrink-0 items-center gap-1.5">
+                                                  {grp.endpoints.length > 1 ? (
+                                                    <div className="flex items-center gap-0.5">
+                                                      <button
+                                                        type="button"
+                                                        data-testid="provider-model-move-up-btn"
+                                                        disabled={epIdx === 0}
+                                                        aria-label={`${t("settings.models.moveUp")} ${ep.model}`}
+                                                        title={t("settings.models.moveUp")}
+                                                        onClick={() =>
+                                                          moveProviderModel(grp.endpoints, ep.id, -1)
+                                                        }
+                                                        className="inline-flex h-6 w-6 items-center justify-center rounded-md text-zenshi-muted transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg disabled:opacity-35 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none"
+                                                      >
+                                                        <ArrowUp className="h-3 w-3" aria-hidden="true" />
+                                                      </button>
+                                                      <button
+                                                        type="button"
+                                                        data-testid="provider-model-move-down-btn"
+                                                        disabled={epIdx === grp.endpoints.length - 1}
+                                                        aria-label={`${t("settings.models.moveDown")} ${ep.model}`}
+                                                        title={t("settings.models.moveDown")}
+                                                        onClick={() =>
+                                                          moveProviderModel(grp.endpoints, ep.id, 1)
+                                                        }
+                                                        className="inline-flex h-6 w-6 items-center justify-center rounded-md text-zenshi-muted transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg disabled:opacity-35 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none"
+                                                      >
+                                                        <ArrowDown className="h-3 w-3" aria-hidden="true" />
+                                                      </button>
+                                                    </div>
+                                                  ) : null}
                                                   {!isPinnedDefault ? (
                                                     <button
                                                       type="button"

@@ -991,7 +991,7 @@ export const ZH_CN_MESSAGES: Readonly<Record<TranslationKey, string>> = Object.f
 
   // Sidebar
   "sidebar.newConversation": "新建对话",
-  "sidebar.projects": "工作区",
+  "sidebar.projects": "项目",
   "sidebar.openFolder": "添加本地工作区目录",
   "sidebar.add": "添加",
   "sidebar.noThreads": "暂无对话",

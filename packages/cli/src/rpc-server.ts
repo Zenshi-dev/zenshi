@@ -905,7 +905,28 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
       case "session.abort": {
         const handle = resolveSession(params);
         handle.abort();
+        await handle.waitForIdle?.(1500);
         return { ok: true, sessionId: handle.sessionId };
+      }
+
+      case "session.goalCommand": {
+        const command = typeof params["command"] === "string" ? params["command"].trim() : "";
+        if (!command) {
+          throw Object.assign(
+            new Error("session.goalCommand requires a non-empty 'command' string."),
+            { rpcCode: ERR_INVALID_PARAMS },
+          );
+        }
+        const handle = resolveSession(params);
+        if (typeof handle.runGoalCommand === "function") {
+          return await handle.runGoalCommand(command);
+        }
+        return {
+          ok: false,
+          handled: false,
+          message: "Goal commands are not supported by this session handle.",
+          goal: handle.getGoalSnapshot(),
+        };
       }
 
       case "session.dispose": {

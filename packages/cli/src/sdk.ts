@@ -1761,6 +1761,14 @@ export interface AgentSessionHandle {
     readonly followUp?: readonly string[];
   }): QueuedTurnsSnapshot;
   abort(): void;
+  waitForIdle(timeoutMs?: number): Promise<boolean>;
+  resetTransientCooldowns(): void;
+  runGoalCommand(command: string): Promise<{
+    readonly ok: boolean;
+    readonly handled: boolean;
+    readonly message?: string;
+    readonly goal: StandingGoalSnapshot;
+  }>;
   fork(entryId: string | null): string | null;
   listBranches(): readonly BranchInfo[];
   getTree(): readonly SessionTreeNode[];
@@ -2570,7 +2578,34 @@ function createRuntimeExecutionGuard(opts: {
   };
 }
 
-const MENTION_TOKEN_RE = /(?:^|[\s(])@([A-Za-z0-9_./\\-]+(?:#L\d+(?:-L?\d+)?)?)/g;
+const MENTION_TOKEN_RE =
+  /(?<=^|[\s(\[{"'`,;!?，。；：！？、》」』】）”’\u4e00-\u9fff])@([^\s@，。；：！？、》」』】）”’]+)/gu;
+const RESERVED_MENTION_PREFIX_RE = /^(?:terminal|conversation|thread|rule|mcp):/i;
+const UNAMBIGUOUS_TRAILING_PUNCT_RE = /[,;!?，。；：！？、》」』】）”’"'`]+$/u;
+
+function stripTrailingMentionPunctuation(raw: string): string {
+  let token = raw.trim();
+  while (token.length > 0) {
+    const prev = token;
+    token = token.replace(UNAMBIGUOUS_TRAILING_PUNCT_RE, "");
+    if (token.endsWith(")")) {
+      const opens = (token.match(/\(/g) ?? []).length;
+      const closes = (token.match(/\)/g) ?? []).length;
+      if (closes > opens) {
+        token = token.slice(0, -1);
+      }
+    } else if (token.endsWith("]")) {
+      const opens = (token.match(/\[/g) ?? []).length;
+      const closes = (token.match(/\]/g) ?? []).length;
+      if (closes > opens) {
+        token = token.slice(0, -1);
+      }
+    }
+    if (token === prev) break;
+  }
+  return token;
+}
+
 const MCP_MENTION_RE = /(?<=^|[\s([{"'])@mcp:([A-Za-z0-9_.-]+)[:/]([^\s)\]}"']+)/g;
 
 function extractMcpResourceMentions(
@@ -2594,7 +2629,7 @@ function extractMcpResourceMentions(
   return out;
 }
 
-function hydrateWorkspaceMentions(rawPrompt: string, workspaceRoot: string): string {
+export function hydrateWorkspaceMentions(rawPrompt: string, workspaceRoot: string): string {
   if (!rawPrompt.includes("@")) return rawPrompt;
   const blocks: string[] = [];
   const seen = new Set<string>();
@@ -2603,15 +2638,27 @@ function hydrateWorkspaceMentions(rawPrompt: string, workspaceRoot: string): str
 
   while ((match = MENTION_TOKEN_RE.exec(rawPrompt)) !== null) {
     if (blocks.length >= 5) break;
-    const rawRef = match[1]?.trim();
-    if (!rawRef) continue;
-    const afterMatchChar = rawPrompt[match.index + match[0].length];
-    if (rawRef === "mcp" && afterMatchChar === ":") continue;
-    const [relPart, rangePart] = rawRef.split("#");
-    if (!relPart) continue;
-    const candidate = path.resolve(workspaceRoot, relPart);
-    if (seen.has(candidate) || !isPathInsideWorkspace(candidate, workspaceRoot)) continue;
-    if (!fs.existsSync(candidate)) continue;
+    const rawMatched = match[1];
+    if (!rawMatched) continue;
+    const cleaned = stripTrailingMentionPunctuation(rawMatched);
+    if (!cleaned || cleaned.includes("://") || RESERVED_MENTION_PREFIX_RE.test(cleaned)) {
+      continue;
+    }
+    const [rawRelPart, rangePart] = cleaned.split("#");
+    if (!rawRelPart) continue;
+    const relPart = rawRelPart.replace(/:\d+(?:-\d+)?$/, "");
+    let candidate = path.resolve(workspaceRoot, relPart);
+    if (!isPathInsideWorkspace(candidate, workspaceRoot)) continue;
+    if (!fs.existsSync(candidate) && relPart.endsWith(".")) {
+      const trimmedDot = relPart.replace(/\.+$/, "");
+      if (trimmedDot) {
+        const dotCandidate = path.resolve(workspaceRoot, trimmedDot);
+        if (isPathInsideWorkspace(dotCandidate, workspaceRoot) && fs.existsSync(dotCandidate)) {
+          candidate = dotCandidate;
+        }
+      }
+    }
+    if (seen.has(candidate) || !fs.existsSync(candidate)) continue;
 
     try {
       const stat = fs.statSync(candidate);
@@ -5244,11 +5291,23 @@ export async function createAgentSession(
   };
 
   const localListeners = new Set<AgentEventListener>();
+  let abortedSinceLastPrompt = false;
   const emitLocalEvent = async (ev: AgentEvent): Promise<void> => {
     for (const listener of [...localListeners]) {
       await listener(ev);
     }
   };
+
+  async function runPromptToCompletion(
+    text: string,
+    opts?: { readonly signal?: AbortSignal; readonly images?: readonly PromptImageInput[] },
+  ): Promise<AgentRunSummary> {
+    const gen = runSessionPromptStream(text, opts);
+    while (true) {
+      const next = await gen.next();
+      if (next.done) return next.value;
+    }
+  }
 
   async function* runSessionPromptStream(
     text: string,
@@ -5323,6 +5382,13 @@ export async function createAgentSession(
 
     if (prepared.readOnlyTurn) {
       turnReadOnlyActive = true;
+    }
+    if (agent.isRunning) {
+      await agent.waitForIdle(2500);
+    }
+    if (abortedSinceLastPrompt) {
+      abortedSinceLastPrompt = false;
+      activeRouter?.pool.resetTransientCooldowns();
     }
     preActivateDeferredForPrompt(text, duePeriodicMemoryCheck);
     goalManager.resetPerPromptCounters();
@@ -5506,13 +5572,7 @@ export async function createAgentSession(
     sessionId,
     cwd,
     promptStream: (text, opts) => runSessionPromptStream(text, opts),
-    prompt: async (text, opts) => {
-      const gen = runSessionPromptStream(text, opts);
-      while (true) {
-        const next = await gen.next();
-        if (next.done) return next.value;
-      }
-    },
+    prompt: (text, opts) => runPromptToCompletion(text, opts),
     askSideQuestion: (question, opts) =>
       runEphemeralSideQuestion({
         question,
@@ -5527,7 +5587,53 @@ export async function createAgentSession(
     listQueuedTurns: () => agent.listQueuedTurns(),
     cancelQueuedTurn: (target) => agent.cancelQueuedTurn(target),
     replaceQueuedTurns: (next) => agent.replaceQueuedTurns(next),
-    abort: () => agent.abort(),
+    abort: () => {
+      abortedSinceLastPrompt = true;
+      agent.abort();
+      activeRouter?.pool.resetTransientCooldowns();
+    },
+    waitForIdle: (timeoutMs) => agent.waitForIdle(timeoutMs),
+    resetTransientCooldowns: () => {
+      activeRouter?.pool.resetTransientCooldowns();
+    },
+    runGoalCommand: async (command: string) => {
+      const trimmed = command.trim();
+      if (!trimmed) {
+        return {
+          ok: false,
+          handled: false,
+          message: "Goal command cannot be empty.",
+          goal: goalManager.getSnapshot(),
+        };
+      }
+      const normalized = trimmed.startsWith("/") ? trimmed : `/goal ${trimmed}`;
+      const res = await goalManager.handleSlashCommand(normalized);
+      if (res.kind === "not-goal") {
+        return {
+          ok: false,
+          handled: false,
+          message: `Unrecognized goal command: ${command}`,
+          goal: goalManager.getSnapshot(),
+        };
+      }
+      if (res.kind === "prompt") {
+        if (!agent.isRunning) {
+          void runPromptToCompletion(res.expandedPrompt).catch(() => undefined);
+        }
+        return {
+          ok: true,
+          handled: true,
+          message: `Goal updated (${res.snapshot.status}): ${res.snapshot.goalText}`,
+          goal: res.snapshot,
+        };
+      }
+      return {
+        ok: true,
+        handled: true,
+        message: res.output,
+        goal: res.snapshot,
+      };
+    },
     fork: (entryId) => agent.fork(entryId),
     listBranches: () => agent.listBranches(),
     getTree: () => agent.getTree(),

@@ -375,6 +375,7 @@ export function CommandPalette(props: CommandPaletteProps) {
   useEffect(() => {
     if (!onToggle || typeof window === "undefined") return;
     const handleGlobalKey = (ev: KeyboardEvent): void => {
+      if (ev.defaultPrevented) return;
       if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "k") {
         ev.preventDefault();
         onToggle();

@@ -1382,9 +1382,19 @@ export function createOrchestrationToolset(
                 `${e.ref ?? `[${e.index}]`} <${e.tag}> "${e.label}"${e.highRisk ? " [HIGH-RISK]" : ""} @(${Math.round(e.x)},${Math.round(e.y)})`,
             )
             .join("\n");
+          const isLocalUrl =
+            /^(?:file:|https?:\/\/(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]|[^/]+\.localhost)(?:[:/]|$))/i.test(
+              snap.url || "",
+            );
           const errSummary = snap.consoleEntries
-            .filter((c) => c.level === "error" || c.level === "warn")
-            .slice(-10)
+            .filter((c) => {
+              if (c.level !== "error" && !(isLocalUrl && c.level === "warn")) return false;
+              if (/Error with Permissions-Policy header/i.test(c.message)) return false;
+              if (/ResizeObserver loop (?:completed with undelivered notifications|limit exceeded)/i.test(c.message)) return false;
+              if (/net::ERR_BLOCKED_BY_CLIENT/i.test(c.message)) return false;
+              return true;
+            })
+            .slice(-5)
             .map((c) => `[${c.level}] ${c.message}`)
             .join("\n");
           return {

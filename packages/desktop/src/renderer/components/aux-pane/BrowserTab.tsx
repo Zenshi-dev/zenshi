@@ -27,6 +27,11 @@ import {
   Trash2,
   X,
 } from "lucide-react";
+import {
+  isLocalPreviewUrl,
+  isMediaCodecError,
+  stripUrlFragment,
+} from "../../../shared/browser-policy.js";
 import type {
   BrowserActionInput,
   BrowserAnnotationPin,
@@ -329,6 +334,7 @@ export function BrowserTab({
   const [detectingServers, setDetectingServers] = useState(false);
   const [togglingServerId, setTogglingServerId] = useState<string | null>(null);
   const [dismissedErrorCount, setDismissedErrorCount] = useState(0);
+  const [dismissedCodecUrl, setDismissedCodecUrl] = useState<string | null>(null);
   const livePickSeqRef = useRef(0);
 
   const webviewRef = useRef<ElectronWebviewElement | null>(null);
@@ -406,7 +412,34 @@ export function BrowserTab({
     () => localState.consoleEntries.filter((e) => e.level === "error"),
     [localState.consoleEntries],
   );
+  const isLocalPage = useMemo(
+    () => isLocalPreviewUrl(localState.url),
+    [localState.url],
+  );
+  const pageBaseUrl = useMemo(
+    () => stripUrlFragment(localState.url),
+    [localState.url],
+  );
+  const hasMediaCodecFault = useMemo(
+    () =>
+      !isLocalPage &&
+      localState.engine !== "cdp" &&
+      localState.consoleEntries.some(
+        (e) => (e.level === "error" || e.level === "warn") && isMediaCodecError(e.message),
+      ),
+    [isLocalPage, localState.engine, localState.consoleEntries],
+  );
   const unreadErrorCount = Math.max(0, consoleErrors.length - dismissedErrorCount);
+
+  useEffect(() => {
+    setDismissedErrorCount(0);
+  }, [pageBaseUrl]);
+
+  useEffect(() => {
+    if (consoleErrors.length < dismissedErrorCount) {
+      setDismissedErrorCount(0);
+    }
+  }, [consoleErrors.length, dismissedErrorCount]);
 
   const handleSendConsoleErrorsToChat = useCallback(() => {
     if (!onSubmitAnnotations || consoleErrors.length === 0) return;
@@ -1295,8 +1328,8 @@ export function BrowserTab({
         <BrowserLoadingBar loading={localState.loading} />
       </div>
 
-      {/* Proactive Console Error Banner (1-click attach to chat) */}
-      {hasActivePage && unreadErrorCount > 0 ? (
+      {/* Proactive Console Error Banner (local developer previews only — public sites stay quiet inside console drawer) */}
+      {hasActivePage && isLocalPage && unreadErrorCount > 0 ? (
         <div
           data-testid="browser-page-fault-banner"
           className="flex shrink-0 items-center justify-between gap-2 border-b border-zenshi-border bg-[var(--zenshi-warning-soft)] px-3 py-1.5 text-xs"
@@ -1324,6 +1357,48 @@ export function BrowserTab({
               onClick={() => setDismissedErrorCount(consoleErrors.length)}
               aria-label={isZh ? "忽略" : "Dismiss"}
               className="inline-flex h-6 w-6 items-center justify-center rounded-md text-zenshi-muted hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg"
+            >
+              <X className="h-3 w-3" aria-hidden="true" />
+            </button>
+          </div>
+        </div>
+      ) : null}
+
+      {/* Compact Codec Fallback Bar (public video sites needing full system browser codecs / DRM) */}
+      {hasActivePage && hasMediaCodecFault && dismissedCodecUrl !== pageBaseUrl ? (
+        <div
+          data-testid="browser-codec-fallback-bar"
+          className="flex shrink-0 items-center justify-between gap-2 border-b border-zenshi-border bg-zenshi-card px-3 py-1.5 text-xs"
+        >
+          <span className="truncate text-zenshi-muted">
+            {isZh
+              ? "当前视频编码受内置内核限制，可切换至本机浏览器完整播放"
+              : "This media format is limited in the built-in kernel; open in your system browser for full playback."}
+          </span>
+          <div className="flex shrink-0 items-center gap-1">
+            <button
+              type="button"
+              onClick={() =>
+                void client.invoke("shell.openExternal", { url: localState.url })
+              }
+              className="inline-flex h-6 items-center rounded-md border border-zenshi-border bg-zenshi-bg px-2 text-[11px] font-medium text-zenshi-fg outline-none hover:bg-[var(--zenshi-hover)] focus-visible:ring-1 focus-visible:ring-zenshi-primary/40"
+            >
+              {isZh ? "系统浏览器打开" : "Open externally"}
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                void runAction({ action: "setEngine", engine: "cdp" })
+              }
+              className="inline-flex h-6 items-center rounded-md border border-zenshi-border bg-zenshi-bg px-2 text-[11px] font-medium text-zenshi-fg outline-none hover:bg-[var(--zenshi-hover)] focus-visible:ring-1 focus-visible:ring-zenshi-primary/40"
+            >
+              {isZh ? "切换 Chrome/Edge" : "Use Chrome/Edge"}
+            </button>
+            <button
+              type="button"
+              onClick={() => setDismissedCodecUrl(pageBaseUrl)}
+              aria-label={isZh ? "忽略" : "Dismiss"}
+              className="inline-flex h-6 w-6 items-center justify-center rounded-md text-zenshi-muted outline-none hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg focus-visible:ring-1 focus-visible:ring-zenshi-primary/40"
             >
               <X className="h-3 w-3" aria-hidden="true" />
             </button>

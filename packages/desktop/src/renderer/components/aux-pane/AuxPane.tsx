@@ -350,6 +350,9 @@ export function AuxPane(props: AuxPaneProps) {
   const [hasOpenedTerminals, setHasOpenedTerminals] = useState(
     () => activeTab === "terminals" || terminals.length > 0,
   );
+  const [hasOpenedBrowser, setHasOpenedBrowser] = useState(
+    () => activeTab === "browser" || Boolean(browserState && browserState.url !== "about:blank"),
+  );
 
   useEffect(() => {
     if (activeTab === "editor" || effectiveEditorFile) {
@@ -362,6 +365,12 @@ export function AuxPane(props: AuxPaneProps) {
       setHasOpenedTerminals(true);
     }
   }, [activeTab, terminals.length]);
+
+  useEffect(() => {
+    if (activeTab === "browser" || Boolean(browserState && browserState.url !== "about:blank")) {
+      setHasOpenedBrowser(true);
+    }
+  }, [activeTab, browserState]);
 
   const effectiveWidth = clampAuxPaneWidth(
     controlledWidth ?? internalWidth,
@@ -1352,14 +1361,6 @@ export function AuxPane(props: AuxPaneProps) {
                   onTasksChange={onBackgroundTasksChange}
                 />
               ) : null}
-              {activeTab === "browser" ? (
-                <BrowserTab
-                  client={client}
-                  browserState={browserState}
-                  onBrowserStateChange={onBrowserStateChange}
-                  onSubmitAnnotations={onSubmitBrowserAnnotations}
-                />
-              ) : null}
               {activeTab === "artifacts" ? (
                 <ArtifactsTab
                   key={activeSessionId ?? "none"}
@@ -1390,7 +1391,26 @@ export function AuxPane(props: AuxPaneProps) {
           </>
         )}
 
-        {/* Single Persistent Fiber Instances for Editor & Terminals (never unmounted when visiting Launcher) */}
+        {/* Single Persistent Fiber Instances for Editor, Terminals & Browser (never unmounted when switching tabs) */}
+        {hasOpenedBrowser ? (
+          <div
+            role={activeTab === "browser" ? "tabpanel" : undefined}
+            id={activeTab === "browser" ? "zenshi-aux-panel-browser" : undefined}
+            aria-labelledby={activeTab === "browser" ? "zenshi-aux-tab-browser" : undefined}
+            className={
+              activeTab === "browser"
+                ? "flex min-h-0 flex-1 flex-col overflow-hidden bg-zenshi-card"
+                : "hidden"
+            }
+          >
+            <BrowserTab
+              client={client}
+              browserState={browserState}
+              onBrowserStateChange={onBrowserStateChange}
+              onSubmitAnnotations={onSubmitBrowserAnnotations}
+            />
+          </div>
+        ) : null}
         {hasOpenedEditor ? (
           <div
             role={activeTab === "editor" ? "tabpanel" : undefined}

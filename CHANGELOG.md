@@ -3,6 +3,14 @@
 All notable changes to Zenshi are documented in this file.
 Full release downloads and platform installers are published on [GitHub Releases](https://github.com/Zenshi-dev/zenshi/releases).
 
+## [0.1.28] - 2027-01-01
+
+### Fixed
+- **Built-in Browser Console Noise Filtering & Local-Only Fault Banner:** Filtered known low-signal third-party console noise (`Permissions-Policy header`, `ResizeObserver loop`, `ERR_BLOCKED_BY_CLIENT`, internal Electron/DevTools/extension sources), parsed structured Electron 35 `console-message` metadata with token-redacted `sourceId` and `lineNumber`, expanded console history cap to 500 entries, ignored subframe (`!isMainFrame`) and aborted (`-3`, `-379`) `did-fail-load` events, cleared stale logs on top-level navigation/reload, and scoped the proactive warning banner strictly to local developer previews (`localhost` / `127.0.0.1` / `file:`). Agent browser tool responses now also filter third-party noise.
+- **Clean External User-Agent & Tab Keep-Alive:** Sanitized `Electron/` and `Zenshi/` tokens from the isolated `persist:zenshi-browser` session User-Agent and request headers so public sites see a standard Chromium identity; persisted `<BrowserTab>` across auxiliary tab switches to preserve live page/video state and banner dismissals.
+- **Browser Isolation, Popup Handling & On-Demand Debugger Lifecycle:** Applied least-privilege permission handlers on `persist:zenshi-browser`, intercepted live `<webview>` popups via `setWindowOpenHandler` to open in managed tabs instead of spawning unmanaged windows, and removed always-on CDP `debugger.attach` auto-acceptance of JS dialogs during normal browsing (detaching cleanly on teardown).
+- **System Browser Playback Fallback:** Detected proprietary media/codec/DRM playback failures on public video sites and surfaced a compact one-line bar offering one-click `Open externally` or `Use Chrome/Edge` (CDP) switching without bundling unlicensed codecs.
+
 ## [0.1.27] - 2027-01-01
 
 ### Fixed

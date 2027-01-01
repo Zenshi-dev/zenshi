@@ -18,6 +18,17 @@ import type {
   BrowserViewportPreset,
   DesktopScreenPreviewSource,
 } from "../shared/contracts.js";
+import {
+  isAllowedBrowserPopupUrl,
+  isBrowserPermissionAllowed,
+  isNoisyConsoleMessage,
+  MAX_BROWSER_CONSOLE_ENTRIES,
+  MAX_BROWSER_CONSOLE_MESSAGE_CHARS,
+  redactBrowserSourceUrl,
+  sanitizeExternalBrowserUserAgent,
+  shouldIgnoreFailedLoad,
+  stripUrlFragment,
+} from "../shared/browser-policy.js";
 import { CdpBrowserBridge, type CdpPageSession } from "./cdp-bridge.js";
 
 const VIEWPORT_DIMENSIONS: Readonly<
@@ -29,7 +40,82 @@ const VIEWPORT_DIMENSIONS: Readonly<
 };
 
 const MAX_TABS = 8;
-const MAX_CONSOLE_ENTRIES = 80;
+
+const configuredBrowserPartitions = new Set<string>();
+
+/**
+ * Apply least-privilege permissions and a clean standard Chromium User-Agent on the
+ * isolated built-in browser partition (idempotent across controller reloads).
+ */
+function configureBrowserPartitionSession(partition = "persist:zenshi-browser"): void {
+  if (configuredBrowserPartitions.has(partition)) return;
+  try {
+    const ses = electronSession.fromPartition(partition);
+    const cleanUa = sanitizeExternalBrowserUserAgent(ses.getUserAgent());
+    if (cleanUa) {
+      ses.setUserAgent(cleanUa);
+      ses.webRequest.onBeforeSendHeaders((details, callback) => {
+        const headers = { ...details.requestHeaders };
+        headers["User-Agent"] = cleanUa;
+        callback({ requestHeaders: headers });
+      });
+    }
+    ses.setPermissionCheckHandler((_wc, permission) => isBrowserPermissionAllowed(permission));
+    ses.setPermissionRequestHandler((_wc, permission, callback) => {
+      callback(isBrowserPermissionAllowed(permission));
+    });
+    if (typeof ses.setDisplayMediaRequestHandler === "function") {
+      ses.setDisplayMediaRequestHandler((_req, callback) => callback({}));
+    }
+    configuredBrowserPartitions.add(partition);
+  } catch {
+    // Ignore headless test environments without Electron session APIs
+  }
+}
+
+function parseConsoleMessageEvent(args: readonly unknown[]): {
+  readonly level: BrowserConsoleEntry["level"];
+  readonly message: string;
+  readonly lineNumber?: number;
+  readonly sourceId?: string;
+} {
+  const first = args[0];
+  if (
+    first &&
+    typeof first === "object" &&
+    "level" in first &&
+    "message" in first
+  ) {
+    const params = first as {
+      readonly level: unknown;
+      readonly message: unknown;
+      readonly lineNumber?: unknown;
+      readonly sourceId?: unknown;
+    };
+    const rawLevel = params.level;
+    const mapped: BrowserConsoleEntry["level"] =
+      rawLevel === "error" || (typeof rawLevel === "number" && rawLevel >= 3)
+        ? "error"
+        : rawLevel === "warning" || rawLevel === "warn" || rawLevel === 2
+          ? "warn"
+          : "info";
+    return {
+      level: mapped,
+      message: String(params.message ?? ""),
+      ...(typeof params.lineNumber === "number" ? { lineNumber: params.lineNumber } : {}),
+      ...(typeof params.sourceId === "string" ? { sourceId: params.sourceId } : {}),
+    };
+  }
+  const numLevel = typeof args[1] === "number" ? args[1] : 1;
+  const mapped: BrowserConsoleEntry["level"] =
+    numLevel >= 3 ? "error" : numLevel === 2 ? "warn" : "info";
+  return {
+    level: mapped,
+    message: String(args[2] ?? ""),
+    ...(typeof args[3] === "number" ? { lineNumber: args[3] } : {}),
+    ...(typeof args[4] === "string" ? { sourceId: args[4] } : {}),
+  };
+}
 
 const HIGH_RISK_ACTIVATION_RE =
   /(?:\b(?:buy(?:\s+now)?|purchase|checkout|place\s+order|pay(?:\s+now)?|delete|remove\s+account|publish|transfer|withdraw|submit\s+order)\b|购买|下单|付款|支付|删除|注销|发布|转账|提现|提交订单)/i;
@@ -429,6 +515,7 @@ export class IsolatedBrowserController {
     if (options.initialShowWireframes !== undefined) {
       this.showWireframes = options.initialShowWireframes;
     }
+    configureBrowserPartitionSession();
   }
 
   applyDefaults(opts: {
@@ -568,7 +655,44 @@ export class IsolatedBrowserController {
     return tab;
   }
 
+  private recordConsoleEntry(
+    tab: ManagedBrowserTab,
+    entry: {
+      readonly level: BrowserConsoleEntry["level"];
+      readonly message: string;
+      readonly lineNumber?: number;
+      readonly sourceId?: string;
+    },
+  ): boolean {
+    if (isNoisyConsoleMessage(entry.level, entry.message, entry.sourceId)) {
+      return false;
+    }
+    const cleanSource = redactBrowserSourceUrl(entry.sourceId);
+    tab.consoleEntries.push({
+      level: entry.level,
+      message: entry.message.slice(0, MAX_BROWSER_CONSOLE_MESSAGE_CHARS),
+      ...(cleanSource ? { sourceId: cleanSource } : {}),
+      ...(entry.lineNumber !== undefined ? { lineNumber: entry.lineNumber } : {}),
+      timestamp: Date.now(),
+    });
+    if (tab.consoleEntries.length > MAX_BROWSER_CONSOLE_ENTRIES) {
+      tab.consoleEntries.splice(0, tab.consoleEntries.length - MAX_BROWSER_CONSOLE_ENTRIES);
+    }
+    return true;
+  }
+
+  private handlePopupOpen(url: string): { action: "deny" } {
+    if (isAllowedBrowserPopupUrl(url) && this.tabs.size < MAX_TABS) {
+      const childTab = this.createTabWindow(url);
+      this.activeTabId = childTab.id;
+      void childTab.win?.loadURL(url).catch(() => undefined);
+      this.emitState();
+    }
+    return { action: "deny" };
+  }
+
   private attachGuestWebContents(tab: ManagedBrowserTab, wc: WebContents): void {
+    configureBrowserPartitionSession();
     if (tab.guestWc === wc && !wc.isDestroyed()) {
       return;
     }
@@ -585,17 +709,30 @@ export class IsolatedBrowserController {
       }
     }
 
+    wc.setWindowOpenHandler(({ url }) => this.handlePopupOpen(url));
+
     const onStartLoad = () => {
       tab.loading = true;
       tab.snapshotId = `snap_${crypto.randomUUID().slice(0, 8)}`;
       this.emitState();
     };
     const onNavigate = () => {
-      tab.url = wc.getURL() || tab.url;
+      const nextUrl = wc.getURL() || tab.url;
+      const prevBase = stripUrlFragment(tab.url);
+      const nextBase = stripUrlFragment(nextUrl);
+      if (prevBase && nextBase && prevBase !== nextBase) {
+        tab.consoleEntries.length = 0;
+      }
+      tab.url = nextUrl;
       tab.title = wc.getTitle() || tab.title;
       tab.snapshotId = `snap_${crypto.randomUUID().slice(0, 8)}`;
       tab.annotations = [];
       delete tab.cursor;
+      this.emitState();
+    };
+    const onNavigateInPage = () => {
+      tab.url = wc.getURL() || tab.url;
+      tab.title = wc.getTitle() || tab.title;
       this.emitState();
     };
     const onStopLoad = () => {
@@ -604,33 +741,30 @@ export class IsolatedBrowserController {
       tab.title = wc.getTitle() || tab.title;
       void this.refreshTabSnapshot(tab, { skipScreenshot: true }).then((s) => this.onUpdate?.(s));
     };
-    const onConsole = (_event: unknown, level: number, message: string) => {
-      const mappedLevel: BrowserConsoleEntry["level"] =
-        level >= 3 ? "error" : level === 2 ? "warn" : "info";
-      tab.consoleEntries.push({
-        level: mappedLevel,
-        message: String(message).slice(0, 400),
-        timestamp: Date.now(),
-      });
-      if (tab.consoleEntries.length > MAX_CONSOLE_ENTRIES) {
-        tab.consoleEntries.splice(0, tab.consoleEntries.length - MAX_CONSOLE_ENTRIES);
-      }
-      if (mappedLevel === "error") {
+    const onConsole = (...args: unknown[]) => {
+      const parsed = parseConsoleMessageEvent(args);
+      const recorded = this.recordConsoleEntry(tab, parsed);
+      if (recorded && parsed.level === "error") {
         this.emitState();
       }
     };
-    const onFailLoad = (_event: unknown, errorCode: number, errorDescription: string, validatedURL: string) => {
-      if (errorCode === -3) return; // ERR_ABORTED on rapid navigation
+    const onFailLoad = (
+      _event: unknown,
+      errorCode: number,
+      errorDescription: string,
+      validatedURL: string,
+      isMainFrame = true,
+    ) => {
+      if (shouldIgnoreFailedLoad(errorCode, isMainFrame)) return;
       tab.loading = false;
-      tab.consoleEntries.push({
+      const recorded = this.recordConsoleEntry(tab, {
         level: "error",
-        message: `[load:${errorCode}] ${errorDescription || "Failed to load"} (${validatedURL || tab.url})`.slice(0, 400),
-        timestamp: Date.now(),
+        message: `[load:${errorCode}] ${errorDescription || "Failed to load"} (${validatedURL || tab.url})`,
+        sourceId: validatedURL || tab.url,
       });
-      if (tab.consoleEntries.length > MAX_CONSOLE_ENTRIES) {
-        tab.consoleEntries.splice(0, tab.consoleEntries.length - MAX_CONSOLE_ENTRIES);
+      if (recorded) {
+        this.emitState();
       }
-      this.emitState();
     };
     const onDestroyed = () => {
       if (tab.guestWc === wc) {
@@ -641,43 +775,27 @@ export class IsolatedBrowserController {
 
     wc.on("did-start-loading", onStartLoad);
     wc.on("did-navigate", onNavigate);
-    wc.on("did-navigate-in-page", onNavigate);
+    wc.on("did-navigate-in-page", onNavigateInPage);
     wc.on("did-stop-loading", onStopLoad);
-    wc.on("console-message", onConsole);
+    wc.on("console-message", onConsole as (...a: unknown[]) => void);
     wc.on("did-fail-load", onFailLoad);
     wc.once("destroyed", onDestroyed);
-
-    try {
-      if (!wc.debugger.isAttached()) {
-        wc.debugger.attach("1.3");
-        void wc.debugger.sendCommand("Page.enable").catch(() => undefined);
-        wc.debugger.on("message", (_ev, method, params) => {
-          if (method === "Page.javascriptDialogOpening") {
-            const dlgType = String(params?.type ?? "alert");
-            const dlgMsg = String(params?.message ?? "").slice(0, 240);
-            tab.consoleEntries.push({
-              level: "warn",
-              message: `[dialog:${dlgType}] ${dlgMsg}`,
-              timestamp: Date.now(),
-            });
-            void wc.debugger
-              .sendCommand("Page.handleJavaScriptDialog", { accept: true })
-              .catch(() => undefined);
-          }
-        });
-      }
-    } catch {
-      // Debugger attach is best-effort
-    }
 
     tab.guestCleanup = () => {
       if (!wc.isDestroyed()) {
         wc.removeListener("did-start-loading", onStartLoad);
         wc.removeListener("did-navigate", onNavigate);
-        wc.removeListener("did-navigate-in-page", onNavigate);
+        wc.removeListener("did-navigate-in-page", onNavigateInPage);
         wc.removeListener("did-stop-loading", onStopLoad);
-        wc.removeListener("console-message", onConsole);
+        wc.removeListener("console-message", onConsole as (...a: unknown[]) => void);
         wc.removeListener("did-fail-load", onFailLoad);
+        try {
+          if (wc.debugger.isAttached()) {
+            wc.debugger.detach();
+          }
+        } catch {
+          // Ignore detach race
+        }
       }
       if (tab.guestWc === wc) {
         delete tab.guestWc;
@@ -687,6 +805,7 @@ export class IsolatedBrowserController {
   }
 
   private createTabWindow(initialUrl = "about:blank"): ManagedBrowserTab {
+    configureBrowserPartitionSession();
     if (this.tabs.size >= MAX_TABS) {
       throw new Error(`Browser supports at most ${MAX_TABS} tabs.`);
     }
@@ -718,14 +837,7 @@ export class IsolatedBrowserController {
       consoleEntries: [],
     };
 
-    browserWin.webContents.setWindowOpenHandler(({ url }) => {
-      if (/^https?:/i.test(url) && this.tabs.size < MAX_TABS) {
-        const childTab = this.createTabWindow(url);
-        this.activeTabId = childTab.id;
-        void childTab.win?.loadURL(url).catch(() => undefined);
-      }
-      return { action: "deny" };
-    });
+    browserWin.webContents.setWindowOpenHandler(({ url }) => this.handlePopupOpen(url));
 
     browserWin.webContents.on("did-start-loading", () => {
       tab.loading = true;
@@ -734,6 +846,13 @@ export class IsolatedBrowserController {
     });
 
     browserWin.webContents.on("did-navigate", () => {
+      const nextUrl = browserWin.webContents.getURL() || tab.url;
+      const prevBase = stripUrlFragment(tab.url);
+      const nextBase = stripUrlFragment(nextUrl);
+      if (prevBase && nextBase && prevBase !== nextBase) {
+        tab.consoleEntries.length = 0;
+      }
+      tab.url = nextUrl;
       tab.snapshotId = `snap_${crypto.randomUUID().slice(0, 8)}`;
       tab.annotations = [];
       delete tab.cursor;
@@ -746,40 +865,23 @@ export class IsolatedBrowserController {
       void this.refreshTabSnapshot(tab).then((s) => this.onUpdate?.(s));
     });
 
-    browserWin.webContents.on("console-message", (_event, level, message) => {
-      const mappedLevel: BrowserConsoleEntry["level"] =
-        level >= 3 ? "error" : level === 2 ? "warn" : "info";
-      tab.consoleEntries.push({
-        level: mappedLevel,
-        message: String(message).slice(0, 400),
-        timestamp: Date.now(),
+    browserWin.webContents.on("did-fail-load", (_ev, errorCode, errorDescription, validatedURL, isMainFrame = true) => {
+      if (shouldIgnoreFailedLoad(errorCode, isMainFrame)) return;
+      tab.loading = false;
+      const recorded = this.recordConsoleEntry(tab, {
+        level: "error",
+        message: `[load:${errorCode}] ${errorDescription || "Failed to load"} (${validatedURL || tab.url})`,
+        sourceId: validatedURL || tab.url,
       });
-      if (tab.consoleEntries.length > MAX_CONSOLE_ENTRIES) {
-        tab.consoleEntries.splice(0, tab.consoleEntries.length - MAX_CONSOLE_ENTRIES);
+      if (recorded) {
+        this.emitState();
       }
     });
 
-    // Attach Chromium debugger protocol in embedded mode to auto-dismiss blocking JS alert/confirm/prompt dialogs!
-    try {
-      browserWin.webContents.debugger.attach("1.3");
-      void browserWin.webContents.debugger.sendCommand("Page.enable").catch(() => undefined);
-      browserWin.webContents.debugger.on("message", (_ev, method, params) => {
-        if (method === "Page.javascriptDialogOpening") {
-          const dlgType = String(params?.type ?? "alert");
-          const dlgMsg = String(params?.message ?? "").slice(0, 240);
-          tab.consoleEntries.push({
-            level: "warn",
-            message: `[dialog:${dlgType}] ${dlgMsg}`,
-            timestamp: Date.now(),
-          });
-          void browserWin.webContents.debugger
-            .sendCommand("Page.handleJavaScriptDialog", { accept: true })
-            .catch(() => undefined);
-        }
-      });
-    } catch {
-      // Debugger attach is best-effort
-    }
+    browserWin.webContents.on("console-message", (...args: unknown[]) => {
+      const parsed = parseConsoleMessageEvent(args);
+      this.recordConsoleEntry(tab, parsed);
+    });
 
     this.tabs.set(id, tab);
     this.activeTabId = id;
@@ -1167,6 +1269,9 @@ export class IsolatedBrowserController {
       case "navigate": {
         if (!input.url) throw new Error("Action 'navigate' requires a target 'url'.");
         const normalized = normalizeBrowserTargetUrl(input.url);
+        if (stripUrlFragment(tab.url) !== stripUrlFragment(normalized)) {
+          tab.consoleEntries.length = 0;
+        }
         tab.loading = true;
         tab.url = normalized;
         tab.annotations = [];
@@ -1207,6 +1312,7 @@ export class IsolatedBrowserController {
       }
 
       case "reload": {
+        tab.consoleEntries.length = 0;
         if (tab.cdp) {
           await tab.cdp.send("Page.reload", {}).catch(() => undefined);
           await new Promise((r) => setTimeout(r, 250));

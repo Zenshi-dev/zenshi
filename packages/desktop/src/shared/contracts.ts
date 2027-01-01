@@ -1007,6 +1007,8 @@ export type BrowserEngineMode = "embedded" | "cdp";
 export interface BrowserConsoleEntry {
   readonly level: "info" | "warn" | "error";
   readonly message: string;
+  readonly sourceId?: string;
+  readonly lineNumber?: number;
   readonly timestamp: number;
 }
 

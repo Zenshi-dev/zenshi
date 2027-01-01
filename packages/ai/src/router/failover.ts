@@ -22,6 +22,11 @@ import {
 import { parseSseStream } from "../sse.js";
 import type { RouteTelemetryBus } from "../telemetry.js";
 import { getTranslator } from "../translators/index.js";
+import {
+  classifyResponsesPersistentReject,
+  hasClientClockTool,
+  type ResponsesDecodeStreamContext,
+} from "../translators/openai-responses.js";
 import { UPSTREAM_GRAMMAR_FAULT_RE } from "../translators/types.js";
 import {
   parseRetryAfterMs,
@@ -706,6 +711,11 @@ export async function* executeWithFailover(
   const MAX_COMPACTIONS_PER_REQ = 2;
   const triedKeysByEndpoint = new Map<string, Set<string>>();
   const compatFallbackUsed = new Set<string>();
+  const omitBackgroundUsed = new Set<string>();
+  const clientClockUsed = new Set<string>();
+  const hasCallerClientClockTool = hasClientClockTool(request.tools);
+  const isUsingClientClockForEndpoint = (endpointId: string): boolean =>
+    request.persistentReasoningMode === "client-clock" || clientClockUsed.has(endpointId);
 
   const estimateReservationUsd = (endpoint: ModelEndpoint): number => {
     if (
@@ -909,12 +919,19 @@ export async function* executeWithFailover(
                 isGeminiOAuthToken(runtimeAuth.apiKey, endpoint.billing))
             ? { "x-zenshi-auth-mode": "oauth" }
             : undefined;
-      const compatHeader = compatFallbackUsed.has(endpoint.id)
-        ? { "x-zenshi-compat-fallback": "1" }
-        : undefined;
+      const compatHeaders: Record<string, string> = {};
+      if (compatFallbackUsed.has(endpoint.id)) {
+        compatHeaders["x-zenshi-compat-fallback"] = "1";
+      }
+      if (omitBackgroundUsed.has(endpoint.id)) {
+        compatHeaders["x-zenshi-compat-omit-background"] = "1";
+      }
+      if (clientClockUsed.has(endpoint.id)) {
+        compatHeaders["x-zenshi-compat-client-clock"] = "1";
+      }
       const mergedHeaders =
-        runtimeAuth.headers || explicitAuthHeader || compatHeader
-          ? { ...runtimeAuth.headers, ...explicitAuthHeader, ...compatHeader }
+        runtimeAuth.headers || explicitAuthHeader || Object.keys(compatHeaders).length > 0
+          ? { ...runtimeAuth.headers, ...explicitAuthHeader, ...compatHeaders }
           : undefined;
       const outboundReq = translator.encodeRequest(
         { ...sanitizedReq, stream: true },
@@ -994,9 +1011,21 @@ export async function* executeWithFailover(
         attemptError = classifyHttpFailure(response.status, bodyText, response.headers, responseNow);
       } else {
         const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
-        const decodeCtx = {
+        const decodeCtx: ResponsesDecodeStreamContext = {
           model: endpoint.model,
           ...(endpoint.pricing !== undefined ? { pricing: endpoint.pricing } : {}),
+          ...(endpoint.dialect === "openai-responses" &&
+          sanitizedReq.persistentReasoning &&
+          !isUsingClientClockForEndpoint(endpoint.id)
+            ? {
+                persistentReasoning: true,
+                baseUrl: runtimeAuth.baseUrl,
+                ...(runtimeAuth.apiKey !== undefined ? { apiKey: runtimeAuth.apiKey } : {}),
+                ...(mergedHeaders !== undefined ? { headers: mergedHeaders } : {}),
+                fetchImpl: endpointFetch,
+                signal: attemptController.signal,
+              }
+            : {}),
         };
 
         let eventStream: AsyncIterable<StreamEvent>;
@@ -1197,11 +1226,73 @@ export async function* executeWithFailover(
         });
       }
 
-      // 0. Automatic compatibility retry on the same endpoint (strips optional beta /
-      //    output_config / prompt_cache_key / stream_options / max_completion_tokens / strict
-      //    schema extensions on HTTP 400 rejects or mid-stream upstream grammar compiler crashes).
+      // 0a. Targeted OpenAI Responses persistent reasoning compatibility transitions.
+      //     Never blindly resend a rejected `background` or hosted `clock` parameter.
+      const persistentReject =
+        !hasCommittedOutput &&
+        endpoint.dialect === "openai-responses" &&
+        request.persistentReasoning &&
+        !isUsingClientClockForEndpoint(endpoint.id)
+          ? classifyResponsesPersistentReject(attemptError)
+          : null;
+
+      if (persistentReject === "background" && !omitBackgroundUsed.has(endpoint.id)) {
+        omitBackgroundUsed.add(endpoint.id);
+        telemetry.emit("route:hop", {
+          reqId,
+          fromNode: endpoint.id,
+          toNode: endpoint.id,
+          reason: "compat_retry:omit_background",
+          ...(attemptError.statusCode !== undefined ? { statusCode: attemptError.statusCode } : {}),
+          timestamp: pool.now(),
+        });
+        attemptIdx -= 1;
+        continue;
+      }
+
+      if (persistentReject === "hosted_clock" || persistentReject === "persistent_param") {
+        const mode = request.persistentReasoningMode ?? "auto";
+        if (
+          mode === "auto" &&
+          hasCallerClientClockTool &&
+          !clientClockUsed.has(endpoint.id)
+        ) {
+          clientClockUsed.add(endpoint.id);
+          telemetry.emit("route:hop", {
+            reqId,
+            fromNode: endpoint.id,
+            toNode: endpoint.id,
+            reason: "compat_retry:client_clock_persistent",
+            ...(attemptError.statusCode !== undefined ? { statusCode: attemptError.statusCode } : {}),
+            timestamp: pool.now(),
+          });
+          attemptIdx -= 1;
+          continue;
+        }
+        const unsupportedErr: StreamErrorInfo = {
+          code: "UNSUPPORTED_PERSISTENT_MODE",
+          message:
+            mode === "hosted"
+              ? `Endpoint "${endpoint.id}" rejected hosted persistent reasoning (${persistentReject}: ${attemptError.message}). Disable persistentReasoning or set persistentReasoningMode to "client-clock".`
+              : `Endpoint "${endpoint.id}" rejected hosted persistent reasoning (${persistentReject}: ${attemptError.message}) and no client clock sleep tool ("clock_sleep") is registered. Register "clock_sleep", set persistentReasoningMode to "client-clock", or disable persistentReasoning.`,
+          ...(attemptError.statusCode !== undefined ? { statusCode: attemptError.statusCode } : {}),
+          retryable: false,
+        };
+        telemetry.emit("route:error", {
+          reqId,
+          error: unsupportedErr.message,
+          timestamp: pool.now(),
+        });
+        yield { type: "error", error: unsupportedErr };
+        return;
+      }
+
+      // 0b. Automatic compatibility retry on the same endpoint (strips optional beta /
+      //     output_config / prompt_cache_key / stream_options / max_completion_tokens / strict
+      //     schema extensions on HTTP 400 rejects or mid-stream upstream grammar compiler crashes).
       if (
         !hasCommittedOutput &&
+        persistentReject === null &&
         !compatFallbackUsed.has(endpoint.id) &&
         isCompatPayloadReject(attemptError)
       ) {

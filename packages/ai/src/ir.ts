@@ -14,6 +14,8 @@ export type ProtocolDialect =
 
 export type ReasoningEffort = "none" | "low" | "medium" | "high" | "xhigh" | "max";
 
+export type PersistentReasoningMode = "auto" | "hosted" | "client-clock";
+
 export type MessageRole = "system" | "user" | "assistant" | "tool";
 
 export interface CacheControl {
@@ -127,13 +129,25 @@ export interface GenerationRequest {
   readonly reasoningBudgetTokens?: number;
   /**
    * Enable protocol-adaptive persistent/continuous reasoning:
-   * - OpenAI Responses API: omits `reasoning.effort`, sets `background: true`,
-   *   `reasoning.experimental.persistent`, and injects the hosted `clock` tool.
-   * - DeepSeek / Chat / Anthropic / Gemini: maximizes thinking depth and preserves
-   *   interleaved multi-turn reasoning traces (`reasoning_content` passback).
+   * - OpenAI Responses API:
+   *   - `"auto"` (default when omitted): starts with hosted `background: true`,
+   *     `reasoning.experimental.persistent`, and hosted `{ type: "clock" }`. On HTTP 400
+   *     rejection of `background`, retries once omitting `background`. On HTTP 400 rejection
+   *     of hosted `clock` or `reasoning.experimental.persistent`, transitions to client-clock
+   *     mode only when a client `clock_sleep`/`sleep` tool is present (otherwise fails loudly
+   *     with `UNSUPPORTED_PERSISTENT_MODE`).
+   *   - `"hosted"`: strictly uses hosted persistent reasoning; omits `background` if rejected,
+   *     and fails loudly with `UNSUPPORTED_PERSISTENT_MODE` if hosted `clock` or
+   *     `reasoning.experimental.persistent` is rejected.
+   *   - `"client-clock"`: uses foreground streaming with reasoning effort, a developer
+   *     deadline message, and the client `clock_sleep` function tool from the first request.
+   * - Chat / Anthropic / Gemini: maximizes thinking depth and preserves interleaved
+   *   multi-turn reasoning traces.
    */
   readonly persistentReasoning?: boolean;
-  /** Optional deadline string for OpenAI Responses persistent reasoning (default `"24h"`). */
+  /** Mode selection for OpenAI Responses persistent reasoning (default `"auto"`). */
+  readonly persistentReasoningMode?: PersistentReasoningMode;
+  /** Optional deadline string (e.g. `"24h"`, `"30m"`, ISO timestamp) for persistent reasoning (default `"24h"`). */
   readonly persistentReasoningDeadline?: string;
   /** Enable automatic prompt prefix cache breakpoints where supported. Default: true. */
   readonly enablePromptCache?: boolean;

@@ -837,5 +837,11 @@ const messages: Readonly<Record<string, string>> = Object.freeze({
   "swarm.concurrency.hint": "留空或填 0 為不限，觸發 429 自動退避。",
   "swarm.concurrency.save": "套用",
   "swarm.concurrency.openSettings": "前往設定",
+  "composer.favorites.title": "常用指令與模式",
+  "composer.favorites.empty": "勾選固定常用 / 指令",
+  "composer.favorites.manage": "管理",
+  "composer.favorites.done": "完成",
+  "composer.favorites.pin": "固定",
+  "composer.favorites.unpin": "取消固定",
 });
 export default messages;

@@ -1,4 +1,5 @@
 import type {
+  PersistentReasoningMode,
   ReasoningEffort,
   RouteTelemetryBus,
   RoutingGroup,
@@ -114,6 +115,8 @@ export interface ZenshiAgentOptions {
   readonly temperature?: number;
   readonly reasoningEffort?: ReasoningEffort;
   readonly persistentReasoning?: boolean;
+  readonly persistentReasoningMode?: PersistentReasoningMode;
+  readonly persistentReasoningDeadline?: string;
   readonly contextWindow?: number;
   readonly reserveTokens?: number;
   readonly keepRecentTokens?: number;
@@ -178,6 +181,8 @@ export class ZenshiAgent {
   readonly #temperature?: number;
   #reasoningEffort?: ReasoningEffort;
   #persistentReasoning: boolean;
+  #persistentReasoningMode?: PersistentReasoningMode;
+  #persistentReasoningDeadline?: string;
   #contextWindow?: number;
   readonly #reserveTokens?: number;
   readonly #keepRecentTokens?: number;
@@ -235,6 +240,8 @@ export class ZenshiAgent {
     this.#temperature = options.temperature;
     this.#reasoningEffort = options.reasoningEffort;
     this.#persistentReasoning = Boolean(options.persistentReasoning);
+    this.#persistentReasoningMode = options.persistentReasoningMode;
+    this.#persistentReasoningDeadline = options.persistentReasoningDeadline;
     this.#contextWindow = options.contextWindow;
     this.#reserveTokens = options.reserveTokens;
     this.#keepRecentTokens = options.keepRecentTokens;
@@ -297,6 +304,26 @@ export class ZenshiAgent {
   /** Enable or disable persistent/continuous reasoning dynamically. */
   setPersistentReasoning(enabled: boolean): void {
     this.#persistentReasoning = enabled;
+  }
+
+  /** Active persistent reasoning mode override (`"auto" | "hosted" | "client-clock"`). */
+  get persistentReasoningMode(): PersistentReasoningMode | undefined {
+    return this.#persistentReasoningMode;
+  }
+
+  /** Update persistent reasoning mode dynamically. */
+  setPersistentReasoningMode(mode: PersistentReasoningMode | undefined): void {
+    this.#persistentReasoningMode = mode;
+  }
+
+  /** Active persistent reasoning deadline string (e.g. `"24h"`). */
+  get persistentReasoningDeadline(): string | undefined {
+    return this.#persistentReasoningDeadline;
+  }
+
+  /** Update persistent reasoning deadline dynamically. */
+  setPersistentReasoningDeadline(deadline: string | undefined): void {
+    this.#persistentReasoningDeadline = deadline;
   }
 
   /** Frozen stable system prefix snapshot (byte-identical across turns). */
@@ -613,6 +640,12 @@ export class ZenshiAgent {
         ...(this.#temperature !== undefined ? { temperature: this.#temperature } : {}),
         ...(this.#reasoningEffort !== undefined ? { reasoningEffort: this.#reasoningEffort } : {}),
         ...(this.#persistentReasoning ? { persistentReasoning: true } : {}),
+        ...(this.#persistentReasoning && this.#persistentReasoningMode !== undefined
+          ? { persistentReasoningMode: this.#persistentReasoningMode }
+          : {}),
+        ...(this.#persistentReasoning && this.#persistentReasoningDeadline !== undefined
+          ? { persistentReasoningDeadline: this.#persistentReasoningDeadline }
+          : {}),
         ...(this.#contextWindow !== undefined ? { contextWindow: this.#contextWindow } : {}),
         ...(this.#reserveTokens !== undefined ? { reserveTokens: this.#reserveTokens } : {}),
         ...(this.#keepRecentTokens !== undefined ? { keepRecentTokens: this.#keepRecentTokens } : {}),

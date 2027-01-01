@@ -5,6 +5,7 @@ import {
   ArrowUp,
   AtSign,
   BookOpen,
+  Bookmark,
   Check,
   ChevronDown,
   Code2,
@@ -715,6 +716,56 @@ interface PluginComposerActionItem {
 
 const PINNED_COMPOSER_ACTIONS_KEY = "zenshi.pinnedComposerActions";
 
+export const FAVORITE_COMMANDS_STORAGE_KEY = "zenshi.composer.favoriteCommands.v1";
+
+/**
+ * Deduplicate, trim, and keep valid `/command` entries while preserving order.
+ */
+export function normalizeFavoriteCommands(input: unknown): string[] {
+  if (!Array.isArray(input)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of input) {
+    if (typeof item !== "string") continue;
+    const name = item.trim();
+    if (!name.startsWith("/") || name.length < 2 || seen.has(name)) continue;
+    seen.add(name);
+    out.push(name);
+  }
+  return out;
+}
+
+export function loadFavoriteCommands(): string[] {
+  if (typeof window === "undefined") return [];
+  try {
+    const raw = window.localStorage.getItem(FAVORITE_COMMANDS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as unknown;
+    return normalizeFavoriteCommands(parsed);
+  } catch {
+    return [];
+  }
+}
+
+export function saveFavoriteCommands(commands: readonly string[]): void {
+  if (typeof window === "undefined") return;
+  try {
+    const normalized = normalizeFavoriteCommands(commands);
+    window.localStorage.setItem(FAVORITE_COMMANDS_STORAGE_KEY, JSON.stringify(normalized));
+  } catch {
+    // Ignore storage quota or sandbox errors
+  }
+}
+
+export function toggleFavoriteCommand(list: readonly string[], name: string): string[] {
+  const normalized = normalizeFavoriteCommands(list);
+  const trimmed = name.trim();
+  if (!trimmed.startsWith("/") || trimmed.length < 2) return normalized;
+  return normalized.includes(trimmed)
+    ? normalized.filter((item) => item !== trimmed)
+    : [...normalized, trimmed];
+}
+
 function readPinnedActionOverrides(): Record<string, boolean> {
   if (typeof window === "undefined") return {};
   try {
@@ -1288,8 +1339,12 @@ export function Composer({
   const [voiceOverlayMode, setVoiceOverlayMode] = useState<"inline" | "stage">("inline");
   const voiceAutoSendRef = useRef(false);
   const [openMenu, setOpenMenu] = useState<
-    "env" | "project" | "model" | "permissions" | "context" | "add-context" | null
+    "env" | "project" | "model" | "permissions" | "context" | "add-context" | "favorites" | null
   >(null);
+  const [favoriteCommandNames, setFavoriteCommandNames] = useState<string[]>(() =>
+    loadFavoriteCommands(),
+  );
+  const [favoritesManaging, setFavoritesManaging] = useState(false);
   const [mcpResources, setMcpResources] = useState<
     readonly {
       readonly server: string;
@@ -1448,6 +1503,30 @@ export function Composer({
   }, [previewAttachment, closeAttachmentModal]);
 
   const effectiveCommands = slashCommands.length > 0 ? slashCommands : DEFAULT_SLASH_COMMANDS;
+
+  const favoriteCommands = useMemo(() => {
+    const byName = new Map<string, SlashCommandItem>();
+    for (const cmd of effectiveCommands) byName.set(cmd.name, cmd);
+    const out: SlashCommandItem[] = [];
+    for (const name of favoriteCommandNames) {
+      const cmd = byName.get(name);
+      if (cmd) out.push(cmd);
+    }
+    return out;
+  }, [effectiveCommands, favoriteCommandNames]);
+
+  const favoriteCommandSet = useMemo(
+    () => new Set(favoriteCommandNames),
+    [favoriteCommandNames],
+  );
+
+  const handleToggleFavoriteCommand = useCallback((name: string) => {
+    setFavoriteCommandNames((prev) => {
+      const next = toggleFavoriteCommand(prev, name);
+      saveFavoriteCommands(next);
+      return next;
+    });
+  }, []);
 
   const slashMatch = useMemo(
     () => (popoverDismissed ? null : detectSlashQuery(draftText, caretPos)),
@@ -1608,9 +1687,27 @@ export function Composer({
     });
   };
 
-  const applySlashSelection = (cmd: SlashCommandItem) => {
-    if (!slashMatch) return;
-    const next = applyTokenReplacement(draftText, slashMatch, cmd.name);
+  const insertSlashCommand = (cmd: SlashCommandItem, matchOverride?: TokenTriggerMatch | null) => {
+    const activeMatch = matchOverride ?? slashMatch;
+    let next: { readonly text: string; readonly caretPosition: number };
+    if (activeMatch) {
+      next = applyTokenReplacement(draftText, activeMatch, cmd.name);
+    } else if (draftText.trim().length === 0) {
+      next = { text: `${cmd.name} `, caretPosition: cmd.name.length + 1 };
+    } else {
+      const pos = Math.max(0, Math.min(caretPos, draftText.length));
+      const before = draftText.slice(0, pos);
+      const after = draftText.slice(pos);
+      const needsLeadingSpace = before.length > 0 && !/\s$/.test(before);
+      const prefix = needsLeadingSpace ? " " : "";
+      const needsTrailingSpace = after.length === 0 || !after.startsWith(" ");
+      const suffix = needsTrailingSpace ? " " : "";
+      const inserted = `${prefix}${cmd.name}${suffix}`;
+      next = {
+        text: `${before}${inserted}${after}`,
+        caretPosition: before.length + inserted.length,
+      };
+    }
     commitDraftImmediate(next.text);
     setCaretPos(next.caretPosition);
     setPopoverDismissed(false);
@@ -1621,6 +1718,11 @@ export function Composer({
         el.setSelectionRange(next.caretPosition, next.caretPosition);
       }
     });
+  };
+
+  const applySlashSelection = (cmd: SlashCommandItem) => {
+    if (!slashMatch) return;
+    insertSlashCommand(cmd, slashMatch);
   };
 
   const applyMentionSelection = (candidate: ContextMentionCandidate) => {
@@ -3094,6 +3196,152 @@ export function Composer({
                       onClose={() => setOpenMenu(null)}
                       effortLabelFor={effortBadgeFor}
                     />
+                  ) : null}
+                </div>
+
+                {/* Favorite Slash Commands & Modes Quick-Access */}
+                <div className="relative">
+                  <button
+                    type="button"
+                    data-testid="composer-favorites-button"
+                    aria-label={t("composer.favorites.title")}
+                    title={t("composer.favorites.title")}
+                    aria-expanded={openMenu === "favorites"}
+                    onClick={() => {
+                      setFavoritesManaging(false);
+                      setOpenMenu((m) => (m === "favorites" ? null : "favorites"));
+                    }}
+                    className={`inline-flex h-7 w-7 items-center justify-center rounded-full outline-none transition-colors duration-150 ease-out focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none ${
+                      openMenu === "favorites"
+                        ? "bg-[var(--zenshi-fill-muted)] text-zenshi-fg"
+                        : "text-zenshi-muted hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg"
+                    }`}
+                  >
+                    <Bookmark className="h-3.5 w-3.5" aria-hidden="true" />
+                  </button>
+
+                  {openMenu === "favorites" ? (
+                    <div
+                      role="dialog"
+                      data-testid="composer-favorites-popover"
+                      aria-label={t("composer.favorites.title")}
+                      className="absolute bottom-full left-0 z-40 mb-2 w-72 rounded-xl border border-zenshi-border-strong bg-zenshi-card p-1.5 text-xs"
+                      style={{ boxShadow: "var(--zenshi-shadow-md)" }}
+                    >
+                      <div className="flex items-center justify-between gap-2 px-2 pt-1 pb-1.5">
+                        <span className="text-[11px] font-medium text-zenshi-muted">
+                          {t("composer.favorites.title")}
+                        </span>
+                        {favoriteCommands.length > 0 ? (
+                          <button
+                            type="button"
+                            data-testid="composer-favorites-manage-toggle"
+                            onClick={() => setFavoritesManaging((v) => !v)}
+                            className="rounded-md px-1.5 py-0.5 text-[11px] font-medium text-zenshi-muted outline-none transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none"
+                          >
+                            {favoritesManaging
+                              ? t("composer.favorites.done")
+                              : t("composer.favorites.manage")}
+                          </button>
+                        ) : null}
+                      </div>
+
+                      {favoriteCommands.length > 0 ? (
+                        <div className="flex max-h-52 flex-col gap-0.5 overflow-y-auto">
+                          {favoriteCommands.map((cmd) => (
+                            <div
+                              key={cmd.name}
+                              className="group flex items-center gap-0.5 rounded-md hover:bg-[var(--zenshi-hover)]"
+                            >
+                              <button
+                                type="button"
+                                data-testid={`composer-favorite-item-${cmd.name.slice(1)}`}
+                                onClick={() => {
+                                  setOpenMenu(null);
+                                  insertSlashCommand(cmd);
+                                }}
+                                className="flex h-8 min-w-0 flex-1 items-center gap-2 rounded-md px-2 text-left text-zenshi-fg outline-none transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none"
+                              >
+                                <span className="shrink-0 font-mono text-xs font-medium text-zenshi-fg">
+                                  {cmd.name}
+                                </span>
+                                <span className="truncate text-[11px] text-zenshi-muted">
+                                  {locale.startsWith("zh")
+                                    ? (SLASH_DESCRIPTIONS_ZH[cmd.name] ?? cmd.description)
+                                    : cmd.description}
+                                </span>
+                              </button>
+                              <button
+                                type="button"
+                                data-testid={`composer-favorite-unpin-${cmd.name.slice(1)}`}
+                                aria-label={t("composer.favorites.unpin")}
+                                title={t("composer.favorites.unpin")}
+                                onClick={(ev) => {
+                                  ev.stopPropagation();
+                                  handleToggleFavoriteCommand(cmd.name);
+                                }}
+                                className="mr-0.5 inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-zenshi-muted opacity-0 outline-none transition-opacity duration-150 hover:bg-[var(--zenshi-fill-subtle)] hover:text-zenshi-fg focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--zenshi-focus-ring)] group-hover:opacity-100 group-focus-within:opacity-100 motion-reduce:transition-none"
+                              >
+                                <X className="h-3 w-3" aria-hidden="true" />
+                              </button>
+                            </div>
+                          ))}
+                        </div>
+                      ) : (
+                        <div className="px-2 pb-1.5 text-[11px] text-zenshi-muted">
+                          {t("composer.favorites.empty")}
+                        </div>
+                      )}
+
+                      {favoriteCommands.length === 0 || favoritesManaging ? (
+                        <div
+                          className={`flex max-h-56 flex-col gap-0.5 overflow-y-auto ${
+                            favoriteCommands.length > 0
+                              ? "mt-1.5 border-t border-zenshi-border pt-1.5"
+                              : ""
+                          }`}
+                        >
+                          {effectiveCommands.map((cmd) => {
+                            const pinned = favoriteCommandSet.has(cmd.name);
+                            return (
+                              <button
+                                key={cmd.name}
+                                type="button"
+                                role="checkbox"
+                                aria-checked={pinned}
+                                data-testid={`composer-favorite-toggle-${cmd.name.slice(1)}`}
+                                aria-label={`${
+                                  pinned
+                                    ? t("composer.favorites.unpin")
+                                    : t("composer.favorites.pin")
+                                } ${cmd.name}`}
+                                onClick={() => handleToggleFavoriteCommand(cmd.name)}
+                                className="flex h-8 w-full items-center gap-2 rounded-md px-2 text-left text-zenshi-fg outline-none transition-colors duration-150 hover:bg-[var(--zenshi-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none"
+                              >
+                                <span
+                                  className={`inline-flex h-4 w-4 shrink-0 items-center justify-center rounded border transition-colors duration-150 ${
+                                    pinned
+                                      ? "border-zenshi-fg bg-zenshi-fg text-zenshi-card"
+                                      : "border-zenshi-border-strong bg-transparent text-transparent"
+                                  }`}
+                                  aria-hidden="true"
+                                >
+                                  <Check className="h-2.5 w-2.5 stroke-[2.5]" />
+                                </span>
+                                <span className="shrink-0 font-mono text-xs font-medium text-zenshi-fg">
+                                  {cmd.name}
+                                </span>
+                                <span className="truncate text-[11px] text-zenshi-muted">
+                                  {locale.startsWith("zh")
+                                    ? (SLASH_DESCRIPTIONS_ZH[cmd.name] ?? cmd.description)
+                                    : cmd.description}
+                                </span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      ) : null}
+                    </div>
                   ) : null}
                 </div>
 

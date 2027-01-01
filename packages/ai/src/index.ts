@@ -31,6 +31,7 @@ export {
   type Message,
   type MessageRole,
   type ModelPricing,
+  type PersistentReasoningMode,
   type ProtocolDialect,
   type ReasoningEffort,
   type RouteSelectedEvent,
@@ -78,6 +79,18 @@ export {
   type OutboundHttpRequest,
   type ProtocolTranslator,
 } from "./translators/index.js";
+export {
+  CLIENT_CLOCK_SLEEP_TOOL_DEF,
+  CLIENT_CLOCK_SLEEP_TOOL_NAME,
+  classifyResponsesPersistentReject,
+  hasClientClockTool,
+  parsePersistentDeadlineMs,
+  pollBackgroundResponse,
+  retrieveOpenAIResponse,
+  type PollBackgroundResponseOptions,
+  type ResponsesDecodeStreamContext,
+  type ResponsesPersistentRejectKind,
+} from "./translators/openai-responses.js";
 export {
   createThinkTagStreamSplitter,
   type ThinkTagSplitChunk,

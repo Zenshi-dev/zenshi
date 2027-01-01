@@ -837,5 +837,11 @@ const messages: Readonly<Record<string, string>> = Object.freeze({
   "swarm.concurrency.hint": "0 or blank = unlimited. 429 backoff stays active.",
   "swarm.concurrency.save": "Apply",
   "swarm.concurrency.openSettings": "Settings",
+  "composer.favorites.title": "Favorite commands",
+  "composer.favorites.empty": "Pin frequent / commands here",
+  "composer.favorites.manage": "Manage",
+  "composer.favorites.done": "Done",
+  "composer.favorites.pin": "Pin",
+  "composer.favorites.unpin": "Unpin",
 });
 export default messages;

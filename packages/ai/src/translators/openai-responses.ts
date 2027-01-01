@@ -18,6 +18,7 @@ import {
   type GenerationRequest,
   type JsonSchema,
   type Message,
+  type ModelPricing,
   type ReasoningEffort,
   type StopReason,
   type StreamEvent,
@@ -52,6 +53,373 @@ interface ActiveFnCall {
   readonly index: number;
   readonly chunks: string[];
   closed: boolean;
+}
+
+export const CLIENT_CLOCK_SLEEP_TOOL_NAME = "clock_sleep";
+
+export const CLIENT_CLOCK_SLEEP_TOOL_DEF: ToolDefinition = {
+  name: CLIENT_CLOCK_SLEEP_TOOL_NAME,
+  description:
+    "Pause briefly between checks while waiting toward the persistent reasoning deadline. Returns current time and remaining seconds.",
+  parameters: {
+    type: "object",
+    properties: {
+      seconds: {
+        type: "number",
+        description: "Seconds to sleep (capped at 300s per call and at the remaining deadline).",
+      },
+      reason: {
+        type: "string",
+        description: "Brief reason for waiting.",
+      },
+    },
+    required: ["seconds"],
+    additionalProperties: false,
+  },
+};
+
+export type ResponsesPersistentRejectKind =
+  | "background"
+  | "hosted_clock"
+  | "persistent_param"
+  | null;
+
+export interface ResponsesDecodeStreamContext extends DecodeStreamContext {
+  readonly persistentReasoning?: boolean;
+  readonly baseUrl?: string;
+  readonly apiKey?: string;
+  readonly headers?: Readonly<Record<string, string>>;
+  readonly fetchImpl?: typeof globalThis.fetch;
+  readonly signal?: AbortSignal;
+  readonly pollIntervalMs?: number;
+  readonly maxPollMs?: number;
+}
+
+export interface PollBackgroundResponseOptions {
+  readonly baseUrl: string;
+  readonly responseId: string;
+  readonly apiKey?: string;
+  readonly headers?: Readonly<Record<string, string>>;
+  readonly model?: string;
+  readonly pricing?: ModelPricing;
+  readonly fetchImpl?: typeof globalThis.fetch;
+  readonly signal?: AbortSignal;
+  readonly pollIntervalMs?: number;
+  readonly maxPollMs?: number;
+  readonly onStatus?: (status: string) => void;
+}
+
+const DEFAULT_PERSISTENT_DEADLINE_MS = 24 * 60 * 60 * 1000;
+const RELATIVE_DURATION_RE = /^(\d+(?:\.\d+)?)\s*([smhd])$/i;
+
+/**
+ * Parse a persistent reasoning deadline string (e.g. `"24h"`, `"30m"`, `"90s"`,
+ * `"2d"`, or an ISO-8601 timestamp) into an epoch timestamp in milliseconds.
+ */
+export function parsePersistentDeadlineMs(
+  deadline?: string,
+  nowMs: number = Date.now(),
+): number {
+  const trimmed = deadline?.trim();
+  if (!trimmed) {
+    return nowMs + DEFAULT_PERSISTENT_DEADLINE_MS;
+  }
+  const relMatch = RELATIVE_DURATION_RE.exec(trimmed);
+  if (relMatch && relMatch[1] && relMatch[2]) {
+    const value = Number(relMatch[1]);
+    if (Number.isFinite(value) && value > 0) {
+      const unit = relMatch[2].toLowerCase();
+      const multiplier =
+        unit === "s"
+          ? 1_000
+          : unit === "m"
+            ? 60_000
+            : unit === "h"
+              ? 3_600_000
+              : 86_400_000;
+      return nowMs + Math.round(value * multiplier);
+    }
+  }
+  const parsedDate = Date.parse(trimmed);
+  if (Number.isFinite(parsedDate)) {
+    return parsedDate;
+  }
+  return nowMs + DEFAULT_PERSISTENT_DEADLINE_MS;
+}
+
+/** Return true when caller tools already include a client-side clock sleep tool. */
+export function hasClientClockTool(tools?: readonly ToolDefinition[]): boolean {
+  if (!tools || tools.length === 0) {
+    return false;
+  }
+  return tools.some((t) => {
+    const name = t.name.toLowerCase();
+    return name === CLIENT_CLOCK_SLEEP_TOOL_NAME || name === "sleep";
+  });
+}
+
+/**
+ * Classify an OpenAI Responses persistent reasoning rejection so callers can
+ * precisely omit `background`, switch to client-clock mode, or fail loudly
+ * without blindly resending rejected parameters.
+ */
+export function classifyResponsesPersistentReject(err: {
+  readonly code?: string;
+  readonly message: string;
+  readonly statusCode?: number;
+}): ResponsesPersistentRejectKind {
+  if (
+    err.statusCode !== undefined &&
+    err.statusCode !== 400 &&
+    err.statusCode !== 422
+  ) {
+    return null;
+  }
+  const text = `${err.code ?? ""} ${err.message}`;
+  if (
+    /(?:unsupported|unknown|invalid|unrecognized)\s+(?:tool(?:\s+type)?|type)\s*[:'"\s]*clock\b/i.test(text) ||
+    /(?:hosted\s+clock|clock\s+tool)[^.\n]{0,80}(?:not\s+supported|unsupported|unavailable|disabled|rejected|invalid)/i.test(text) ||
+    /(?:requires?|must\s+include|needs?)\s+(?:a\s+|the\s+)?(?:hosted\s+)?clock\b/i.test(text) ||
+    /\btool\s+type\s+['"`]?clock['"`]?\s+(?:is\s+)?(?:not\s+supported|unsupported|invalid)/i.test(text) ||
+    /\bclock\b[^.\n]{0,40}(?:not\s+supported|unsupported|not\s+allowed)/i.test(text)
+  ) {
+    return "hosted_clock";
+  }
+  if (
+    /reasoning\.experimental\.persistent/i.test(text) ||
+    /experimental\.persistent/i.test(text) ||
+    /(?:unsupported|unknown|unrecognized|invalid)\s+(?:parameter|argument|field|option)[^.\n]{0,60}\bpersistent\b/i.test(text) ||
+    /\bpersistent\b[^.\n]{0,40}(?:not\s+supported|unsupported|not\s+allowed)/i.test(text)
+  ) {
+    return "persistent_param";
+  }
+  if (
+    /(?:unsupported|unknown|unrecognized|invalid)\s+(?:parameter|argument|field|option)[^.\n]{0,60}\bbackground\b/i.test(text) ||
+    /extra\s+inputs?\s+are\s+not\s+permitted[^.\n]{0,60}\bbackground\b/i.test(text) ||
+    /\bbackground\b[^.\n]{0,40}(?:not\s+supported|unsupported|not\s+allowed|disabled|cannot\s+be\s+used)/i.test(text)
+  ) {
+    return "background";
+  }
+  return null;
+}
+
+const INTERNAL_CONTROL_HEADERS = new Set([
+  "x-zenshi-auth-mode",
+  "x-zenshi-compat-fallback",
+  "x-zenshi-compat-omit-background",
+  "x-zenshi-compat-client-clock",
+]);
+
+function stripInternalControlHeaders(
+  headers?: Readonly<Record<string, string>>,
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!headers) return out;
+  for (const [hk, hv] of Object.entries(headers)) {
+    if (!INTERNAL_CONTROL_HEADERS.has(hk.toLowerCase())) {
+      out[hk] = hv;
+    }
+  }
+  return out;
+}
+
+function resolveRetrieveResponseUrl(baseUrl: string, responseId: string): string {
+  const responsesUrl = resolveApiUrl(baseUrl, "/v1", "/responses");
+  return `${responsesUrl}/${encodeURIComponent(responseId)}`;
+}
+
+function sleepAbortable(ms: number, signal?: AbortSignal): Promise<boolean> {
+  if (ms <= 0) return Promise.resolve(!signal?.aborted);
+  if (signal?.aborted) return Promise.resolve(false);
+  return new Promise<boolean>((resolve) => {
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      resolve(false);
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve(true);
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+function isAbortLikeError(err: unknown, signal?: AbortSignal): boolean {
+  if (signal?.aborted) return true;
+  if (err instanceof Error && err.name === "AbortError") return true;
+  return false;
+}
+
+/**
+ * Retrieve a single OpenAI Responses object via `GET {baseUrl}/responses/{responseId}`.
+ */
+export async function retrieveOpenAIResponse(options: {
+  readonly baseUrl: string;
+  readonly responseId: string;
+  readonly apiKey?: string;
+  readonly headers?: Readonly<Record<string, string>>;
+  readonly fetchImpl?: typeof globalThis.fetch;
+  readonly signal?: AbortSignal;
+}): Promise<Record<string, unknown>> {
+  const fetchFn = options.fetchImpl ?? globalThis.fetch;
+  const url = resolveRetrieveResponseUrl(options.baseUrl, options.responseId);
+  const headers: Record<string, string> = {
+    accept: "application/json",
+    ...stripInternalControlHeaders(options.headers),
+  };
+  if (options.apiKey) {
+    headers.authorization = `Bearer ${options.apiKey}`;
+  }
+  const response = await fetchFn(url, {
+    method: "GET",
+    headers,
+    ...(options.signal ? { signal: options.signal } : {}),
+  });
+  if (!response.ok) {
+    const bodyText = await response.text().catch(() => "");
+    throw new Error(
+      `HTTP ${response.status} failed retrieving response "${options.responseId}"${bodyText.trim() ? `: ${bodyText.trim().slice(0, 300)}` : ""}`,
+    );
+  }
+  const json: unknown = await response.json();
+  if (!isRecord(json)) {
+    throw new Error(`Expected JSON object retrieving response "${options.responseId}"`);
+  }
+  return json;
+}
+
+/**
+ * Poll a background OpenAI Responses job until it reaches a terminal status
+ * (`completed`, `incomplete`, `failed`, or `cancelled`), emitting IR stream events.
+ */
+export async function* pollBackgroundResponse(
+  options: PollBackgroundResponseOptions,
+): AsyncIterable<StreamEvent> {
+  const pollIntervalMs = Math.max(0, options.pollIntervalMs ?? 1_500);
+  const maxPollMs = Math.max(1, options.maxPollMs ?? 30 * 60 * 1_000);
+  const startedAt = Date.now();
+  const decodeCtx: DecodeStreamContext = {
+    ...(options.model !== undefined ? { model: options.model } : {}),
+    ...(options.pricing !== undefined ? { pricing: options.pricing } : {}),
+  };
+
+  while (true) {
+    if (options.signal?.aborted) {
+      yield {
+        type: "error",
+        error: {
+          code: "ABORTED",
+          message: "Background response polling aborted",
+          retryable: false,
+        },
+      };
+      return;
+    }
+
+    let body: Record<string, unknown>;
+    try {
+      body = await retrieveOpenAIResponse({
+        baseUrl: options.baseUrl,
+        responseId: options.responseId,
+        ...(options.apiKey !== undefined ? { apiKey: options.apiKey } : {}),
+        ...(options.headers !== undefined ? { headers: options.headers } : {}),
+        ...(options.fetchImpl !== undefined ? { fetchImpl: options.fetchImpl } : {}),
+        ...(options.signal !== undefined ? { signal: options.signal } : {}),
+      });
+    } catch (err) {
+      if (isAbortLikeError(err, options.signal)) {
+        yield {
+          type: "error",
+          error: {
+            code: "ABORTED",
+            message: "Background response polling aborted",
+            retryable: false,
+            cause: err,
+          },
+        };
+        return;
+      }
+      const message = err instanceof Error ? err.message : String(err);
+      yield {
+        type: "error",
+        error: {
+          code: "NETWORK_ERROR",
+          message,
+          retryable: true,
+          cause: err,
+        },
+      };
+      return;
+    }
+
+    const status = asString(body.status)?.toLowerCase() ?? "";
+    options.onStatus?.(status);
+
+    if (status === "completed" || status === "incomplete") {
+      const events = openaiResponsesTranslator.decodeJsonResponse(body, decodeCtx);
+      for (const ev of events) {
+        yield ev;
+      }
+      return;
+    }
+
+    if (status === "cancelled") {
+      const responseId = asString(body.id) ?? options.responseId;
+      const model = asString(body.model) ?? options.model;
+      const usage = parseResponsesUsage(body.usage, decodeCtx);
+      if (usage) {
+        yield { type: "usage", usage };
+      }
+      yield {
+        type: "done",
+        stopReason: "cancelled",
+        ...(usage ? { usage } : {}),
+        ...(responseId ? { responseId } : {}),
+        ...(model ? { model } : {}),
+      };
+      return;
+    }
+
+    if (status === "failed") {
+      const errObj = isRecord(body.error) ? body.error : undefined;
+      const code = asString(errObj?.code) ?? asString(errObj?.type) ?? "RESPONSES_ERROR";
+      const message = asString(errObj?.message) ?? "Background response failed";
+      yield {
+        type: "error",
+        error: {
+          code,
+          message,
+          retryable: false,
+        },
+      };
+      return;
+    }
+
+    if (Date.now() - startedAt >= maxPollMs) {
+      yield {
+        type: "error",
+        error: {
+          code: "REQUEST_TIMEOUT",
+          message: `Background response "${options.responseId}" did not complete within ${maxPollMs}ms`,
+          retryable: true,
+        },
+      };
+      return;
+    }
+
+    const ok = await sleepAbortable(pollIntervalMs, options.signal);
+    if (!ok) {
+      yield {
+        type: "error",
+        error: {
+          code: "ABORTED",
+          message: "Background response polling aborted",
+          retryable: false,
+        },
+      };
+      return;
+    }
+  }
 }
 
 function parseResponsesUsage(raw: unknown, ctx?: DecodeStreamContext): TokenUsage | undefined {
@@ -197,15 +565,11 @@ export const openaiResponsesTranslator: ProtocolTranslator = {
   encodeRequest(req: GenerationRequest, ctx: EndpointAuthContext): OutboundHttpRequest {
     const url = resolveApiUrl(ctx.baseUrl, "/v1", "/responses");
     const useCompatFallback = ctx.headers?.["x-zenshi-compat-fallback"] === "1";
-    const cleanedCustomHeaders: Record<string, string> = {};
-    if (ctx.headers) {
-      for (const [hk, hv] of Object.entries(ctx.headers)) {
-        const lower = hk.toLowerCase();
-        if (lower !== "x-zenshi-auth-mode" && lower !== "x-zenshi-compat-fallback") {
-          cleanedCustomHeaders[hk] = hv;
-        }
-      }
-    }
+    const omitBackground = ctx.headers?.["x-zenshi-compat-omit-background"] === "1";
+    const useClientClock =
+      ctx.headers?.["x-zenshi-compat-client-clock"] === "1" ||
+      req.persistentReasoningMode === "client-clock";
+    const cleanedCustomHeaders = stripInternalControlHeaders(ctx.headers);
     const headers: Record<string, string> = {
       "content-type": "application/json",
       accept: "text/event-stream",
@@ -254,21 +618,103 @@ export const openaiResponsesTranslator: ProtocolTranslator = {
       body.top_p = req.topP;
     }
     if (req.persistentReasoning) {
-      // OpenAI Responses persistent reasoning is mutually exclusive with fixed `reasoning.effort`.
-      body.background = true;
-      body.reasoning = {
-        experimental: {
-          persistent: {
-            deadline: req.persistentReasoningDeadline?.trim() || "24h",
+      if (useClientClock) {
+        // Client-clock persistent mode: foreground streaming with reasoning effort,
+        // developer deadline message, and client-side `clock_sleep` function tool.
+        const caps = inferModelCapabilities(ctx.model, ctx.baseUrl, "openai-responses");
+        const wireEffort =
+          req.reasoningEffort && req.reasoningEffort !== "none"
+            ? req.reasoningEffort === "max" || req.reasoningEffort === "xhigh"
+              ? (caps.openaiSupportsXHighEffort ? "xhigh" : "high")
+              : req.reasoningEffort
+            : caps.openaiSupportsXHighEffort
+              ? "xhigh"
+              : "high";
+        body.reasoning = {
+          effort: wireEffort,
+          summary: useCompatFallback ? "auto" : "detailed",
+        };
+
+        const deadlineIso = new Date(
+          parsePersistentDeadlineMs(req.persistentReasoningDeadline),
+        ).toISOString();
+        const existingInput = Array.isArray(body.input)
+          ? (body.input as Record<string, unknown>[])
+          : [];
+        const alreadyHasDeadline = existingInput.some((item) => {
+          if (item.role !== "developer") return false;
+          const content = item.content;
+          if (typeof content === "string") {
+            return content.includes("Persistent reasoning deadline:");
+          }
+          if (Array.isArray(content)) {
+            return content.some(
+              (b) =>
+                isRecord(b) &&
+                typeof b.text === "string" &&
+                b.text.includes("Persistent reasoning deadline:"),
+            );
+          }
+          return false;
+        });
+        if (!alreadyHasDeadline) {
+          body.input = [
+            {
+              type: "message",
+              role: "developer",
+              content: [
+                {
+                  type: "input_text",
+                  text: `Persistent reasoning deadline: ${deadlineIso}. Continue working until the task is complete or the deadline is reached. You may call ${CLIENT_CLOCK_SLEEP_TOOL_NAME} (or an existing sleep tool) to pause between checks until the deadline.`,
+                },
+              ],
+            },
+            ...existingInput,
+          ];
+        }
+
+        const existingTools = Array.isArray(body.tools)
+          ? (body.tools as Record<string, unknown>[])
+          : [];
+        const hasSleepFn = existingTools.some(
+          (t) =>
+            t.type === "function" &&
+            typeof t.name === "string" &&
+            (t.name.toLowerCase() === CLIENT_CLOCK_SLEEP_TOOL_NAME ||
+              t.name.toLowerCase() === "sleep"),
+        );
+        if (!hasSleepFn) {
+          body.tools = [
+            ...existingTools,
+            {
+              type: "function",
+              name: CLIENT_CLOCK_SLEEP_TOOL_DEF.name,
+              description: CLIENT_CLOCK_SLEEP_TOOL_DEF.description,
+              parameters: sanitizeToolParameterSchema(CLIENT_CLOCK_SLEEP_TOOL_DEF.parameters, {
+                compatMode: useCompatFallback,
+              }),
+            },
+          ];
+        }
+      } else {
+        // Hosted persistent reasoning is mutually exclusive with fixed `reasoning.effort`.
+        if (!omitBackground) {
+          body.background = true;
+        }
+        body.reasoning = {
+          experimental: {
+            persistent: {
+              deadline: req.persistentReasoningDeadline?.trim() || "24h",
+            },
           },
-        },
-        summary: useCompatFallback ? "auto" : "detailed",
-      };
-      const existingTools = Array.isArray(body.tools)
-        ? (body.tools as Record<string, unknown>[])
-        : [];
-      if (!existingTools.some((t) => t.type === "clock")) {
-        body.tools = [...existingTools, { type: "clock" }];
+          summary: useCompatFallback ? "auto" : "detailed",
+        };
+        const existingTools = Array.isArray(body.tools)
+          ? (body.tools as Record<string, unknown>[])
+          : [];
+        if (!existingTools.some((t) => t.type === "clock")) {
+          body.tools = [...existingTools, { type: "clock" }];
+        }
       }
     } else if (req.reasoningEffort && req.reasoningEffort !== "none") {
       const caps = inferModelCapabilities(ctx.model, ctx.baseUrl, "openai-responses");
@@ -301,6 +747,7 @@ export const openaiResponsesTranslator: ProtocolTranslator = {
     const byItemId = new Map<string, ActiveFnCall>();
     const byOutputIndex = new Map<number, ActiveFnCall>();
     let responseId: string | undefined;
+    let lastStatus: string | undefined;
     let model = ctx?.model;
     let finalUsage: TokenUsage | undefined;
     let sawToolCalls = false;
@@ -350,6 +797,14 @@ export const openaiResponsesTranslator: ProtocolTranslator = {
           const resp = isRecord(payload.response) ? payload.response : undefined;
           responseId = asString(resp?.id) ?? responseId;
           model = asString(resp?.model) ?? model;
+          const respStatus = asString(resp?.status)?.toLowerCase();
+          lastStatus =
+            respStatus ??
+            (eventType === "response.queued"
+              ? "queued"
+              : eventType === "response.in_progress"
+                ? "in_progress"
+                : lastStatus);
           break;
         }
 
@@ -626,6 +1081,48 @@ export const openaiResponsesTranslator: ProtocolTranslator = {
     }
 
     if (!emittedDone) {
+      const rCtx = ctx as ResponsesDecodeStreamContext | undefined;
+      if (
+        rCtx?.persistentReasoning &&
+        rCtx.baseUrl &&
+        responseId &&
+        (lastStatus === "in_progress" || lastStatus === "queued")
+      ) {
+        for await (const polledEvent of pollBackgroundResponse({
+          baseUrl: rCtx.baseUrl,
+          responseId,
+          ...(rCtx.apiKey !== undefined ? { apiKey: rCtx.apiKey } : {}),
+          ...(rCtx.headers !== undefined ? { headers: rCtx.headers } : {}),
+          ...(model !== undefined ? { model } : {}),
+          ...(rCtx.pricing !== undefined ? { pricing: rCtx.pricing } : {}),
+          ...(rCtx.fetchImpl !== undefined ? { fetchImpl: rCtx.fetchImpl } : {}),
+          ...(rCtx.signal !== undefined ? { signal: rCtx.signal } : {}),
+          ...(rCtx.pollIntervalMs !== undefined ? { pollIntervalMs: rCtx.pollIntervalMs } : {}),
+          ...(rCtx.maxPollMs !== undefined ? { maxPollMs: rCtx.maxPollMs } : {}),
+        })) {
+          if (polledEvent.type === "text_delta" && sawTextDelta) continue;
+          if (polledEvent.type === "thinking_delta" && sawThinkingDelta) continue;
+          if (
+            (polledEvent.type === "tool_call_start" ||
+              polledEvent.type === "tool_call_delta" ||
+              polledEvent.type === "tool_call_end") &&
+            sawToolCalls
+          ) {
+            continue;
+          }
+          if (polledEvent.type === "done") {
+            emittedDone = true;
+            for (const fn of byItemId.values()) {
+              if (!fn.closed) {
+                yield finalizeFnCall(fn);
+              }
+            }
+          }
+          yield polledEvent;
+        }
+        return;
+      }
+
       for (const fn of byItemId.values()) {
         if (!fn.closed) {
           yield finalizeFnCall(fn);
@@ -706,9 +1203,19 @@ export const openaiResponsesTranslator: ProtocolTranslator = {
       events.push({ type: "usage", usage });
     }
 
+    const status = asString(body.status)?.toLowerCase();
+    let stopReason: StopReason = sawToolCalls ? "tool_use" : "end_turn";
+    if (status === "incomplete") {
+      const details = isRecord(body.incomplete_details) ? body.incomplete_details : undefined;
+      const reason = asString(details?.reason);
+      stopReason = reason === "content_filter" ? "content_filter" : "max_tokens";
+    } else if (status === "cancelled") {
+      stopReason = "cancelled";
+    }
+
     events.push({
       type: "done",
-      stopReason: sawToolCalls ? "tool_use" : "end_turn",
+      stopReason,
       ...(usage ? { usage } : {}),
       ...(responseId ? { responseId } : {}),
       ...(model ? { model } : {}),

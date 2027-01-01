@@ -2,6 +2,7 @@ import type {
   ContentPart as AiContentPart,
   GenerationRequest,
   Message as AiMessage,
+  PersistentReasoningMode,
   ReasoningEffort,
   RouteSelectedEvent,
   StopReason,
@@ -12,10 +13,12 @@ import type {
 } from "@zenshi/ai";
 import {
   clampMaxTokensToContextWindow,
+  CLIENT_CLOCK_SLEEP_TOOL_NAME,
   createTokenUsage,
   EMPTY_USAGE,
   inferModelCapabilities,
   isProviderContextOverflowError,
+  parsePersistentDeadlineMs,
 } from "@zenshi/ai";
 import {
   buildSessionContext,
@@ -205,6 +208,8 @@ export interface AgentLoopConfig {
   readonly temperature?: number;
   readonly reasoningEffort?: ReasoningEffort;
   readonly persistentReasoning?: boolean;
+  readonly persistentReasoningMode?: PersistentReasoningMode;
+  readonly persistentReasoningDeadline?: string;
   readonly contextWindow?: number;
   readonly reserveTokens?: number;
   readonly keepRecentTokens?: number;
@@ -372,6 +377,93 @@ export interface AgentLoopConfig {
 const DEFAULT_MAX_PARALLEL_TOOL_CONCURRENCY = 10;
 const DEFAULT_MAX_TOKEN_CONTINUATIONS = 3;
 const MAX_RETAINED_OUTBOUND_TOOL_IMAGES = 3;
+const MAX_CLIENT_CLOCK_SLEEP_SECONDS = 300;
+
+/**
+ * Create an abortable client-side `clock_sleep` tool scoped to a persistent
+ * reasoning deadline. Attached dynamically only when persistent reasoning is
+ * active in `"auto"` or `"client-clock"` mode (never part of the default 4 core tools).
+ */
+export function createPersistentClockSleepTool(deadlineMs: number): CoreTool {
+  return {
+    schema: {
+      name: CLIENT_CLOCK_SLEEP_TOOL_NAME,
+      description:
+        "Pause briefly between checks while waiting toward the persistent reasoning deadline. Returns current time and remaining seconds.",
+      parameters: {
+        type: "object",
+        properties: {
+          seconds: {
+            type: "number",
+            description: "Seconds to sleep (capped at 300s per call and at the remaining deadline).",
+          },
+          reason: {
+            type: "string",
+            description: "Brief reason for waiting.",
+          },
+        },
+        required: ["seconds"],
+        additionalProperties: false,
+      },
+    },
+    concurrency: "sequential",
+    async execute(
+      args: Readonly<Record<string, unknown>>,
+      ctx: ToolExecutionContext,
+    ): Promise<ToolResult> {
+      const startedMs = Date.now();
+      const rawSeconds =
+        typeof args["seconds"] === "number" ? args["seconds"] : Number(args["seconds"]);
+      const requestedSeconds = Number.isFinite(rawSeconds) && rawSeconds > 0 ? rawSeconds : 0;
+      const remainingBeforeMs = Math.max(0, deadlineMs - startedMs);
+      const maxCallMs = MAX_CLIENT_CLOCK_SLEEP_SECONDS * 1000;
+      const targetSleepMs = Math.min(
+        Math.round(requestedSeconds * 1000),
+        remainingBeforeMs,
+        maxCallMs,
+      );
+
+      let aborted = false;
+      if (targetSleepMs > 0) {
+        if (ctx.signal?.aborted) {
+          aborted = true;
+        } else {
+          aborted = await new Promise<boolean>((resolve) => {
+            const onAbort = (): void => {
+              clearTimeout(timer);
+              resolve(true);
+            };
+            const timer = setTimeout(() => {
+              ctx.signal?.removeEventListener("abort", onAbort);
+              resolve(false);
+            }, targetSleepMs);
+            ctx.signal?.addEventListener("abort", onAbort, { once: true });
+          });
+        }
+      }
+
+      const nowMs = Date.now();
+      const sleptSeconds = Number(((nowMs - startedMs) / 1000).toFixed(3));
+      const remainingAfterMs = Math.max(0, deadlineMs - nowMs);
+      const remainingSeconds = Number((remainingAfterMs / 1000).toFixed(3));
+      const deadlineReached = remainingAfterMs <= 0;
+      return {
+        content: JSON.stringify({
+          sleptSeconds,
+          now: new Date(nowMs).toISOString(),
+          deadline: new Date(deadlineMs).toISOString(),
+          remainingSeconds,
+          deadlineReached,
+          ...(aborted ? { aborted: true } : {}),
+          ...(requestedSeconds > MAX_CLIENT_CLOCK_SLEEP_SECONDS && !deadlineReached
+            ? { cappedAtSeconds: MAX_CLIENT_CLOCK_SLEEP_SECONDS }
+            : {}),
+        }),
+        isError: false,
+      };
+    },
+  };
+}
 
 const CONTEXT_OVERFLOW_ERROR_RE =
   /(?:context_length_exceeded|prompt is too long|maximum context length|context window|input (?:is )?too long|exceeds the maximum number of tokens|request too large|payload too large|413\b.*too large|token limit exceeded|reduce the length of the messages)/i;
@@ -770,9 +862,27 @@ export async function* runAgentLoop(
   const deferredList = (config.deferredTools ?? []).filter(
     (t) => !coreToolRegistry.has(t.schema.name),
   );
+  const hasCallerSleepTool =
+    Array.from(coreToolRegistry.keys()).some(
+      (n) => n.toLowerCase() === CLIENT_CLOCK_SLEEP_TOOL_NAME || n.toLowerCase() === "sleep",
+    ) ||
+    deferredList.some(
+      (t) =>
+        t.schema.name.toLowerCase() === CLIENT_CLOCK_SLEEP_TOOL_NAME ||
+        t.schema.name.toLowerCase() === "sleep",
+    );
+  const persistentClockTool =
+    config.persistentReasoning &&
+    config.persistentReasoningMode !== "hosted" &&
+    !hasCallerSleepTool
+      ? createPersistentClockSleepTool(
+          parsePersistentDeadlineMs(config.persistentReasoningDeadline),
+        )
+      : undefined;
   const toolRegistry = createToolRegistry([
     ...(config.extraTools ?? []),
     ...deferredList,
+    ...(persistentClockTool ? [persistentClockTool] : []),
   ]);
   const toolGuard = config.toolGuard ?? createLocalTrustGuard();
   const contextWindow =
@@ -801,20 +911,29 @@ export async function* runAgentLoop(
     ...(idx === coreToolSchemas.length - 1 ? { cacheControl: stablePrefix.cacheControl } : {}),
   }));
   const buildTurnAiTools = (): ToolDefinition[] => {
-    if (deferredList.length === 0) return coreAiTools;
-    const activeNames = config.getActiveDeferredToolNames?.();
-    if (!activeNames || activeNames.size === 0) return coreAiTools;
-    const activatedDefs: ToolDefinition[] = [];
-    for (const dt of deferredList) {
-      if (activeNames.has(dt.schema.name)) {
-        activatedDefs.push({
-          name: dt.schema.name,
-          description: dt.schema.description,
-          parameters: dt.schema.parameters,
-        });
+    const extras: ToolDefinition[] = [];
+    if (deferredList.length > 0) {
+      const activeNames = config.getActiveDeferredToolNames?.();
+      if (activeNames && activeNames.size > 0) {
+        for (const dt of deferredList) {
+          if (activeNames.has(dt.schema.name)) {
+            extras.push({
+              name: dt.schema.name,
+              description: dt.schema.description,
+              parameters: dt.schema.parameters,
+            });
+          }
+        }
       }
     }
-    return activatedDefs.length > 0 ? [...coreAiTools, ...activatedDefs] : coreAiTools;
+    if (persistentClockTool) {
+      extras.push({
+        name: persistentClockTool.schema.name,
+        description: persistentClockTool.schema.description,
+        parameters: persistentClockTool.schema.parameters,
+      });
+    }
+    return extras.length > 0 ? [...coreAiTools, ...extras] : coreAiTools;
   };
 
   const sessionId = session.getHeader().sessionId;
@@ -1114,6 +1233,12 @@ export async function* runAgentLoop(
       ...(config.temperature !== undefined ? { temperature: config.temperature } : {}),
       ...(config.reasoningEffort !== undefined ? { reasoningEffort: config.reasoningEffort } : {}),
       ...(config.persistentReasoning ? { persistentReasoning: true } : {}),
+      ...(config.persistentReasoning && config.persistentReasoningMode !== undefined
+        ? { persistentReasoningMode: config.persistentReasoningMode }
+        : {}),
+      ...(config.persistentReasoning && config.persistentReasoningDeadline !== undefined
+        ? { persistentReasoningDeadline: config.persistentReasoningDeadline }
+        : {}),
       metadata: {
         ...(config.requestMetadata ?? {}),
         workspace: config.cwd,

@@ -3,6 +3,20 @@
 All notable changes to Zenshi are documented in this file.
 Full release downloads and platform installers are published on [GitHub Releases](https://github.com/Zenshi-dev/zenshi/releases).
 
+## [0.1.39] - 2027-01-01
+
+### Added
+- **Full Dual-Mode Persistent Reasoning (#96):**
+  - Added `persistentReasoningMode` (`"auto"` | `"hosted"` | `"client-clock"`) and `persistentReasoningDeadline` across IR, `SmartRouter`, `ZenshiAgent`, and `runAgentLoop`;
+  - Added `retrieveOpenAIResponse` and `pollBackgroundResponse` to automatically poll early-closing `in_progress` / `queued` hosted background Responses streams to completion while respecting `AbortSignal`;
+  - Added a real abortable client-side `clock_sleep` tool (dynamically attached only when persistent reasoning is enabled outside pinned `"hosted"` mode, keeping the base prompt + 4 core tools at 692 tokens) with developer deadline injection for compatible Responses endpoints.
+- **Favorite `/` Commands & Modes Button (#95):** Added a compact bookmark button next to the model selector in the composer toolbar with a persistent (`localStorage`) popover for pinning, quick-inserting, and managing favorite `/` commands and modes across all 30 locales.
+
+### Fixed
+- **Responses Persistent Reasoning 400 Compatibility (#96):** Replaced the single coarse compat retry flag with per-field rejection classification (`background`, `hosted_clock`, `persistent_param`). Endpoints rejecting `background` retry once without `background`; endpoints rejecting hosted `clock` or `experimental.persistent` never resend rejected fields — in `"auto"` mode with a client `clock_sleep` tool they transition visibly via `route:hop` to `client-clock` mode, and otherwise fail loudly with non-retryable `UNSUPPORTED_PERSISTENT_MODE`.
+- **Single Tool Guard Fail-Closed Consistency (#97):** Ensured `composeToolGuards` wraps a single guard so thrown errors deny fail-closed identically to multi-guard compositions.
+- **CLI Missing Option Value Validation (#94):** Rejected missing or option-like values for value-taking CLI flags instead of silently consuming the next flag.
+
 ## [0.1.38] - 2027-01-01
 
 ### Added

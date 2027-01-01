@@ -76,6 +76,36 @@ async function send() {
   return { ...ctx, to, id: response.messages[0]!.id };
 }
 
+describe("desktop session creation and plugin IPC", () => {
+  it.each([true, false])("forwards global delegation, per-session models and action metadata (default configured: %s)", async (configured) => {
+    const file = path.join(fixture.dir, "zenshi-state", "settings.json");
+    const settings = JSON.parse(fs.readFileSync(file, "utf8"));
+    if (configured) settings.routing.delegationEndpointId = "demo";
+    fs.writeFileSync(file, JSON.stringify(settings));
+    const { call } = launch();
+    const sessionId = "sess-main";
+    const extension = {
+      actions: [{ id: "test:rewrite", pluginId: "test", label: "Rewrite", settingsActionId: "prefs", hideMenuWhenPinned: true }],
+      slots: [{ id: "test:slot", pluginId: "test", label: "Info" }],
+      mascots: [{ id: "test:avatar", pluginId: "test", label: "Avatar" }],
+    };
+    await call("session.setAgentModels", { sessionId, subagentModel: "model/worker", swarmModel: "model/team" });
+    expect(await call("plugins.listComposerActions", { sessionId })).toEqual({ actions: [], slots: [], mascots: [] });
+    fixture.request.mockImplementation(async (method: string) => {
+      if (method === "session.create") return { sessionId: "remote-demo", model: "group/demo" };
+      if (method === "plugins.listComposerActions") return extension;
+      return {};
+    });
+    fixture.ready = true;
+    expect(await call("plugins.listComposerActions", { sessionId })).toEqual(extension);
+    const payload = (name: string) => fixture.request.mock.calls.find(([method]) => name === method)?.[1];
+    expect(payload("router.configure").delegationEndpointId).toBe(configured ? "demo" : "");
+    expect(payload("session.create")).toMatchObject({ subagentModel: "model/worker", swarmModel: "model/team" });
+    expect(payload("session.create").delegationEndpointId).toBe(configured ? "demo" : undefined);
+    expect(payload("plugins.listComposerActions")).toEqual({ sessionId: "remote-demo" });
+  });
+});
+
 describe("desktop collaboration through the main IPC registry", () => {
   it("retains a held request between empty scratch sessions across restart and refuses an older engine", async () => {
     const { runtime, to, id } = await send();

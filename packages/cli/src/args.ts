@@ -30,6 +30,33 @@ const VALID_PROTOCOLS = new Set([
   "gemini",
 ]);
 
+function missingOptionValue(
+  option: string,
+  mode: CliMode | undefined,
+  cwd: string,
+  noColor: boolean,
+): ParsedCliArgs {
+  return {
+    mode: mode ?? "tui",
+    cwd,
+    help: false,
+    version: false,
+    noColor,
+    error: `Missing value for ${option}.`,
+  };
+}
+
+function readOptionValue(
+  argv: readonly string[],
+  index: number,
+): { readonly value?: string; readonly nextIndex: number; readonly missing: boolean } {
+  const value = argv[index + 1];
+  if (value === undefined || value.startsWith("-")) {
+    return { nextIndex: index, missing: true };
+  }
+  return { value, nextIndex: index + 1, missing: false };
+}
+
 /**
  * Parse `process.argv.slice(2)` deterministically with zero external dependencies.
  */
@@ -57,15 +84,17 @@ export function parseCliArgs(argv: readonly string[], defaultCwd = process.cwd()
     } else if (arg === "--no-color") {
       noColor = true;
     } else if (arg === "-p" || arg === "--print") {
-      const next = argv[i + 1];
-      if (next !== undefined && !next.startsWith("-")) {
-        prompt = next;
-        i += 1;
-      }
+      const parsedValue = readOptionValue(argv, i);
+      if (parsedValue.missing) return missingOptionValue(arg, mode, cwd, noColor);
+      prompt = parsedValue.value;
+      i = parsedValue.nextIndex;
       if (!mode) mode = "print";
     } else if (arg === "--mode" || arg === "-m") {
       const next = argv[i + 1];
-      if (!next || !VALID_MODES.has(next as CliMode)) {
+      if (next === undefined || next.startsWith("-")) {
+        return missingOptionValue(arg, mode, cwd, noColor);
+      }
+      if (!VALID_MODES.has(next as CliMode)) {
         return {
           mode: "tui",
           cwd,
@@ -91,44 +120,41 @@ export function parseCliArgs(argv: readonly string[], defaultCwd = process.cwd()
       }
       mode = val as CliMode;
     } else if (arg === "--cwd") {
-      const next = argv[i + 1];
-      if (next) {
-        cwd = next;
-        i += 1;
-      }
+      const parsedValue = readOptionValue(argv, i);
+      if (parsedValue.missing) return missingOptionValue(arg, mode, cwd, noColor);
+      cwd = parsedValue.value!;
+      i = parsedValue.nextIndex;
     } else if (arg === "--model") {
-      const next = argv[i + 1];
-      if (next) {
-        model = next;
-        i += 1;
-      }
+      const parsedValue = readOptionValue(argv, i);
+      if (parsedValue.missing) return missingOptionValue(arg, mode, cwd, noColor);
+      model = parsedValue.value!;
+      i = parsedValue.nextIndex;
     } else if (arg === "--group") {
-      const next = argv[i + 1];
-      if (next) {
-        group = next;
-        i += 1;
-      }
+      const parsedValue = readOptionValue(argv, i);
+      if (parsedValue.missing) return missingOptionValue(arg, mode, cwd, noColor);
+      group = parsedValue.value!;
+      i = parsedValue.nextIndex;
     } else if (arg === "--session") {
-      const next = argv[i + 1];
-      if (next) {
-        sessionFile = next;
-        i += 1;
-      }
+      const parsedValue = readOptionValue(argv, i);
+      if (parsedValue.missing) return missingOptionValue(arg, mode, cwd, noColor);
+      sessionFile = parsedValue.value!;
+      i = parsedValue.nextIndex;
     } else if (arg === "--base-url") {
-      const next = argv[i + 1];
-      if (next) {
-        baseUrl = next;
-        i += 1;
-      }
+      const parsedValue = readOptionValue(argv, i);
+      if (parsedValue.missing) return missingOptionValue(arg, mode, cwd, noColor);
+      baseUrl = parsedValue.value!;
+      i = parsedValue.nextIndex;
     } else if (arg === "--api-key") {
-      const next = argv[i + 1];
-      if (next) {
-        apiKey = next;
-        i += 1;
-      }
+      const parsedValue = readOptionValue(argv, i);
+      if (parsedValue.missing) return missingOptionValue(arg, mode, cwd, noColor);
+      apiKey = parsedValue.value!;
+      i = parsedValue.nextIndex;
     } else if (arg === "--protocol") {
       const next = argv[i + 1];
-      if (!next || !VALID_PROTOCOLS.has(next)) {
+      if (next === undefined || next.startsWith("-")) {
+        return missingOptionValue(arg, mode, cwd, noColor);
+      }
+      if (!VALID_PROTOCOLS.has(next)) {
         return {
           mode: mode ?? "tui",
           cwd,

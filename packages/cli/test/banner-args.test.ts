@@ -47,4 +47,50 @@ describe("parseCliArgs", () => {
     const bad = parseCliArgs(["--mode", "invalid"], "/w");
     expect(bad.error).toContain("Invalid --mode");
   });
+
+  it("rejects missing values instead of consuming the next option", () => {
+    for (const option of ["--cwd", "--model", "--group", "--session", "--base-url", "--api-key"]) {
+      expect(parseCliArgs([option], "/w").error).toBe(`Missing value for ${option}.`);
+      expect(parseCliArgs([option, "--mode", "json"], "/w").error).toBe(
+        `Missing value for ${option}.`,
+      );
+    }
+    expect(parseCliArgs(["-p", "--mode", "json"], "/w").error).toBe("Missing value for -p.");
+    expect(parseCliArgs(["--mode", "--no-color"], "/w").error).toBe("Missing value for --mode.");
+    expect(parseCliArgs(["--protocol", "--mode", "json"], "/w").error).toBe(
+      "Missing value for --protocol.",
+    );
+  });
+
+  it("preserves valid values for all value-taking connection flags", () => {
+    const parsed = parseCliArgs(
+      [
+        "--cwd",
+        "/workspace",
+        "--model",
+        "coder",
+        "--group",
+        "coding",
+        "--session",
+        "/tmp/session.jsonl",
+        "--base-url",
+        "http://127.0.0.1:8787/v1",
+        "--api-key",
+        "test-key",
+        "--protocol",
+        "openai-chat",
+      ],
+      "/w",
+    );
+
+    expect(parsed).toMatchObject({
+      cwd: "/workspace",
+      model: "coder",
+      group: "coding",
+      sessionFile: "/tmp/session.jsonl",
+      baseUrl: "http://127.0.0.1:8787/v1",
+      apiKey: "test-key",
+      protocol: "openai-chat",
+    });
+  });
 });

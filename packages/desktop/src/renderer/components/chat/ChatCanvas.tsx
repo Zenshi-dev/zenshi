@@ -2739,10 +2739,15 @@ const ConsolidatedStepsHeaderAndCard = memo(function ConsolidatedStepsHeaderAndC
 }) {
   const { locale } = useI18n();
   const isZh = locale.startsWith("zh");
-  const [planOpen, setPlanOpen] = useState(false);
+  const [planOpen, setPlanOpen] = useState(true);
   const planCardRef = useRef<HTMLDivElement | null>(null);
+  const didMountPlanRef = useRef(false);
 
   useEffect(() => {
+    if (!didMountPlanRef.current) {
+      didMountPlanRef.current = true;
+      return;
+    }
     if (!planOpen) return;
     const timer = setTimeout(() => {
       const card = planCardRef.current;

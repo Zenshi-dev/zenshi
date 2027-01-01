@@ -3,6 +3,11 @@
 All notable changes to Zenshi are documented in this file.
 Full release downloads and platform installers are published on [GitHub Releases](https://github.com/Zenshi-dev/zenshi/releases).
 
+## [0.1.29] - 2027-01-01
+
+### Fixed
+- **Default-Expanded Steps Checklist:** Changed the turn `Steps` checklist card to render expanded by default so active progress remains immediately visible without an extra click, while preserving manual collapse/expand toggling and skipping `scrollIntoView` on initial mount. Raw tool-call logs remain collapsed under `Worked for`.
+
 ## [0.1.28] - 2027-01-01
 
 ### Fixed

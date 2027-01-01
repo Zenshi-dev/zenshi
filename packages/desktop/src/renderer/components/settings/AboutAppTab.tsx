@@ -109,8 +109,8 @@ export function AboutAppTab({
                       onSetUpdaterNotice(
                         next.status === "downloaded"
                           ? isZh
-                            ? `v${next.availableRelease?.version ?? pendingVersion} 已下载完成，可立即重启安装`
-                            : `v${next.availableRelease?.version ?? pendingVersion} ready to install`
+                            ? `v${next.availableRelease?.version ?? pendingVersion} 已下载完成，可立即重启并更新`
+                            : `v${next.availableRelease?.version ?? pendingVersion} ready to restart and update`
                           : null,
                       );
                     })
@@ -121,7 +121,7 @@ export function AboutAppTab({
                     )
                     .finally(() => onSetUpdaterBusy(false));
                 }}
-                className="inline-flex h-8 items-center gap-1.5 rounded-md bg-zenshi-primary px-3 text-xs font-medium text-zenshi-primary-fg transition-opacity hover:opacity-90 disabled:opacity-50"
+                className="inline-flex h-8 items-center gap-1.5 rounded-md bg-zenshi-primary px-3 text-xs font-medium text-zenshi-primary-fg outline-none transition-opacity hover:opacity-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--zenshi-focus-ring)] disabled:opacity-50"
               >
                 <Download className="h-3.5 w-3.5" aria-hidden="true" />
                 <span>{isZh ? `下载 v${pendingVersion}` : `Download v${pendingVersion}`}</span>
@@ -136,13 +136,13 @@ export function AboutAppTab({
                   if (!client) return;
                   void client.invoke("updater.install", {}).catch(() => {});
                 }}
-                className="inline-flex h-8 items-center gap-1.5 rounded-md bg-zenshi-primary px-3 text-xs font-medium text-zenshi-primary-fg transition-opacity hover:opacity-90"
+                className="inline-flex h-8 items-center gap-1.5 rounded-md bg-zenshi-primary px-3 text-xs font-medium text-zenshi-primary-fg outline-none transition-opacity hover:opacity-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--zenshi-focus-ring)]"
               >
                 <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
                 <span>
                   {isZh
-                    ? `重启安装${pendingVersion ? ` v${pendingVersion}` : ""}`
-                    : `Restart to install${pendingVersion ? ` v${pendingVersion}` : ""}`}
+                    ? `重启并更新${pendingVersion ? ` v${pendingVersion}` : ""}`
+                    : `Restart to update${pendingVersion ? ` v${pendingVersion}` : ""}`}
                 </span>
               </button>
             ) : null}
@@ -167,8 +167,8 @@ export function AboutAppTab({
                       onSetUpdaterNotice(
                         next.status === "downloaded"
                           ? isZh
-                            ? `v${next.availableRelease.version} 已下载完成，可立即重启安装`
-                            : `v${next.availableRelease.version} downloaded and ready to install`
+                            ? `v${next.availableRelease.version} 已下载完成，可立即重启并更新`
+                            : `v${next.availableRelease.version} downloaded — restart to update`
                           : isZh
                             ? `发现新版本 v${next.availableRelease.version}`
                             : `v${next.availableRelease.version} available`,
@@ -193,7 +193,7 @@ export function AboutAppTab({
                   )
                   .finally(() => onSetUpdaterBusy(false));
               }}
-              className="inline-flex h-8 items-center gap-1.5 rounded-md border border-zenshi-border-strong bg-zenshi-bg px-3 text-xs font-medium text-zenshi-fg transition-colors hover:bg-[var(--zenshi-hover)] disabled:opacity-50"
+              className="inline-flex h-8 items-center gap-1.5 rounded-md border border-zenshi-border-strong bg-zenshi-bg px-3 text-xs font-medium text-zenshi-fg outline-none transition-colors hover:bg-[var(--zenshi-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--zenshi-focus-ring)] disabled:opacity-50"
             >
               <RefreshCw
                 className={`h-3.5 w-3.5 ${updaterBusy ? "animate-spin" : ""}`}

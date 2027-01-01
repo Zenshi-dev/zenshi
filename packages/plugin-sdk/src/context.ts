@@ -448,6 +448,10 @@ export interface PluginComposerActionDefinition {
   readonly icon?: string;
   readonly placement?: PluginComposerActionPlacement;
   readonly defaultPinned?: boolean;
+  /** Optional sibling action ID opened as this action's settings from the host context menu. */
+  readonly settingsActionId?: string;
+  /** When true, hide this action's duplicate row in the `+` menu while pinned to the toolbar. */
+  readonly hideMenuWhenPinned?: boolean;
   readonly shortcut?: string;
   readonly order?: number;
   readonly loadingLabel?: string;
@@ -466,6 +470,8 @@ export interface PluginComposerActionSnapshot {
   readonly icon?: string;
   readonly placement?: PluginComposerActionPlacement;
   readonly defaultPinned?: boolean;
+  readonly settingsActionId?: string;
+  readonly hideMenuWhenPinned?: boolean;
   readonly shortcut?: string;
   readonly order?: number;
   readonly loadingLabel?: string;

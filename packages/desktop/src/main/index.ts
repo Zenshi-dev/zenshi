@@ -852,6 +852,7 @@ class DesktopMainRuntime {
         groups: payload.groups,
         activeGroupId: payload.activeGroupId,
         auxiliaryEndpointId: routingCfg.auxiliaryEndpointId ?? "",
+        delegationEndpointId: routingCfg.delegationEndpointId ?? "",
         retryPolicy: routingCfg.retryPolicy ?? null,
         secretMaskingEnabled: Boolean(routingCfg.secretMaskingEnabled),
       });
@@ -900,19 +901,10 @@ class DesktopMainRuntime {
           sessionFile,
           reasoningEffort: rec.summary.reasoningEffort,
           ...(rec.summary.persistentReasoning ? { persistentReasoning: true } : {}),
-          ...(rec.summary.subagentModel || fullSettings.routing.delegationEndpointId
-            ? {
-                subagentModel:
-                  rec.summary.subagentModel ||
-                  `model/${fullSettings.routing.delegationEndpointId}`,
-              }
-            : {}),
-          ...(rec.summary.swarmModel || fullSettings.routing.delegationEndpointId
-            ? {
-                swarmModel:
-                  rec.summary.swarmModel ||
-                  `model/${fullSettings.routing.delegationEndpointId}`,
-              }
+          ...(rec.summary.subagentModel ? { subagentModel: rec.summary.subagentModel } : {}),
+          ...(rec.summary.swarmModel ? { swarmModel: rec.summary.swarmModel } : {}),
+          ...(fullSettings.routing.delegationEndpointId
+            ? { delegationEndpointId: fullSettings.routing.delegationEndpointId }
             : {}),
           ...(rec.summary.subagentReasoningEffort
             ? { subagentReasoningEffort: rec.summary.subagentReasoningEffort }
@@ -5895,24 +5887,22 @@ class DesktopMainRuntime {
       },
       "plugins.listComposerActions": async ({ sessionId }) => {
         if (this.sidecar.getStatus().state !== "ready") {
-          return { actions: [] };
+          return { actions: [], slots: [], mascots: [] };
         }
         try {
           const rec = sessionId ? this.sessions.get(sessionId) : undefined;
-          const res = await this.sidecar.request<{
-            readonly actions?: readonly {
-              readonly id: string;
-              readonly pluginId: string;
-              readonly label: string;
-              readonly tooltip?: string;
-              readonly panelHtml?: string;
-            }[];
-          }>("plugins.listComposerActions", {
+          const res = await this.sidecar.request<
+            import("../shared/contracts.js").DesktopRpcMap["plugins.listComposerActions"]["result"]
+          >("plugins.listComposerActions", {
             ...(rec?.remoteSessionId ? { sessionId: rec.remoteSessionId } : {}),
           });
-          return { actions: res.actions ?? [] };
+          return {
+            actions: res.actions ?? [],
+            slots: res.slots ?? [],
+            mascots: res.mascots ?? [],
+          };
         } catch {
-          return { actions: [] };
+          return { actions: [], slots: [], mascots: [] };
         }
       },
       "plugins.invokeComposerAction": async ({ sessionId, actionId, draft }) => {

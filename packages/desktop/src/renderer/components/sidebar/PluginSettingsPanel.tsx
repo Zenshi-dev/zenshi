@@ -800,6 +800,38 @@ export interface PluginDockModalDraftDirective {
   readonly notice?: string;
 }
 
+export function normalizePluginDockDraftSnapshot(
+  snapshot: PluginDockModalDraftSnapshot | undefined,
+  fallbackSessionId?: string | null,
+): PluginDockModalDraftSnapshot {
+  const text = typeof snapshot?.text === "string" ? snapshot.text : "";
+  const safeLen = text.length;
+  const rawStart = snapshot?.selectionStart;
+  const rawEnd = snapshot?.selectionEnd;
+  const selectionStart =
+    typeof rawStart === "number" && Number.isFinite(rawStart)
+      ? Math.max(0, Math.min(safeLen, Math.floor(rawStart)))
+      : safeLen;
+  const selectionEnd =
+    typeof rawEnd === "number" && Number.isFinite(rawEnd)
+      ? Math.max(selectionStart, Math.min(safeLen, Math.floor(rawEnd)))
+      : selectionStart;
+  const resolvedSessionId =
+    snapshot?.sessionId ?? (fallbackSessionId ? fallbackSessionId : undefined);
+  const version =
+    typeof snapshot?.version === "number" && Number.isFinite(snapshot.version)
+      ? snapshot.version
+      : 0;
+  return {
+    text,
+    selectionStart,
+    selectionEnd,
+    selectedText: text.slice(selectionStart, selectionEnd),
+    ...(resolvedSessionId ? { sessionId: resolvedSessionId } : {}),
+    version,
+  };
+}
+
 export interface PluginDockModalToastEvent {
   readonly action: "show" | "update" | "dismiss";
   readonly id?: string;
@@ -911,16 +943,10 @@ export function PluginDockModal({
         return;
       }
       if (msg.type === "zenshi:plugin-settings:getDraft" && typeof msg.callId === "string") {
-        const snapshot = onGetDraftRef.current
-          ? onGetDraftRef.current()
-          : {
-              text: "",
-              selectionStart: 0,
-              selectionEnd: 0,
-              selectedText: "",
-              ...(sessionId ? { sessionId } : {}),
-              version: 0,
-            };
+        const snapshot = normalizePluginDockDraftSnapshot(
+          onGetDraftRef.current?.(),
+          sessionId,
+        );
         iframeRef.current?.contentWindow?.postMessage(
           {
             type: "zenshi:plugin-settings:draftResult",
@@ -933,9 +959,11 @@ export function PluginDockModal({
       }
       if (msg.type === "zenshi:plugin-settings:applyDraft" && typeof msg.callId === "string") {
         const res =
-          msg.directive && onApplyDraftRef.current
-            ? (onApplyDraftRef.current(msg.directive) ?? { applied: true })
-            : { applied: false, reason: "Draft bridge unavailable" };
+          !msg.directive || typeof msg.directive !== "object"
+            ? { applied: false, reason: "invalid_directive" }
+            : onApplyDraftRef.current
+              ? (onApplyDraftRef.current(msg.directive) ?? { applied: true })
+              : { applied: false, reason: "Draft bridge unavailable" };
         iframeRef.current?.contentWindow?.postMessage(
           {
             type: "zenshi:plugin-settings:applyDraftResult",
@@ -1023,7 +1051,7 @@ export function PluginDockModal({
             html,
             config,
             providers,
-            onGetDraftRef.current?.(),
+            normalizePluginDockDraftSnapshot(onGetDraftRef.current?.(), sessionId),
           )
         : null,
     [open, ready, html],

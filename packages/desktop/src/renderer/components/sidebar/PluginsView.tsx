@@ -197,6 +197,8 @@ export function PluginsView({
   const [studioError, setStudioError] = useState<string | null>(null);
   const [marketplaceSyncing, setMarketplaceSyncing] = useState(false);
   const [marketplaceStatus, setMarketplaceStatus] = useState<string | null>(null);
+  const [marketplaceError, setMarketplaceError] = useState<string | null>(null);
+  const autoSyncedMarketplaceRef = useRef(false);
 
   // Visual MCP Server Configurator & Live Tester state
   const [mcpName, setMcpName] = useState("");
@@ -218,6 +220,56 @@ export function PluginsView({
 
   const filterMenuRef = useRef<HTMLDivElement | null>(null);
   const addMenuRef = useRef<HTMLDivElement | null>(null);
+
+  const communityPluginCount = useMemo(
+    () =>
+      plugins.filter(
+        (item) => item.shelf === "community" || item.installSource === "github-topic",
+      ).length,
+    [plugins],
+  );
+
+  const runMarketplaceSync = () => {
+    if (!onSyncMarketplace || marketplaceSyncing) return;
+    setMarketplaceSyncing(true);
+    setMarketplaceStatus(null);
+    setMarketplaceError(null);
+    void onSyncMarketplace()
+      .then((res) => {
+        const extra =
+          res.discoveredCount && res.discoveredCount > 0
+            ? isZh
+              ? ` + ${res.discoveredCount} 个社区`
+              : ` + ${res.discoveredCount} community`
+            : "";
+        setMarketplaceStatus(
+          isZh
+            ? `${res.fromCache ? "离线缓存" : "已同步"} ${res.syncedCount}${extra}`
+            : `${res.fromCache ? "Cached" : "Synced"} ${res.syncedCount}${extra}`,
+        );
+      })
+      .catch((err) => {
+        const msg =
+          err instanceof Error && err.message.trim().length > 0
+            ? err.message.trim()
+            : isZh
+              ? "网络或 GitHub 接口限流"
+              : "Network or GitHub rate limit";
+        setMarketplaceError(msg);
+        setMarketplaceStatus(isZh ? "同步失败" : "Sync failed");
+      })
+      .finally(() => setMarketplaceSyncing(false));
+  };
+
+  // Once-per-mount quiet auto-discovery when opening the Marketplace tab with 0 community plugins
+  useEffect(() => {
+    if (autoSyncedMarketplaceRef.current) return;
+    if (topTab !== "browse" || !onSyncMarketplace) return;
+    if (communityPluginCount > 0) return;
+    autoSyncedMarketplaceRef.current = true;
+    runMarketplaceSync();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [topTab, onSyncMarketplace, communityPluginCount]);
 
   useEffect(() => {
     if (!filterMenuOpen && !addMenuOpen) return;
@@ -965,6 +1017,13 @@ export function PluginsView({
                   className="h-3.5 w-3.5 shrink-0 text-zenshi-success"
                   aria-label={t("plugins.verified")}
                 />
+              ) : item.installSource === "github-topic" ? (
+                <span
+                  data-testid="community-unreviewed-badge"
+                  className="rounded-md bg-[var(--zenshi-warning-soft)] px-1.5 py-0.5 text-[11px] font-medium text-zenshi-warning"
+                >
+                  {isZh ? "社区 · 未审核" : "Community · Unreviewed"}
+                </span>
               ) : mode === "browse" ? (
                 <span className="rounded-md bg-[var(--zenshi-warning-soft)] px-1.5 py-0.5 text-[11px] font-medium text-zenshi-warning">
                   {isZh ? "未审核" : "Unverified"}
@@ -1220,29 +1279,7 @@ export function PluginsView({
                     disabled={marketplaceSyncing}
                     title={isZh ? "从 GitHub 插件市场同步最新索引" : "Sync latest registry index from GitHub"}
                     aria-label={isZh ? "同步插件市场" : "Sync marketplace"}
-                    onClick={() => {
-                      if (marketplaceSyncing) return;
-                      setMarketplaceSyncing(true);
-                      setMarketplaceStatus(null);
-                      void onSyncMarketplace()
-                        .then((res) => {
-                          const extra =
-                            res.discoveredCount && res.discoveredCount > 0
-                              ? isZh
-                                ? ` + ${res.discoveredCount} 个社区`
-                                : ` + ${res.discoveredCount} community`
-                              : "";
-                          setMarketplaceStatus(
-                            isZh
-                              ? `${res.fromCache ? "离线缓存" : "已同步"} ${res.syncedCount}${extra}`
-                              : `${res.fromCache ? "Cached" : "Synced"} ${res.syncedCount}${extra}`,
-                          );
-                        })
-                        .catch(() => {
-                          setMarketplaceStatus(isZh ? "同步失败" : "Sync failed");
-                        })
-                        .finally(() => setMarketplaceSyncing(false));
-                    }}
+                    onClick={runMarketplaceSync}
                     className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-md border border-zenshi-border bg-[var(--zenshi-fill-subtle)] px-2.5 text-xs text-zenshi-fg-secondary transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg disabled:opacity-50 motion-reduce:transition-none"
                   >
                     <RefreshCw
@@ -2014,12 +2051,35 @@ export function PluginsView({
                       ) : null}
                     </div>
                     {shelfItems.length === 0 && shelf.id === "community" ? (
-                      <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-zenshi-border bg-[var(--zenshi-fill-subtle)] px-4 py-3 text-xs text-zenshi-muted">
-                        <p className="max-w-[65ch]">
-                          {isZh
-                            ? "暂未发现标记 zenshi-plugin topic 的公开仓库。作者只需给仓库添加该标签，或点击右上角「+ 添加」直接输入 owner/repo、github:owner/repo、npm:包名 安装。"
-                            : "No public repositories tagged zenshi-plugin discovered yet. Authors can add the topic, or install any repo directly via owner/repo, github:owner/repo, or npm:package."}
-                        </p>
+                      <div className="flex flex-col gap-1.5 rounded-xl border border-zenshi-border bg-[var(--zenshi-fill-subtle)] px-4 py-3 text-xs text-zenshi-muted">
+                        {marketplaceError ? (
+                          <div
+                            data-testid="community-discovery-error"
+                            className="flex flex-wrap items-center justify-between gap-2 text-zenshi-muted"
+                          >
+                            <span>
+                              {isZh
+                                ? `社区自动发现失败：${marketplaceError}`
+                                : `Community auto-discovery failed: ${marketplaceError}`}
+                            </span>
+                            {onSyncMarketplace ? (
+                              <button
+                                type="button"
+                                disabled={marketplaceSyncing}
+                                onClick={runMarketplaceSync}
+                                className="rounded-md px-2 py-0.5 text-[11px] font-medium text-zenshi-fg outline-none transition-colors hover:bg-[var(--zenshi-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--zenshi-focus-ring)] disabled:opacity-50"
+                              >
+                                {isZh ? "重试" : "Retry"}
+                              </button>
+                            ) : null}
+                          </div>
+                        ) : (
+                          <p className="max-w-[65ch]">
+                            {isZh
+                              ? "暂未发现标记 zenshi-plugin topic 的公开仓库。作者只需给仓库添加该标签，或点击右上角「+ 添加」直接输入 owner/repo、github:owner/repo、npm:包名 安装。"
+                              : "No public repositories tagged zenshi-plugin discovered yet. Authors can add the topic, or install any repo directly via owner/repo, github:owner/repo, or npm:package."}
+                          </p>
+                        )}
                       </div>
                     ) : (
                       <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">

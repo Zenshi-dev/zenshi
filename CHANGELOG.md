@@ -3,6 +3,24 @@
 All notable changes to Zenshi are documented in this file.
 Full release downloads and platform installers are published on [GitHub Releases](https://github.com/Zenshi-dev/zenshi/releases).
 
+## [0.1.41] - 2027-01-01
+
+### Added
+- **Swarm Batch Member Model Editor & Pause/Resume Controls (#109):** Added a compact 3-button action bar (`编辑成员模型` / `暂停蜂群` / `恢复蜂群`) and a searchable grouped provider→model batch editor modal inside `SwarmTab` (zero native `<select>` elements), plus `pauseAll`, `resumeAll`, and `updateMemberModels` on `SwarmRuntime`.
+- **Real-Time 2-Line Thinking & Activity Summary (#104):** Added zero-LLM `extractLiveActivitySummary` in `ChatCanvas` rendering a live `└ ...` activity line beneath the thinking timer using active tool summaries or live thinking phrases (0 extra tokens, collapses on settle).
+- **Pre-Built Community Plugin Catalog & Auto-Discovery:** Added `fetchPrebuiltTaggedCatalog` (`dist/tagged.json`, 48h freshness check with seamless live GitHub Search API fallback and descriptive 403/429 rate-limit messages). `PluginsView` now auto-syncs community plugins once on open and clearly badges auto-discovered repositories as `Community · Unreviewed`.
+- **Pinned Composer Action Context Menu & Menu Deduplication (#114):** Added optional `settingsActionId` and `hideMenuWhenPinned` metadata plus a right-click / `Shift+F10` host context menu on pinned toolbar actions (with associated Settings, Hide/Show in `+` menu, and Unpin).
+
+### Fixed
+- **SSE `response.failed` Client-Clock Fallback (#115):** Extended `canRecoverStreamError` and persistent-rejection checks to handle HTTP 200 SSE `response.failed` / `error` frames so `client-clock` fallback triggers identically to HTTP 400 responses.
+- **IME Composition & Popup `Enter` Guard (#107):** Added `isComposingRef` + 80ms `compositionend` guard and `/` `@` popup `Enter` interception so candidate selection never accidentally sends messages.
+- **Composer Plugin Draft & Undo Safety (#110, #111, #112):** Invalidated plugin draft undo records on submit with post-edit verification (#110); unified per-session draft version counters across typing, submit, queue, steer, and external updates so late async actions never restore stale text (#111); shared snapshot/selection/version validation with `PluginSettingsPanel` so invalid or stale `replaceSelection` calls never overwrite whole drafts (#112).
+- **Plugin `slots` and `mascots` Forwarding (#113):** Preserved `slots` and `mascots` alongside `actions` in desktop `plugins.listComposerActions` IPC responses.
+- **Swarm Default Delegation Model Resolution (#106):** Synced `delegationEndpointId` through `router.configure`, preserved live fallback for sessions without explicit overrides, and rendered the effective resolved model instead of raw internal `group/g-xxx` routing IDs.
+- **Computer Control Permission Button State (#105):** Disabled the request button with a muted `Granted` state once already authorized, and added loading + inline `role="status"` feedback otherwise.
+- **`ErrorBoundary` Copy Fallback (#103):** Added an offscreen `<textarea>` `execCommand("copy")` fallback for restricted Electron origins and reported copy failures explicitly.
+- **Downloaded Update Button Copy (#102):** Displayed `重启并更新` / `Restart to update` consistently across `AboutAppTab`, `Sidebar`, and `TitleBar` whenever an update is downloaded and ready.
+
 ## [0.1.40] - 2027-01-01
 
 ### Added

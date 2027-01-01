@@ -104,10 +104,13 @@ import {
   DEFAULT_SLASH_COMMANDS,
   getDraftSessionIds,
   getThreadDraft,
+  applyComposerDraftDirective,
+  normalizeDraftSelection,
   resolveSubmissionAction,
   restoreThreadDraftIfUnchanged,
   updateThreadDraft,
   updateThreadScroll,
+  type ComposerLiveDraftSnapshot,
   type MidTurnMode,
   type ThreadDraftMap,
 } from "./components/composer/Composer.js";
@@ -266,6 +269,7 @@ export function App({ client: injectedClient }: AppProps = {}) {
     readonly closable?: boolean;
   } | null>(null);
   const composerActionPluginMapRef = useRef<Map<string, string>>(new Map());
+  const liveComposerSnapshotRef = useRef<ComposerLiveDraftSnapshot | null>(null);
   const [pluginSlots, setPluginSlots] = useState<readonly PluginUiSlotContract[]>([]);
   const [pluginMascots, setPluginMascots] = useState<readonly PluginMascotContract[]>([]);
   const [gitStatus, setGitStatus] = useState<WorkspaceGitStatus | null>(null);
@@ -2380,6 +2384,44 @@ export function App({ client: injectedClient }: AppProps = {}) {
     [client, activeProject?.path],
   );
 
+  const handleDraftSnapshotChange = useCallback((snapshot: ComposerLiveDraftSnapshot) => {
+    liveComposerSnapshotRef.current = snapshot;
+  }, []);
+
+  const getLatestComposerDraftSnapshot = useCallback((): ComposerLiveDraftSnapshot => {
+    const sid = activeSessionId ?? undefined;
+    const record = sid ? getThreadDraft(threadDraftsRef.current, sid) : undefined;
+    const recVersion = record?.version ?? 0;
+    const cached = liveComposerSnapshotRef.current;
+    const sameSession =
+      cached !== null && (cached.sessionId ?? undefined) === sid;
+    if (sameSession && cached.version >= recVersion) {
+      const sel = normalizeDraftSelection(
+        cached.text.length,
+        cached.selectionStart,
+        cached.selectionEnd,
+      );
+      return {
+        text: cached.text,
+        selectionStart: sel.selectionStart,
+        selectionEnd: sel.selectionEnd,
+        selectedText: cached.text.slice(sel.selectionStart, sel.selectionEnd),
+        ...(sid ? { sessionId: sid } : {}),
+        version: cached.version,
+      };
+    }
+    const text = record?.text ?? "";
+    const sel = normalizeDraftSelection(text.length, text.length, text.length);
+    return {
+      text,
+      selectionStart: sel.selectionStart,
+      selectionEnd: sel.selectionEnd,
+      selectedText: "",
+      ...(sid ? { sessionId: sid } : {}),
+      version: recVersion,
+    };
+  }, [activeSessionId]);
+
   const handleDraftChange = useCallback(
     (text: string) => {
       if (!activeSessionId) return;
@@ -3660,6 +3702,7 @@ export function App({ client: injectedClient }: AppProps = {}) {
               updaterState?.status === "downloading" ||
               updaterState?.status === "downloaded"
             }
+            updateStatus={updaterState?.status}
             onSearchSessions={handleSearchSessions}
             onSelectSection={(sec) => {
               handleSelectSection(sec);
@@ -4058,6 +4101,8 @@ export function App({ client: injectedClient }: AppProps = {}) {
                 }
                 conversationWidth={conversationWidth}
                 draftText={activeDraft.text}
+                draftVersion={activeDraft.version ?? 0}
+                onDraftSnapshotChange={handleDraftSnapshotChange}
                 attachments={activeDraft.attachments}
                 slashCommands={slashCommands}
                 contextCandidates={contextCandidates}
@@ -5018,18 +5063,7 @@ export function App({ client: injectedClient }: AppProps = {}) {
           enabled: ep.enabled !== false,
         }))}
         client={client}
-        onGetDraft={() => {
-          const text = activeSessionId
-            ? getThreadDraft(threadDrafts, activeSessionId).text
-            : "";
-          return {
-            text,
-            selectionStart: text.length,
-            selectionEnd: text.length,
-            selectedText: "",
-            ...(activeSessionId ? { sessionId: activeSessionId } : {}),
-          };
-        }}
+        onGetDraft={() => getLatestComposerDraftSnapshot()}
         onApplyDraft={(directive: PluginDockModalDraftDirective) => {
           if (directive.notice) {
             showNotice(directive.notice);
@@ -5039,30 +5073,42 @@ export function App({ client: injectedClient }: AppProps = {}) {
             return { applied: true };
           }
           if (
-            directive.expectedSessionId &&
-            activeSessionId &&
-            directive.expectedSessionId !== activeSessionId
+            directive.expectedSessionId !== undefined &&
+            directive.expectedSessionId !== (activeSessionId ?? undefined)
           ) {
             return { applied: false, reason: "session_mismatch" };
           }
           if (!activeSessionId) {
             return { applied: false, reason: "no_active_session" };
           }
-          if (
-            typeof directive.text === "string" &&
-            (directive.action === "insert" ||
-              directive.action === "replaceAll" ||
-              directive.action === "replaceSelection")
-          ) {
-            setThreadDrafts((prev) => {
-              const cur = getThreadDraft(prev, activeSessionId);
-              const nextText =
-                directive.action === "insert" ? `${cur.text}${directive.text}` : directive.text!;
-              return updateThreadDraft(prev, activeSessionId, nextText);
-            });
-            return { applied: true };
+          const snapshot = getLatestComposerDraftSnapshot();
+          const outcome = applyComposerDraftDirective(snapshot, directive);
+          if (!outcome.applied) {
+            return { applied: false, reason: outcome.reason ?? "noop" };
           }
-          return { applied: false, reason: "noop" };
+          const nextDrafts = updateThreadDraft(
+            threadDraftsRef.current,
+            activeSessionId,
+            outcome.nextText,
+          );
+          const nextVersion = Math.max(
+            snapshot.version + 1,
+            nextDrafts[activeSessionId]?.version ?? 0,
+          );
+          threadDraftsRef.current = nextDrafts;
+          setThreadDrafts(nextDrafts);
+          liveComposerSnapshotRef.current = {
+            text: outcome.nextText,
+            selectionStart: outcome.nextSelectionStart,
+            selectionEnd: outcome.nextSelectionEnd,
+            selectedText: outcome.nextText.slice(
+              outcome.nextSelectionStart,
+              outcome.nextSelectionEnd,
+            ),
+            sessionId: activeSessionId,
+            version: nextVersion,
+          };
+          return { applied: true };
         }}
         onToast={handlePluginToast}
         onClose={() => setPluginPanelModal(null)}

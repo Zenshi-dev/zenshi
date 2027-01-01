@@ -84,6 +84,15 @@ interface ManagedSession {
   readonly handle: AgentSessionHandle;
   readonly unsubscribeEvents: () => void;
   unsubscribeTelemetry?: () => void;
+  explicitSubagentModel?: boolean;
+  explicitSwarmModel?: boolean;
+}
+
+function resolveDelegationModelRef(raw?: string): string | undefined {
+  const trimmed = raw?.trim();
+  if (!trimmed) return undefined;
+  if (trimmed.startsWith("model/") || trimmed.startsWith("group/")) return trimmed;
+  return `model/${trimmed}`;
 }
 
 interface PendingClientCall {
@@ -121,6 +130,7 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
   let sharedActiveGroupId: string | undefined = options.defaultSessionOptions?.group;
   let sharedAuxiliaryEndpointId: string | undefined =
     options.defaultSessionOptions?.auxiliaryEndpointId;
+  let sharedDelegationEndpointId: string | undefined;
   let sharedRetryPolicy: RetryPolicyConfig | undefined =
     options.defaultSessionOptions?.retryPolicy;
   let sharedSecretMasker: SecretMasker | undefined = options.defaultSessionOptions?.secretMasker;
@@ -208,7 +218,10 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
     }
   };
 
-  const registerSession = (handle: AgentSessionHandle): ManagedSession => {
+  const registerSession = (
+    handle: AgentSessionHandle,
+    flags?: { readonly explicitSubagentModel?: boolean; readonly explicitSwarmModel?: boolean },
+  ): ManagedSession => {
     const unsubscribeEvents = handle.subscribe((event) => {
       sendNotification("session.event", {
         sessionId: handle.sessionId,
@@ -219,6 +232,12 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
     const managed: ManagedSession = {
       handle,
       unsubscribeEvents,
+      ...(flags?.explicitSubagentModel !== undefined
+        ? { explicitSubagentModel: flags.explicitSubagentModel }
+        : {}),
+      ...(flags?.explicitSwarmModel !== undefined
+        ? { explicitSwarmModel: flags.explicitSwarmModel }
+        : {}),
     };
     bindTelemetry(managed);
     sessions.set(handle.sessionId, managed);
@@ -372,6 +391,16 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
           typeof params["swarmModel"] === "string" && params["swarmModel"].trim().length > 0
             ? params["swarmModel"].trim()
             : undefined;
+        const paramDelegationEndpointId =
+          typeof params["delegationEndpointId"] === "string" &&
+          params["delegationEndpointId"].trim().length > 0
+            ? params["delegationEndpointId"].trim()
+            : undefined;
+        const fallbackDelegationModel = resolveDelegationModelRef(
+          paramDelegationEndpointId ?? sharedDelegationEndpointId,
+        );
+        const effectiveSubagentModel = subagentModel ?? fallbackDelegationModel;
+        const effectiveSwarmModel = swarmModel ?? fallbackDelegationModel;
         const maxParallelWorkers =
           typeof params["maxParallelWorkers"] === "number" &&
           Number.isFinite(params["maxParallelWorkers"]) &&
@@ -550,8 +579,8 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
           ...(typeof params["persistentReasoning"] === "boolean"
             ? { persistentReasoning: params["persistentReasoning"] }
             : {}),
-          ...(subagentModel !== undefined ? { subagentModel } : {}),
-          ...(swarmModel !== undefined ? { swarmModel } : {}),
+          ...(effectiveSubagentModel !== undefined ? { subagentModel: effectiveSubagentModel } : {}),
+          ...(effectiveSwarmModel !== undefined ? { swarmModel: effectiveSwarmModel } : {}),
           ...(subagentReasoningEffort !== undefined ? { subagentReasoningEffort } : {}),
           ...(maxParallelWorkers !== undefined ? { maxParallelWorkers } : {}),
           ...(maxTurns !== undefined ? { maxTurns } : {}),
@@ -574,7 +603,10 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
         };
         const handle = await createSession(merged);
         sessionBinding.id = handle.sessionId;
-        registerSession(handle);
+        registerSession(handle, {
+          explicitSubagentModel: subagentModel !== undefined,
+          explicitSwarmModel: swarmModel !== undefined,
+        });
         return {
           sessionId: handle.sessionId,
           cwd: handle.cwd,
@@ -1190,13 +1222,27 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
 
       case "session.setAgentModels": {
         const handle = resolveSession(params);
+        const managed = sessions.get(handle.sessionId);
+        const fallbackDelegation = resolveDelegationModelRef(sharedDelegationEndpointId);
         if ("subagentModel" in params) {
           const val = typeof params["subagentModel"] === "string" ? params["subagentModel"].trim() : "";
-          handle.setSubagentModel(val || undefined);
+          if (val) {
+            if (managed) managed.explicitSubagentModel = true;
+            handle.setSubagentModel(val);
+          } else {
+            if (managed) managed.explicitSubagentModel = false;
+            handle.setSubagentModel(fallbackDelegation);
+          }
         }
         if ("swarmModel" in params) {
           const val = typeof params["swarmModel"] === "string" ? params["swarmModel"].trim() : "";
-          handle.setSwarmModel(val || undefined);
+          if (val) {
+            if (managed) managed.explicitSwarmModel = true;
+            handle.setSwarmModel(val);
+          } else {
+            if (managed) managed.explicitSwarmModel = false;
+            handle.setSwarmModel(fallbackDelegation);
+          }
         }
         if ("subagentReasoningEffort" in params) {
           const er = params["subagentReasoningEffort"];
@@ -1228,6 +1274,14 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
               : "";
           sharedAuxiliaryEndpointId = rawAux || undefined;
         }
+        const delegationUpdated = "delegationEndpointId" in params;
+        if (delegationUpdated) {
+          const rawDel =
+            typeof params["delegationEndpointId"] === "string"
+              ? params["delegationEndpointId"].trim()
+              : "";
+          sharedDelegationEndpointId = rawDel || undefined;
+        }
         const retryPolicyUpdated = "retryPolicy" in params;
         if (retryPolicyUpdated) {
           sharedRetryPolicy =
@@ -1246,6 +1300,7 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
           sharedSecretMasker = params["secretMaskingEnabled"] ? new SecretMasker() : undefined;
         }
 
+        const resolvedDelegationModel = resolveDelegationModelRef(sharedDelegationEndpointId);
         for (const managed of sessions.values()) {
           await managed.handle.reconfigureRouter({
             endpoints,
@@ -1255,6 +1310,14 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
             ...(retryPolicyUpdated ? { retryPolicy: sharedRetryPolicy ?? null } : {}),
             ...(secretMaskingUpdated ? { secretMasker: sharedSecretMasker ?? null } : {}),
           });
+          if (delegationUpdated) {
+            if (!managed.explicitSubagentModel) {
+              managed.handle.setSubagentModel(resolvedDelegationModel);
+            }
+            if (!managed.explicitSwarmModel) {
+              managed.handle.setSwarmModel(resolvedDelegationModel);
+            }
+          }
           bindTelemetry(managed);
         }
 

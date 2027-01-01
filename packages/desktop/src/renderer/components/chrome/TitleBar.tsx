@@ -793,9 +793,13 @@ export function TitleBar({
             ? isZh
               ? "更新中…"
               : "Updating…"
-            : isZh
-              ? "发现更新"
-              : "Update Available";
+            : isDownloaded
+              ? isZh
+                ? "重启并更新"
+                : "Restart to update"
+              : isZh
+                ? "发现更新"
+                : "Update Available";
           const verDiff =
             targetVer && updaterState.currentVersion && targetVer !== updaterState.currentVersion
               ? `v${updaterState.currentVersion} → v${targetVer}`

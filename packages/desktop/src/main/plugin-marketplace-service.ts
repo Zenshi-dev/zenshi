@@ -9,6 +9,13 @@ import type {
 export const DEFAULT_MARKETPLACE_REGISTRY_URL =
   "https://raw.githubusercontent.com/Zenshi-dev/zenshi-plugins/main/index.json";
 
+export const DEFAULT_TAGGED_CATALOG_URL =
+  "https://raw.githubusercontent.com/Zenshi-dev/zenshi-plugins/dist/tagged.json";
+
+const OWNER_REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+const RFC3339_TIMESTAMP_RE =
+  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/i;
+
 const ALLOWED_CATEGORIES = new Set<PluginCategory>(["plugin", "skill", "agent", "mcp"]);
 const ALLOWED_SHELVES = new Set<PluginMarketplaceShelf>([
   "featured",
@@ -220,13 +227,224 @@ export async function fetchCuratedMarketplaceIndex(registryUrl: string): Promise
   return { updatedAt, plugins: validItems };
 }
 
+function formatGitHubRateLimitError(res: Response, bodyText: string): string {
+  const remaining = res.headers.get("x-ratelimit-remaining");
+  const resetHeader = res.headers.get("x-ratelimit-reset");
+  const retryAfterHeader = res.headers.get("retry-after");
+  const isRateLimit =
+    res.status === 429 ||
+    remaining === "0" ||
+    /rate limit/i.test(bodyText) ||
+    /secondary rate limit/i.test(bodyText);
+
+  if (!isRateLimit) {
+    return `GitHub topic discovery returned HTTP ${res.status}`;
+  }
+
+  let resetHint = "";
+  if (retryAfterHeader && /^\d+$/.test(retryAfterHeader.trim())) {
+    resetHint = ` (retry after ${retryAfterHeader.trim()}s)`;
+  } else if (resetHeader && /^\d+$/.test(resetHeader.trim())) {
+    const resetMs = Number(resetHeader.trim()) * 1000;
+    if (Number.isFinite(resetMs) && resetMs > 0) {
+      resetHint = ` (resets at ${new Date(resetMs).toISOString()})`;
+    }
+  }
+  return `GitHub topic discovery rate limit exceeded (HTTP ${res.status})${resetHint}. Wait for reset or configure a GitHub token.`;
+}
+
+function parseTaggedInstallSpec(raw: unknown): string | null {
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    return OWNER_REPO_RE.test(trimmed) ? trimmed : null;
+  }
+  if (raw && typeof raw === "object") {
+    const obj = raw as Record<string, unknown>;
+    if (obj["sourceKind"] === "github" && typeof obj["spec"] === "string") {
+      const trimmed = obj["spec"].trim();
+      return OWNER_REPO_RE.test(trimmed) ? trimmed : null;
+    }
+  }
+  return null;
+}
+
+export async function fetchPrebuiltTaggedCatalog(
+  url = DEFAULT_TAGGED_CATALOG_URL,
+  maxAgeMs = 48 * 3600 * 1000,
+): Promise<{
+  readonly topic: string;
+  readonly updatedAt: string;
+  readonly plugins: readonly PluginCatalogItem[];
+}> {
+  if (!url.startsWith("https://")) {
+    throw new Error(`Tagged catalog URL must use HTTPS: ${url}`);
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 10_000);
+  let payload: unknown;
+  try {
+    const res = await fetch(url, {
+      signal: controller.signal,
+      headers: { accept: "application/json" },
+    });
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status} fetching tagged catalog ${url}`);
+    }
+    payload = await res.json();
+  } finally {
+    clearTimeout(timer);
+  }
+
+  if (!payload || typeof payload !== "object") {
+    throw new Error("Invalid tagged catalog JSON object.");
+  }
+  const doc = payload as {
+    readonly version?: unknown;
+    readonly generated?: unknown;
+    readonly plugins?: unknown;
+  };
+  if (doc.version !== 1) {
+    throw new Error("Unsupported tagged catalog version (expected version: 1).");
+  }
+  if (typeof doc.generated !== "string" || !RFC3339_TIMESTAMP_RE.test(doc.generated.trim())) {
+    throw new Error("Invalid tagged catalog generated timestamp (expected RFC3339).");
+  }
+  const generated = doc.generated.trim();
+  const generatedMs = Date.parse(generated);
+  if (!Number.isFinite(generatedMs)) {
+    throw new Error("Unparseable tagged catalog generated timestamp.");
+  }
+  const ageMs = Date.now() - generatedMs;
+  if (ageMs > maxAgeMs) {
+    throw new Error(
+      `Tagged catalog is stale (${Math.round(ageMs / 3_600_000)}h old; max ${Math.round(maxAgeMs / 3_600_000)}h).`,
+    );
+  }
+  if (!Array.isArray(doc.plugins) || doc.plugins.length === 0) {
+    throw new Error("Tagged catalog contains no plugins.");
+  }
+
+  const valid: PluginCatalogItem[] = [];
+  const seen = new Set<string>();
+  for (const raw of doc.plugins) {
+    if (!raw || typeof raw !== "object") continue;
+    const r = raw as Record<string, unknown>;
+    const installSpec = parseTaggedInstallSpec(r["installSpec"]);
+    if (!installSpec) continue;
+
+    const repoName = installSpec.split("/")[1] || installSpec;
+    const defaultOwner = installSpec.split("/")[0] || "community";
+    const id =
+      typeof r["id"] === "string" && r["id"].trim()
+        ? r["id"].trim()
+        : `gh-topic.${installSpec.toLowerCase().replace("/", ".")}`;
+    if (seen.has(id)) continue;
+    seen.add(id);
+
+    const name = typeof r["name"] === "string" && r["name"].trim() ? r["name"].trim() : repoName;
+    const version =
+      typeof r["version"] === "string" && r["version"].trim() ? r["version"].trim() : "0.0.0";
+    const description =
+      typeof r["description"] === "string" && r["description"].trim()
+        ? r["description"].trim()
+        : `Community GitHub repository (${installSpec})`;
+    const author =
+      typeof r["author"] === "string" && r["author"].trim() ? r["author"].trim() : defaultOwner;
+    const repository =
+      typeof r["repository"] === "string" && r["repository"].startsWith("https://")
+        ? r["repository"]
+        : `https://github.com/${installSpec}`;
+    const homepage =
+      typeof r["homepage"] === "string" && r["homepage"].startsWith("https://")
+        ? r["homepage"]
+        : repository;
+    const topics = Array.isArray(r["capabilities"])
+      ? r["capabilities"].filter((t): t is string => typeof t === "string")
+      : Array.isArray(r["topics"])
+        ? r["topics"].filter((t): t is string => typeof t === "string")
+        : [];
+    const hay = `${name} ${description} ${topics.join(" ")}`.toLowerCase();
+    const categoryRaw = r["category"];
+    const category: PluginCategory =
+      typeof categoryRaw === "string" && ALLOWED_CATEGORIES.has(categoryRaw as PluginCategory)
+        ? (categoryRaw as PluginCategory)
+        : hay.includes("mcp")
+          ? "mcp"
+          : hay.includes("skill")
+            ? "skill"
+            : "plugin";
+    const iconUrlRaw =
+      typeof r["iconUrl"] === "string"
+        ? r["iconUrl"].trim()
+        : typeof r["icon"] === "string"
+          ? r["icon"].trim()
+          : "";
+    const iconUrl =
+      /^https:\/\/[^\s]+$/i.test(iconUrlRaw) ||
+      /^data:image\/(?:png|jpeg|webp|svg\+xml);base64,[A-Za-z0-9+/=]{1,48000}$/i.test(iconUrlRaw)
+        ? iconUrlRaw
+        : undefined;
+    const iconEmoji =
+      typeof r["iconEmoji"] === "string" &&
+      r["iconEmoji"].trim().length > 0 &&
+      r["iconEmoji"].trim().length <= 4
+        ? r["iconEmoji"].trim()
+        : undefined;
+    const stars =
+      typeof r["stars"] === "number" && Number.isFinite(r["stars"]) ? r["stars"] : undefined;
+    const likes =
+      typeof r["likes"] === "number" && Number.isFinite(r["likes"]) ? r["likes"] : stars;
+
+    valid.push({
+      id,
+      name,
+      version,
+      description,
+      ...(typeof r["descriptionZh"] === "string" ? { descriptionZh: r["descriptionZh"] } : {}),
+      category,
+      shelf: "community",
+      author,
+      repository,
+      homepage,
+      ...(iconUrl ? { iconUrl } : {}),
+      ...(iconEmoji ? { iconEmoji } : {}),
+      ...(stars !== undefined ? { stars } : {}),
+      ...(likes !== undefined ? { likes } : {}),
+      ...(topics.length > 0 ? { capabilities: topics.slice(0, 4) } : {}),
+      installSpec: { sourceKind: "github", spec: installSpec },
+      installSource: "github-topic",
+      installed: false,
+      enabled: false,
+      verifiedSignature: Boolean(r["verifiedSignature"]),
+      source: "registry",
+    });
+  }
+
+  if (valid.length === 0) {
+    throw new Error("Tagged catalog contained no valid plugin entries.");
+  }
+
+  return {
+    topic: "zenshi-plugin",
+    updatedAt: generated,
+    plugins: valid,
+  };
+}
+
 export async function fetchGitHubTopicPlugins(topic = "zenshi-plugin"): Promise<{
   readonly topic: string;
   readonly updatedAt: string;
   readonly plugins: readonly PluginCatalogItem[];
 }> {
   const safeTopic = topic.trim().toLowerCase().replace(/[^a-z0-9-]/g, "") || "zenshi-plugin";
-  const apiUrl = `https://api.github.com/search/repositories?q=topic:${encodeURIComponent(safeTopic)}&sort=stars&order=desc&per_page=30`;
+  if (safeTopic === "zenshi-plugin") {
+    try {
+      return await fetchPrebuiltTaggedCatalog(DEFAULT_TAGGED_CATALOG_URL);
+    } catch {
+      // Fall back seamlessly to live GitHub topic search API when pre-built catalog is unavailable or stale.
+    }
+  }
+  const apiUrl = `https://api.github.com/search/repositories?q=topic:${encodeURIComponent(safeTopic)}&sort=stars&order=desc&per_page=50`;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 10_000);
   let payload: unknown;
@@ -239,6 +457,10 @@ export async function fetchGitHubTopicPlugins(topic = "zenshi-plugin"): Promise<
       },
     });
     if (!res.ok) {
+      if (res.status === 403 || res.status === 429) {
+        const bodyText = await res.text().catch(() => "");
+        throw new Error(formatGitHubRateLimitError(res, bodyText));
+      }
       throw new Error(`GitHub topic discovery returned HTTP ${res.status}`);
     }
     payload = await res.json();

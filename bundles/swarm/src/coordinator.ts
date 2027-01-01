@@ -150,6 +150,13 @@ export interface SwarmStatusSnapshot {
   readonly channels: readonly SwarmChannelRecord[];
   readonly plan: SwarmPlanState;
   readonly monitorRunning: boolean;
+  readonly paused?: boolean;
+}
+
+export interface UpdateMemberModelEntry {
+  readonly name: string;
+  readonly model?: string;
+  readonly reasoningEffort?: SwarmReasoningEffort;
 }
 
 interface RunningWorkerHandle {
@@ -185,7 +192,9 @@ export class SwarmRuntime {
   private cooldownWakeTimer: ReturnType<typeof setTimeout> | undefined;
   private readonly workspaces = new Map<string, ProvisionedWorkspace>();
   private readonly runningWorkers = new Map<string, RunningWorkerHandle>();
+  private readonly pausedWorkers = new Set<string>();
   private readonly doneWaiters = new Set<() => void>();
+  private paused = false;
   private monitor: StallMonitor | undefined;
   private initialized = false;
 
@@ -276,7 +285,12 @@ export class SwarmRuntime {
     return raw && raw.length > 0 ? raw : this.defaultModel;
   }
 
+  public isPaused(): boolean {
+    return this.paused;
+  }
+
   private canAcquireSlot(modelKey: string, now = Date.now()): boolean {
+    if (this.paused) return false;
     if (this.activeWorkerSlots >= this.maxConcurrentWorkers) return false;
     const throttle = this.modelThrottles.get(modelKey);
     if (!throttle) return true;
@@ -389,7 +403,17 @@ export class SwarmRuntime {
     await this.init();
     const workspaceMode: WorkspaceMode = options.workspace ?? "inherit";
     const addedBy = options.addedBy ?? "coordinator";
-    const model = options.model ?? this.defaultModel;
+    const rawRequestedModel = options.model?.trim();
+    const hasConfiguredDefault =
+      this.defaultModel.trim().length > 0 &&
+      this.defaultModel !== "default" &&
+      this.defaultModel !== "inherit";
+    const model =
+      rawRequestedModel && rawRequestedModel !== "inherit" && rawRequestedModel !== "default"
+        ? rawRequestedModel
+        : hasConfiguredDefault
+          ? this.defaultModel
+          : rawRequestedModel || this.defaultModel;
     const executor = options.executor ?? this.defaultExecutor;
 
     let forkedFrom: string | undefined;
@@ -609,7 +633,8 @@ export class SwarmRuntime {
         this.runningWorkers.delete(record.name);
         const current = await this.roster.getMember(record.name).catch(() => undefined);
         if (current && current.state !== "killed") {
-          await this.roster.updateState(record.name, "waiting").catch(() => undefined);
+          const nextState = this.pausedWorkers.has(record.name) ? "stopped" : "waiting";
+          await this.roster.updateState(record.name, nextState).catch(() => undefined);
         }
         // Notify UI AFTER members.json has been updated on disk so cards never stick in "working".
         this.onStateChange?.();
@@ -799,6 +824,147 @@ export class SwarmRuntime {
     return updated;
   }
 
+  public async pauseAll(
+    reason?: string,
+    caller = "coordinator",
+  ): Promise<readonly SwarmMemberRecord[]> {
+    await this.init();
+    this.paused = true;
+    const members = await this.roster.listMembers();
+    const targets = members.filter(
+      (m) =>
+        m.state !== "killed" &&
+        m.name !== "coordinator" &&
+        (m.state === "working" || m.state === "waiting"),
+    );
+
+    const activeHandles: RunningWorkerHandle[] = [];
+    for (const member of targets) {
+      this.pausedWorkers.add(member.name);
+      const handle = this.runningWorkers.get(member.name);
+      if (handle) {
+        handle.controller.abort();
+        activeHandles.push(handle);
+      }
+    }
+    if (activeHandles.length > 0) {
+      await Promise.allSettled(activeHandles.map((h) => h.completion));
+    }
+
+    const updated: SwarmMemberRecord[] = [];
+    for (const member of targets) {
+      const latest = await this.roster.getMember(member.name).catch(() => undefined);
+      if (!latest || latest.state === "killed") continue;
+      const next = await this.roster.updateState(latest.name, "stopped", { waitSince: null });
+      updated.push(next);
+    }
+
+    const suffix = reason ? ` (${reason})` : "";
+    await this.board.append({
+      agent: caller,
+      text: `Paused swarm (${updated.length} member(s))${suffix}.`,
+      kind: "system",
+    });
+    this.onStateChange?.();
+    return updated;
+  }
+
+  public async resumeAll(
+    reason?: string,
+    caller = "coordinator",
+  ): Promise<readonly SwarmMemberRecord[]> {
+    await this.init();
+    this.paused = false;
+    const members = await this.roster.listMembers();
+    const targets = members.filter(
+      (m) =>
+        m.state !== "killed" &&
+        m.name !== "coordinator" &&
+        (this.pausedWorkers.has(m.name) || m.state === "stopped"),
+    );
+
+    const updated: SwarmMemberRecord[] = [];
+    for (const member of targets) {
+      this.pausedWorkers.delete(member.name);
+      const next = await this.roster.updateState(member.name, "waiting");
+      updated.push(next);
+    }
+
+    this.pumpWaitQueue();
+
+    const suffix = reason ? ` (${reason})` : "";
+    await this.board.append({
+      agent: caller,
+      text: `Resumed swarm (${updated.length} member(s))${suffix}.`,
+      kind: "system",
+    });
+    this.onStateChange?.();
+    return updated;
+  }
+
+  public async updateMemberModels(
+    updates: readonly UpdateMemberModelEntry[],
+    caller = "coordinator",
+  ): Promise<readonly SwarmMemberRecord[]> {
+    await this.init();
+    const normalizedCaller = caller.trim().toLowerCase();
+    const isCoordinator = normalizedCaller === "coordinator";
+    if (updates.length === 0) return [];
+
+    const targets: { member: SwarmMemberRecord; entry: UpdateMemberModelEntry }[] = [];
+    for (const entry of updates) {
+      const member = await this.roster.getMember(entry.name);
+      if (!member) {
+        throw new Error(`Unknown swarm member "${entry.name}".`);
+      }
+      if (
+        !isCoordinator &&
+        member.name.toLowerCase() !== normalizedCaller &&
+        member.addedBy?.toLowerCase() !== normalizedCaller
+      ) {
+        throw new Error(
+          `Worker "${caller}" may only update models for itself or helpers it added (unauthorized target "${member.name}").`,
+        );
+      }
+      if (member.state === "killed") {
+        throw new Error(`Cannot update model for killed member "${member.name}".`);
+      }
+      if (
+        member.state === "working" &&
+        member.name.toLowerCase() !== normalizedCaller &&
+        this.runningWorkers.has(member.name)
+      ) {
+        throw new Error(
+          `Cannot update model for actively working member "${member.name}"; pause the swarm or wait until it is stopped.`,
+        );
+      }
+      targets.push({ member, entry });
+    }
+
+    const updated: SwarmMemberRecord[] = [];
+    for (const { member, entry } of targets) {
+      const nextModel = entry.model?.trim();
+      const next = await this.roster.updateState(member.name, member.state, {
+        ...(nextModel ? { model: nextModel } : {}),
+        ...(entry.reasoningEffort !== undefined
+          ? { reasoningEffort: entry.reasoningEffort }
+          : {}),
+      });
+      updated.push(next);
+    }
+
+    const summaryText = updated
+      .map((m) => `@${m.name} -> "${m.model ?? this.defaultModel}"${m.reasoningEffort ? ` (${m.reasoningEffort})` : ""}`)
+      .join(", ");
+    await this.board.append({
+      agent: caller,
+      text: `Updated member models: ${summaryText}.`,
+      kind: "system",
+    });
+    this.onStateChange?.();
+    return updated;
+  }
+
   public async killMember(
     name: string,
     options: KillMemberOptions = {},
@@ -954,6 +1120,7 @@ export class SwarmRuntime {
       channels: Object.values(rosterFile.channels ?? {}),
       plan,
       monitorRunning: this.monitor?.isRunning() ?? false,
+      paused: this.paused,
     };
   }
 

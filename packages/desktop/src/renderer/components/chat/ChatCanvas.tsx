@@ -1943,8 +1943,145 @@ export function extractLatestThinkingHeadline(raw: string): string | null {
   return tail.length > 76 ? `${tail.slice(0, 75)}…` : tail;
 }
 
-function ThinkingDisclosure({
+function shortenTargetForActivity(verb: string, rawTarget: string): string {
+  const clean = rawTarget.trim().replace(/\s+/g, " ");
+  if (!clean) return "";
+  if (verb === "Read" || verb === "Edit" || verb === "Write") {
+    const parts = clean.split(/[/\\]+/).filter(Boolean);
+    const base = parts.at(-1) ?? clean;
+    return base.length > 32 ? `${base.slice(0, 31)}…` : base;
+  }
+  if (verb === "Bash") {
+    return clean.length > 28 ? `${clean.slice(0, 27)}…` : clean;
+  }
+  return clean.length > 32 ? `${clean.slice(0, 31)}…` : clean;
+}
+
+function formatCompactToolActivity(tc: ToolCallBlock, isZh: boolean): string | null {
+  const { verb, target, summary } = formatToolCallHeading(tc);
+  if (summary && summary.trim().length > 0) {
+    const trimmed = summary.trim();
+    return trimmed.length > 36 ? `${trimmed.slice(0, 35)}…` : trimmed;
+  }
+  const isRunning = tc.status === "running";
+  const short = shortenTargetForActivity(verb, target);
+  if (isZh) {
+    const action =
+      verb === "Read"
+        ? isRunning ? "正在读取" : "已读取"
+        : verb === "Edit"
+          ? isRunning ? "正在编辑" : "已编辑"
+          : verb === "Write"
+            ? isRunning ? "正在写入" : "已写入"
+            : verb === "Bash"
+              ? isRunning ? "正在运行" : "已运行"
+              : verb === "Grep" || verb === "Glob"
+                ? isRunning ? "正在检索" : "已检索"
+                : verb === "WebSearch" || verb === "Fetch"
+                  ? isRunning ? "正在查询" : "已查询"
+                  : formatHumanToolVerb(verb, isRunning, true);
+    return short ? `${action} ${short}` : action;
+  }
+  const action =
+    verb === "Read"
+      ? isRunning ? "Reading" : "Read"
+      : verb === "Edit"
+        ? isRunning ? "Editing" : "Edited"
+        : verb === "Write"
+          ? isRunning ? "Writing" : "Wrote"
+          : verb === "Bash"
+            ? isRunning ? "Running" : "Ran"
+            : verb === "Grep" || verb === "Glob"
+              ? isRunning ? "Searching" : "Searched"
+              : verb === "WebSearch" || verb === "Fetch"
+                ? isRunning ? "Checking" : "Checked"
+                : formatHumanToolVerb(verb, isRunning, false);
+  return short ? `${action} ${short}` : action;
+}
+
+function stripThinkingPhrase(raw: string): string {
+  return raw
+    .replace(/\*\*([^*]+)\*\*/g, "$1")
+    .replace(/`([^`]+)`/g, "$1")
+    .replace(/^[-*#>0-9.)\s]+/, "")
+    .replace(/^\*+|\*+$/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function firstConciseClause(text: string, maxLen = 40): string {
+  const cleaned = stripThinkingPhrase(text);
+  if (!cleaned) return "";
+  const clause = (cleaned.split(/[。；;！？]/)[0] ?? cleaned).trim();
+  if (clause.length < 3) return "";
+  return clause.length > maxLen ? `${clause.slice(0, maxLen - 1)}…` : clause;
+}
+
+/**
+ * Pure zero-LLM extractor for live thinking activity summary (#104).
+ * Priority 1: active or recent tool call labels (reusing `toolSummary` when present).
+ * Priority 2: short topic/action phrases parsed directly from live `thinking` text.
+ * Returns `null` only when neither `tools` nor `thinking` contains usable signal.
+ */
+export function extractLiveActivitySummary(
+  thinking: string,
+  tools: readonly ToolCallBlock[] | undefined,
+  isZh: boolean,
+): string | null {
+  const visibleTools = (tools ?? []).filter((tc) => !isStepOrFocusToolName(tc.name));
+  if (visibleTools.length > 0) {
+    const running = visibleTools.filter((tc) => tc.status === "running");
+    const candidates = (running.length > 0 ? running : visibleTools).slice(-6);
+    const unique: string[] = [];
+    for (let i = candidates.length - 1; i >= 0 && unique.length < 3; i -= 1) {
+      const label = formatCompactToolActivity(candidates[i]!, isZh);
+      if (label && !unique.includes(label)) {
+        unique.push(label);
+      }
+    }
+    if (unique.length > 0) {
+      return unique.reverse().join(" · ");
+    }
+  }
+
+  const trimmed = thinking.trim();
+  if (!trimmed) return null;
+
+  const boldMatches = Array.from(trimmed.matchAll(/\*\*([^*\n]{3,64})\*\*/g))
+    .map((m) => firstConciseClause(m[1] ?? "", 40))
+    .filter((s) => s.length >= 3);
+  if (boldMatches.length > 0) {
+    const unique: string[] = [];
+    for (let i = boldMatches.length - 1; i >= 0 && unique.length < 3; i -= 1) {
+      const item = boldMatches[i]!;
+      if (!unique.includes(item)) unique.push(item);
+    }
+    if (unique.length > 0) {
+      return unique.reverse().join(" · ");
+    }
+  }
+
+  const linePhrases = trimmed
+    .split(/\r?\n+/)
+    .map((line) => firstConciseClause(line, 40))
+    .filter((s) => s.length >= 3);
+  if (linePhrases.length > 0) {
+    const unique: string[] = [];
+    for (let i = linePhrases.length - 1; i >= 0 && unique.length < 3; i -= 1) {
+      const item = linePhrases[i]!;
+      if (!unique.includes(item)) unique.push(item);
+    }
+    if (unique.length > 0) {
+      return unique.reverse().join(" · ");
+    }
+  }
+
+  return null;
+}
+
+export function ThinkingDisclosure({
   thinking,
+  tools,
   isLive,
   startedAt,
   thinkingDurationMs,
@@ -1953,6 +2090,7 @@ function ThinkingDisclosure({
   streamerTerms,
 }: {
   readonly thinking: string;
+  readonly tools?: readonly ToolCallBlock[] | undefined;
   readonly isLive: boolean;
   readonly startedAt: number;
   readonly thinkingDurationMs?: number;
@@ -2001,21 +2139,25 @@ function ThinkingDisclosure({
       ? THINKING_PHASE_VERBS_POST_TOOL_EN
       : THINKING_PHASE_VERBS_INITIAL_EN;
   const phaseVerb = verbPool[Math.floor(liveElapsedMs / 3200) % verbPool.length]!;
-  const liveHeadline = useMemo(
-    () => (isLive ? extractLatestThinkingHeadline(safeThinking) : null),
-    [isLive, safeThinking],
+  const liveActivitySummary = useMemo(
+    () =>
+      isLive
+        ? redactForStreamerMode(
+            extractLiveActivitySummary(safeThinking, tools, isZh) ?? "",
+            streamerMode,
+          ) || null
+        : null,
+    [isLive, safeThinking, tools, isZh, streamerMode],
   );
 
-  const baseThinkingPrefix = isZh ? "正在思考" : "Thinking";
   const labelText = isLive
-    ? liveHeadline
-      ? `${baseThinkingPrefix} · ${liveHeadline}`
-      : phaseHint === "post-tool"
-        ? `${baseThinkingPrefix} · ${phaseVerb}…`
-        : `${baseThinkingPrefix}…`
+    ? isZh
+      ? `已思考 ${shownSec}s`
+      : `Thinking for ${shownSec}s…`
     : t("chat.thoughtDuration", {
         seconds: formatThinkingDurationSeconds(thinkingDurationMs, shownSec),
       });
+  const liveActivityLine = liveActivitySummary ?? `${phaseVerb}…`;
 
   return (
     <div className="mb-1" data-testid="thinking-disclosure">
@@ -2025,24 +2167,35 @@ function ThinkingDisclosure({
         onClick={() => setUserExpanded((prev) => !(prev ?? expanded))}
         aria-expanded={hasThoughtBody ? expanded : undefined}
         data-testid="thinking-collapsible-trigger"
-        className="group/think -ml-1.5 inline-flex min-h-7 max-w-full items-center gap-1.5 rounded-md px-1.5 text-left text-xs text-zenshi-muted outline-none transition-colors duration-150 ease-out hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-zenshi-primary/40 disabled:hover:bg-transparent motion-reduce:transition-none"
+        className="group/think -ml-1.5 inline-flex min-h-7 max-w-full flex-col items-start rounded-md px-1.5 py-0.5 text-left text-xs text-zenshi-muted outline-none transition-colors duration-150 ease-out hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--zenshi-focus-ring)] disabled:hover:bg-transparent motion-reduce:transition-none"
       >
-        {isLive ? (
-          <span className="zenshi-shimmer-text truncate">
-            <span className="shimmer-text-mask">
-              <span className="shimmer-text-track">{labelText}</span>
+        <span className="inline-flex max-w-full items-center gap-1.5">
+          {isLive ? (
+            <span className="zenshi-shimmer-text truncate tabular-nums">
+              <span className="shimmer-text-mask">
+                <span className="shimmer-text-track">{labelText}</span>
+              </span>
             </span>
-          </span>
-        ) : (
-          <span className="truncate tabular-nums">{labelText}</span>
-        )}
-
-        {hasThoughtBody ? (
-          expanded ? (
-            <ChevronDown className="h-3.5 w-3.5 shrink-0 opacity-70" aria-hidden="true" />
           ) : (
-            <ChevronRight className="h-3.5 w-3.5 shrink-0 opacity-50 transition-opacity duration-150 group-hover/think:opacity-90" aria-hidden="true" />
-          )
+            <span className="truncate tabular-nums">{labelText}</span>
+          )}
+
+          {hasThoughtBody ? (
+            expanded ? (
+              <ChevronDown className="h-3.5 w-3.5 shrink-0 opacity-70" aria-hidden="true" />
+            ) : (
+              <ChevronRight className="h-3.5 w-3.5 shrink-0 opacity-50 transition-opacity duration-150 group-hover/think:opacity-90" aria-hidden="true" />
+            )
+          ) : null}
+        </span>
+
+        {isLive ? (
+          <span
+            data-testid="thinking-live-activity"
+            className="mt-0.5 block w-full truncate pl-0.5 text-[11px] italic text-zenshi-muted/80"
+          >
+            └ {liveActivityLine}
+          </span>
         ) : null}
       </button>
 
@@ -5155,6 +5308,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
                   <ThinkingDisclosure
                     key={seg.id}
                     thinking={seg.thinking ?? ""}
+                    tools={msg.toolCalls}
                     isLive={segIsLive}
                     startedAt={seg.startedAt ?? msg.createdAt}
                     phaseHint={keyPrefix === "work" && segIdx > 0 ? "post-tool" : "initial"}
@@ -5326,6 +5480,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
                     {waitingInitialTTFT ? (
                       <ThinkingDisclosure
                         thinking=""
+                        tools={msg.toolCalls}
                         isLive={true}
                         startedAt={msg.createdAt}
                         phaseHint="initial"
@@ -5394,6 +5549,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
                 {waitingPostToolThinking && !runningToolStatusText ? (
                   <ThinkingDisclosure
                     thinking=""
+                    tools={msg.toolCalls}
                     isLive={true}
                     startedAt={Date.now()}
                     phaseHint="post-tool"

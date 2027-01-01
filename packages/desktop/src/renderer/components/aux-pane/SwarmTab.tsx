@@ -17,8 +17,11 @@ import {
   LayoutGrid,
   MessageSquare,
   Network,
+  Pause,
+  Play,
   RefreshCw,
   Search,
+  SlidersHorizontal,
   Users,
   X,
 } from "lucide-react";
@@ -39,16 +42,105 @@ import {
 } from "../../lib/model-grouping.js";
 import { ModelBrandIcon } from "../common/ModelBrandIcon.js";
 
+export type SwarmEffortOption = "default" | "low" | "medium" | "high" | "xhigh" | "max";
+
+export interface SwarmMemberModelUpdate {
+  readonly name: string;
+  readonly model: string | null;
+  readonly reasoningEffort?: SwarmEffortOption;
+}
+
 export interface SwarmTabProps {
   readonly swarm: SwarmOverviewSnapshot;
   readonly endpoints?: readonly ModelEndpointConfig[];
   readonly providerOrder?: readonly string[];
   readonly activeSwarmModel?: string;
   readonly onUpdateSwarmModel?: (model: string | null) => void;
+  readonly onUpdateMemberModels?: (
+    updates: readonly SwarmMemberModelUpdate[],
+  ) => void | Promise<void>;
+  readonly swarmPaused?: boolean;
+  readonly onPauseSwarm?: () => void | Promise<void>;
+  readonly onResumeSwarm?: () => void | Promise<void>;
   readonly maxParallelWorkers?: number;
   readonly onUpdateMaxParallelWorkers?: (next: number | undefined) => void;
   readonly onOpenConcurrencySettings?: () => void;
   readonly onRefresh?: () => void;
+}
+
+export interface ResolvedSwarmMemberModel {
+  readonly label: string;
+  readonly raw: string;
+  readonly isInherited: boolean;
+  readonly isInternalGroup: boolean;
+}
+
+const INTERNAL_GROUP_ID_RE = /^group\/g-[a-z0-9_-]+$/i;
+
+const SWARM_EFFORT_OPTIONS: readonly {
+  readonly value: SwarmEffortOption;
+  readonly zh: string;
+  readonly en: string;
+}[] = [
+  { value: "default", zh: "默认", en: "Default" },
+  { value: "low", zh: "低 (low)", en: "low" },
+  { value: "medium", zh: "中 (medium)", en: "medium" },
+  { value: "high", zh: "高 (high)", en: "high" },
+  { value: "xhigh", zh: "超高 (xhigh)", en: "xhigh" },
+  { value: "max", zh: "最大 (max)", en: "max" },
+];
+
+export function isInternalRoutingGroupId(rawModel: string | undefined): boolean {
+  if (!rawModel) return false;
+  return INTERNAL_GROUP_ID_RE.test(rawModel.trim());
+}
+
+/**
+ * Resolve the effective human-readable model label for a Swarm member card.
+ * Never exposes internal `group/g-xxx` routing IDs or a stale `inherit` pill
+ * when an explicit model or active Swarm session model is configured.
+ */
+export function resolveSwarmMemberEffectiveModel(
+  memberModel: string | undefined,
+  activeSwarmModel: string | undefined,
+  endpoints: readonly ModelEndpointConfig[] = [],
+  isZh = false,
+): ResolvedSwarmMemberModel {
+  const memberRaw = memberModel?.trim() ?? "";
+  const swarmRaw = activeSwarmModel?.trim() ?? "";
+  const memberIsFallback =
+    !memberRaw || memberRaw === "inherit" || memberRaw === "default";
+  const memberIsInternal = isInternalRoutingGroupId(memberRaw);
+  const swarmIsExplicit =
+    swarmRaw.length > 0 &&
+    swarmRaw !== "inherit" &&
+    swarmRaw !== "default" &&
+    !isInternalRoutingGroupId(swarmRaw);
+
+  if (!memberIsFallback && !memberIsInternal) {
+    return {
+      label: formatModelDisplayName(memberRaw, endpoints),
+      raw: memberRaw,
+      isInherited: false,
+      isInternalGroup: false,
+    };
+  }
+
+  if (swarmIsExplicit) {
+    return {
+      label: formatModelDisplayName(swarmRaw, endpoints),
+      raw: swarmRaw,
+      isInherited: true,
+      isInternalGroup: memberIsInternal,
+    };
+  }
+
+  return {
+    label: isZh ? "跟随主对话" : "Follow main",
+    raw: memberRaw || "inherit",
+    isInherited: true,
+    isInternalGroup: memberIsInternal,
+  };
 }
 
 export function formatSwarmConcurrencyLabel(
@@ -538,6 +630,666 @@ export function SwarmModelPicker({
           </div>
         </div>
       ) : null}
+    </div>
+  );
+}
+
+function SearchableGroupedModelDropdown({
+  endpoints,
+  providerOrder,
+  value,
+  onChange,
+  disabled = false,
+  followMainLabel,
+  placeholder,
+  ariaLabel,
+  testId,
+  searchTestId,
+}: {
+  readonly endpoints: readonly ModelEndpointConfig[];
+  readonly providerOrder?: readonly string[];
+  readonly value: string | null;
+  readonly onChange: (next: string | null) => void;
+  readonly disabled?: boolean;
+  readonly followMainLabel: string;
+  readonly placeholder?: string;
+  readonly ariaLabel: string;
+  readonly testId: string;
+  readonly searchTestId?: string;
+}) {
+  const [open, setOpen] = useState(false);
+  const [search, setSearch] = useState("");
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const searchRef = useRef<HTMLInputElement | null>(null);
+
+  const enabledEndpoints = useMemo(
+    () => endpoints.filter((ep) => ep.enabled),
+    [endpoints],
+  );
+  const groups = useMemo(
+    () => buildOrderedProviderGroups(enabledEndpoints, providerOrder),
+    [enabledEndpoints, providerOrder],
+  );
+  const filteredGroups = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    if (!q) return groups;
+    return groups
+      .map((grp) => {
+        const providerMatch = grp.label.toLowerCase().includes(q);
+        const matches = providerMatch
+          ? grp.endpoints
+          : grp.endpoints.filter(
+              (ep) =>
+                (ep.model ?? "").toLowerCase().includes(q) ||
+                (ep.label ?? "").toLowerCase().includes(q) ||
+                ep.id.toLowerCase().includes(q),
+            );
+        if (matches.length === 0) return null;
+        return { ...grp, endpoints: matches };
+      })
+      .filter((item): item is NonNullable<typeof item> => item !== null);
+  }, [groups, search]);
+
+  const matchedEndpoint = useMemo(() => {
+    if (!value) return null;
+    const rawId = value.startsWith("model/") ? value.slice("model/".length) : value;
+    return enabledEndpoints.find((ep) => ep.id === rawId || ep.model === rawId) ?? null;
+  }, [value, enabledEndpoints]);
+
+  useEffect(() => {
+    if (!open) {
+      setSearch("");
+      return;
+    }
+    searchRef.current?.focus();
+    const onPointerDown = (ev: PointerEvent) => {
+      if (containerRef.current && !containerRef.current.contains(ev.target as Node)) {
+        setOpen(false);
+      }
+    };
+    window.addEventListener("pointerdown", onPointerDown);
+    return () => window.removeEventListener("pointerdown", onPointerDown);
+  }, [open]);
+
+  const displayLabel = matchedEndpoint
+    ? formatEndpointWithProvider(matchedEndpoint).combined
+    : value && !isInternalRoutingGroupId(value) && value !== "inherit" && value !== "default"
+      ? formatModelDisplayName(value, endpoints)
+      : placeholder ?? followMainLabel;
+
+  return (
+    <div
+      ref={containerRef}
+      className="relative min-w-0 flex-1"
+      onKeyDown={(e) => {
+        if (open && e.key === "Escape") {
+          e.preventDefault();
+          e.stopPropagation();
+          setOpen(false);
+        }
+      }}
+    >
+      <button
+        type="button"
+        data-testid={testId}
+        disabled={disabled}
+        aria-label={ariaLabel}
+        aria-haspopup="listbox"
+        aria-expanded={open}
+        onClick={() => {
+          if (!disabled) setOpen((v) => !v);
+        }}
+        className="flex h-8 w-full min-w-0 items-center justify-between gap-1.5 rounded-md border border-zenshi-border bg-zenshi-bg px-2.5 text-left text-xs text-zenshi-fg outline-none transition-colors duration-150 hover:border-zenshi-border-strong hover:bg-[var(--zenshi-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--zenshi-focus-ring)] disabled:cursor-not-allowed disabled:opacity-50 motion-reduce:transition-none"
+      >
+        <span className="flex min-w-0 items-center gap-1.5">
+          {matchedEndpoint ? (
+            <ModelBrandIcon
+              model={matchedEndpoint.model}
+              label={matchedEndpoint.label}
+              baseUrl={matchedEndpoint.baseUrl}
+              className="h-3.5 w-3.5 shrink-0"
+            />
+          ) : null}
+          <span className="truncate">{displayLabel}</span>
+        </span>
+        <ChevronDown className="h-3.5 w-3.5 shrink-0 text-zenshi-muted" aria-hidden="true" />
+      </button>
+
+      {open ? (
+        <div
+          role="listbox"
+          aria-label={ariaLabel}
+          className="absolute left-0 right-0 z-50 mt-1 overflow-hidden rounded-xl border border-zenshi-border-strong bg-zenshi-card text-xs"
+          style={{ boxShadow: "var(--zenshi-shadow-md)" }}
+        >
+          <div className="border-b border-zenshi-border p-2">
+            <div className="flex h-7 items-center gap-1.5 rounded-md border border-zenshi-border bg-zenshi-bg px-2">
+              <Search className="h-3.5 w-3.5 shrink-0 text-zenshi-muted" aria-hidden="true" />
+              <input
+                ref={searchRef}
+                type="text"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                data-testid={searchTestId}
+                placeholder={ariaLabel}
+                className="w-full min-w-0 bg-transparent text-xs text-zenshi-fg placeholder:text-zenshi-muted outline-none focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--zenshi-focus-ring)]"
+              />
+            </div>
+          </div>
+
+          <div className="max-h-56 overflow-y-auto p-1.5">
+            <button
+              type="button"
+              role="option"
+              aria-selected={value === null}
+              onClick={() => {
+                onChange(null);
+                setOpen(false);
+              }}
+              className={`flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left outline-none transition-colors duration-150 hover:bg-[var(--zenshi-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none ${
+                value === null ? "bg-[var(--zenshi-fill-muted)] font-medium text-zenshi-fg" : "text-zenshi-fg-secondary"
+              }`}
+            >
+              <span className="truncate">{followMainLabel}</span>
+              {value === null ? (
+                <Check className="h-3.5 w-3.5 shrink-0 text-zenshi-primary" aria-hidden="true" />
+              ) : null}
+            </button>
+
+            {filteredGroups.map((grp) => (
+              <div key={grp.key} className="mt-1.5 first:mt-1">
+                <div className="px-2 py-1 text-[11px] font-medium text-zenshi-muted">
+                  {grp.label}
+                </div>
+                {grp.endpoints.map((ep) => {
+                  const token = `model/${ep.id}`;
+                  const isSelected = value === token || value === ep.id;
+                  return (
+                    <button
+                      key={ep.id}
+                      type="button"
+                      role="option"
+                      aria-selected={isSelected}
+                      onClick={() => {
+                        onChange(token);
+                        setOpen(false);
+                      }}
+                      className={`flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left font-mono text-[11px] outline-none transition-colors duration-150 hover:bg-[var(--zenshi-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none ${
+                        isSelected
+                          ? "bg-[var(--zenshi-fill-muted)] font-medium text-zenshi-fg"
+                          : "text-zenshi-fg-secondary"
+                      }`}
+                    >
+                      <span className="flex min-w-0 items-center gap-1.5">
+                        <ModelBrandIcon
+                          model={ep.model}
+                          label={ep.label}
+                          baseUrl={ep.baseUrl}
+                          className="h-3.5 w-3.5 shrink-0"
+                        />
+                        <span className="truncate">{ep.model || ep.label}</span>
+                      </span>
+                      {isSelected ? (
+                        <Check className="h-3.5 w-3.5 shrink-0 text-zenshi-primary" aria-hidden="true" />
+                      ) : null}
+                    </button>
+                  );
+                })}
+              </div>
+            ))}
+          </div>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function SwarmEffortDropdown({
+  value,
+  onChange,
+  disabled = false,
+  isZh,
+  ariaLabel,
+  testId,
+}: {
+  readonly value: SwarmEffortOption;
+  readonly onChange: (next: SwarmEffortOption) => void;
+  readonly disabled?: boolean;
+  readonly isZh: boolean;
+  readonly ariaLabel: string;
+  readonly testId: string;
+}) {
+  const [open, setOpen] = useState(false);
+  const containerRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const onPointerDown = (ev: PointerEvent) => {
+      if (containerRef.current && !containerRef.current.contains(ev.target as Node)) {
+        setOpen(false);
+      }
+    };
+    window.addEventListener("pointerdown", onPointerDown);
+    return () => window.removeEventListener("pointerdown", onPointerDown);
+  }, [open]);
+
+  const current =
+    SWARM_EFFORT_OPTIONS.find((opt) => opt.value === value) ?? SWARM_EFFORT_OPTIONS[0]!;
+
+  return (
+    <div
+      ref={containerRef}
+      className="relative shrink-0"
+      onKeyDown={(e) => {
+        if (open && e.key === "Escape") {
+          e.preventDefault();
+          e.stopPropagation();
+          setOpen(false);
+        }
+      }}
+    >
+      <button
+        type="button"
+        data-testid={testId}
+        disabled={disabled}
+        aria-label={ariaLabel}
+        aria-haspopup="listbox"
+        aria-expanded={open}
+        onClick={() => {
+          if (!disabled) setOpen((v) => !v);
+        }}
+        className="inline-flex h-8 w-[104px] items-center justify-between gap-1 rounded-md border border-zenshi-border bg-zenshi-bg px-2 text-[11px] text-zenshi-fg outline-none transition-colors duration-150 hover:border-zenshi-border-strong hover:bg-[var(--zenshi-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--zenshi-focus-ring)] disabled:cursor-not-allowed disabled:opacity-50 motion-reduce:transition-none"
+      >
+        <span className="truncate">{isZh ? current.zh : current.en}</span>
+        <ChevronDown className="h-3 w-3 shrink-0 text-zenshi-muted" aria-hidden="true" />
+      </button>
+
+      {open ? (
+        <div
+          role="listbox"
+          aria-label={ariaLabel}
+          className="absolute right-0 z-50 mt-1 w-32 overflow-hidden rounded-xl border border-zenshi-border-strong bg-zenshi-card p-1 text-[11px]"
+          style={{ boxShadow: "var(--zenshi-shadow-md)" }}
+        >
+          {SWARM_EFFORT_OPTIONS.map((opt) => {
+            const isSelected = opt.value === value;
+            return (
+              <button
+                key={opt.value}
+                type="button"
+                role="option"
+                aria-selected={isSelected}
+                onClick={() => {
+                  onChange(opt.value);
+                  setOpen(false);
+                }}
+                className={`flex w-full items-center justify-between gap-1.5 rounded-md px-2 py-1.5 text-left outline-none transition-colors duration-150 hover:bg-[var(--zenshi-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none ${
+                  isSelected
+                    ? "bg-[var(--zenshi-fill-muted)] font-medium text-zenshi-fg"
+                    : "text-zenshi-fg-secondary"
+                }`}
+              >
+                <span className="truncate">{isZh ? opt.zh : opt.en}</span>
+                {isSelected ? (
+                  <Check className="h-3 w-3 shrink-0 text-zenshi-primary" aria-hidden="true" />
+                ) : null}
+              </button>
+            );
+          })}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+export function SwarmEditModelsModal({
+  members,
+  endpoints,
+  providerOrder,
+  activeSwarmModel,
+  isPaused,
+  isZh,
+  stateLabel,
+  onSave,
+  onClose,
+}: {
+  readonly members: readonly SwarmMemberItem[];
+  readonly endpoints: readonly ModelEndpointConfig[];
+  readonly providerOrder?: readonly string[];
+  readonly activeSwarmModel?: string;
+  readonly isPaused: boolean;
+  readonly isZh: boolean;
+  readonly stateLabel: (state: SwarmMemberState) => string;
+  readonly onSave: (updates: readonly SwarmMemberModelUpdate[]) => Promise<void> | void;
+  readonly onClose: () => void;
+}) {
+  const editableRoster = useMemo(
+    () => members.filter((m) => m.state !== "killed"),
+    [members],
+  );
+  const canEditMember = (m: SwarmMemberItem) => m.state !== "working" || isPaused;
+
+  const normalizeInitialModel = (m: SwarmMemberItem): string | null => {
+    const raw = m.model?.trim() ?? "";
+    if (!raw || raw === "inherit" || raw === "default" || isInternalRoutingGroupId(raw)) {
+      const swarmRaw = activeSwarmModel?.trim() ?? "";
+      if (swarmRaw && swarmRaw !== "inherit" && swarmRaw !== "default" && !isInternalRoutingGroupId(swarmRaw)) {
+        return swarmRaw;
+      }
+      return null;
+    }
+    return raw;
+  };
+
+  const [selectedNames, setSelectedNames] = useState<ReadonlySet<string>>(
+    () => new Set(editableRoster.filter(canEditMember).map((m) => m.name)),
+  );
+  const [draftModels, setDraftModels] = useState<Record<string, string | null>>(() => {
+    const map: Record<string, string | null> = {};
+    for (const m of editableRoster) {
+      map[m.name] = normalizeInitialModel(m);
+    }
+    return map;
+  });
+  const [draftEfforts, setDraftEfforts] = useState<Record<string, SwarmEffortOption>>(() => {
+    const map: Record<string, SwarmEffortOption> = {};
+    for (const m of editableRoster) {
+      map[m.name] = "default";
+    }
+    return map;
+  });
+  const [bulkModel, setBulkModel] = useState<string | null>(
+    activeSwarmModel && !isInternalRoutingGroupId(activeSwarmModel) ? activeSwarmModel : null,
+  );
+  const [bulkEffort, setBulkEffort] = useState<SwarmEffortOption>("default");
+  const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
+
+  const editableSelectable = useMemo(
+    () => editableRoster.filter(canEditMember),
+    [editableRoster, isPaused],
+  );
+  const hasWorkingMember = useMemo(
+    () => editableRoster.some((m) => m.state === "working" && !isPaused),
+    [editableRoster, isPaused],
+  );
+  const allSelected =
+    editableSelectable.length > 0 &&
+    editableSelectable.every((m) => selectedNames.has(m.name));
+
+  const toggleAll = (checked: boolean) => {
+    setSelectedNames(
+      checked ? new Set(editableSelectable.map((m) => m.name)) : new Set(),
+    );
+  };
+
+  const toggleMember = (name: string) => {
+    setSelectedNames((prev) => {
+      const next = new Set(prev);
+      if (next.has(name)) next.delete(name);
+      else next.add(name);
+      return next;
+    });
+  };
+
+  const applyBulkModel = (nextModel: string | null) => {
+    setBulkModel(nextModel);
+    if (selectedNames.size === 0) return;
+    setDraftModels((prev) => {
+      const next = { ...prev };
+      for (const name of selectedNames) {
+        next[name] = nextModel;
+      }
+      return next;
+    });
+  };
+
+  const applyBulkEffort = (nextEffort: SwarmEffortOption) => {
+    setBulkEffort(nextEffort);
+    if (selectedNames.size === 0) return;
+    setDraftEfforts((prev) => {
+      const next = { ...prev };
+      for (const name of selectedNames) {
+        next[name] = nextEffort;
+      }
+      return next;
+    });
+  };
+
+  const handleSave = async () => {
+    const updates: SwarmMemberModelUpdate[] = editableSelectable
+      .filter((m) => selectedNames.has(m.name))
+      .map((m) => ({
+        name: m.name,
+        model: draftModels[m.name] ?? null,
+        reasoningEffort: draftEfforts[m.name] ?? "default",
+      }));
+    if (updates.length === 0) {
+      onClose();
+      return;
+    }
+    setSaving(true);
+    setSaveError(null);
+    try {
+      await onSave(updates);
+      onClose();
+    } catch (err) {
+      setSaveError(
+        err instanceof Error
+          ? err.message
+          : isZh
+            ? "保存失败，请重试"
+            : "Failed to save member models",
+      );
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const followMainLabel = isZh ? "跟随主对话" : "Follow main";
+
+  return (
+    <div
+      className="zenshi-scrim fixed inset-0 z-50 flex items-center justify-center p-4"
+      onKeyDown={(e) => {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          e.stopPropagation();
+          onClose();
+        }
+      }}
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label={isZh ? "编辑成员模型" : "Edit member models"}
+        data-testid="swarm-edit-models-modal"
+        className="flex max-h-[85vh] w-full max-w-2xl flex-col overflow-hidden rounded-xl border border-zenshi-border-strong bg-zenshi-card text-zenshi-fg"
+        style={{ boxShadow: "var(--zenshi-shadow-md)" }}
+      >
+        {/* Header */}
+        <div className="flex items-start justify-between gap-3 border-b border-zenshi-border px-4 py-3">
+          <div className="min-w-0">
+            <h2 className="text-sm font-medium text-zenshi-fg">
+              {isZh ? "编辑成员模型" : "Edit member models"}
+            </h2>
+            <p className="mt-0.5 text-[11px] text-zenshi-muted">
+              {isZh
+                ? "保存后新模型在恢复工作时生效，主对话模型保持独立"
+                : "Saved models take effect when work resumes; main chat stays independent"}
+            </p>
+          </div>
+          <button
+            type="button"
+            data-testid="swarm-edit-models-close"
+            aria-label={isZh ? "关闭" : "Close"}
+            onClick={onClose}
+            className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-zenshi-muted outline-none transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none"
+          >
+            <X className="h-4 w-4" aria-hidden="true" />
+          </button>
+        </div>
+
+        {/* Body */}
+        <div className="flex-1 overflow-y-auto p-4">
+          {hasWorkingMember ? (
+            <div className="mb-3 flex items-center gap-2 rounded-md border border-zenshi-border bg-[var(--zenshi-warning-soft)] px-3 py-2 text-[11px] text-zenshi-warning">
+              <AlertTriangle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <span>
+                {isZh
+                  ? "运行中成员需暂停蜂群后才能切换模型；等待或已暂停成员可直接编辑。"
+                  : "Pause the swarm to edit actively working members; waiting and paused members can be updated immediately."}
+              </span>
+            </div>
+          ) : null}
+
+          {/* Bulk Edit Row */}
+          <div className="rounded-xl border border-zenshi-border bg-[var(--zenshi-fill-subtle)] p-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <label className="inline-flex shrink-0 cursor-pointer items-center gap-2 px-1.5 text-xs font-medium text-zenshi-fg">
+                <input
+                  type="checkbox"
+                  data-testid="swarm-edit-select-all"
+                  checked={allSelected}
+                  disabled={editableSelectable.length === 0}
+                  onChange={(e) => toggleAll(e.target.checked)}
+                  className="h-3.5 w-3.5 rounded border-zenshi-border-strong accent-zenshi-primary outline-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--zenshi-focus-ring)]"
+                />
+                <span>
+                  {isZh ? "选择全部成员" : "Select all members"}
+                  <span className="ml-1 font-mono text-[11px] tabular-nums text-zenshi-muted">
+                    ({selectedNames.size}/{editableSelectable.length})
+                  </span>
+                </span>
+              </label>
+
+              <SearchableGroupedModelDropdown
+                endpoints={endpoints}
+                {...(providerOrder ? { providerOrder } : {})}
+                value={bulkModel}
+                onChange={applyBulkModel}
+                disabled={selectedNames.size === 0}
+                followMainLabel={followMainLabel}
+                ariaLabel={isZh ? "批量选择模型" : "Bulk select model"}
+                testId="swarm-bulk-model-trigger"
+                searchTestId="swarm-bulk-model-search"
+              />
+
+              <SwarmEffortDropdown
+                value={bulkEffort}
+                onChange={applyBulkEffort}
+                disabled={selectedNames.size === 0}
+                isZh={isZh}
+                ariaLabel={isZh ? "批量推理强度" : "Bulk reasoning effort"}
+                testId="swarm-bulk-effort-select"
+              />
+            </div>
+          </div>
+
+          {/* Member Rows */}
+          <div className="mt-3 divide-y divide-zenshi-border overflow-visible rounded-xl border border-zenshi-border bg-zenshi-bg">
+            {editableRoster.length === 0 ? (
+              <div className="px-3 py-6 text-center text-xs text-zenshi-muted">
+                {isZh ? "暂无可编辑成员" : "No editable members"}
+              </div>
+            ) : (
+              editableRoster.map((member) => {
+                const editable = canEditMember(member);
+                const checked = selectedNames.has(member.name);
+                const isCoord =
+                  member.name.toLowerCase() === "coordinator" ||
+                  member.role.toLowerCase().includes("coordinator");
+                return (
+                  <div
+                    key={member.name}
+                    data-testid={`swarm-edit-member-row-${member.name}`}
+                    className={`flex flex-wrap items-center gap-2 px-3 py-2 ${
+                      editable ? "" : "opacity-65"
+                    }`}
+                  >
+                    <label className="flex min-w-[164px] flex-1 cursor-pointer items-center gap-2">
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        disabled={!editable}
+                        onChange={() => toggleMember(member.name)}
+                        className="h-3.5 w-3.5 shrink-0 rounded border-zenshi-border-strong accent-zenshi-primary outline-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--zenshi-focus-ring)]"
+                      />
+                      <span
+                        className="inline-block h-2 w-2 shrink-0 rounded-full"
+                        style={{ backgroundColor: getMemberDotColor(member.state) }}
+                      />
+                      <span className="min-w-0 truncate font-mono text-xs font-medium text-zenshi-fg">
+                        {member.name}
+                      </span>
+                      <span className="shrink-0 text-[11px] text-zenshi-muted">
+                        {isCoord
+                          ? isZh ? "主控" : "Lead"
+                          : stateLabel(member.state)}
+                      </span>
+                    </label>
+
+                    <div className="flex min-w-[260px] flex-[1.5] items-center gap-2">
+                      <SearchableGroupedModelDropdown
+                        endpoints={endpoints}
+                        {...(providerOrder ? { providerOrder } : {})}
+                        value={draftModels[member.name] ?? null}
+                        onChange={(next) =>
+                          setDraftModels((prev) => ({ ...prev, [member.name]: next }))
+                        }
+                        disabled={!editable}
+                        followMainLabel={followMainLabel}
+                        ariaLabel={`${member.name} model`}
+                        testId={`swarm-edit-model-${member.name}`}
+                      />
+                      <SwarmEffortDropdown
+                        value={draftEfforts[member.name] ?? "default"}
+                        onChange={(next) =>
+                          setDraftEfforts((prev) => ({ ...prev, [member.name]: next }))
+                        }
+                        disabled={!editable}
+                        isZh={isZh}
+                        ariaLabel={`${member.name} reasoning effort`}
+                        testId={`swarm-edit-effort-${member.name}`}
+                      />
+                    </div>
+                  </div>
+                );
+              })
+            )}
+          </div>
+
+          {saveError ? (
+            <p className="mt-2.5 text-xs text-zenshi-danger">{saveError}</p>
+          ) : null}
+        </div>
+
+        {/* Footer */}
+        <div className="flex items-center justify-end gap-2 border-t border-zenshi-border px-4 py-3">
+          <button
+            type="button"
+            data-testid="swarm-edit-models-cancel"
+            onClick={onClose}
+            className="inline-flex h-8 items-center rounded-md border border-zenshi-border bg-zenshi-card px-3 text-xs font-medium text-zenshi-fg outline-none transition-colors duration-150 hover:bg-[var(--zenshi-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none"
+          >
+            {isZh ? "关闭" : "Close"}
+          </button>
+          <button
+            type="button"
+            data-testid="swarm-edit-models-save"
+            disabled={saving || selectedNames.size === 0}
+            onClick={() => {
+              void handleSave();
+            }}
+            className="inline-flex h-8 items-center rounded-md bg-zenshi-primary px-3 text-xs font-medium text-zenshi-primary-fg outline-none transition-opacity duration-150 hover:opacity-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--zenshi-focus-ring)] disabled:cursor-not-allowed disabled:opacity-50 motion-reduce:transition-none"
+          >
+            {saving ? (isZh ? "保存中..." : "Saving...") : isZh ? "保存模型" : "Save models"}
+          </button>
+        </div>
+      </div>
     </div>
   );
 }
@@ -1467,6 +2219,10 @@ export function SwarmTab({
   providerOrder,
   activeSwarmModel,
   onUpdateSwarmModel,
+  onUpdateMemberModels,
+  swarmPaused,
+  onPauseSwarm,
+  onResumeSwarm,
   maxParallelWorkers,
   onUpdateMaxParallelWorkers,
   onOpenConcurrencySettings,
@@ -1488,6 +2244,9 @@ export function SwarmTab({
   const [copiedRaw, setCopiedRaw] = useState(false);
   const copyRawTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [previewShot, setPreviewShot] = useState<SwarmScreenshotItem | null>(null);
+  const [editModelsOpen, setEditModelsOpen] = useState(false);
+  const [localPaused, setLocalPaused] = useState(false);
+  const [pauseBusy, setPauseBusy] = useState(false);
 
   useEffect(() => {
     return () => {
@@ -1600,6 +2359,47 @@ export function SwarmTab({
     if (!hideInactive) return ordered;
     return ordered.filter((m) => m.state === "working" || m.state === "waiting");
   }, [summary.memberGroups, hideInactive]);
+
+  const effectivePaused = swarmPaused ?? localPaused;
+  const pausedMemberCount = summary.counts.stopped;
+  const canPause = Boolean(onPauseSwarm) && !effectivePaused && !pauseBusy;
+  const canResume =
+    Boolean(onResumeSwarm) && (effectivePaused || pausedMemberCount > 0) && !pauseBusy;
+
+  const handlePauseClick = async () => {
+    if (!onPauseSwarm || pauseBusy) return;
+    setPauseBusy(true);
+    try {
+      await onPauseSwarm();
+      if (swarmPaused === undefined) setLocalPaused(true);
+    } finally {
+      setPauseBusy(false);
+    }
+  };
+
+  const handleResumeClick = async () => {
+    if (!onResumeSwarm || pauseBusy) return;
+    setPauseBusy(true);
+    try {
+      await onResumeSwarm();
+      if (swarmPaused === undefined) setLocalPaused(false);
+    } finally {
+      setPauseBusy(false);
+    }
+  };
+
+  const handleSaveMemberModels = async (updates: readonly SwarmMemberModelUpdate[]) => {
+    if (onUpdateMemberModels) {
+      await onUpdateMemberModels(updates);
+      return;
+    }
+    if (onUpdateSwarmModel && updates.length > 0) {
+      const uniqueModels = new Set(updates.map((u) => u.model));
+      if (uniqueModels.size === 1) {
+        onUpdateSwarmModel(updates[0]!.model);
+      }
+    }
+  };
 
   const rawContent = useMemo(() => {
     if (activeRawFile === "members.json") {
@@ -1775,10 +2575,80 @@ export function SwarmTab({
                   <p className="text-xs text-zenshi-muted">{t("swarm.noMembers")}</p>
                 </div>
               ) : (
-                <div className="space-y-1.5">
-                  {onUpdateSwarmModel && endpoints.some((ep) => ep.enabled) ? (
-                    <div className="flex items-center justify-between gap-2 pb-0.5 text-[11px] text-zenshi-muted">
-                      <span>{t("swarm.sessionModel")}</span>
+                <div className="space-y-2">
+                  {/* Issue #109: Compact 3-button Swarm action bar + session model picker */}
+                  <div className="flex flex-wrap items-center justify-between gap-2 pb-0.5">
+                    <div
+                      data-testid="swarm-action-bar"
+                      className="inline-flex flex-wrap items-center gap-1.5"
+                    >
+                      <button
+                        type="button"
+                        data-testid="swarm-edit-models-button"
+                        onClick={() => setEditModelsOpen(true)}
+                        className="inline-flex h-7 items-center gap-1.5 rounded-md border border-zenshi-border bg-zenshi-card px-2.5 text-[11px] font-medium text-zenshi-fg outline-none transition-colors duration-150 hover:border-zenshi-border-strong hover:bg-[var(--zenshi-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none"
+                      >
+                        <SlidersHorizontal className="h-3 w-3 text-zenshi-muted" aria-hidden="true" />
+                        <span>{isZh ? "编辑成员模型" : "Edit member models"}</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        data-testid="swarm-pause-button"
+                        disabled={!canPause}
+                        title={
+                          !onPauseSwarm
+                            ? isZh
+                              ? "当前运行时暂未接入暂停蜂群能力"
+                              : "Pause control is not wired for this runtime yet"
+                            : effectivePaused
+                              ? isZh
+                                ? "蜂群已暂停"
+                                : "Swarm is already paused"
+                              : isZh
+                                ? "暂停全部运行中的蜂群成员"
+                                : "Pause active swarm members"
+                        }
+                        onClick={() => {
+                          void handlePauseClick();
+                        }}
+                        className="inline-flex h-7 items-center gap-1.5 rounded-md border border-zenshi-border bg-zenshi-card px-2.5 text-[11px] font-medium text-zenshi-fg outline-none transition-colors duration-150 hover:border-zenshi-border-strong hover:bg-[var(--zenshi-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--zenshi-focus-ring)] disabled:cursor-not-allowed disabled:opacity-50 motion-reduce:transition-none"
+                      >
+                        <Pause className="h-3 w-3 text-zenshi-muted" aria-hidden="true" />
+                        <span>{isZh ? "暂停蜂群" : "Pause swarm"}</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        data-testid="swarm-resume-button"
+                        disabled={!canResume}
+                        title={
+                          !onResumeSwarm
+                            ? isZh
+                              ? "当前运行时暂未接入恢复蜂群能力"
+                              : "Resume control is not wired for this runtime yet"
+                            : isZh
+                              ? "恢复已暂停的蜂群成员"
+                              : "Resume paused swarm members"
+                        }
+                        onClick={() => {
+                          void handleResumeClick();
+                        }}
+                        className={`inline-flex h-7 items-center gap-1.5 rounded-md border px-2.5 text-[11px] font-medium outline-none transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--zenshi-focus-ring)] disabled:cursor-not-allowed disabled:opacity-50 motion-reduce:transition-none ${
+                          effectivePaused
+                            ? "border-zenshi-primary/45 bg-zenshi-primary/12 text-zenshi-fg hover:bg-zenshi-primary/20"
+                            : "border-zenshi-border bg-zenshi-card text-zenshi-fg hover:border-zenshi-border-strong hover:bg-[var(--zenshi-hover)]"
+                        }`}
+                      >
+                        <Play className="h-3 w-3" aria-hidden="true" />
+                        <span>
+                          {isZh ? "恢复蜂群" : "Resume swarm"}
+                          {pausedMemberCount > 0 ? ` (${pausedMemberCount})` : ""}
+                        </span>
+                      </button>
+                    </div>
+
+                    {onUpdateSwarmModel && endpoints.some((ep) => ep.enabled) ? (
                       <SwarmModelPicker
                         endpoints={endpoints}
                         {...(providerOrder ? { providerOrder } : {})}
@@ -1787,15 +2657,20 @@ export function SwarmTab({
                         followMainLabel={t("swarm.followMain")}
                         ariaLabel={t("swarm.sessionModel")}
                       />
-                    </div>
-                  ) : null}
+                    ) : null}
+                  </div>
                   <div className="divide-y divide-zenshi-border overflow-hidden rounded-md border border-zenshi-border bg-[var(--zenshi-fill-subtle)]">
                     {visibleMembers.map((member) => {
                       const isSelected = selectedAgent === member.name;
                       const isCoord =
                         member.name.toLowerCase() === "coordinator" ||
                         member.role.toLowerCase().includes("coordinator");
-                      const readableModel = formatModelDisplayName(member.model, endpoints);
+                      const effectiveModel = resolveSwarmMemberEffectiveModel(
+                        member.model,
+                        activeSwarmModel,
+                        endpoints,
+                        isZh,
+                      );
                       return (
                         <button
                           key={member.name}
@@ -1874,10 +2749,11 @@ export function SwarmTab({
                               <span>{member.branch ?? member.workspaceMode}</span>
                             </span>
                             <span
-                              className="max-w-[128px] truncate font-mono text-[11px] text-zenshi-fg-secondary"
-                              title={member.model}
+                              data-testid={`swarm-member-model-${member.name}`}
+                              className="max-w-[144px] truncate font-mono text-[11px] text-zenshi-fg-secondary"
+                              title={effectiveModel.isInternalGroup ? effectiveModel.label : effectiveModel.raw}
                             >
-                              {readableModel}
+                              {effectiveModel.label}
                             </span>
                           </div>
                         </button>
@@ -2717,6 +3593,20 @@ export function SwarmTab({
           </section>
         )}
       </div>
+
+      {editModelsOpen ? (
+        <SwarmEditModelsModal
+          members={swarm.members}
+          endpoints={endpoints}
+          {...(providerOrder ? { providerOrder } : {})}
+          {...(activeSwarmModel ? { activeSwarmModel } : {})}
+          isPaused={effectivePaused}
+          isZh={isZh}
+          stateLabel={stateLabel}
+          onSave={handleSaveMemberModels}
+          onClose={() => setEditModelsOpen(false)}
+        />
+      ) : null}
     </div>
   );
 }

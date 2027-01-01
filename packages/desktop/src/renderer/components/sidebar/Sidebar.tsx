@@ -29,6 +29,7 @@ import {
 } from "lucide-react";
 import type {
   ApprovalDecisionType,
+  AppUpdaterState,
   PendingToolApprovalItem,
   ProjectWorkspace,
   SessionSearchHit,
@@ -100,6 +101,7 @@ export interface SidebarProps {
   readonly onRemoveProject?: (projectId: string) => void;
   readonly appVersion?: string;
   readonly hasPendingUpdate?: boolean;
+  readonly updateStatus?: AppUpdaterState["status"];
   readonly onSearchSessions?: (query: string) => Promise<readonly SessionSearchHit[]>;
   readonly onSelectSection: (section: SidebarSectionId) => void;
   readonly onOpenSettingsTab: (tab: SettingsTabId) => void;
@@ -219,6 +221,7 @@ export const Sidebar = memo(function Sidebar({
   onRemoveProject,
   appVersion,
   hasPendingUpdate = false,
+  updateStatus,
   onSelectSection,
   onOpenSettingsTab,
 }: SidebarProps) {
@@ -2253,20 +2256,45 @@ export const Sidebar = memo(function Sidebar({
             data-testid="sidebar-version-btn"
             onClick={() => onOpenSettingsTab("about-app")}
             title={
-              hasPendingUpdate
+              updateStatus === "downloaded"
                 ? isZh
-                  ? "发现新版本，点击查看更新"
-                  : "Update available — click to view"
-                : `Zenshi v${appVersion}`
+                  ? "更新已下载，点击重启并更新"
+                  : "Update downloaded — click to restart to update"
+                : hasPendingUpdate
+                  ? isZh
+                    ? "发现新版本，点击查看更新"
+                    : "Update available — click to view"
+                  : `Zenshi v${appVersion}`
             }
-            className="relative inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg px-2 font-mono text-[11px] tabular-nums text-zenshi-muted transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg motion-reduce:transition-none"
+            aria-label={
+              updateStatus === "downloaded"
+                ? isZh
+                  ? "重启并更新"
+                  : "Restart to update"
+                : undefined
+            }
+            className="relative inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg px-2 font-mono text-[11px] tabular-nums text-zenshi-muted outline-none transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none"
           >
-            <span>v{appVersion}</span>
-            {hasPendingUpdate ? (
+            <span>
+              {updateStatus === "downloaded"
+                ? isZh
+                  ? "重启并更新"
+                  : "Restart to update"
+                : `v${appVersion}`}
+            </span>
+            {hasPendingUpdate || updateStatus === "downloaded" ? (
               <span
                 data-testid="sidebar-update-dot"
                 className="h-1.5 w-1.5 rounded-full bg-zenshi-primary"
-                aria-label={isZh ? "有可用更新" : "Update available"}
+                aria-label={
+                  updateStatus === "downloaded"
+                    ? isZh
+                      ? "重启并更新"
+                      : "Restart to update"
+                    : isZh
+                      ? "有可用更新"
+                      : "Update available"
+                }
               />
             ) : null}
           </button>

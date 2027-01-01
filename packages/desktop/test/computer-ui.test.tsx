@@ -144,7 +144,8 @@ describe("Computer Use UI (Settings, Approval Card, PIP Badge)", () => {
 
     expect(html).toContain('data-testid="settings-computer-use-view"');
     expect(html).toContain("Computer Use");
-    expect(html).toContain("Request Permissions");
+    expect(html).toContain('data-testid="computer-request-permissions-btn"');
+    expect(html).toContain("disabled");
     expect(html).toContain("Enable Computer Use");
     expect(html).toContain('data-testid="computer-permission-pill"');
     expect(html).toContain("Granted");

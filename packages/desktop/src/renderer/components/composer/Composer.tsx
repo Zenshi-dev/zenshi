@@ -479,6 +479,331 @@ export function resolveSubmissionAction(input: {
   return input.midTurnMode;
 }
 
+// ---------------------------------------------------------------------------
+// Issue #107: IME Composition Enter Guard
+// ---------------------------------------------------------------------------
+
+export const IME_COMPOSITION_END_GUARD_MS = 80;
+
+export function isImeCompositionEnterGuardActive(input: {
+  readonly isComposingEvent?: boolean;
+  readonly keyCode?: number;
+  readonly isComposingRefValue: boolean;
+  readonly lastCompositionEndAt: number;
+  readonly now: number;
+  readonly guardWindowMs?: number;
+}): boolean {
+  if (input.isComposingEvent) return true;
+  if (input.keyCode === 229) return true;
+  if (input.isComposingRefValue) return true;
+  const windowMs = input.guardWindowMs ?? IME_COMPOSITION_END_GUARD_MS;
+  if (input.lastCompositionEndAt > 0 && input.now - input.lastCompositionEndAt < windowMs) {
+    return true;
+  }
+  return false;
+}
+
+// ---------------------------------------------------------------------------
+// Issues #110 / #111 / #112: Unified Draft Version, Safe Undo & Directive Apply
+// ---------------------------------------------------------------------------
+
+export interface PluginDraftUndoEntry {
+  readonly previousText: string;
+  readonly appliedText: string;
+  readonly version: number;
+}
+
+export function getSessionDraftVersion(
+  versions: Readonly<Record<string, number>>,
+  sessionKey: string,
+): number {
+  return versions[sessionKey] ?? 0;
+}
+
+export function bumpSessionDraftVersion(
+  versions: Record<string, number>,
+  sessionKey: string,
+): number {
+  const next = (versions[sessionKey] ?? 0) + 1;
+  versions[sessionKey] = next;
+  return next;
+}
+
+export function syncSessionExternalDraftVersion(
+  versions: Record<string, number>,
+  sessionKey: string,
+  externalVersion: number,
+): number {
+  const current = versions[sessionKey] ?? 0;
+  const next = Math.max(current, externalVersion);
+  versions[sessionKey] = next;
+  return next;
+}
+
+export function pushPluginDraftUndo(
+  stacks: Record<string, PluginDraftUndoEntry[]>,
+  sessionKey: string,
+  entry: PluginDraftUndoEntry,
+  maxEntries = 20,
+): void {
+  let stack = stacks[sessionKey];
+  if (!stack) {
+    stack = [];
+    stacks[sessionKey] = stack;
+  }
+  stack.push(entry);
+  if (stack.length > maxEntries) stack.shift();
+}
+
+export function clearPluginDraftUndoForSession(
+  stacks: Record<string, PluginDraftUndoEntry[]>,
+  sessionKey: string,
+): void {
+  delete stacks[sessionKey];
+}
+
+export function popPluginDraftUndoIfSafe(
+  stacks: Record<string, PluginDraftUndoEntry[]>,
+  sessionKey: string,
+  currentText: string,
+): {
+  readonly applied: boolean;
+  readonly reason?: "empty" | "draft_modified";
+  readonly restoredText?: string;
+  readonly remaining: number;
+} {
+  const stack = stacks[sessionKey];
+  if (!stack || stack.length === 0) {
+    return { applied: false, reason: "empty", remaining: 0 };
+  }
+  const top = stack[stack.length - 1]!;
+  if (currentText !== top.appliedText) {
+    return {
+      applied: false,
+      reason: "draft_modified",
+      remaining: stack.length,
+    };
+  }
+  stack.pop();
+  return {
+    applied: true,
+    restoredText: top.previousText,
+    remaining: stack.length,
+  };
+}
+
+export interface ComposerLiveDraftSnapshot {
+  readonly text: string;
+  readonly selectionStart: number;
+  readonly selectionEnd: number;
+  readonly selectedText: string;
+  readonly sessionId?: string;
+  readonly version: number;
+}
+
+export interface ComposerDraftDirectiveInput {
+  readonly action:
+    | "insert"
+    | "replaceSelection"
+    | "replaceAll"
+    | "setCursor"
+    | "openPanel"
+    | "closePanel"
+    | "noop";
+  readonly text?: string;
+  readonly cursor?: number;
+  readonly expectedSessionId?: string;
+  readonly expectedVersion?: number;
+}
+
+export interface ComposerDraftDirectiveOutcome {
+  readonly applied: boolean;
+  readonly reason?:
+    | "noop"
+    | "session_mismatch"
+    | "stale_version"
+    | "no_selection"
+    | "invalid_payload";
+  readonly nextText: string;
+  readonly nextSelectionStart: number;
+  readonly nextSelectionEnd: number;
+}
+
+export function normalizeDraftSelection(
+  textLength: number,
+  rawStart?: number | null,
+  rawEnd?: number | null,
+): { readonly selectionStart: number; readonly selectionEnd: number } {
+  const safeLen = Math.max(0, textLength);
+  const start =
+    typeof rawStart === "number" && Number.isFinite(rawStart)
+      ? Math.max(0, Math.min(safeLen, Math.floor(rawStart)))
+      : safeLen;
+  const end =
+    typeof rawEnd === "number" && Number.isFinite(rawEnd)
+      ? Math.max(start, Math.min(safeLen, Math.floor(rawEnd)))
+      : start;
+  return { selectionStart: start, selectionEnd: end };
+}
+
+export function applyComposerDraftDirective(
+  snapshot: ComposerLiveDraftSnapshot,
+  directive: ComposerDraftDirectiveInput,
+): ComposerDraftDirectiveOutcome {
+  const { text, selectionStart, selectionEnd } = snapshot;
+  const normalized = normalizeDraftSelection(text.length, selectionStart, selectionEnd);
+
+  if (
+    directive.action === "noop" ||
+    directive.action === "openPanel" ||
+    directive.action === "closePanel"
+  ) {
+    return {
+      applied: false,
+      reason: "noop",
+      nextText: text,
+      nextSelectionStart: normalized.selectionStart,
+      nextSelectionEnd: normalized.selectionEnd,
+    };
+  }
+
+  if (
+    directive.expectedSessionId !== undefined &&
+    directive.expectedSessionId !== (snapshot.sessionId ?? undefined)
+  ) {
+    return {
+      applied: false,
+      reason: "session_mismatch",
+      nextText: text,
+      nextSelectionStart: normalized.selectionStart,
+      nextSelectionEnd: normalized.selectionEnd,
+    };
+  }
+
+  if (
+    directive.expectedVersion !== undefined &&
+    directive.expectedVersion !== snapshot.version
+  ) {
+    return {
+      applied: false,
+      reason: "stale_version",
+      nextText: text,
+      nextSelectionStart: normalized.selectionStart,
+      nextSelectionEnd: normalized.selectionEnd,
+    };
+  }
+
+  if (directive.action === "setCursor") {
+    const pos = Math.max(0, Math.min(text.length, directive.cursor ?? normalized.selectionEnd));
+    return {
+      applied: true,
+      nextText: text,
+      nextSelectionStart: pos,
+      nextSelectionEnd: pos,
+    };
+  }
+
+  if (typeof directive.text !== "string") {
+    return {
+      applied: false,
+      reason: "invalid_payload",
+      nextText: text,
+      nextSelectionStart: normalized.selectionStart,
+      nextSelectionEnd: normalized.selectionEnd,
+    };
+  }
+
+  const inserted = directive.text;
+  if (directive.action === "replaceAll") {
+    const pos = Math.max(0, Math.min(inserted.length, directive.cursor ?? inserted.length));
+    return {
+      applied: true,
+      nextText: inserted,
+      nextSelectionStart: pos,
+      nextSelectionEnd: pos,
+    };
+  }
+
+  if (directive.action === "replaceSelection") {
+    if (normalized.selectionStart >= normalized.selectionEnd) {
+      return {
+        applied: false,
+        reason: "no_selection",
+        nextText: text,
+        nextSelectionStart: normalized.selectionStart,
+        nextSelectionEnd: normalized.selectionEnd,
+      };
+    }
+    const nextText = `${text.slice(0, normalized.selectionStart)}${inserted}${text.slice(normalized.selectionEnd)}`;
+    const pos = Math.max(
+      0,
+      Math.min(nextText.length, directive.cursor ?? normalized.selectionStart + inserted.length),
+    );
+    return {
+      applied: true,
+      nextText,
+      nextSelectionStart: pos,
+      nextSelectionEnd: pos,
+    };
+  }
+
+  const nextText = `${text.slice(0, normalized.selectionEnd)}${inserted}${text.slice(normalized.selectionEnd)}`;
+  const pos = Math.max(
+    0,
+    Math.min(nextText.length, directive.cursor ?? normalized.selectionEnd + inserted.length),
+  );
+  return {
+    applied: true,
+    nextText,
+    nextSelectionStart: pos,
+    nextSelectionEnd: pos,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Issue #114: Pinned Action Menu Visibility & Settings Association
+// ---------------------------------------------------------------------------
+
+export function isComposerActionHiddenInMenu(input: {
+  readonly action: {
+    readonly id: string;
+    readonly hideMenuWhenPinned?: boolean;
+  };
+  readonly isPinned: boolean;
+  readonly hideMenuOverrides: Readonly<Record<string, boolean>>;
+}): boolean {
+  if (!input.isPinned) return false;
+  if (input.action.id in input.hideMenuOverrides) {
+    return Boolean(input.hideMenuOverrides[input.action.id]);
+  }
+  return Boolean(input.action.hideMenuWhenPinned);
+}
+
+export function resolveAssociatedSettingsAction<
+  T extends {
+    readonly id: string;
+    readonly pluginId: string;
+    readonly label: string;
+    readonly settingsActionId?: string;
+  },
+>(target: T, allActions: readonly T[]): T | null {
+  if (target.settingsActionId) {
+    const explicit = allActions.find(
+      (a) =>
+        a.id === target.settingsActionId ||
+        a.id === `${target.pluginId}:${target.settingsActionId}`,
+    );
+    if (explicit && explicit.id !== target.id) return explicit;
+  }
+  const fallback = allActions.find(
+    (a) =>
+      a.id !== target.id &&
+      a.pluginId === target.pluginId &&
+      /\bsettings\b|设置/i.test(`${a.id} ${a.label}`),
+  );
+  return fallback ?? null;
+}
+
 export function moveQueuedTurn(
   turns: readonly QueuedTurnItem[],
   turnId: string,
@@ -585,6 +910,8 @@ export interface ComposerProps {
   readonly executionPolicy?: ExecutionPolicyMode;
   readonly conversationWidth: ConversationWidthPreset;
   readonly draftText: string;
+  readonly draftVersion?: number;
+  readonly onDraftSnapshotChange?: (snapshot: ComposerLiveDraftSnapshot) => void;
   readonly attachments: readonly ConversationAttachment[];
   readonly slashCommands: readonly SlashCommandItem[];
   readonly contextCandidates: readonly ContextMentionCandidate[];
@@ -659,6 +986,8 @@ export interface ComposerProps {
       readonly icon?: string;
       readonly placement?: "menu" | "toolbar-left" | "toolbar-right";
       readonly defaultPinned?: boolean;
+      readonly settingsActionId?: string;
+      readonly hideMenuWhenPinned?: boolean;
       readonly shortcut?: string;
       readonly order?: number;
       readonly loadingLabel?: string;
@@ -711,6 +1040,8 @@ interface PluginComposerActionItem {
   readonly icon?: string;
   readonly placement?: "menu" | "toolbar-left" | "toolbar-right";
   readonly defaultPinned?: boolean;
+  readonly settingsActionId?: string;
+  readonly hideMenuWhenPinned?: boolean;
   readonly shortcut?: string;
   readonly order?: number;
   readonly loadingLabel?: string;
@@ -718,6 +1049,7 @@ interface PluginComposerActionItem {
 }
 
 const PINNED_COMPOSER_ACTIONS_KEY = "zenshi.pinnedComposerActions";
+const HIDE_MENU_WHEN_PINNED_KEY = "zenshi.composer.hideMenuWhenPinned";
 
 export const FAVORITE_COMMANDS_STORAGE_KEY = "zenshi.composer.favoriteCommands.v1";
 
@@ -792,6 +1124,34 @@ function writePinnedActionOverrides(next: Readonly<Record<string, boolean>>): vo
   if (typeof window === "undefined") return;
   try {
     window.localStorage.setItem(PINNED_COMPOSER_ACTIONS_KEY, JSON.stringify(next));
+  } catch {
+    // Ignore quota errors
+  }
+}
+
+export function readHideMenuWhenPinnedOverrides(): Record<string, boolean> {
+  if (typeof window === "undefined") return {};
+  try {
+    const raw = window.localStorage.getItem(HIDE_MENU_WHEN_PINNED_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      const out: Record<string, boolean> = {};
+      for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+        if (typeof v === "boolean") out[k] = v;
+      }
+      return out;
+    }
+  } catch {
+    // Ignore malformed localStorage
+  }
+  return {};
+}
+
+export function writeHideMenuWhenPinnedOverrides(next: Readonly<Record<string, boolean>>): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(HIDE_MENU_WHEN_PINNED_KEY, JSON.stringify(next));
   } catch {
     // Ignore quota errors
   }
@@ -907,6 +1267,8 @@ export function Composer({
   executionPolicy = "always-proceed",
   conversationWidth,
   draftText: propDraftText,
+  draftVersion: propDraftVersion,
+  onDraftSnapshotChange,
   attachments,
   slashCommands,
   contextCandidates,
@@ -969,27 +1331,85 @@ export function Composer({
   const [pinnedActionOverrides, setPinnedActionOverrides] = useState<Record<string, boolean>>(() =>
     readPinnedActionOverrides(),
   );
+  const [hideMenuWhenPinnedOverrides, setHideMenuWhenPinnedOverrides] = useState<
+    Record<string, boolean>
+  >(() => readHideMenuWhenPinnedOverrides());
+  const [pinnedContextMenu, setPinnedContextMenu] = useState<{
+    readonly action: PluginComposerActionItem;
+    readonly x: number;
+    readonly y: number;
+  } | null>(null);
+  const pinnedContextMenuRef = useRef<HTMLDivElement | null>(null);
   const [inFlightActionIds, setInFlightActionIds] = useState<ReadonlySet<string>>(() => new Set());
   const draftVersionMapRef = useRef<Record<string, number>>({});
-  const pluginUndoStackRef = useRef<Record<string, string[]>>({});
+  const pluginUndoStackRef = useRef<Record<string, PluginDraftUndoEntry[]>>({});
   const [canUndoPluginDraft, setCanUndoPluginDraft] = useState(false);
+  const isComposingRef = useRef(false);
+  const compositionEndAtRef = useRef(0);
+  const lastSelectionRef = useRef<{ start: number; end: number }>({
+    start: propDraftText.length,
+    end: propDraftText.length,
+  });
 
   const activeDraftSessionKey = session?.id ?? "__default__";
 
   const getCurrentDraftVersion = useCallback((): number => {
-    return draftVersionMapRef.current[activeDraftSessionKey] ?? 0;
+    return getSessionDraftVersion(draftVersionMapRef.current, activeDraftSessionKey);
   }, [activeDraftSessionKey]);
 
   const bumpDraftVersion = useCallback((): number => {
-    const next = (draftVersionMapRef.current[activeDraftSessionKey] ?? 0) + 1;
-    draftVersionMapRef.current[activeDraftSessionKey] = next;
-    return next;
+    return bumpSessionDraftVersion(draftVersionMapRef.current, activeDraftSessionKey);
   }, [activeDraftSessionKey]);
+
+  const publishDraftSnapshot = useCallback(
+    (text: string, rawStart?: number, rawEnd?: number, versionOverride?: number) => {
+      const sel = normalizeDraftSelection(
+        text.length,
+        rawStart ?? lastSelectionRef.current.start,
+        rawEnd ?? lastSelectionRef.current.end,
+      );
+      lastSelectionRef.current = { start: sel.selectionStart, end: sel.selectionEnd };
+      const version = versionOverride ?? getCurrentDraftVersion();
+      onDraftSnapshotChange?.({
+        text,
+        selectionStart: sel.selectionStart,
+        selectionEnd: sel.selectionEnd,
+        selectedText: text.slice(sel.selectionStart, sel.selectionEnd),
+        ...(session?.id ? { sessionId: session.id } : {}),
+        version,
+      });
+    },
+    [getCurrentDraftVersion, onDraftSnapshotChange, session?.id],
+  );
 
   useEffect(() => {
     const stack = pluginUndoStackRef.current[activeDraftSessionKey];
     setCanUndoPluginDraft(Boolean(stack && stack.length > 0));
   }, [activeDraftSessionKey]);
+
+  useEffect(() => {
+    if (!pinnedContextMenu) return;
+    const onDocDown = (ev: MouseEvent) => {
+      if (
+        pinnedContextMenuRef.current &&
+        !pinnedContextMenuRef.current.contains(ev.target as Node)
+      ) {
+        setPinnedContextMenu(null);
+      }
+    };
+    const onEsc = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") {
+        ev.preventDefault();
+        setPinnedContextMenu(null);
+      }
+    };
+    document.addEventListener("mousedown", onDocDown);
+    window.addEventListener("keydown", onEsc);
+    return () => {
+      document.removeEventListener("mousedown", onDocDown);
+      window.removeEventListener("keydown", onEsc);
+    };
+  }, [pinnedContextMenu]);
 
   useEffect(() => {
     if (!onListComposerActions) {
@@ -1043,6 +1463,41 @@ export function Composer({
     });
   }, []);
 
+  const toggleHideMenuWhenPinned = useCallback((act: PluginComposerActionItem) => {
+    setHideMenuWhenPinnedOverrides((prev) => {
+      const current =
+        act.id in prev ? Boolean(prev[act.id]) : Boolean(act.hideMenuWhenPinned);
+      const next = { ...prev, [act.id]: !current };
+      writeHideMenuWhenPinnedOverrides(next);
+      return next;
+    });
+  }, []);
+
+  const openPinnedContextMenu = useCallback(
+    (act: PluginComposerActionItem, x: number, y: number) => {
+      const clampedX =
+        typeof window !== "undefined" ? Math.max(8, Math.min(window.innerWidth - 208, x)) : x;
+      const clampedY =
+        typeof window !== "undefined" ? Math.max(8, Math.min(window.innerHeight - 140, y)) : y;
+      setOpenMenu(null);
+      setPinnedContextMenu({ action: act, x: clampedX, y: clampedY });
+    },
+    [],
+  );
+
+  const visibleMenuPluginActions = useMemo(
+    () =>
+      pluginComposerActions.filter(
+        (act) =>
+          !isComposerActionHiddenInMenu({
+            action: act,
+            isPinned: isActionPinned(act),
+            hideMenuOverrides: hideMenuWhenPinnedOverrides,
+          }),
+      ),
+    [pluginComposerActions, isActionPinned, hideMenuWhenPinnedOverrides],
+  );
+
   const pinnedLeftActions = useMemo(
     () =>
       pluginComposerActions.filter(
@@ -1076,20 +1531,36 @@ export function Composer({
   );
 
   const undoLastPluginDraftEdit = useCallback(() => {
-    const stack = pluginUndoStackRef.current[activeDraftSessionKey];
-    if (!stack || stack.length === 0) return;
-    const prevText = stack.pop()!;
-    setCanUndoPluginDraft(stack.length > 0);
-    bumpDraftVersion();
+    const res = popPluginDraftUndoIfSafe(
+      pluginUndoStackRef.current,
+      activeDraftSessionKey,
+      draftTextRef.current,
+    );
+    if (!res.applied) {
+      if (res.reason === "draft_modified") {
+        onNotice?.(
+          locale.startsWith("zh")
+            ? "草稿已在插件修改后被手动编辑，已取消撤销。"
+            : "Draft was edited after the plugin change; undo skipped.",
+        );
+      } else {
+        setCanUndoPluginDraft(false);
+      }
+      return;
+    }
+    const prevText = res.restoredText ?? "";
+    setCanUndoPluginDraft(res.remaining > 0);
+    const nextVersion = bumpDraftVersion();
     setLocalDraftText(prevText);
     lastSyncedDraftRef.current = prevText;
+    publishDraftSnapshot(prevText, prevText.length, prevText.length, nextVersion);
     onDraftChange(prevText);
     requestAnimationFrame(() => {
       const el = textareaRef.current;
       el?.focus();
       el?.setSelectionRange(prevText.length, prevText.length);
     });
-  }, [activeDraftSessionKey, bumpDraftVersion, onDraftChange]);
+  }, [activeDraftSessionKey, bumpDraftVersion, locale, onDraftChange, onNotice, publishDraftSnapshot]);
 
   const applyPluginComposerDirective = (
     directive: {
@@ -1121,74 +1592,81 @@ export function Composer({
       return;
     }
 
-    // CAS sessionId & version guard: discard stale async plugin edits
-    if (
-      directive.expectedSessionId !== undefined &&
-      directive.expectedSessionId !== (session?.id ?? undefined)
-    ) {
-      onNotice?.(
-        locale.startsWith("zh")
-          ? "草稿已切换会话，已忽略过期的插件修改。"
-          : "Ignored stale plugin draft edit (session changed).",
-      );
-      return;
-    }
+    const currentText = draftTextRef.current;
     const currentVersion = getCurrentDraftVersion();
-    if (
-      directive.expectedVersion !== undefined &&
-      directive.expectedVersion !== currentVersion
-    ) {
-      onNotice?.(
-        locale.startsWith("zh")
-          ? "草稿已更新，已忽略过期的插件修改。"
-          : "Ignored stale plugin draft edit (draft changed).",
-      );
+    const outcome = applyComposerDraftDirective(
+      {
+        text: currentText,
+        selectionStart: start,
+        selectionEnd: end,
+        selectedText: currentText.slice(start, end),
+        ...(session?.id ? { sessionId: session.id } : {}),
+        version: currentVersion,
+      },
+      directive,
+    );
+
+    if (!outcome.applied) {
+      if (outcome.reason === "session_mismatch") {
+        onNotice?.(
+          locale.startsWith("zh")
+            ? "草稿已切换会话，已忽略过期的插件修改。"
+            : "Ignored stale plugin draft edit (session changed).",
+        );
+      } else if (outcome.reason === "stale_version") {
+        onNotice?.(
+          locale.startsWith("zh")
+            ? "草稿已更新，已忽略过期的插件修改。"
+            : "Ignored stale plugin draft edit (draft changed).",
+        );
+      } else if (outcome.reason === "no_selection") {
+        onNotice?.(
+          locale.startsWith("zh")
+            ? "请先选中一段草稿文本再替换。"
+            : "Select draft text before replacing selection.",
+        );
+      }
       return;
     }
 
-    const currentText = draftTextRef.current;
     if (directive.action === "setCursor") {
-      const pos = Math.max(0, Math.min(currentText.length, directive.cursor ?? end));
+      publishDraftSnapshot(
+        currentText,
+        outcome.nextSelectionStart,
+        outcome.nextSelectionEnd,
+        currentVersion,
+      );
       requestAnimationFrame(() => {
         el?.focus();
-        el?.setSelectionRange(pos, pos);
+        el?.setSelectionRange(outcome.nextSelectionStart, outcome.nextSelectionEnd);
       });
       return;
     }
 
-    // Push previous draft onto per-session undo stack
-    let stack = pluginUndoStackRef.current[activeDraftSessionKey];
-    if (!stack) {
-      stack = [];
-      pluginUndoStackRef.current[activeDraftSessionKey] = stack;
-    }
-    stack.push(currentText);
-    if (stack.length > 20) stack.shift();
+    const nextVersion = bumpDraftVersion();
+    pushPluginDraftUndo(pluginUndoStackRef.current, activeDraftSessionKey, {
+      previousText: currentText,
+      appliedText: outcome.nextText,
+      version: nextVersion,
+    });
     setCanUndoPluginDraft(true);
 
-    const inserted = directive.text ?? "";
-    let nextText = currentText;
-    let nextPos = end;
-    if (directive.action === "replaceAll") {
-      nextText = inserted;
-      nextPos = directive.cursor ?? nextText.length;
-    } else if (directive.action === "replaceSelection") {
-      nextText = `${currentText.slice(0, start)}${inserted}${currentText.slice(end)}`;
-      nextPos = directive.cursor ?? start + inserted.length;
-    } else if (directive.action === "insert") {
-      nextText = `${currentText.slice(0, end)}${inserted}${currentText.slice(end)}`;
-      nextPos = directive.cursor ?? end + inserted.length;
-    }
-    bumpDraftVersion();
-    setLocalDraftText(nextText);
-    lastSyncedDraftRef.current = nextText;
-    onDraftChange(nextText);
-    const clampedPos = Math.max(0, Math.min(nextText.length, nextPos));
+    setLocalDraftText(outcome.nextText);
+    lastSyncedDraftRef.current = outcome.nextText;
+    publishDraftSnapshot(
+      outcome.nextText,
+      outcome.nextSelectionStart,
+      outcome.nextSelectionEnd,
+      nextVersion,
+    );
+    onDraftChange(outcome.nextText);
     requestAnimationFrame(() => {
       el?.focus();
-      el?.setSelectionRange(clampedPos, clampedPos);
+      el?.setSelectionRange(outcome.nextSelectionStart, outcome.nextSelectionEnd);
     });
   };
+  const applyPluginComposerDirectiveRef = useRef(applyPluginComposerDirective);
+  applyPluginComposerDirectiveRef.current = applyPluginComposerDirective;
 
   const triggerPluginComposerAction = useCallback(
     (act: PluginComposerActionItem) => {
@@ -1198,9 +1676,21 @@ export function Composer({
       }
       const el = textareaRef.current;
       const currentText = draftTextRef.current;
-      const start = el?.selectionStart ?? currentText.length;
-      const end = el?.selectionEnd ?? currentText.length;
+      const rawStart =
+        el && document.activeElement === el
+          ? el.selectionStart
+          : lastSelectionRef.current.start;
+      const rawEnd =
+        el && document.activeElement === el
+          ? el.selectionEnd
+          : lastSelectionRef.current.end;
+      const { selectionStart: start, selectionEnd: end } = normalizeDraftSelection(
+        currentText.length,
+        rawStart,
+        rawEnd,
+      );
       const version = getCurrentDraftVersion();
+      publishDraftSnapshot(currentText, start, end, version);
 
       setInFlightActionIds((prev) => {
         const next = new Set(prev);
@@ -1217,7 +1707,7 @@ export function Composer({
         version,
       })
         .then((directive) => {
-          applyPluginComposerDirective(directive, start, end);
+          applyPluginComposerDirectiveRef.current(directive, start, end);
         })
         .catch(() => {})
         .finally(() => {
@@ -1233,6 +1723,7 @@ export function Composer({
       getCurrentDraftVersion,
       inFlightActionIds,
       onInvokeComposerAction,
+      publishDraftSnapshot,
       session?.id,
     ],
   );
@@ -1278,6 +1769,7 @@ export function Composer({
   // Sync external draft updates (session switch, Undo-to-Here restore, quote/command insert, submit clear)
   useEffect(() => {
     const sid = session?.id ?? null;
+    const sessionKey = sid ?? "__default__";
     const sessionChanged = sid !== draftSessionIdRef.current;
     if (sessionChanged) {
       if (draftSyncTimerRef.current) {
@@ -1286,18 +1778,63 @@ export function Composer({
       }
       draftSessionIdRef.current = sid;
       lastSyncedDraftRef.current = propDraftText;
+      const syncedVersion = syncSessionExternalDraftVersion(
+        draftVersionMapRef.current,
+        sessionKey,
+        propDraftVersion ?? 0,
+      );
       setLocalDraftText(propDraftText);
+      publishDraftSnapshot(
+        propDraftText,
+        propDraftText.length,
+        propDraftText.length,
+        syncedVersion,
+      );
       return;
     }
+    const prevVersion = getSessionDraftVersion(draftVersionMapRef.current, sessionKey);
     if (propDraftText !== lastSyncedDraftRef.current) {
+      const wasNonEmpty = lastSyncedDraftRef.current.length > 0;
       if (draftSyncTimerRef.current) {
         clearTimeout(draftSyncTimerRef.current);
         draftSyncTimerRef.current = null;
       }
+      const nextVersion =
+        propDraftVersion !== undefined && propDraftVersion > prevVersion
+          ? syncSessionExternalDraftVersion(
+              draftVersionMapRef.current,
+              sessionKey,
+              propDraftVersion,
+            )
+          : bumpSessionDraftVersion(draftVersionMapRef.current, sessionKey);
       lastSyncedDraftRef.current = propDraftText;
       setLocalDraftText(propDraftText);
+      if (wasNonEmpty && propDraftText.length === 0) {
+        clearPluginDraftUndoForSession(pluginUndoStackRef.current, sessionKey);
+        setCanUndoPluginDraft(false);
+      }
+      const sel = normalizeDraftSelection(
+        propDraftText.length,
+        propDraftText.length === 0 ? 0 : lastSelectionRef.current.start,
+        propDraftText.length === 0 ? 0 : lastSelectionRef.current.end,
+      );
+      publishDraftSnapshot(propDraftText, sel.selectionStart, sel.selectionEnd, nextVersion);
+      return;
     }
-  }, [propDraftText, session?.id]);
+    if (propDraftVersion !== undefined && propDraftVersion > prevVersion) {
+      const nextVersion = syncSessionExternalDraftVersion(
+        draftVersionMapRef.current,
+        sessionKey,
+        propDraftVersion,
+      );
+      publishDraftSnapshot(
+        draftTextRef.current,
+        lastSelectionRef.current.start,
+        lastSelectionRef.current.end,
+        nextVersion,
+      );
+    }
+  }, [propDraftText, propDraftVersion, publishDraftSnapshot, session?.id]);
 
   useEffect(() => {
     return () => {
@@ -1313,15 +1850,17 @@ export function Composer({
       clearTimeout(draftSyncTimerRef.current);
       draftSyncTimerRef.current = null;
     }
-    bumpDraftVersion();
+    const nextVersion = bumpDraftVersion();
     setLocalDraftText(next);
     lastSyncedDraftRef.current = next;
+    publishDraftSnapshot(next, next.length, next.length, nextVersion);
     onDraftChange(next);
   };
 
-  const scheduleDraftSync = (next: string) => {
-    bumpDraftVersion();
+  const scheduleDraftSync = (next: string, selStart?: number, selEnd?: number) => {
+    const nextVersion = bumpDraftVersion();
     setLocalDraftText(next);
+    publishDraftSnapshot(next, selStart ?? next.length, selEnd ?? next.length, nextVersion);
     if (draftSyncTimerRef.current) clearTimeout(draftSyncTimerRef.current);
     draftSyncTimerRef.current = setTimeout(() => {
       draftSyncTimerRef.current = null;
@@ -1767,14 +2306,33 @@ export function Composer({
       draftSyncTimerRef.current = null;
     }
     const payloadText = draftText.trim();
+    const nextVersion = bumpDraftVersion();
+    clearPluginDraftUndoForSession(pluginUndoStackRef.current, activeDraftSessionKey);
+    setCanUndoPluginDraft(false);
     lastSyncedDraftRef.current = "";
     setLocalDraftText("");
+    publishDraftSnapshot("", 0, 0, nextVersion);
     setPreviewAttachmentId(null);
     setPreviewEditDraft("");
     onSubmit(payloadText, attachments);
   };
 
   const handleKeyDown = (event: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (
+      event.key === "Enter" &&
+      isImeCompositionEnterGuardActive({
+        isComposingEvent: Boolean(event.nativeEvent?.isComposing),
+        keyCode: event.keyCode,
+        isComposingRefValue: isComposingRef.current,
+        lastCompositionEndAt: compositionEndAtRef.current,
+        now: Date.now(),
+      })
+    ) {
+      return;
+    }
+    if (event.nativeEvent?.isComposing || event.keyCode === 229 || isComposingRef.current) {
+      return;
+    }
     if (activePopoverKind && popoverCount > 0) {
       if (event.key === "ArrowDown") {
         event.preventDefault();
@@ -2074,6 +2632,12 @@ export function Composer({
           const clean = res.text.trim();
           const next = draftText.trim() ? `${draftText.trim()} ${clean}` : clean;
           if (shouldAutoSend && !isStreaming) {
+            const nextVersion = bumpDraftVersion();
+            clearPluginDraftUndoForSession(pluginUndoStackRef.current, activeDraftSessionKey);
+            setCanUndoPluginDraft(false);
+            lastSyncedDraftRef.current = "";
+            setLocalDraftText("");
+            publishDraftSnapshot("", 0, 0, nextVersion);
             onSubmit(next, attachments);
           } else {
             commitDraftImmediate(next);
@@ -2747,15 +3311,19 @@ export function Composer({
                 onFocus={(e) => {
                   setOpenMenu(null);
                   setIsInputFocused(true);
-                  setSelectionCollapsed(
-                    (e.currentTarget.selectionStart ?? 0) === (e.currentTarget.selectionEnd ?? 0),
-                  );
+                  const st = e.currentTarget.selectionStart ?? 0;
+                  const en = e.currentTarget.selectionEnd ?? st;
+                  setSelectionCollapsed(st === en);
+                  publishDraftSnapshot(draftTextRef.current, st, en);
                   if (!reducedMotion && composerCardRef.current) {
                     composerCardRef.current.style.setProperty("--zenshi-rim-alpha", "0.65");
                   }
                 }}
-                onBlur={() => {
+                onBlur={(e) => {
                   setIsInputFocused(false);
+                  const st = e.currentTarget.selectionStart ?? lastSelectionRef.current.start;
+                  const en = e.currentTarget.selectionEnd ?? st;
+                  publishDraftSnapshot(draftTextRef.current, st, en);
                   if (draftSyncTimerRef.current) {
                     clearTimeout(draftSyncTimerRef.current);
                     draftSyncTimerRef.current = null;
@@ -2766,18 +3334,32 @@ export function Composer({
                     composerCardRef.current.style.setProperty("--zenshi-rim-alpha", "0");
                   }
                 }}
+                onCompositionStart={() => {
+                  isComposingRef.current = true;
+                }}
+                onCompositionEnd={(e) => {
+                  isComposingRef.current = false;
+                  compositionEndAtRef.current = Date.now();
+                  const st = e.currentTarget.selectionStart ?? e.currentTarget.value.length;
+                  const en = e.currentTarget.selectionEnd ?? st;
+                  setCaretPos(st);
+                  setSelectionCollapsed(st === en);
+                  publishDraftSnapshot(e.currentTarget.value, st, en);
+                }}
                 onSelect={(e) => {
                   const st = e.currentTarget.selectionStart ?? 0;
                   const en = e.currentTarget.selectionEnd ?? st;
                   setCaretPos(st);
                   setSelectionCollapsed(st === en);
+                  publishDraftSnapshot(draftTextRef.current, st, en);
                 }}
                 onChange={(e) => {
                   setPopoverDismissed(false);
-                  scheduleDraftSync(e.target.value);
                   const st = e.target.selectionStart ?? e.target.value.length;
+                  const en = e.target.selectionEnd ?? st;
+                  scheduleDraftSync(e.target.value, st, en);
                   setCaretPos(st);
-                  setSelectionCollapsed(st === (e.target.selectionEnd ?? st));
+                  setSelectionCollapsed(st === en);
                   setFloatingCaret((prev) => (prev.typingHold ? prev : { ...prev, typingHold: true }));
                   if (typingHoldTimerRef.current) clearTimeout(typingHoldTimerRef.current);
                   typingHoldTimerRef.current = setTimeout(() => {
@@ -2787,13 +3369,17 @@ export function Composer({
                 onClick={(e) => {
                   setOpenMenu(null);
                   const st = e.currentTarget.selectionStart ?? draftText.length;
+                  const en = e.currentTarget.selectionEnd ?? st;
                   setCaretPos(st);
-                  setSelectionCollapsed(st === (e.currentTarget.selectionEnd ?? st));
+                  setSelectionCollapsed(st === en);
+                  publishDraftSnapshot(draftTextRef.current, st, en);
                 }}
                 onKeyUp={(e) => {
                   const st = e.currentTarget.selectionStart ?? draftText.length;
+                  const en = e.currentTarget.selectionEnd ?? st;
                   setCaretPos(st);
-                  setSelectionCollapsed(st === (e.currentTarget.selectionEnd ?? st));
+                  setSelectionCollapsed(st === en);
+                  publishDraftSnapshot(draftTextRef.current, st, en);
                 }}
                 onKeyDown={handleKeyDown}
                 onPaste={handlePaste}
@@ -3249,9 +3835,9 @@ export function Composer({
                             </div>
                           ) : null}
 
-                          {pluginComposerActions.length > 0 && onInvokeComposerAction ? (
+                          {visibleMenuPluginActions.length > 0 && onInvokeComposerAction ? (
                             <div className="mt-1 border-t border-zenshi-border pt-1" data-testid="composer-plugin-actions">
-                              {pluginComposerActions.map((act) => {
+                              {visibleMenuPluginActions.map((act) => {
                                 const pending = inFlightActionIds.has(act.id);
                                 const pinned = isActionPinned(act);
                                 return (
@@ -3431,7 +4017,20 @@ export function Composer({
                               : (act.tooltip ?? act.label)
                           }
                           onClick={() => triggerPluginComposerAction(act)}
-                          className="inline-flex h-7 items-center gap-1 rounded-full px-2 text-xs text-zenshi-fg-secondary outline-none transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--zenshi-focus-ring)] disabled:opacity-50 motion-reduce:transition-none"
+                          onContextMenu={(ev) => {
+                            ev.preventDefault();
+                            ev.stopPropagation();
+                            openPinnedContextMenu(act, ev.clientX, ev.clientY);
+                          }}
+                          onKeyDown={(ev) => {
+                            if (ev.key === "F10" && ev.shiftKey) {
+                              ev.preventDefault();
+                              ev.stopPropagation();
+                              const rect = ev.currentTarget.getBoundingClientRect();
+                              openPinnedContextMenu(act, rect.left, Math.max(8, rect.top - 4));
+                            }
+                          }}
+                          className="inline-flex h-7 items-center gap-1 rounded-full px-2 text-xs text-zenshi-fg-secondary outline-none transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--zenshi-focus-ring)] disabled:opacity-50 motion-reduce:transition-none"
                         >
                           {pending ? (
                             <Loader2
@@ -3488,7 +4087,20 @@ export function Composer({
                               : (act.tooltip ?? act.label)
                           }
                           onClick={() => triggerPluginComposerAction(act)}
-                          className="inline-flex h-7 items-center gap-1 rounded-full px-2 text-xs text-zenshi-fg-secondary outline-none transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--zenshi-focus-ring)] disabled:opacity-50 motion-reduce:transition-none"
+                          onContextMenu={(ev) => {
+                            ev.preventDefault();
+                            ev.stopPropagation();
+                            openPinnedContextMenu(act, ev.clientX, ev.clientY);
+                          }}
+                          onKeyDown={(ev) => {
+                            if (ev.key === "F10" && ev.shiftKey) {
+                              ev.preventDefault();
+                              ev.stopPropagation();
+                              const rect = ev.currentTarget.getBoundingClientRect();
+                              openPinnedContextMenu(act, rect.left, Math.max(8, rect.top - 4));
+                            }
+                          }}
+                          className="inline-flex h-7 items-center gap-1 rounded-full px-2 text-xs text-zenshi-fg-secondary outline-none transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--zenshi-focus-ring)] disabled:opacity-50 motion-reduce:transition-none"
                         >
                           {pending ? (
                             <Loader2
@@ -4066,6 +4678,92 @@ export function Composer({
           ) : null}
         </div>
       </div>
+      {pinnedContextMenu && typeof document !== "undefined"
+        ? (() => {
+            const target = pinnedContextMenu.action;
+            const settingsAction = resolveAssociatedSettingsAction(
+              target,
+              pluginComposerActions,
+            );
+            const hiddenInMenu = isComposerActionHiddenInMenu({
+              action: target,
+              isPinned: true,
+              hideMenuOverrides: hideMenuWhenPinnedOverrides,
+            });
+            return createPortal(
+              <div
+                ref={pinnedContextMenuRef}
+                role="menu"
+                data-testid="composer-pinned-action-context-menu"
+                aria-label={target.label}
+                style={{
+                  position: "fixed",
+                  left: `${pinnedContextMenu.x}px`,
+                  top: `${pinnedContextMenu.y}px`,
+                  zIndex: 140,
+                  boxShadow: "var(--zenshi-shadow-md)",
+                }}
+                className="w-48 rounded-lg border border-zenshi-border-strong bg-zenshi-card p-1 text-xs"
+              >
+                {settingsAction ? (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    data-testid={`composer-pinned-ctx-settings-${target.id}`}
+                    onClick={() => {
+                      setPinnedContextMenu(null);
+                      triggerPluginComposerAction(settingsAction);
+                    }}
+                    className="flex h-8 w-full items-center gap-2 rounded-md px-2 text-left text-zenshi-fg outline-none transition-colors duration-150 hover:bg-[var(--zenshi-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none"
+                  >
+                    <Settings2
+                      className="h-3.5 w-3.5 shrink-0 text-zenshi-muted"
+                      aria-hidden="true"
+                    />
+                    <span className="truncate">
+                      {settingsAction.label || (isZhLocale ? "设置" : "Settings")}
+                    </span>
+                  </button>
+                ) : null}
+                <button
+                  type="button"
+                  role="menuitem"
+                  data-testid={`composer-pinned-ctx-menu-toggle-${target.id}`}
+                  onClick={() => {
+                    toggleHideMenuWhenPinned(target);
+                    setPinnedContextMenu(null);
+                  }}
+                  className="flex h-8 w-full items-center gap-2 rounded-md px-2 text-left text-zenshi-fg-secondary outline-none transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none"
+                >
+                  <Plus className="h-3.5 w-3.5 shrink-0 text-zenshi-muted" aria-hidden="true" />
+                  <span className="truncate">
+                    {hiddenInMenu
+                      ? isZhLocale
+                        ? "在 + 菜单中显示"
+                        : "Show in + menu"
+                      : isZhLocale
+                        ? "在 + 菜单中隐藏"
+                        : "Hide in + menu"}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  data-testid={`composer-pinned-ctx-unpin-${target.id}`}
+                  onClick={() => {
+                    togglePinAction(target);
+                    setPinnedContextMenu(null);
+                  }}
+                  className="flex h-8 w-full items-center gap-2 rounded-md px-2 text-left text-zenshi-fg-secondary outline-none transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none"
+                >
+                  <PinOff className="h-3.5 w-3.5 shrink-0 text-zenshi-muted" aria-hidden="true" />
+                  <span className="truncate">{isZhLocale ? "取消固定" : "Unpin"}</span>
+                </button>
+              </div>,
+              document.body,
+            );
+          })()
+        : null}
       {voiceOverlayMode === "stage" && (isDictating || isTranscribing) ? (
         <VoiceStage
           phase={isTranscribing ? "transcribing" : "listening"}

@@ -174,17 +174,55 @@ export function ComputerUseSettingsTab({
   const [windowCount, setWindowCount] = useState<number | null>(null);
   const [refreshingWindows, setRefreshingWindows] = useState(false);
   const [requestingPerm, setRequestingPerm] = useState(false);
+  const [permissionRequested, setPermissionRequested] = useState(false);
+  const [permissionError, setPermissionError] = useState<string | null>(null);
   const [stopping, setStopping] = useState(false);
+
+  const isGranted = permission === "granted";
+  const isUnsupported = permission === "unsupported";
 
   const patchSettings = (patch: Partial<ComputerUseSettings>) => {
     void onUpdateSettings?.(patch);
   };
 
   const handleRequestPermissions = () => {
-    if (!onRequestPermissions || requestingPerm) return;
+    if (!onRequestPermissions || requestingPerm || isGranted || isUnsupported) return;
     setRequestingPerm(true);
-    void Promise.resolve(onRequestPermissions()).finally(() => setRequestingPerm(false));
+    setPermissionError(null);
+    void Promise.resolve()
+      .then(() => onRequestPermissions())
+      .then(() => {
+        setPermissionRequested(true);
+      })
+      .catch((err: unknown) => {
+        setPermissionRequested(true);
+        setPermissionError(
+          err instanceof Error && err.message.trim().length > 0
+            ? err.message.trim()
+            : isZh
+              ? "请求权限失败，请在系统设置中手动授权。"
+              : "Permission request failed. Grant access in system settings.",
+        );
+      })
+      .finally(() => setRequestingPerm(false));
   };
+
+  const permissionFeedback = !isGranted
+    ? permissionError ??
+      (permissionRequested
+        ? permission === "denied"
+          ? isZh
+            ? "仍未获得授权，请在系统设置中手动开启。"
+            : "Still denied — enable access in system settings."
+          : isUnsupported
+            ? isZh
+              ? "当前操作系统暂不支持此权限请求。"
+              : "Not supported on this operating system."
+            : isZh
+              ? "已发起授权请求，请在系统弹窗中确认。"
+              : "Permission prompt requested — confirm in the system dialog."
+        : null)
+    : null;
 
   const handleStop = () => {
     if (!onStop || stopping) return;
@@ -309,17 +347,48 @@ export function ComputerUseSettingsTab({
                 : "Let agents inspect windows and interact with desktop apps under explicit permissions. Press Esc at any time to stop immediately."}
             </p>
           </div>
-          <div className="flex shrink-0 flex-wrap items-center gap-2">
+          <div className="flex shrink-0 flex-col items-end gap-1">
             <button
               type="button"
               data-testid="computer-request-permissions-btn"
-              disabled={requestingPerm || permission === "unsupported"}
+              disabled={requestingPerm || isGranted || isUnsupported}
               onClick={handleRequestPermissions}
-              className={`inline-flex h-8 items-center gap-1.5 rounded-md border border-zenshi-border-strong bg-zenshi-card px-3 text-xs font-medium text-zenshi-fg transition-colors duration-150 hover:bg-[var(--zenshi-hover)] disabled:cursor-not-allowed disabled:opacity-50 motion-reduce:transition-none ${FOCUS_RING_CLASS}`}
+              className={`inline-flex h-8 items-center gap-1.5 rounded-md border px-3 text-xs font-medium transition-colors duration-150 disabled:cursor-not-allowed motion-reduce:transition-none outline-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--zenshi-focus-ring)] ${
+                isGranted
+                  ? "border-zenshi-border bg-[var(--zenshi-fill-subtle)] text-zenshi-muted"
+                  : "border-zenshi-border-strong bg-zenshi-card text-zenshi-fg hover:bg-[var(--zenshi-hover)] disabled:opacity-50"
+              }`}
             >
-              <Shield className="h-3.5 w-3.5 text-zenshi-muted" aria-hidden="true" />
-              <span>{isZh ? "请求权限" : "Request Permissions"}</span>
+              {isGranted ? (
+                <Check className="h-3.5 w-3.5 text-zenshi-success" aria-hidden="true" />
+              ) : requestingPerm ? (
+                <RefreshCw className="h-3.5 w-3.5 animate-spin text-zenshi-muted" aria-hidden="true" />
+              ) : (
+                <Shield className="h-3.5 w-3.5 text-zenshi-muted" aria-hidden="true" />
+              )}
+              <span>
+                {isGranted
+                  ? isZh
+                    ? "已授权"
+                    : "Granted"
+                  : requestingPerm
+                    ? isZh
+                      ? "请求中…"
+                      : "Requesting…"
+                    : isZh
+                      ? "请求权限"
+                      : "Request Permissions"}
+              </span>
             </button>
+            {permissionFeedback ? (
+              <p
+                data-testid="computer-permission-feedback"
+                role="status"
+                className="max-w-[32ch] text-right text-[11px] text-zenshi-warning"
+              >
+                {permissionFeedback}
+              </p>
+            ) : null}
           </div>
         </div>
 

@@ -234,7 +234,9 @@ describe("Zenshi Starflower Ink Spirit Mascot Rig & 30-Locale Optical Parity", (
         />
       </I18nProvider>,
     );
-    expect(liveHtml).toContain("正在思考");
+    expect(liveHtml).toContain("已思考");
+    expect(liveHtml).toContain("thinking-live-activity");
+    expect(liveHtml).toContain("Tracing token pacing");
     expect(liveHtml).toContain("grid-rows-[0fr]");
 
     const doneHtml = renderToStaticMarkup(

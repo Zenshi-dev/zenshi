@@ -490,4 +490,113 @@ describe("Issue #96 — OpenAI Responses persistent reasoning modes", () => {
     expect(res.text).toBe("polled result");
     expect(res.stopReason).toBe("end_turn");
   });
+
+  it("8. Issue #115 — HTTP 200 SSE response.failed clock rejection triggers client-clock fallback", async () => {
+    const bodies: Record<string, unknown>[] = [];
+    const { router, hops } = makeRouter(async (_url, init) => {
+      bodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+      if (bodies.length === 1) {
+        const sseBody =
+          `event: response.created\n` +
+          `data: ${JSON.stringify({
+            type: "response.created",
+            response: { id: "resp_sse_fail_1", status: "in_progress", model: "gpt-5" },
+          })}\n\n` +
+          `event: response.failed\n` +
+          `data: ${JSON.stringify({
+            type: "response.failed",
+            response: {
+              id: "resp_sse_fail_1",
+              status: "failed",
+              error: {
+                code: "invalid_request_error",
+                message: "Unsupported tool type: clock",
+              },
+            },
+          })}\n\n`;
+        return new Response(sseBody, {
+          status: 200,
+          headers: { "content-type": "text/event-stream" },
+        });
+      }
+      return makeResponsesSse("client-clock sse recovery ok", "resp_sse_ok_2");
+    });
+
+    const req: GenerationRequest = {
+      model: "group/test",
+      messages: [userMessage("Monitor deploy")],
+      tools: [CLIENT_CLOCK_SLEEP_TOOL_DEF],
+      persistentReasoning: true,
+      persistentReasoningMode: "auto",
+      persistentReasoningDeadline: "4h",
+    };
+
+    const res = await collectStreamResponse(router.stream(req));
+    expect(res.text).toBe("client-clock sse recovery ok");
+    expect(res.stopReason).toBe("end_turn");
+    expect(bodies).toHaveLength(2);
+    expect((bodies[0]!.tools as Record<string, unknown>[]).some((t) => t.type === "clock")).toBe(
+      true,
+    );
+    expect("background" in bodies[1]!).toBe(false);
+    expect((bodies[1]!.tools as Record<string, unknown>[]).some((t) => t.type === "clock")).toBe(
+      false,
+    );
+    expect(
+      (bodies[1]!.tools as Record<string, unknown>[]).some(
+        (t) => t.type === "function" && t.name === CLIENT_CLOCK_SLEEP_TOOL_NAME,
+      ),
+    ).toBe(true);
+    expect(
+      hops.some(
+        (rec) =>
+          rec.type === "route:hop" &&
+          rec.payload.reason === "compat_retry:client_clock_persistent",
+      ),
+    ).toBe(true);
+  });
+
+  it("9. Issue #115 — explicit statusCode=200 SSE error also triggers client-clock fallback", async () => {
+    let calls = 0;
+    const { router, hops } = makeRouter(async () => {
+      calls += 1;
+      if (calls === 1) {
+        const sseBody =
+          `event: error\n` +
+          `data: ${JSON.stringify({
+            type: "error",
+            error: {
+              code: "RESPONSES_ERROR",
+              message: "Unsupported tool type: clock",
+            },
+          })}\n\n`;
+        return new Response(sseBody, {
+          status: 200,
+          headers: { "content-type": "text/event-stream" },
+        });
+      }
+      return makeResponsesSse("recovered");
+    });
+
+    const res = await collectStreamResponse(
+      router.stream({
+        model: "group/test",
+        messages: [userMessage("Check")],
+        tools: [CLIENT_CLOCK_SLEEP_TOOL_DEF],
+        persistentReasoning: true,
+        persistentReasoningMode: "auto",
+      }),
+    );
+
+    expect(calls).toBe(2);
+    expect(res.text).toBe("recovered");
+    expect(res.stopReason).toBe("end_turn");
+    expect(
+      hops.some(
+        (rec) =>
+          rec.type === "route:hop" &&
+          rec.payload.reason === "compat_retry:client_clock_persistent",
+      ),
+    ).toBe(true);
+  });
 });

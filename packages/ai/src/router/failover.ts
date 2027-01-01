@@ -1058,13 +1058,24 @@ export async function* executeWithFailover(
             const allowMidStreamRecovery = Boolean(
               retryPolicy && retryPolicy.mode !== "off",
             );
+            const isPersistentRejectStreamError =
+              !hasCommittedOutput &&
+              endpoint.dialect === "openai-responses" &&
+              Boolean(request.persistentReasoning) &&
+              !isUsingClientClockForEndpoint(endpoint.id) &&
+              classifyResponsesPersistentReject(
+                event.error.statusCode === 200
+                  ? { ...event.error, statusCode: undefined }
+                  : event.error,
+              ) !== null;
             const canRecoverStreamError =
               (!hasEmittedToolCall || allowMidStreamRecovery) &&
               (!hasCommittedOutput || allowMidStreamRecovery) &&
               (isInfiniteRetry ||
                 event.error.retryable ||
                 matchesRetryKeywords(event.error, retryPolicy?.matchKeywords) ||
-                (!hasCommittedOutput && isCompatPayloadReject(event.error)));
+                (!hasCommittedOutput && isCompatPayloadReject(event.error)) ||
+                isPersistentRejectStreamError);
             if (canRecoverStreamError) {
               attemptError = event.error;
               break;
@@ -1233,7 +1244,11 @@ export async function* executeWithFailover(
         endpoint.dialect === "openai-responses" &&
         request.persistentReasoning &&
         !isUsingClientClockForEndpoint(endpoint.id)
-          ? classifyResponsesPersistentReject(attemptError)
+          ? classifyResponsesPersistentReject(
+              attemptError.statusCode === 200
+                ? { ...attemptError, statusCode: undefined }
+                : attemptError,
+            )
           : null;
 
       if (persistentReject === "background" && !omitBackgroundUsed.has(endpoint.id)) {

@@ -23,6 +23,47 @@ interface ErrorBoundaryState {
   readonly error: Error | null;
   readonly componentStack: string | null;
   readonly copied: boolean;
+  readonly copyFailed?: boolean;
+}
+
+/**
+ * Copies text to the clipboard using the async Clipboard API when available,
+ * falling back to an offscreen textarea with `document.execCommand("copy")`
+ * so copying still works in restricted Electron `file://` contexts.
+ */
+export async function copyTextWithFallback(text: string): Promise<boolean> {
+  if (typeof navigator !== "undefined" && typeof navigator.clipboard?.writeText === "function") {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fall through to execCommand fallback below.
+    }
+  }
+  if (typeof document !== "undefined" && document.body && typeof document.execCommand === "function") {
+    let textarea: HTMLTextAreaElement | null = null;
+    try {
+      textarea = document.createElement("textarea");
+      textarea.value = text;
+      textarea.setAttribute("readonly", "");
+      textarea.style.position = "fixed";
+      textarea.style.top = "-9999px";
+      textarea.style.left = "-9999px";
+      textarea.style.opacity = "0";
+      document.body.appendChild(textarea);
+      textarea.focus();
+      textarea.select();
+      textarea.setSelectionRange(0, text.length);
+      return Boolean(document.execCommand("copy"));
+    } catch {
+      return false;
+    } finally {
+      if (textarea && textarea.parentNode) {
+        textarea.parentNode.removeChild(textarea);
+      }
+    }
+  }
+  return false;
 }
 
 const FOCUS_RING_CLASS =
@@ -80,6 +121,7 @@ export function lazyWithRetry<T extends ComponentType<any>>(
 
 export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundaryState> {
   private copiedTimer: ReturnType<typeof setTimeout> | null = null;
+  private isMountedFlag = true;
 
   constructor(props: ErrorBoundaryProps) {
     super(props);
@@ -88,6 +130,7 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
       error: null,
       componentStack: null,
       copied: false,
+      copyFailed: false,
     };
   }
 
@@ -96,6 +139,7 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
       hasError: true,
       error,
       copied: false,
+      copyFailed: false,
     };
   }
 
@@ -114,6 +158,7 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
   }
 
   override componentWillUnmount(): void {
+    this.isMountedFlag = false;
     if (this.copiedTimer) {
       clearTimeout(this.copiedTimer);
       this.copiedTimer = null;
@@ -130,6 +175,7 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
       error: null,
       componentStack: null,
       copied: false,
+      ...(this.state.copyFailed ? { copyFailed: false } : {}),
     });
   };
 
@@ -141,17 +187,21 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
       error?.stack ? `\n${error.stack}` : "",
       componentStack ? `\nComponent stack:${componentStack}` : "",
     ].join("");
-    try {
-      void navigator?.clipboard?.writeText(details);
-    } catch {
-      // Ignore clipboard failures in restricted environments.
-    }
-    this.setState({ copied: true });
-    if (this.copiedTimer) clearTimeout(this.copiedTimer);
-    this.copiedTimer = setTimeout(() => {
-      this.copiedTimer = null;
-      this.setState({ copied: false });
-    }, 1500);
+    void copyTextWithFallback(details).then((ok) => {
+      if (!this.isMountedFlag) return;
+      if (ok) {
+        this.setState({ copied: true, copyFailed: false });
+      } else {
+        this.setState({ copied: false, copyFailed: true });
+      }
+      if (this.copiedTimer) clearTimeout(this.copiedTimer);
+      this.copiedTimer = setTimeout(() => {
+        this.copiedTimer = null;
+        if (this.isMountedFlag) {
+          this.setState({ copied: false, copyFailed: false });
+        }
+      }, ok ? 1500 : 2000);
+    });
   };
 
   private readonly handleReload = (): void => {
@@ -234,9 +284,13 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
                 ? zh
                   ? "已复制"
                   : "Copied"
-                : zh
-                  ? "复制错误"
-                  : "Copy error"}
+                : this.state.copyFailed
+                  ? zh
+                    ? "复制失败"
+                    : "Copy failed"
+                  : zh
+                    ? "复制错误"
+                    : "Copy error"}
             </button>
 
             {this.props.onClose ? (

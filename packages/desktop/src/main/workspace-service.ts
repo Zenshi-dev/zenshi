@@ -4246,6 +4246,7 @@ export class WorkspaceService {
     readonly discoveredCount: number;
     readonly updatedAt: string;
     readonly fromCache: boolean;
+    readonly error?: string;
     readonly plugins: readonly PluginCatalogItem[];
   }> {
     const safeTopic = topic.trim().toLowerCase().replace(/[^a-z0-9-]/g, "") || "zenshi-plugin";
@@ -4272,6 +4273,7 @@ export class WorkspaceService {
           discoveredCount: this.discoveredTopicPlugins.length,
           updatedAt: this.discoveredTopicUpdatedAt,
           fromCache: true,
+          error: err instanceof Error ? err.message : String(err),
           plugins: this.listPlugins(),
         };
       }

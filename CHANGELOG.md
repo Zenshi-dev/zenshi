@@ -3,6 +3,11 @@
 All notable changes to Zenshi are documented in this file.
 Full release downloads and platform installers are published on [GitHub Releases](https://github.com/Zenshi-dev/zenshi/releases).
 
+## [0.1.35] - 2027-01-01
+
+### Fixed
+- **Release Lockfile Sync:** Synchronized `pnpm-lock.yaml` with the `v0.1.34` desktop `devDependencies` cleanup (#77) so frozen-lockfile CI and multi-platform Release builds pass cleanly. Includes all `v0.1.34` fixes and features (#68–#79).
+
 ## [0.1.34] - 2027-01-01
 
 ### Added

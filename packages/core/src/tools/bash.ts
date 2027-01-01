@@ -17,6 +17,7 @@ const WARM_BOOT_MARKER = "__ZENSHI_WARM_BOOT_READY__";
 
 interface BashArgs extends Record<string, unknown> {
   command: string;
+  toolSummary?: string;
   cwd?: string;
   timeoutMs?: number;
   run_in_background?: boolean;
@@ -913,6 +914,10 @@ export const BASH_TOOL_SCHEMA: ToolSchema = {
     type: "object",
     properties: {
       command: { type: "string", description: "Command string." },
+      toolSummary: {
+        type: "string",
+        description: "Brief 2-5 word summary of this command task.",
+      },
       cwd: { type: "string", description: "Working directory." },
       timeoutMs: {
         type: "integer",

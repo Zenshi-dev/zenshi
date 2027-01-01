@@ -835,8 +835,8 @@ describe("Frontier Studio UI & Zero-Lag Topology Upgrades", () => {
     expect(compactionAndTodoHtml).toContain("上下文已压缩 (v1) · 节省 40.0k tokens");
     expect(compactionAndTodoHtml).toContain('data-testid="step-plan"');
     expect(compactionAndTodoHtml).toContain('data-testid="step-plan-chip"');
-    expect(compactionAndTodoHtml).toContain('data-testid="step-plan-chip" aria-expanded="true"');
-    expect(compactionAndTodoHtml).toContain("mt-1.5 grid-rows-[1fr] opacity-100");
+    // Settled turns collapse the Steps card into the compact header chip by default
+    expect(compactionAndTodoHtml).toContain('data-testid="step-plan-chip" aria-expanded="false"');
     expect(compactionAndTodoHtml).toContain('data-testid="step-plan-item"');
     expect(compactionAndTodoHtml).toContain('data-status="done"');
   });

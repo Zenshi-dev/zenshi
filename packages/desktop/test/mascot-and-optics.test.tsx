@@ -169,7 +169,7 @@ describe("Zenshi Starflower Ink Spirit Mascot Rig & 30-Locale Optical Parity", (
         status: "running",
         startedAt: 1000,
       }),
-    ).toEqual({ verb: "Bash", target: "$ pnpm test" });
+    ).toEqual({ verb: "Bash", target: "pnpm test" });
 
     expect(
       formatToolCallHeading({

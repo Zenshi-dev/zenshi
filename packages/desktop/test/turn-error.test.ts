@@ -86,6 +86,22 @@ describe("formatToolCallHeading Windows shell boilerplate denoising", () => {
       status: "done",
     });
     expect(heading.verb).toBe("Bash");
-    expect(heading.target).toBe("$ Get-Content ~/.zenshi/mcp.json");
+    expect(heading.target).toBe("Get-Content ~/.zenshi/mcp.json");
+  });
+
+  it("extracts toolSummary and strips leading $ErrorActionPreference boilerplate", () => {
+    const heading = formatToolCallHeading({
+      id: "tc-2",
+      name: "bash",
+      argsSummary: "",
+      argsJson: JSON.stringify({
+        command: "$ErrorActionPreference='SilentlyContinue' Get-CimInstance Win32_ComputerSystem",
+        toolSummary: "Inspect system services",
+      }),
+      status: "done",
+    });
+    expect(heading.verb).toBe("Bash");
+    expect(heading.summary).toBe("Inspect system services");
+    expect(heading.target).toBe("Get-CimInstance Win32_ComputerSystem");
   });
 });

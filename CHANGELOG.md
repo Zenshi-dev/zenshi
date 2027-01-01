@@ -3,6 +3,13 @@
 All notable changes to Zenshi are documented in this file.
 Full release downloads and platform installers are published on [GitHub Releases](https://github.com/Zenshi-dev/zenshi/releases).
 
+## [0.1.32] - 2027-01-01
+
+### Fixed
+- **Clean Command Summary Rows (`toolSummary`):** Added optional `toolSummary` support to the `bash` tool schema (keeping core prompt + 4 primitive tools at 692 tokens, well under the 1,000-token ceiling) and stripped leading `$ErrorActionPreference` boilerplate on fallback command headings. Standalone command rows now display the concise summary directly without noisy verb/`$` prefixes or settled right-side durations (full command and timing remain visible on expand, with status prefixes shown only on error or cancellation).
+- **Consistent Tool-Group Folding & Timers:** Grouped any 1+ non-terminal tool(s) or 2+ commands into a single compact `ToolGroupCollapsible` row (keeping only standalone commands and single orchestration cards ungrouped), showed live elapsed timers only while running, collapsed any settled turn with ≥ 1 tool step into `Worked for` / `已工作` using clean integer durations (`28s`, `1m 9s`), and aligned `Steps` to stay expanded during execution and automatically collapse into a compact header chip once the turn finishes.
+- **Parallel Multi-Step `update_steps` Guidance:** Clarified `update_steps` tool instructions and system guidance so multi-step plans (3–12 steps) are created and advanced in parallel with step tool calls with zero extra turn overhead.
+
 ## [0.1.31] - 2027-01-01
 
 ### Fixed

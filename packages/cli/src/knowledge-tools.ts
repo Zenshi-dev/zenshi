@@ -954,19 +954,19 @@ export function createKnowledgeToolset(
     schema: {
       name: "update_steps",
       description:
-        "Create or update the ordered multi-step execution checklist for tasks with 3+ distinct steps. Replaces the active step list and streams live progress to the UI.",
+        "Show the user a live checklist of 3-12 ordered steps (aim for 3-8) once you commit to a multi-step plan; skip for simple 1-2 step replies or pure questions. Always send the full list (replaces previous). Call in parallel with the first tool call of each step (zero extra turns): mark the active step 'in_progress', advance completed steps to 'done' and the next to 'in_progress', and call once more with every step 'done' when finished. Use short imperative titles (2-6 plain words, no numbering or code identifiers).",
       parameters: {
         type: "object",
         properties: {
           steps: {
             type: "array",
-            description: "Ordered checklist of execution steps (1..N) for the current task.",
+            description: "The full ordered list of steps (at most 12). Replaces any previous list.",
             items: {
               type: "object",
               properties: {
                 title: {
                   type: "string",
-                  description: "Concise step title.",
+                  description: "Short imperative step title (2-6 plain words, no numbering).",
                 },
                 status: {
                   type: "string",

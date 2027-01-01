@@ -136,9 +136,10 @@ describe("Issues #11–#16 regressions", () => {
     );
 
     // Live streaming keeps the outer timeline ungrouped (no flashing/vanishing mid-turn text)
-    // while individual running write/edit tools render as calm collapsed rows instead of diff cards.
+    // while individual running write/edit tools render as calm collapsed tool-group rows.
     expect(html).not.toContain('data-testid="worked-summary-group"');
     expect(html).not.toContain('data-testid="studio-file-diff-card"');
-    expect(html).toContain("src/new-file.ts");
+    expect(html).toContain('data-testid="tool-group-collapsible"');
+    expect(html).toContain("正在编辑文件…");
   });
 });

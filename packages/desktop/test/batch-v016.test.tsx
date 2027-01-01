@@ -134,7 +134,7 @@ describe("v0.1.6 batch fixes (#1–#11)", () => {
               model: "group/smart",
               groupId: "group/smart",
               reasoningEffort: "medium",
-              status: "done",
+              status: "working",
               unreadCount: 0,
               messageCount: 1,
               leafId: "a1",
@@ -397,14 +397,19 @@ describe("v0.1.6 batch fixes (#1–#11)", () => {
     expect(html).not.toContain("9999999999999999");
     expect(html).not.toContain("192.0.2.55");
     expect(html).not.toContain("bob@secret.io");
-    // Assert positive rendered evidence that prompt, markdown, tool heading, and thinking actually mounted redacted
+    // Assert positive rendered evidence that prompt, markdown, settled work summary, and thinking actually mounted redacted
     expect(html).toContain("C:\\Users\\•••\\app");
     expect(html).toContain("o•••@•••");
     expect(html).toContain("Connected to •••.•••.•••.••• with token sk-••••••••");
-    expect(html).toContain("$ curl -H");
-    expect(html).toContain("http://127.0.0.1:8080");
-    // Settled error tool calls stay collapsed by default until clicked
+    expect(html).toContain('data-testid="worked-summary-group"');
+    // Settled tool work stays collapsed by default until clicked
     expect(html).toContain('aria-expanded="false"');
+    expect(
+      redactForStreamerMode(
+        "curl -H 'Authorization: Bearer tok_1234567890abcdef' http://127.0.0.1:8080",
+        true,
+      ),
+    ).toBe("curl -H 'Authorization: Bearer ••••••••' http://127.0.0.1:8080");
     expect(redactForStreamerMode("Error connecting to 192.0.2.55 for bob@secret.io", true)).toBe(
       "Error connecting to •••.•••.•••.••• for b•••@•••",
     );

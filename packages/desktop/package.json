@@ -1,6 +1,6 @@
 {
   "name": "@zenshi/desktop",
-  "version": "0.1.31",
+  "version": "0.1.32",
   "private": true,
   "description": "Zenshi clean-room Electron desktop workbench shell and renderer runtime",
   "author": "koko <kokozenshii0308@gmail.com>",

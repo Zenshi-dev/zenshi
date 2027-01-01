@@ -4125,8 +4125,9 @@ export async function createAgentSession(
   const multiStepExecutionBlock = knowledgeToolsActive
     ? [
         "## Multi-Step Execution Tracking (`update_steps` & `update_focus`)",
-        "- On tasks with 3+ distinct steps, call `update_steps` (and `update_focus`) at the start with step 1 `\"in_progress\"` and remaining steps `\"pending\"`.",
-        "- As you execute, advance each finished step to `\"done\"` (or `\"skipped\"`/`\"failed\"` when appropriate) and the next step to `\"in_progress\"`, update `update_focus` when transitioning phases, and mark all steps `\"done\"` when complete.",
+        "- On tasks with 3+ distinct steps, prefer `update_steps` (and `update_focus`) in parallel with the first tool call of step 1 (zero extra turns), with step 1 `\"in_progress\"` and remaining steps `\"pending\"` (aim for 3-8 short imperative titles of 2-6 plain words, no numbering).",
+        "- Advance each finished step to `\"done\"` (or `\"skipped\"`/`\"failed\"`) and the next step to `\"in_progress\"` in parallel with its first tool call; call `update_steps` once more with all steps `\"done\"` before your final reply.",
+        "- When running shell commands via `bash`, include a concise `toolSummary` (2-5 words) describing the task.",
         "- Skip `update_steps` for simple 1-2 step replies or pure questions.",
       ].join("\n")
     : undefined;

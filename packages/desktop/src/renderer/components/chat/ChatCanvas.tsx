@@ -1963,7 +1963,7 @@ function isRealToolError(toolCall: ToolCallBlock): boolean {
 function stripLeadingShellEncodingBoilerplate(command: string): string {
   let rest = command.trim();
   const boilerplatePrefixRe =
-    /^(?:(?:chcp\s+65001(?:\s*(?:>\s*\$?null|\|\s*Out-Null|>\s*nul(?:\s*2>&1)?))?)|(?:\[Console\]::(?:Input|Output)Encoding\s*=\s*[^;&]+)|(?:\$OutputEncoding\s*=\s*[^;&]+))\s*(?:;|&&)\s*/i;
+    /^(?:(?:chcp\s+65001(?:\s*(?:>\s*\$?null|\|\s*Out-Null|>\s*nul(?:\s*2>&1)?))?)|(?:\[Console\]::(?:Input|Output)Encoding\s*=\s*[^;&\r\n]+)|(?:\$OutputEncoding\s*=\s*[^;&\r\n]+)|(?:\$ErrorActionPreference\s*=\s*['"][^'"]+['"]))\s*(?:;|&&|\s+)\s*/i;
   for (let i = 0; i < 6; i += 1) {
     const next = rest.replace(boilerplatePrefixRe, "").trim();
     if (next === rest) break;
@@ -1975,6 +1975,7 @@ function stripLeadingShellEncodingBoilerplate(command: string): string {
 export function formatToolCallHeading(toolCall: ToolCallBlock): {
   readonly verb: string;
   readonly target: string;
+  readonly summary?: string;
 } {
   const rawName = toolCall.name.trim();
   const lower = rawName.toLowerCase();
@@ -2004,6 +2005,12 @@ export function formatToolCallHeading(toolCall: ToolCallBlock): {
   // Prefer clean structured primary argument from argsJson so commands/paths never show raw `command=... cwd=...`
   try {
     const parsed = JSON.parse(toolCall.argsJson) as Record<string, unknown>;
+    const rawSummary =
+      typeof parsed["toolSummary"] === "string" && parsed["toolSummary"].trim().length > 0
+        ? parsed["toolSummary"].trim()
+        : typeof parsed["toolAction"] === "string" && parsed["toolAction"].trim().length > 0
+          ? parsed["toolAction"].trim()
+          : undefined;
     for (const k of [
       "command",
       "CommandLine",
@@ -2021,10 +2028,21 @@ export function formatToolCallHeading(toolCall: ToolCallBlock): {
       if (typeof val === "string" && val.trim().length > 0) {
         const clean = val.trim().replace(/\s+/g, " ");
         if (k === "command" || k === "CommandLine") {
-          return { verb, target: `$ ${stripLeadingShellEncodingBoilerplate(clean)}` };
+          return {
+            verb,
+            target: stripLeadingShellEncodingBoilerplate(clean),
+            ...(rawSummary ? { summary: rawSummary } : {}),
+          };
         }
-        return { verb, target: clean };
+        return {
+          verb,
+          target: clean,
+          ...(rawSummary ? { summary: rawSummary } : {}),
+        };
       }
+    }
+    if (rawSummary) {
+      return { verb, target: "", summary: rawSummary };
     }
   } catch {
     // Fall back to argsSummary when argsJson is partial or unavailable
@@ -2132,7 +2150,7 @@ const StudioFileDiffCard = memo(function StudioFileDiffCard({
   );
   const [copiedPatch, setCopiedPatch] = useState(false);
   const copyPatchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const { verb, target } = useMemo(() => formatToolCallHeading(toolCall), [toolCall]);
+  const { verb, target, summary } = useMemo(() => formatToolCallHeading(toolCall), [toolCall]);
   const filePath = useMemo(() => extractToolFilePath(toolCall) ?? target, [target, toolCall]);
   const diffStats = useMemo(() => countDiffChanges(toolCall.diff), [toolCall.diff]);
   const isNewFile = verb === "Write" && (!diffStats || diffStats.dels === 0);
@@ -2451,7 +2469,7 @@ function buildToolGroupSummaryLabel(
 
   const parts: string[] = [];
   if (seen.has("explore")) {
-    parts.push(isZh ? "探索文件" : "explored files");
+    parts.push(isZh ? "探索文件" : counts.explore > 1 ? "explored files" : "explored file");
   }
   if (seen.has("command")) {
     parts.push(isZh ? "执行命令" : counts.command > 1 ? "ran commands" : "ran command");
@@ -2460,7 +2478,12 @@ function buildToolGroupSummaryLabel(
     parts.push(isZh ? "编辑文件" : counts.edit > 1 ? "edited files" : "edited file");
   }
   if (seen.has("other") && parts.length === 0) {
-    parts.push(isZh ? `已调用 ${calls.length} 个工具` : `used ${calls.length} tools`);
+    if (calls.length === 1) {
+      const { verb } = formatToolCallHeading(calls[0]!);
+      parts.push(formatHumanToolVerb(verb, false, isZh));
+    } else {
+      parts.push(isZh ? `已调用 ${calls.length} 个工具` : `used ${calls.length} tools`);
+    }
   }
 
   const joined = isZh ? parts.join("、") : parts.join(", ");
@@ -2547,7 +2570,7 @@ const ToolGroupCollapsible = memo(function ToolGroupCollapsible({
             {isZh ? `${errorCount} 异常` : `${errorCount} err`}
           </span>
         ) : null}
-        {elapsedMs > 0 ? (
+        {hasRunning && elapsedMs > 0 ? (
           <span
             data-testid="tool-group-elapsed"
             className="shrink-0 tabular-nums opacity-65"
@@ -2618,9 +2641,18 @@ function ToolCallsSection({
 
   if (visibleCalls.length === 0) return null;
 
-  // 2+ parallel or mixed tool calls in the same batch collapse into ONE concise summary row
-  // (expandable on click to inspect every individual call, diff, and output).
-  if (visibleCalls.length >= 2) {
+  // Only a single standalone terminal command, subagent card, or swarm card renders ungrouped;
+  // any 1+ non-terminal tool(s) or 2+ commands collapse into ONE summary row.
+  const isSingleCommand =
+    visibleCalls.length === 1 && classifyToolGroupCategory(visibleCalls[0]!) === "command";
+  const singleLower = visibleCalls.length === 1 ? visibleCalls[0]!.name.trim().toLowerCase() : "";
+  const isSingleOrchestration =
+    visibleCalls.length === 1 &&
+    (singleLower === "invoke_subagent" ||
+      singleLower === "subagent" ||
+      singleLower.includes("swarm"));
+
+  if (!isSingleCommand && !isSingleOrchestration) {
     return (
       <ToolGroupCollapsible
         calls={visibleCalls}
@@ -2635,29 +2667,6 @@ function ToolCallsSection({
   }
 
   const single = visibleCalls[0]!;
-  const { verb } = formatToolCallHeading(single);
-  if (isFileMutationTool(single, verb) && !(sessionWorking && single.status === "running")) {
-    return (
-      <div className="space-y-1">
-        <StudioFileDiffCard
-          key={single.id}
-          toolCall={single}
-          {...(onOpenWorkspaceFile ? { onOpenWorkspaceFile } : {})}
-        />
-      </div>
-    );
-  }
-  if (isExplorationToolVerb(verb)) {
-    return (
-      <div className="space-y-1">
-        <ExplorationGroupBar
-          key={`exp-${single.id}`}
-          calls={[single]}
-          {...(onOpenWorkspaceFile ? { onOpenWorkspaceFile } : {})}
-        />
-      </div>
-    );
-  }
   return (
     <div className="space-y-1">
       <ToolCallCard
@@ -2933,9 +2942,17 @@ const ConsolidatedStepsHeaderAndCard = memo(function ConsolidatedStepsHeaderAndC
 }) {
   const { locale } = useI18n();
   const isZh = locale.startsWith("zh");
-  const [planOpen, setPlanOpen] = useState(true);
+  const [planOpen, setPlanOpen] = useState(isRunning);
   const planCardRef = useRef<HTMLDivElement | null>(null);
   const didMountPlanRef = useRef(false);
+  const prevIsRunningRef = useRef(isRunning);
+
+  useEffect(() => {
+    if (prevIsRunningRef.current !== isRunning) {
+      prevIsRunningRef.current = isRunning;
+      setPlanOpen(isRunning);
+    }
+  }, [isRunning]);
 
   useEffect(() => {
     if (!didMountPlanRef.current) {
@@ -3365,7 +3382,7 @@ const ToolCallCard = memo(function ToolCallCard({
     }
   }, [expanded, toolCall.status, toolCall.output]);
 
-  const { verb, target } = useMemo(() => formatToolCallHeading(toolCall), [toolCall]);
+  const { verb, target, summary } = useMemo(() => formatToolCallHeading(toolCall), [toolCall]);
   const diffStats = useMemo(() => countDiffChanges(toolCall.diff), [toolCall.diff]);
   const targetFilePath = useMemo(() => extractToolFilePath(toolCall), [toolCall]);
 
@@ -3490,9 +3507,22 @@ const ToolCallCard = memo(function ToolCallCard({
     ? [...outputLines.slice(0, 8), `… (${outputLines.length - 16} lines omitted) …`, ...outputLines.slice(-8)].join("\n")
     : toolCall.output;
   const redactedTarget = target ? redactForStreamerMode(target, streamerMode) : target;
+  const redactedSummary = summary ? redactForStreamerMode(summary, streamerMode) : undefined;
   const redactedOutput = displayedOutput
     ? redactForStreamerMode(displayedOutput, streamerMode)
     : displayedOutput;
+  const isCommandRow = verb === "Bash";
+  const commandStatusPrefix = isCommandRow
+    ? isRealErrorCall
+      ? isZh
+        ? "异常"
+        : "Errored"
+      : isInterrupted
+        ? isZh
+          ? "已取消"
+          : "Canceled"
+        : undefined
+    : undefined;
 
   const visibleParams = showAllParams ? parsedParamRows : parsedParamRows.slice(0, 4);
 
@@ -3515,7 +3545,34 @@ const ToolCallCard = memo(function ToolCallCard({
             <span aria-hidden="true" className="h-2 w-2 shrink-0 rounded-full bg-zenshi-danger" />
           ) : null}
 
-          {isRunning ? (
+          {isCommandRow ? (
+            isRunning ? (
+              <span className="zenshi-shimmer-text truncate">
+                <span className="shimmer-text-mask">
+                  <span className="shimmer-text-track">
+                    {redactedSummary || redactedTarget || (isZh ? "正在执行命令…" : "Running command…")}
+                  </span>
+                </span>
+              </span>
+            ) : (
+              <>
+                {commandStatusPrefix ? (
+                  <span className="shrink-0 text-zenshi-muted">{commandStatusPrefix}</span>
+                ) : null}
+                {redactedSummary ? (
+                  <span className="truncate text-zenshi-muted">
+                    {renderStreamerBlurText(redactedSummary, streamerMode, streamerTerms)}
+                  </span>
+                ) : redactedTarget ? (
+                  <span className="truncate font-mono text-zenshi-muted">
+                    {renderStreamerBlurText(redactedTarget, streamerMode, streamerTerms)}
+                  </span>
+                ) : (
+                  <span className="shrink-0 text-zenshi-muted">{humanVerb}</span>
+                )}
+              </>
+            )
+          ) : isRunning ? (
             <span className="zenshi-shimmer-text truncate">
               <span className="shimmer-text-mask">
                 <span className="shimmer-text-track">
@@ -3582,7 +3639,6 @@ const ToolCallCard = memo(function ToolCallCard({
               ) : null}
             </span>
           ) : null}
-          {durationLabel ? <span className="text-zenshi-muted">{durationLabel}</span> : null}
           {isRealErrorCall ? (
             <span className="font-sans font-medium text-zenshi-danger">
               {isZh ? "异常" : "error"}
@@ -4600,19 +4656,11 @@ const ChatMessageRow = memo(function ChatMessageRow({
             const shouldGroupWork =
               !isActiveStreaming &&
               hasActionStep &&
-              workSegments.length >= 2 &&
-              workStepCount >= 2;
+              workStepCount >= 1;
             const effectiveDurationMs = isActiveStreaming
               ? Math.max(totalTurnDurationMs, Math.max(1000, liveWorkNowMs - msg.createdAt))
               : totalTurnDurationMs;
-            const workDurationLabel =
-              effectiveDurationMs >= 60_000
-                ? `${Math.floor(effectiveDurationMs / 60_000)}m ${Math.round((effectiveDurationMs % 60_000) / 1000)}s`
-                : effectiveDurationMs >= 1000
-                  ? isActiveStreaming
-                    ? `${Math.round(effectiveDurationMs / 1000)}s`
-                    : `${(effectiveDurationMs / 1000).toFixed(1)}s`
-                  : `${effectiveDurationMs}ms`;
+            const workDurationLabel = formatWorkedDuration(effectiveDurationMs, isZh);
 
             const workSummaryButton = shouldGroupWork ? (
               <button

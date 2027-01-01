@@ -2403,6 +2403,197 @@ function ExplorationGroupBar({
   );
 }
 
+function classifyToolGroupCategory(
+  tc: ToolCallBlock,
+): "explore" | "command" | "edit" | "other" {
+  const { verb } = formatToolCallHeading(tc);
+  if (isFileMutationTool(tc, verb)) return "edit";
+  if (isExplorationToolVerb(verb)) return "explore";
+  const lower = tc.name.trim().toLowerCase();
+  if (
+    lower === "bash" ||
+    lower === "run_command" ||
+    lower === "shell" ||
+    lower === "exec" ||
+    verb === "Run"
+  ) {
+    return "command";
+  }
+  return "other";
+}
+
+function buildToolGroupSummaryLabel(
+  calls: readonly ToolCallBlock[],
+  isZh: boolean,
+): string {
+  const runningCall = [...calls].reverse().find((c) => c.status === "running");
+  if (runningCall) {
+    const cat = classifyToolGroupCategory(runningCall);
+    if (cat === "explore") return isZh ? "正在探索文件…" : "Exploring files…";
+    if (cat === "command") return isZh ? "正在执行命令…" : "Running command…";
+    if (cat === "edit") return isZh ? "正在编辑文件…" : "Editing file…";
+    const { verb } = formatToolCallHeading(runningCall);
+    return `${formatHumanToolVerb(verb, true, isZh)}…`;
+  }
+
+  const seen = new Set<"explore" | "command" | "edit" | "other">();
+  const counts: Record<"explore" | "command" | "edit" | "other", number> = {
+    explore: 0,
+    command: 0,
+    edit: 0,
+    other: 0,
+  };
+  for (const c of calls) {
+    const cat = classifyToolGroupCategory(c);
+    seen.add(cat);
+    counts[cat] += 1;
+  }
+
+  const parts: string[] = [];
+  if (seen.has("explore")) {
+    parts.push(isZh ? "探索文件" : "explored files");
+  }
+  if (seen.has("command")) {
+    parts.push(isZh ? "执行命令" : counts.command > 1 ? "ran commands" : "ran command");
+  }
+  if (seen.has("edit")) {
+    parts.push(isZh ? "编辑文件" : counts.edit > 1 ? "edited files" : "edited file");
+  }
+  if (seen.has("other") && parts.length === 0) {
+    parts.push(isZh ? `已调用 ${calls.length} 个工具` : `used ${calls.length} tools`);
+  }
+
+  const joined = isZh ? parts.join("、") : parts.join(", ");
+  if (!joined) return isZh ? "已完成工具调用" : "Completed tools";
+  return isZh
+    ? (parts[0]?.startsWith("已") ? joined : `已${joined}`)
+    : `${joined.charAt(0).toUpperCase()}${joined.slice(1)}`;
+}
+
+const ToolGroupCollapsible = memo(function ToolGroupCollapsible({
+  calls,
+  sessionWorking = false,
+  streamerMode = false,
+  streamerTerms,
+  streamerBlurOutputs = false,
+  onOpenWorkspaceFile,
+  onOpenAuxTab,
+}: {
+  readonly calls: readonly ToolCallBlock[];
+  readonly sessionWorking?: boolean;
+  readonly streamerMode?: boolean;
+  readonly streamerTerms?: readonly string[];
+  readonly streamerBlurOutputs?: boolean;
+  readonly onOpenWorkspaceFile?: (filePath: string, line?: number) => void;
+  readonly onOpenAuxTab?: (tab: "subagents" | "swarm") => void;
+}) {
+  const { locale } = useI18n();
+  const isZh = locale.startsWith("zh");
+  const overrideKey = `group:${calls[0]?.id ?? "unknown"}`;
+  const [expanded, setExpanded] = useState<boolean>(() =>
+    toolExpandOverrides.has(overrideKey)
+      ? Boolean(toolExpandOverrides.get(overrideKey))
+      : false,
+  );
+  const hasRunning = calls.some((c) => c.status === "running");
+  const errorCount = calls.filter(isRealToolError).length;
+  const totalMs = useMemo(
+    () => calls.reduce((sum, c) => sum + (c.durationMs ?? 0), 0),
+    [calls],
+  );
+  const [liveNowMs, setLiveNowMs] = useState(() => Date.now());
+  const firstStartedAt = useMemo(
+    () => Math.min(...calls.map((c) => c.startedAt || Date.now())),
+    [calls],
+  );
+
+  useEffect(() => {
+    if (!hasRunning) return;
+    const timer = setInterval(() => setLiveNowMs(Date.now()), 500);
+    return () => clearInterval(timer);
+  }, [hasRunning]);
+
+  const elapsedMs = hasRunning ? Math.max(0, liveNowMs - firstStartedAt) : totalMs;
+  const label = buildToolGroupSummaryLabel(calls, isZh);
+
+  return (
+    <div className="my-0.5" data-testid="tool-group-collapsible">
+      <button
+        type="button"
+        aria-expanded={expanded}
+        onClick={() =>
+          setExpanded((v) => {
+            const next = !v;
+            toolExpandOverrides.set(overrideKey, next);
+            return next;
+          })
+        }
+        className="group/tg -ml-1.5 inline-flex min-h-7 max-w-full items-center gap-1.5 rounded-md px-1.5 text-left text-xs text-zenshi-muted outline-none transition-colors duration-150 ease-out hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-zenshi-primary/40 motion-reduce:transition-none"
+      >
+        {errorCount > 0 ? (
+          <span aria-hidden="true" className="h-1.5 w-1.5 shrink-0 rounded-full bg-zenshi-danger" />
+        ) : null}
+        {hasRunning ? (
+          <span className="zenshi-shimmer-text truncate">
+            <span className="shimmer-text-mask">
+              <span className="shimmer-text-track">{label}</span>
+            </span>
+          </span>
+        ) : (
+          <span className="truncate">{label}</span>
+        )}
+        {errorCount > 0 ? (
+          <span className="shrink-0 tabular-nums text-zenshi-danger">
+            {isZh ? `${errorCount} 异常` : `${errorCount} err`}
+          </span>
+        ) : null}
+        {elapsedMs > 0 ? (
+          <span
+            data-testid="tool-group-elapsed"
+            className="shrink-0 tabular-nums opacity-65"
+          >
+            {formatWorkedDuration(elapsedMs, isZh)}
+          </span>
+        ) : null}
+        {expanded ? (
+          <ChevronDown className="h-3.5 w-3.5 shrink-0 opacity-60" aria-hidden="true" />
+        ) : (
+          <ChevronRight className="h-3.5 w-3.5 shrink-0 opacity-50 transition-opacity duration-150 group-hover/tg:opacity-90" aria-hidden="true" />
+        )}
+      </button>
+
+      {expanded ? (
+        <div className="ml-2 mt-1 space-y-1 border-l border-zenshi-border pl-3">
+          {calls.map((tc) => {
+            const { verb } = formatToolCallHeading(tc);
+            if (isFileMutationTool(tc, verb) && !(sessionWorking && tc.status === "running")) {
+              return (
+                <StudioFileDiffCard
+                  key={tc.id}
+                  toolCall={tc}
+                  {...(onOpenWorkspaceFile ? { onOpenWorkspaceFile } : {})}
+                />
+              );
+            }
+            return (
+              <ToolCallCard
+                key={tc.id}
+                toolCall={tc}
+                sessionWorking={sessionWorking}
+                streamerMode={streamerMode}
+                streamerBlurOutputs={streamerBlurOutputs}
+                {...(streamerTerms ? { streamerTerms } : {})}
+                {...(onOpenWorkspaceFile ? { onOpenWorkspaceFile } : {})}
+                {...(onOpenAuxTab ? { onOpenAuxTab } : {})}
+              />
+            );
+          })}
+        </div>
+      ) : null}
+    </div>
+  );
+});
+
 function ToolCallsSection({
   toolCalls,
   sessionWorking = false,
@@ -2420,66 +2611,65 @@ function ToolCallsSection({
   readonly onOpenWorkspaceFile?: (filePath: string, line?: number) => void;
   readonly onOpenAuxTab?: (tab: "subagents" | "swarm") => void;
 }) {
-  const runs = useMemo(() => {
-    const out: Array<
-      | { readonly kind: "explore"; readonly calls: ToolCallBlock[] }
-      | { readonly kind: "diff-card"; readonly call: ToolCallBlock }
-      | { readonly kind: "single"; readonly call: ToolCallBlock }
-    > = [];
+  const visibleCalls = useMemo(
+    () => toolCalls.filter((tc) => !isStepOrFocusToolName(tc.name)),
+    [toolCalls],
+  );
 
-    for (const tc of toolCalls) {
-      if (isStepOrFocusToolName(tc.name)) continue;
-      const { verb } = formatToolCallHeading(tc);
-      if (isFileMutationTool(tc, verb) && !(sessionWorking && tc.status === "running")) {
-        out.push({ kind: "diff-card", call: tc });
-      } else if (isExplorationToolVerb(verb)) {
-        const prev = out[out.length - 1];
-        if (prev && prev.kind === "explore") {
-          prev.calls.push(tc);
-        } else {
-          out.push({ kind: "explore", calls: [tc] });
-        }
-      } else {
-        out.push({ kind: "single", call: tc });
-      }
-    }
-    return out;
-  }, [toolCalls]);
+  if (visibleCalls.length === 0) return null;
 
+  // 2+ parallel or mixed tool calls in the same batch collapse into ONE concise summary row
+  // (expandable on click to inspect every individual call, diff, and output).
+  if (visibleCalls.length >= 2) {
+    return (
+      <ToolGroupCollapsible
+        calls={visibleCalls}
+        sessionWorking={sessionWorking}
+        streamerMode={streamerMode}
+        streamerBlurOutputs={streamerBlurOutputs}
+        {...(streamerTerms ? { streamerTerms } : {})}
+        {...(onOpenWorkspaceFile ? { onOpenWorkspaceFile } : {})}
+        {...(onOpenAuxTab ? { onOpenAuxTab } : {})}
+      />
+    );
+  }
+
+  const single = visibleCalls[0]!;
+  const { verb } = formatToolCallHeading(single);
+  if (isFileMutationTool(single, verb) && !(sessionWorking && single.status === "running")) {
+    return (
+      <div className="space-y-1">
+        <StudioFileDiffCard
+          key={single.id}
+          toolCall={single}
+          {...(onOpenWorkspaceFile ? { onOpenWorkspaceFile } : {})}
+        />
+      </div>
+    );
+  }
+  if (isExplorationToolVerb(verb)) {
+    return (
+      <div className="space-y-1">
+        <ExplorationGroupBar
+          key={`exp-${single.id}`}
+          calls={[single]}
+          {...(onOpenWorkspaceFile ? { onOpenWorkspaceFile } : {})}
+        />
+      </div>
+    );
+  }
   return (
     <div className="space-y-1">
-      {runs.map((run, idx) => {
-        if (run.kind === "explore") {
-          return (
-            <ExplorationGroupBar
-              key={`exp-${run.calls[0]?.id ?? idx}`}
-              calls={run.calls}
-              {...(onOpenWorkspaceFile ? { onOpenWorkspaceFile } : {})}
-            />
-          );
-        }
-        if (run.kind === "diff-card") {
-          return (
-            <StudioFileDiffCard
-              key={run.call.id}
-              toolCall={run.call}
-              {...(onOpenWorkspaceFile ? { onOpenWorkspaceFile } : {})}
-            />
-          );
-        }
-        return (
-          <ToolCallCard
-            key={run.call.id}
-            toolCall={run.call}
-            sessionWorking={sessionWorking}
-            streamerMode={streamerMode}
-            streamerBlurOutputs={streamerBlurOutputs}
-            {...(streamerTerms ? { streamerTerms } : {})}
-            {...(onOpenWorkspaceFile ? { onOpenWorkspaceFile } : {})}
-            {...(onOpenAuxTab ? { onOpenAuxTab } : {})}
-          />
-        );
-      })}
+      <ToolCallCard
+        key={single.id}
+        toolCall={single}
+        sessionWorking={sessionWorking}
+        streamerMode={streamerMode}
+        streamerBlurOutputs={streamerBlurOutputs}
+        {...(streamerTerms ? { streamerTerms } : {})}
+        {...(onOpenWorkspaceFile ? { onOpenWorkspaceFile } : {})}
+        {...(onOpenAuxTab ? { onOpenAuxTab } : {})}
+      />
     </div>
   );
 }
@@ -4316,10 +4506,14 @@ const ChatMessageRow = memo(function ChatMessageRow({
               segIdx: number,
               isTailOfMessage: boolean,
               keyPrefix: string,
+              hideFinishedThinking = false,
             ) => {
               if (seg.kind === "thinking") {
                 const segIsLive =
                   isActiveStreaming && isTailOfMessage && seg.durationMs === undefined;
+                if (hideFinishedThinking && !segIsLive) {
+                  return null;
+                }
                 return (
                   <ThinkingDisclosure
                     key={seg.id}
@@ -4454,6 +4648,16 @@ const ChatMessageRow = memo(function ChatMessageRow({
               </button>
             ) : null;
 
+            // While actively streaming, splice the live Steps card directly above the trailing
+            // tool segment so it rides down with the active edge instead of scrolling off-screen.
+            const inlinePlanSplitIdx =
+              consolidatedPlan && isActiveStreaming && !shouldGroupWork
+                ? tailSegments.length > 0 && tailSegments[tailSegments.length - 1]?.kind === "tools"
+                  ? tailSegments.length - 1
+                  : tailSegments.length
+                : -1;
+            const hideTailFinishedThinking = isActiveStreaming || shouldGroupWork;
+
             return (
               <>
                 {consolidatedPlan && shouldGroupWork ? (
@@ -4467,14 +4671,14 @@ const ChatMessageRow = memo(function ChatMessageRow({
                     {workSummaryExpanded ? (
                       <div className="ml-2 mt-1 space-y-1.5 border-l border-zenshi-border pl-3">
                         {workSegments.map((seg, i) =>
-                          renderSegment(seg, i, tailSegments.length === 0 && i === workSegments.length - 1, "work"),
+                          renderSegment(seg, i, tailSegments.length === 0 && i === workSegments.length - 1, "work", false),
                         )}
                       </div>
                     ) : null}
                   </div>
                 ) : (
                   <>
-                    {consolidatedPlan ? (
+                    {consolidatedPlan && !isActiveStreaming ? (
                       <ConsolidatedStepsHeaderAndCard
                         plan={consolidatedPlan}
                         isRunning={isActiveStreaming}
@@ -4497,21 +4701,44 @@ const ChatMessageRow = memo(function ChatMessageRow({
                         {workSummaryExpanded ? (
                           <div className="ml-2 mt-1 space-y-1.5 border-l border-zenshi-border pl-3">
                             {workSegments.map((seg, i) =>
-                              renderSegment(seg, i, tailSegments.length === 0 && i === workSegments.length - 1, "work"),
+                              renderSegment(seg, i, tailSegments.length === 0 && i === workSegments.length - 1, "work", false),
                             )}
                           </div>
                         ) : null}
                       </div>
                     ) : (
                       workSegments.map((seg, i) =>
-                        renderSegment(seg, i, tailSegments.length === 0 && i === workSegments.length - 1, "work"),
+                        renderSegment(seg, i, tailSegments.length === 0 && i === workSegments.length - 1, "work", false),
                       )
                     )}
                   </>
                 )}
 
-                {tailSegments.map((seg, i) =>
-                  renderSegment(seg, i, i === tailSegments.length - 1, "tail"),
+                {inlinePlanSplitIdx >= 0 && consolidatedPlan ? (
+                  <>
+                    {tailSegments.slice(0, inlinePlanSplitIdx).map((seg, i) =>
+                      renderSegment(seg, i, i === tailSegments.length - 1, "tail", hideTailFinishedThinking),
+                    )}
+                    <ConsolidatedStepsHeaderAndCard
+                      plan={consolidatedPlan}
+                      isRunning={isActiveStreaming}
+                      durationMs={effectiveDurationMs}
+                    />
+                    {tailSegments.slice(inlinePlanSplitIdx).map((seg, i) => {
+                      const absIdx = inlinePlanSplitIdx + i;
+                      return renderSegment(
+                        seg,
+                        absIdx,
+                        absIdx === tailSegments.length - 1,
+                        "tail",
+                        hideTailFinishedThinking,
+                      );
+                    })}
+                  </>
+                ) : (
+                  tailSegments.map((seg, i) =>
+                    renderSegment(seg, i, i === tailSegments.length - 1, "tail", hideTailFinishedThinking),
+                  )
                 )}
 
                 {shouldGroupWork && !workSummaryExpanded && isActiveStreaming && !hasTailText && runningToolStatusText ? (

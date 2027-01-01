@@ -683,8 +683,13 @@ export const openaiChatTranslator: ProtocolTranslator = {
 
             let current = activeTools.get(index);
             if (current && incomingId && incomingId !== current.id && !current.closed) {
-              yield closeActiveToolCall(index, current);
-              current = undefined;
+              if (/^call_\d+$/.test(current.id)) {
+                // Relay omitted `id` on chunk 0 and added it later; keep the emitted ID
+                // immutable so start/delta/end remain paired without leaving a ghost row.
+              } else {
+                yield closeActiveToolCall(index, current);
+                current = undefined;
+              }
             }
 
             if (!current) {
@@ -695,9 +700,6 @@ export const openaiChatTranslator: ProtocolTranslator = {
               activeTools.set(index, current);
               yield { type: "tool_call_start", id, name, index };
             } else {
-              if (incomingId && current.id.startsWith("call_")) {
-                current.id = incomingId;
-              }
               if (incomingName && current.name.length === 0) {
                 current.name = incomingName;
               }

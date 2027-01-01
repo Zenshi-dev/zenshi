@@ -3,6 +3,14 @@
 All notable changes to Zenshi are documented in this file.
 Full release downloads and platform installers are published on [GitHub Releases](https://github.com/Zenshi-dev/zenshi/releases).
 
+## [0.1.31] - 2027-01-01
+
+### Fixed
+- **Grouped Parallel & Mixed Tool Batches:** Collapsed any batch of 2+ tool calls (parallel commands or mixed read/command/edit calls) into a single default-collapsed `ToolGroupCollapsible` summary row with concise active shimmer labels while running and plural summaries when settled (e.g. `Explored files, ran command, edited file` / `已执行命令`), plus elapsed timer and expandable per-call details. Single standalone calls remain ungrouped.
+- **Cleaner Multi-Step Timeline Density:** Hidden completed intermediate `thinking` rows during live streaming and outside collapsed `Worked for` groups on completed multi-step turns (keeping full thought bodies inspectable inside `Worked for` and preserving single collapsed thoughts on tool-less replies).
+- **Dynamic Live `Steps` Placement:** Spliced the expanded `Steps` checklist directly above the trailing tool group while streaming so active progress rides down with the conversation instead of scrolling off-screen.
+- **Stable Tool Call IDs Across Chunked Streams:** Preserved synthetic `call_<index>` IDs immutably when an upstream OpenAI-compatible relay omits `id` on chunk 0 and supplies one on a later chunk, preventing premature closure and orphaned `Running command…` ghost rows.
+
 ## [0.1.30] - 2027-01-01
 
 ### Fixed

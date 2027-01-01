@@ -760,4 +760,167 @@ describe("Issues #45–#54 desktop regressions", () => {
     });
     expect(coalesceSegmentRun(toolPart.tailSegments)).toHaveLength(2);
   });
+
+  it("1:1 timeline alignment: collapses 2+ parallel/mixed tools, hides finished mid-turn thinking, and rides Steps above trailing tool group", () => {
+    const now = Date.now();
+    const streamingSession: SessionDetail = {
+      summary: makeSessionSummary({ id: "sess-1to1-align", status: "working" }),
+      branches: [],
+      queuedTurns: [],
+      messages: [
+        { id: "u1", parentId: null, role: "user", content: "检查系统安全", createdAt: now - 8000 },
+        {
+          id: "a1",
+          parentId: "u1",
+          role: "assistant",
+          content: "基线出来了，继续查安全面。",
+          toolCalls: [
+            {
+              id: "tc-step",
+              name: "update_steps",
+              argsSummary: "2 steps",
+              argsJson: JSON.stringify({
+                steps: [
+                  { title: "检查基线", status: "done" },
+                  { title: "排查暴露面", status: "in_progress" },
+                ],
+              }),
+              status: "done",
+              durationMs: 10,
+              startedAt: now - 7500,
+            },
+            {
+              id: "tc-cmd-1",
+              name: "bash",
+              argsSummary: "$os = Get-CimInstance",
+              argsJson: '{"command":"$os = Get-CimInstance"}',
+              status: "done",
+              output: "ok",
+              durationMs: 120,
+              startedAt: now - 6000,
+            },
+            {
+              id: "tc-cmd-2",
+              name: "bash",
+              argsSummary: "Write-Output ports",
+              argsJson: '{"command":"Write-Output ports"}',
+              status: "done",
+              output: "ok",
+              durationMs: 150,
+              startedAt: now - 5900,
+            },
+            {
+              id: "tc-run-1",
+              name: "bash",
+              argsSummary: "Get-NetTCPConnection",
+              argsJson: '{"command":"Get-NetTCPConnection"}',
+              status: "running",
+              startedAt: now - 1000,
+            },
+            {
+              id: "tc-run-2",
+              name: "read",
+              argsSummary: "path=hosts",
+              argsJson: '{"path":"hosts"}',
+              status: "running",
+              startedAt: now - 900,
+            },
+          ],
+          segments: [
+            { id: "s-step", kind: "tools", toolCallIds: ["tc-step"] },
+            { id: "s-th-done", kind: "thinking", thinking: "Done thinking", startedAt: now - 7000, durationMs: 1100 },
+            { id: "s-t1", kind: "tools", toolCallIds: ["tc-cmd-1", "tc-cmd-2"] },
+            { id: "s-tx1", kind: "text", content: "基线出来了，继续查安全面。" },
+            { id: "s-t2", kind: "tools", toolCallIds: ["tc-run-1", "tc-run-2"] },
+          ],
+          createdAt: now - 7500,
+        },
+      ],
+    };
+
+    const html = renderToStaticMarkup(
+      createElement(
+        I18nProvider,
+        { mode: "zh-CN" },
+        createElement(ChatCanvas, {
+          conversationWidth: "760px",
+          savedScrollTop: 0,
+          session: streamingSession,
+          onScrollPositionChange: () => {},
+          onForkMessage: () => {},
+          onOpenArtifact: () => {},
+          onCancelQueued: () => {},
+          onReorderQueued: () => {},
+          onQuickPrompt: () => {},
+        }),
+      ),
+    );
+
+    // 1. Finished intermediate thinking is hidden during live streaming
+    expect(html).not.toContain('data-testid="thinking-disclosure"');
+    expect(html).not.toContain("已思考");
+
+    // 2. Parallel 2-command batch AND live mixed batch each collapse into ONE tool-group-collapsible row
+    expect(html.match(/data-testid="tool-group-collapsible"/g) ?? []).toHaveLength(2);
+    expect(html).toContain("已执行命令");
+    expect(html).toContain("正在探索文件…");
+    expect(html).not.toContain("$os = Get-CimInstance");
+    expect(html).not.toContain("Write-Output ports");
+
+    // 3. Mid-turn text stays visible and Steps card rides AFTER it, directly ABOVE the trailing tool group
+    const textIdx = html.indexOf("基线出来了，继续查安全面。");
+    const stepsIdx = html.indexOf('data-testid="step-plan-wrapper"');
+    const trailingGroupIdx = html.lastIndexOf('data-testid="tool-group-collapsible"');
+    expect(textIdx).toBeGreaterThan(-1);
+    expect(stepsIdx).toBeGreaterThan(textIdx);
+    expect(trailingGroupIdx).toBeGreaterThan(stepsIdx);
+
+    // 4. Single standalone command stays ungrouped (not wrapped in tool-group-collapsible)
+    const singleCmdHtml = renderToStaticMarkup(
+      createElement(
+        I18nProvider,
+        { mode: "zh-CN" },
+        createElement(ChatCanvas, {
+          conversationWidth: "760px",
+          savedScrollTop: 0,
+          session: {
+            summary: makeSessionSummary({ id: "sess-single-cmd", status: "working" }),
+            branches: [],
+            queuedTurns: [],
+            messages: [
+              { id: "u1", parentId: null, role: "user", content: "hi", createdAt: now - 2000 },
+              {
+                id: "a1",
+                parentId: "u1",
+                role: "assistant",
+                content: "",
+                toolCalls: [
+                  {
+                    id: "tc-only",
+                    name: "bash",
+                    argsSummary: "echo solo",
+                    argsJson: '{"command":"echo solo"}',
+                    status: "done",
+                    output: "solo",
+                    durationMs: 20,
+                    startedAt: now - 1000,
+                  },
+                ],
+                segments: [{ id: "s1", kind: "tools", toolCallIds: ["tc-only"] }],
+                createdAt: now - 1000,
+              },
+            ],
+          },
+          onScrollPositionChange: () => {},
+          onForkMessage: () => {},
+          onOpenArtifact: () => {},
+          onCancelQueued: () => {},
+          onReorderQueued: () => {},
+          onQuickPrompt: () => {},
+        }),
+      ),
+    );
+    expect(singleCmdHtml).not.toContain('data-testid="tool-group-collapsible"');
+    expect(singleCmdHtml).toContain("echo solo");
+  });
 });

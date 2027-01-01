@@ -3,6 +3,30 @@
 All notable changes to Zenshi are documented in this file.
 Full release downloads and platform installers are published on [GitHub Releases](https://github.com/Zenshi-dev/zenshi/releases).
 
+## [0.1.33] - 2027-01-01
+
+### Added
+- **Dedicated MCP Servers Settings Tab (#60):** Added a first-class **MCP Servers** tab under Agent settings with Global and Project scopes, live connection testing and tool discovery, Streamable HTTP (`2025-03-26`, custom headers, `serverUrl` alias, benign `type` metadata), Stdio, raw `{ mcpServers }` JSON paste, one-click `mcp.json` opening, and a shortcut from the Plugins view.
+- **Built-in Browser Preview for HTML Files (#56):** Clicking `.html`/`.htm` links in chat now opens directly in the built-in browser preview (while line-specific links still open in the editor), and context menus across Files, Changes, and Artifacts now offer **Open in Built-in Browser**, **View Source**, and **Open in External Browser**.
+- **Memory & Rules Workspace Switcher (#61):** Added a workspace dropdown directly in the Memory & Rules settings header so `MEMORY.md` and project `AGENTS.md` can be viewed and edited for any workspace without leaving Settings.
+- **Plugin SDK v2 Full UI & Mascot Extensions (#65):** Delivered all 7 requested plugin capabilities under strict host-declarative isolation:
+  1. Pinned composer toolbar actions with icon, placement (`menu`/`toolbar-left`/`toolbar-right`), keyboard shortcut, and user-toggleable pin persistence;
+  2. Async action loading indicators (`loadingLabel`) and duplicate-click concurrency guard;
+  3. Imperative multi-toast queue (`ctx.ui.toast.{show, update, dismiss}`) with status variants and auto-dismiss;
+  4. Session- and version-checked draft facade (`ctx.ui.draft.{get, apply, watch, undo}`) with CAS protection against stale overwrites and per-session plugin edit undo;
+  5. Configurable custom panels (`panelId`, `width`, `height`, `placement`, `closable`, `closePanel`) and bidirectional `window.zenshiPlugin` draft/toast bridge;
+  6. Declarative UI slot registry (`ctx.ui.registerSlot`) across composer, titlebar, statusbar, and context menu locations;
+  7. Pluggable Mascot API (`ctx.ui.registerMascot` and `contributes.mascots`) supporting PNG sequences/spritesheets, per-pose FPS, reduced-motion static frames, and dynamic Appearance settings selection.
+
+### Fixed
+- **Comprehensive Artifact Promotion & Per-Session Retention (#57):** Replaced the narrow `.html/.md/.mmd` whitelist with noise-directory exclusion and broad code/data/asset deliverable classification, accepted additional write/edit tool aliases and path parameter names, and switched persistence to per-session retention (60/session, 400 total).
+- **Sticky Code Block Copy & Collapse Bar (#58):** Replaced `overflow-hidden` with `overflow-clip` on `CodeBlockView` so the opaque sticky header (`Fold` + `Copy`) remains pinned while scrolling long code blocks, lowered the fold threshold to 20 lines, and added Copy buttons to expanded long user messages and pasted-snippet modals.
+- **Settings Search Focus Stability (#62):** Isolated the Settings modal focus-trap cleanup from changing `onClose` callback identity (`onCloseRef` + `useCallback`) so typing in Settings search never steals focus back to the bottom-left Settings button.
+- **Command Palette Header Stability (#63):** Locked Command Palette width and header/filter heights with an independently scrollable category strip and right-aligned `shrink-0` result counter, preventing layout jitter and count clipping when switching tabs.
+- **Container-Relative Conversation TOC (#64):** Repositioned the right-gutter conversation TOC rail from viewport `fixed` to `absolute` inside the chat pane wrapper so opening or resizing the right auxiliary pane shifts the TOC cleanly with the chat column.
+- **Contiguous Tool-Group Coalescing & Stable Live Steps (#66):** Merged consecutive tool batches separated only by pure thinking segments into a single `ToolGroupCollapsible` row (eliminating repeated stacked summary rows) and skipped trailing thinking segments when anchoring live `Steps` above the active tool group.
+- **Smooth Sidebar & AuxPane Slide Transitions (#67):** Kept the left Sidebar and right AuxPane wrappers mounted with smooth `transition-[width] duration-200 ease-expo-out motion-reduce:transition-none` animations (automatically disabled while dragging resize sashes for 1:1 responsiveness).
+
 ## [0.1.32] - 2027-01-01
 
 ### Fixed

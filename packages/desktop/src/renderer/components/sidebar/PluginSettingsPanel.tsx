@@ -21,14 +21,34 @@ export function buildSandboxedSettingsHtml(
   rawHtml: string,
   initialConfig: Readonly<Record<string, unknown>>,
   providers: readonly PluginProviderSummaryContract[],
+  initialDraft?: {
+    readonly text: string;
+    readonly selectionStart: number;
+    readonly selectionEnd: number;
+    readonly selectedText: string;
+    readonly sessionId?: string;
+    readonly version?: number;
+  },
 ): string {
-  const safeInit = JSON.stringify({ config: initialConfig, providers }).replace(/</g, "\\u003c");
+  const safeInit = JSON.stringify({
+    config: initialConfig,
+    providers,
+    draft: initialDraft ?? {
+      text: "",
+      selectionStart: 0,
+      selectionEnd: 0,
+      selectedText: "",
+      version: 0,
+    },
+  }).replace(/</g, "\\u003c");
   const bridgeScript = `<script>
 (function(){
   var state = ${safeInit};
   var listeners = [];
+  var draftListeners = [];
   var rpcSeq = 0;
   var pendingRpc = Object.create(null);
+  var pendingDraft = Object.create(null);
   window.zenshiPlugin = {
     getProviders: function(){ return Promise.resolve(state.providers.slice()); },
     getConfig: function(){ return Promise.resolve(Object.assign({}, state.config)); },
@@ -36,6 +56,58 @@ export function buildSandboxedSettingsHtml(
       state.config = Object.assign({}, state.config, patch || {});
       parent.postMessage({ type: "zenshi:plugin-settings:setConfig", patch: patch || {} }, "*");
       return Promise.resolve(Object.assign({}, state.config));
+    },
+    getDraft: function(){
+      var callId = "draft-" + (++rpcSeq) + "-" + Date.now();
+      return new Promise(function(resolve){
+        pendingDraft[callId] = resolve;
+        parent.postMessage({ type: "zenshi:plugin-settings:getDraft", callId: callId }, "*");
+        setTimeout(function(){
+          if (pendingDraft[callId]) {
+            var res = pendingDraft[callId];
+            delete pendingDraft[callId];
+            res(Object.assign({}, state.draft));
+          }
+        }, 1200);
+      });
+    },
+    applyDraft: function(directive){
+      var callId = "apply-" + (++rpcSeq) + "-" + Date.now();
+      return new Promise(function(resolve){
+        pendingDraft[callId] = resolve;
+        parent.postMessage({ type: "zenshi:plugin-settings:applyDraft", callId: callId, directive: directive || { action: "noop" } }, "*");
+        setTimeout(function(){
+          if (pendingDraft[callId]) {
+            var res = pendingDraft[callId];
+            delete pendingDraft[callId];
+            res({ applied: false, reason: "timeout" });
+          }
+        }, 2000);
+      });
+    },
+    onDraftChange: function(cb){
+      if (typeof cb === "function") draftListeners.push(cb);
+      return function(){
+        var idx = draftListeners.indexOf(cb);
+        if (idx >= 0) draftListeners.splice(idx, 1);
+      };
+    },
+    toast: {
+      show: function(toastOrMessage){
+        var payload = typeof toastOrMessage === "string" ? { message: toastOrMessage } : (toastOrMessage || {});
+        var id = payload.id || ("toast-" + (++rpcSeq) + "-" + Date.now());
+        parent.postMessage({ type: "zenshi:plugin-settings:toast", action: "show", id: id, message: String(payload.message || ""), status: payload.status || "info", durationMs: payload.durationMs, dismissible: payload.dismissible }, "*");
+        return id;
+      },
+      update: function(id, patch){
+        var p = patch || {};
+        parent.postMessage({ type: "zenshi:plugin-settings:toast", action: "update", id: String(id || ""), message: p.message, status: p.status, durationMs: p.durationMs, dismissible: p.dismissible }, "*");
+        return true;
+      },
+      dismiss: function(id){
+        parent.postMessage({ type: "zenshi:plugin-settings:toast", action: "dismiss", id: id }, "*");
+        return true;
+      }
     },
     call: function(method, payload){
       var callId = "rpc-" + (++rpcSeq) + "-" + Date.now();
@@ -63,6 +135,23 @@ export function buildSandboxedSettingsHtml(
       for (var i = 0; i < listeners.length; i++) {
         try { listeners[i](Object.assign({}, state.config)); } catch (e) {}
       }
+    }
+    if (msg.type === "zenshi:plugin-settings:draftUpdated" && msg.draft) {
+      state.draft = Object.assign({}, msg.draft);
+      for (var j = 0; j < draftListeners.length; j++) {
+        try { draftListeners[j](Object.assign({}, state.draft)); } catch (e) {}
+      }
+    }
+    if (msg.type === "zenshi:plugin-settings:draftResult" && msg.callId && pendingDraft[msg.callId]) {
+      var dResolve = pendingDraft[msg.callId];
+      delete pendingDraft[msg.callId];
+      if (msg.draft) state.draft = Object.assign({}, msg.draft);
+      dResolve(Object.assign({}, state.draft));
+    }
+    if (msg.type === "zenshi:plugin-settings:applyDraftResult" && msg.callId && pendingDraft[msg.callId]) {
+      var aResolve = pendingDraft[msg.callId];
+      delete pendingDraft[msg.callId];
+      aResolve(msg.result || { applied: false });
     }
     if (msg.type === "zenshi:plugin-settings:providersUpdated" && Array.isArray(msg.providers)) {
       state.providers = msg.providers.slice();
@@ -686,14 +775,58 @@ export function PluginSettingsPanel({
   );
 }
 
+export interface PluginDockModalDraftSnapshot {
+  readonly text: string;
+  readonly selectionStart: number;
+  readonly selectionEnd: number;
+  readonly selectedText: string;
+  readonly sessionId?: string;
+  readonly version?: number;
+}
+
+export interface PluginDockModalDraftDirective {
+  readonly action:
+    | "insert"
+    | "replaceSelection"
+    | "replaceAll"
+    | "setCursor"
+    | "openPanel"
+    | "closePanel"
+    | "noop";
+  readonly text?: string;
+  readonly cursor?: number;
+  readonly expectedSessionId?: string;
+  readonly expectedVersion?: number;
+  readonly notice?: string;
+}
+
+export interface PluginDockModalToastEvent {
+  readonly action: "show" | "update" | "dismiss";
+  readonly id?: string;
+  readonly message?: string;
+  readonly status?: "info" | "success" | "warning" | "error" | "loading";
+  readonly durationMs?: number;
+  readonly dismissible?: boolean;
+}
+
 export interface PluginDockModalProps {
   readonly open: boolean;
   readonly pluginId: string;
   readonly title: string;
   readonly html: string;
+  readonly panelId?: string;
+  readonly width?: number;
+  readonly height?: number;
+  readonly placement?: "modal" | "popover" | "drawer-right" | "composer-above";
+  readonly closable?: boolean;
   readonly sessionId?: string | null;
   readonly providers: readonly PluginProviderSummaryContract[];
   readonly client: ZenshiDesktopClient;
+  readonly onGetDraft?: () => PluginDockModalDraftSnapshot;
+  readonly onApplyDraft?: (
+    directive: PluginDockModalDraftDirective,
+  ) => { readonly applied: boolean; readonly reason?: string } | void;
+  readonly onToast?: (event: PluginDockModalToastEvent) => void;
   readonly onClose: () => void;
 }
 
@@ -702,14 +835,28 @@ export function PluginDockModal({
   pluginId,
   title,
   html,
+  panelId,
+  width,
+  height,
+  placement = "modal",
+  closable = true,
   sessionId,
   providers,
   client,
+  onGetDraft,
+  onApplyDraft,
+  onToast,
   onClose,
 }: PluginDockModalProps) {
   const [config, setConfig] = useState<Record<string, unknown>>({});
   const [ready, setReady] = useState(false);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
+  const onGetDraftRef = useRef(onGetDraft);
+  onGetDraftRef.current = onGetDraft;
+  const onApplyDraftRef = useRef(onApplyDraft);
+  onApplyDraftRef.current = onApplyDraft;
+  const onToastRef = useRef(onToast);
+  onToastRef.current = onToast;
 
   useEffect(() => {
     if (!open) return;
@@ -737,7 +884,7 @@ export function PluginDockModal({
   useEffect(() => {
     if (!open) return;
     const onKey = (ev: KeyboardEvent) => {
-      if (ev.key === "Escape") {
+      if (ev.key === "Escape" && closable) {
         ev.preventDefault();
         onClose();
       }
@@ -750,10 +897,64 @@ export function PluginDockModal({
         readonly callId?: string;
         readonly method?: string;
         readonly payload?: unknown;
+        readonly directive?: PluginDockModalDraftDirective;
+        readonly action?: "show" | "update" | "dismiss";
+        readonly id?: string;
+        readonly message?: string;
+        readonly status?: "info" | "success" | "warning" | "error" | "loading";
+        readonly durationMs?: number;
+        readonly dismissible?: boolean;
       } | null;
       if (!msg?.type) return;
       if (msg.type === "zenshi:plugin-settings:close") {
         onClose();
+        return;
+      }
+      if (msg.type === "zenshi:plugin-settings:getDraft" && typeof msg.callId === "string") {
+        const snapshot = onGetDraftRef.current
+          ? onGetDraftRef.current()
+          : {
+              text: "",
+              selectionStart: 0,
+              selectionEnd: 0,
+              selectedText: "",
+              ...(sessionId ? { sessionId } : {}),
+              version: 0,
+            };
+        iframeRef.current?.contentWindow?.postMessage(
+          {
+            type: "zenshi:plugin-settings:draftResult",
+            callId: msg.callId,
+            draft: snapshot,
+          },
+          "*",
+        );
+        return;
+      }
+      if (msg.type === "zenshi:plugin-settings:applyDraft" && typeof msg.callId === "string") {
+        const res =
+          msg.directive && onApplyDraftRef.current
+            ? (onApplyDraftRef.current(msg.directive) ?? { applied: true })
+            : { applied: false, reason: "Draft bridge unavailable" };
+        iframeRef.current?.contentWindow?.postMessage(
+          {
+            type: "zenshi:plugin-settings:applyDraftResult",
+            callId: msg.callId,
+            result: res,
+          },
+          "*",
+        );
+        return;
+      }
+      if (msg.type === "zenshi:plugin-settings:toast" && msg.action) {
+        onToastRef.current?.({
+          action: msg.action,
+          ...(msg.id !== undefined ? { id: msg.id } : {}),
+          ...(msg.message !== undefined ? { message: msg.message } : {}),
+          ...(msg.status !== undefined ? { status: msg.status } : {}),
+          ...(msg.durationMs !== undefined ? { durationMs: msg.durationMs } : {}),
+          ...(msg.dismissible !== undefined ? { dismissible: msg.dismissible } : {}),
+        });
         return;
       }
       if (msg.type === "zenshi:plugin-settings:setConfig" && msg.patch && typeof msg.patch === "object") {
@@ -813,21 +1014,59 @@ export function PluginDockModal({
       window.removeEventListener("keydown", onKey);
       window.removeEventListener("message", onMessage);
     };
-  }, [client, onClose, open, pluginId, sessionId]);
+  }, [client, closable, onClose, open, pluginId, sessionId]);
 
   const sandboxedHtml = useMemo(
-    () => (open && ready ? buildSandboxedSettingsHtml(html, config, providers) : null),
+    () =>
+      open && ready
+        ? buildSandboxedSettingsHtml(
+            html,
+            config,
+            providers,
+            onGetDraftRef.current?.(),
+          )
+        : null,
     [open, ready, html],
   );
 
   if (!open || typeof document === "undefined") return null;
 
+  const clampedWidth =
+    typeof width === "number" && Number.isFinite(width)
+      ? Math.max(320, Math.min(1200, Math.round(width)))
+      : undefined;
+  const clampedHeight =
+    typeof height === "number" && Number.isFinite(height)
+      ? Math.max(220, Math.min(820, Math.round(height)))
+      : undefined;
+
+  const isDrawer = placement === "drawer-right";
+  const isPopover = placement === "popover" || placement === "composer-above";
+
+  const backdropClass = isDrawer
+    ? "fixed inset-0 z-50 flex items-stretch justify-end bg-zenshi-bg/40 backdrop-blur-xs"
+    : isPopover
+      ? "fixed inset-0 z-50 flex items-end justify-center bg-transparent p-4 pb-24"
+      : "fixed inset-0 z-50 flex items-center justify-center bg-zenshi-bg/60 p-4 backdrop-blur-xs";
+
+  const dialogClass = isDrawer
+    ? "flex h-full w-full max-w-md flex-col overflow-hidden border-l border-zenshi-border bg-zenshi-card text-zenshi-fg"
+    : "flex max-h-[85vh] w-full max-w-2xl flex-col overflow-hidden rounded-lg border border-zenshi-border bg-zenshi-card text-zenshi-fg";
+
+  const iframeHeightStyle = isDrawer
+    ? { height: "100%" }
+    : clampedHeight
+      ? { height: `${clampedHeight}px` }
+      : undefined;
+
   return createPortal(
     <div
       data-testid="plugin-dock-modal-backdrop"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-zenshi-bg/60 p-4 backdrop-blur-xs"
+      data-panel-id={panelId}
+      data-panel-placement={placement}
+      className={backdropClass}
       onClick={(ev) => {
-        if (ev.target === ev.currentTarget) onClose();
+        if (closable && ev.target === ev.currentTarget) onClose();
       }}
     >
       <div
@@ -835,19 +1074,24 @@ export function PluginDockModal({
         aria-modal="true"
         aria-label={title}
         data-testid="plugin-dock-modal"
-        className="flex max-h-[85vh] w-full max-w-2xl flex-col overflow-hidden rounded-lg border border-zenshi-border bg-zenshi-card text-zenshi-fg"
-        style={{ boxShadow: "var(--zenshi-shadow-lg)" }}
+        className={dialogClass}
+        style={{
+          boxShadow: "var(--zenshi-shadow-lg)",
+          ...(clampedWidth ? { maxWidth: `${clampedWidth}px` } : {}),
+        }}
       >
         <div className="flex shrink-0 items-center justify-between border-b border-zenshi-border px-4 py-3">
           <h2 className="truncate text-sm font-semibold text-zenshi-fg">{title}</h2>
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="Close plugin panel"
-            className="inline-flex h-7 w-7 items-center justify-center rounded-md text-zenshi-muted outline-none transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg focus-visible:ring-2 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none"
-          >
-            <X className="h-4 w-4" aria-hidden="true" />
-          </button>
+          {closable ? (
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Close plugin panel"
+              className="inline-flex h-7 w-7 items-center justify-center rounded-md text-zenshi-muted outline-none transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none"
+            >
+              <X className="h-4 w-4" aria-hidden="true" />
+            </button>
+          ) : null}
         </div>
         <div className="min-h-0 flex-1 overflow-hidden">
           {sandboxedHtml ? (
@@ -856,7 +1100,12 @@ export function PluginDockModal({
               title={title}
               sandbox="allow-scripts"
               srcDoc={sandboxedHtml}
-              className="h-[520px] max-h-[calc(85vh-3.5rem)] w-full border-0 bg-transparent"
+              style={iframeHeightStyle}
+              className={
+                isDrawer
+                  ? "h-full w-full border-0 bg-transparent"
+                  : "h-[520px] max-h-[calc(85vh-3.5rem)] w-full border-0 bg-transparent"
+              }
             />
           ) : (
             <div className="px-4 py-6 text-xs text-zenshi-muted">Loading...</div>

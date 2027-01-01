@@ -326,11 +326,117 @@ function buildEngineRouterPayload(routing: RoutingPoolConfig): {
   };
 }
 
-function inferArtifactKindFromPath(filePath: string): ArtifactKind | null {
+const ARTIFACT_NOISE_DIRS = new Set([
+  "node_modules",
+  ".git",
+  ".jj",
+  "scratch",
+  ".system_generated",
+  ".tempmediastorage",
+  "browser_sandbox",
+  "computer_sandbox",
+  "dist",
+  "out",
+  ".next",
+  "build",
+  "target",
+  "__pycache__",
+]);
+
+const ARTIFACT_CODE_EXTS = new Set([
+  ".ts",
+  ".tsx",
+  ".js",
+  ".jsx",
+  ".mjs",
+  ".cjs",
+  ".css",
+  ".scss",
+  ".py",
+  ".rs",
+  ".go",
+  ".java",
+  ".cpp",
+  ".c",
+  ".h",
+  ".json",
+  ".yaml",
+  ".yml",
+  ".toml",
+  ".xml",
+  ".svg",
+  ".csv",
+  ".tsv",
+  ".sql",
+  ".sh",
+  ".ps1",
+  ".txt",
+  ".png",
+  ".jpg",
+  ".jpeg",
+  ".gif",
+  ".webp",
+  ".pdf",
+  ".docx",
+  ".xlsx",
+  ".pptx",
+]);
+
+const ARTIFACT_BINARY_EXTS = new Set([
+  ".png",
+  ".jpg",
+  ".jpeg",
+  ".gif",
+  ".webp",
+  ".pdf",
+  ".docx",
+  ".xlsx",
+  ".pptx",
+]);
+
+const ARTIFACT_WRITE_TOOLS = new Set([
+  "write",
+  "edit",
+  "file_write",
+  "write_file",
+  "edit_file",
+  "apply_patch",
+]);
+
+const MAX_ARTIFACTS_PER_SESSION = 60;
+const MAX_ARTIFACTS_TOTAL = 400;
+
+function retainArtifactsBySession(
+  items: readonly ArtifactSummary[],
+): ArtifactSummary[] {
+  const counts = new Map<string, number>();
+  const kept: ArtifactSummary[] = [];
+  for (const art of items) {
+    const key = art.sessionId ?? "__global__";
+    const cur = counts.get(key) ?? 0;
+    if (cur >= MAX_ARTIFACTS_PER_SESSION) continue;
+    counts.set(key, cur + 1);
+    kept.push(art);
+    if (kept.length >= MAX_ARTIFACTS_TOTAL) break;
+  }
+  return kept;
+}
+
+export function inferArtifactKindFromPath(filePath: string): ArtifactKind | null {
+  const normalized = filePath.replace(/\\/g, "/");
+  const segments = normalized.split("/").filter(Boolean);
+  // Check directory segments (all except basename) for noise directories
+  for (let i = 0; i < segments.length - 1; i += 1) {
+    if (ARTIFACT_NOISE_DIRS.has(segments[i]!.toLowerCase())) {
+      return null;
+    }
+  }
   const ext = path.extname(filePath).toLowerCase();
   if (ext === ".html" || ext === ".htm") return "html";
   if (ext === ".md" || ext === ".markdown") return "markdown";
   if (ext === ".mmd" || ext === ".mermaid") return "mermaid";
+  if (ext === ".diff" || ext === ".patch") return "diff";
+  if (ARTIFACT_CODE_EXTS.has(ext)) return "code";
   return null;
 }
 
@@ -1300,8 +1406,10 @@ class DesktopMainRuntime {
     toolName: string,
     args: Record<string, unknown>,
   ): ArtifactSummary | null {
-    if (toolName !== "write" && toolName !== "edit") return null;
-    const rawPath = typeof args["path"] === "string" ? args["path"] : "";
+    if (!ARTIFACT_WRITE_TOOLS.has(toolName.toLowerCase())) return null;
+    const rawPathCandidate =
+      args["path"] ?? args["file_path"] ?? args["filePath"] ?? args["Path"];
+    const rawPath = typeof rawPathCandidate === "string" ? rawPathCandidate.trim() : "";
     if (!rawPath) return null;
 
     const rec = this.sessions.get(sessionId);
@@ -1309,12 +1417,19 @@ class DesktopMainRuntime {
     const kind = inferArtifactKindFromPath(resolved);
     if (!kind) return null;
 
+    const ext = path.extname(resolved).toLowerCase();
     let content = typeof args["content"] === "string" ? args["content"] : "";
     if (!content && fs.existsSync(resolved)) {
       try {
         const stat = fs.statSync(resolved);
-        if (stat.isFile() && stat.size <= 2 * 1024 * 1024) {
-          content = fs.readFileSync(resolved, "utf8");
+        if (stat.isFile()) {
+          if (ARTIFACT_BINARY_EXTS.has(ext)) {
+            if (stat.size > 0) {
+              content = `[Binary deliverable: ${path.basename(resolved)} (${stat.size} bytes)]`;
+            }
+          } else if (stat.size <= 2 * 1024 * 1024) {
+            content = fs.readFileSync(resolved, "utf8");
+          }
         }
       } catch {
         return null;
@@ -1334,10 +1449,12 @@ class DesktopMainRuntime {
 
     const existingIdx = this.artifacts.findIndex((a) => a.id === artifact.id);
     if (existingIdx >= 0) {
-      this.artifacts[existingIdx] = artifact;
-    } else {
-      this.artifacts.unshift(artifact);
+      this.artifacts.splice(existingIdx, 1);
     }
+    this.artifacts.unshift(artifact);
+    const retained = retainArtifactsBySession(this.artifacts);
+    this.artifacts.length = 0;
+    this.artifacts.push(...retained);
     this.schedulePersistArtifacts();
     this.schedulePersistSessions();
 
@@ -2445,18 +2562,22 @@ class DesktopMainRuntime {
       if (!fs.existsSync(this.artifactsFile)) return;
       const parsed = JSON.parse(fs.readFileSync(this.artifactsFile, "utf8")) as unknown;
       if (Array.isArray(parsed)) {
-        for (const item of parsed.slice(0, 120)) {
+        const loaded: ArtifactSummary[] = [];
+        for (const item of parsed) {
           if (
             typeof item === "object" &&
             item !== null &&
             typeof (item as Record<string, unknown>)["id"] === "string"
           ) {
             const art = item as ArtifactSummary;
-            if (!this.artifacts.some((a) => a.id === art.id)) {
-              this.artifacts.push(art);
+            if (!loaded.some((a) => a.id === art.id) && !this.artifacts.some((a) => a.id === art.id)) {
+              loaded.push(art);
             }
           }
         }
+        const retained = retainArtifactsBySession([...this.artifacts, ...loaded]);
+        this.artifacts.length = 0;
+        this.artifacts.push(...retained);
       }
     } catch {
       // Ignore corrupt artifacts cache cleanly
@@ -2470,7 +2591,8 @@ class DesktopMainRuntime {
     }
     try {
       const tmp = `${this.artifactsFile}.${process.pid}.tmp`;
-      fs.writeFileSync(tmp, `${JSON.stringify(this.artifacts.slice(0, 120), null, 2)}\n`, "utf8");
+      const retained = retainArtifactsBySession(this.artifacts);
+      fs.writeFileSync(tmp, `${JSON.stringify(retained, null, 2)}\n`, "utf8");
       fs.renameSync(tmp, this.artifactsFile);
     } catch {
       // Ignore transient fs race

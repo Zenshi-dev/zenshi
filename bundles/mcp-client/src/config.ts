@@ -73,17 +73,37 @@ export function parseMcpConfigJson(
       timeoutMs = timeoutRaw;
     }
 
+    const rawType = rawEntry["type"];
+    if (
+      rawType !== undefined &&
+      rawType !== "http" &&
+      rawType !== "streamable-http" &&
+      rawType !== "sse" &&
+      rawType !== "stdio"
+    ) {
+      // Ignore benign transport type metadata; only warn/error if non-string
+      if (typeof rawType !== "string") {
+        throw new Error(`mcpServers["${serverName}"].type must be a string when provided.`);
+      }
+    }
+
     const hasCommand = typeof rawEntry["command"] === "string" && rawEntry["command"].trim().length > 0;
-    const hasUrl = typeof rawEntry["url"] === "string" && rawEntry["url"].trim().length > 0;
+    const rawUrl =
+      typeof rawEntry["url"] === "string" && rawEntry["url"].trim().length > 0
+        ? rawEntry["url"]
+        : typeof rawEntry["serverUrl"] === "string" && rawEntry["serverUrl"].trim().length > 0
+          ? rawEntry["serverUrl"]
+          : undefined;
+    const hasUrl = rawUrl !== undefined;
 
     if (hasCommand && hasUrl) {
       throw new Error(
-        `mcpServers["${serverName}"] cannot declare both "command" (stdio) and "url" (http).`,
+        `mcpServers["${serverName}"] cannot declare both "command" (stdio) and "url"/"serverUrl" (http).`,
       );
     }
     if (!hasCommand && !hasUrl) {
       throw new Error(
-        `mcpServers["${serverName}"] must declare either "command" (stdio) or "url" (http).`,
+        `mcpServers["${serverName}"] must declare either "command" (stdio) or "url"/"serverUrl" (http).`,
       );
     }
 
@@ -114,7 +134,7 @@ export function parseMcpConfigJson(
         ...(timeoutMs !== undefined ? { timeoutMs } : {}),
       };
     } else {
-      const url = interpolateEnv(rawEntry["url"] as string, env);
+      const url = interpolateEnv(rawUrl as string, env);
       // Validate URL
       try {
         const parsedUrl = new URL(url);

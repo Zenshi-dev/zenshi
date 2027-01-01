@@ -1,5 +1,9 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { MascotCompanionStyle, ReasoningEffort } from "../../../shared/contracts.js";
+import type {
+  MascotCompanionStyle,
+  PluginMascotContract,
+  ReasoningEffort,
+} from "../../../shared/contracts.js";
 
 /**
  * Zenshi Exclusive Composer-Roof Pixel Monster Mascot Rig:
@@ -76,6 +80,7 @@ interface RawCell {
 
 export interface ComposerMascotRigProps {
   readonly styleMode: MascotCompanionStyle;
+  readonly pluginMascots?: readonly PluginMascotContract[];
   readonly isStreaming: boolean;
   readonly isThinking?: boolean;
   readonly hasError?: boolean;
@@ -217,7 +222,7 @@ interface PaletteVars {
   readonly blush: string;
 }
 
-function getCoatVars(styleMode: Exclude<MascotCompanionStyle, "off">): PaletteVars {
+function getCoatVars(styleMode: "obsidian" | "cobalt"): PaletteVars {
   if (styleMode === "cobalt") {
     return {
       body: "var(--zenshi-spirit-cobalt-body)",
@@ -655,8 +660,111 @@ function buildHabitatPropRects(hour: number, tick: number): readonly MascotPixel
   return mergeCellsToRects(cells);
 }
 
+function PluginSpriteSheetRenderer({
+  mascot,
+  pose,
+  reducedMotion,
+}: {
+  readonly mascot: PluginMascotContract;
+  readonly pose: MascotPoseId;
+  readonly reducedMotion: boolean;
+}) {
+  const poseSpec = useMemo(() => {
+    return (
+      mascot.poses[pose] ??
+      mascot.poses["idle"] ??
+      Object.values(mascot.poses)[0] ?? { frames: [] }
+    );
+  }, [mascot.poses, pose]);
+
+  const frames = poseSpec.frames;
+  const fps = Math.max(1, Math.min(30, poseSpec.fps ?? mascot.defaultFps ?? 6));
+  const loop = poseSpec.loop !== false;
+  const [frameIdx, setFrameIdx] = useState(0);
+
+  useEffect(() => {
+    setFrameIdx(0);
+  }, [pose, mascot.id]);
+
+  useEffect(() => {
+    if (reducedMotion || frames.length <= 1) return;
+    const intervalMs = Math.max(33, Math.round(1000 / fps));
+    const timer = setInterval(() => {
+      setFrameIdx((prev) => {
+        const next = prev + 1;
+        if (next < frames.length) return next;
+        return loop ? 0 : frames.length - 1;
+      });
+    }, intervalMs);
+    return () => clearInterval(timer);
+  }, [reducedMotion, frames.length, fps, loop]);
+
+  const width = mascot.width ?? mascot.frameWidth ?? 64;
+  const height = mascot.height ?? mascot.frameHeight ?? 54;
+
+  if (reducedMotion && mascot.staticFrame) {
+    return (
+      <img
+        src={mascot.staticFrame}
+        alt={mascot.name}
+        draggable={false}
+        data-testid="zenshi-plugin-mascot-static"
+        style={{ width: `${width}px`, height: `${height}px`, imageRendering: "pixelated" }}
+        className="pointer-events-none select-none object-contain"
+      />
+    );
+  }
+
+  const currentFrame = frames[Math.min(frameIdx, Math.max(0, frames.length - 1))];
+
+  if (mascot.spriteSheet && mascot.frameWidth && mascot.frameHeight) {
+    let col = frameIdx;
+    let row = 0;
+    if (typeof currentFrame === "string" && currentFrame.includes(",")) {
+      const [cStr, rStr] = currentFrame.split(",");
+      const c = Number.parseInt(cStr ?? "0", 10);
+      const r = Number.parseInt(rStr ?? "0", 10);
+      if (Number.isFinite(c)) col = c;
+      if (Number.isFinite(r)) row = r;
+    } else if (typeof currentFrame === "string" && /^\d+$/.test(currentFrame)) {
+      col = Number.parseInt(currentFrame, 10);
+    }
+    return (
+      <div
+        role="img"
+        aria-label={mascot.name}
+        data-testid="zenshi-plugin-mascot-sheet"
+        style={{
+          width: `${mascot.frameWidth}px`,
+          height: `${mascot.frameHeight}px`,
+          backgroundImage: `url("${mascot.spriteSheet.replace(/"/g, '\\"')}")`,
+          backgroundRepeat: "no-repeat",
+          backgroundPosition: `${-col * mascot.frameWidth}px ${-row * mascot.frameHeight}px`,
+          imageRendering: "pixelated",
+        }}
+        className="pointer-events-none select-none"
+      />
+    );
+  }
+
+  const src = currentFrame ?? mascot.staticFrame;
+  if (!src) return null;
+
+  return (
+    <img
+      src={src}
+      alt={mascot.name}
+      draggable={false}
+      data-testid="zenshi-plugin-mascot-frame"
+      style={{ width: `${width}px`, height: `${height}px`, imageRendering: "pixelated" }}
+      className="pointer-events-none select-none object-contain"
+    />
+  );
+}
+
 export const ComposerMascotRig = memo(function ComposerMascotRig({
   styleMode,
+  pluginMascots = [],
   isStreaming,
   isThinking = false,
   hasError = false,
@@ -934,7 +1042,17 @@ export const ComposerMascotRig = memo(function ComposerMascotRig({
     return "center";
   }, [activePose, reducedMotion, tick, isInputFocused, draftText.length, caretRatio, pointerGaze]);
 
-  const coat = useMemo(() => getCoatVars(styleMode), [styleMode]);
+  const activePluginMascot = useMemo(() => {
+    if (!styleMode.startsWith("plugin:")) return null;
+    const key = styleMode.slice("plugin:".length);
+    return (
+      pluginMascots.find((m) => m.id === key || `plugin:${m.id}` === styleMode) ?? null
+    );
+  }, [pluginMascots, styleMode]);
+
+  const builtinCoatMode: "obsidian" | "cobalt" =
+    styleMode === "cobalt" ? "cobalt" : "obsidian";
+  const coat = useMemo(() => getCoatVars(builtinCoatMode), [builtinCoatMode]);
   const spriteRects = useMemo(
     () =>
       buildStarflowerSpiritFrame({
@@ -1077,7 +1195,13 @@ export const ComposerMascotRig = memo(function ComposerMascotRig({
         type="button"
         tabIndex={-1}
         data-testid="zenshi-composer-mascot"
-        aria-label={styleMode === "cobalt" ? "Shi" : "Zen"}
+        aria-label={
+          activePluginMascot
+            ? activePluginMascot.name
+            : styleMode === "cobalt"
+              ? "Shi"
+              : "Zen"
+        }
         onClick={handleMascotClick}
         onContextMenu={handleContextMenu}
         onPointerDown={(e) => {
@@ -1147,24 +1271,32 @@ export const ComposerMascotRig = memo(function ComposerMascotRig({
           />
         ) : null}
 
-        <svg
-          viewBox="0 0 28 18"
-          width="84"
-          height="54"
-          shapeRendering="crispEdges"
-          className="overflow-visible"
-        >
-          {spriteRects.map((r, idx) => (
-            <rect
-              key={idx}
-              x={r.x}
-              y={r.y}
-              width={r.width}
-              height={r.height}
-              fill={r.fill}
-            />
-          ))}
-        </svg>
+        {activePluginMascot ? (
+          <PluginSpriteSheetRenderer
+            mascot={activePluginMascot}
+            pose={activePose}
+            reducedMotion={reducedMotion}
+          />
+        ) : (
+          <svg
+            viewBox="0 0 28 18"
+            width="84"
+            height="54"
+            shapeRendering="crispEdges"
+            className="overflow-visible"
+          >
+            {spriteRects.map((r, idx) => (
+              <rect
+                key={idx}
+                x={r.x}
+                y={r.y}
+                width={r.width}
+                height={r.height}
+                fill={r.fill}
+              />
+            ))}
+          </svg>
+        )}
       </button>
     </div>
   );

@@ -26,6 +26,9 @@ import {
   PendingQuestionRequest,
   PendingToolApprovalItem,
   PluginCatalogItem,
+  type PluginMascotContract,
+  type PluginUiSlotContract,
+  type PluginUiToastContract,
   ProjectWorkspace,
   ReasoningEffort,
   ResolvedTheme,
@@ -63,7 +66,11 @@ import {
 import { playApprovalNeededCue, playCompletionCue } from "./lib/sound-cues.js";
 import { applyStudioThemeToRoot } from "../shared/theme-presets.js";
 import { ChatCanvas } from "./components/chat/ChatCanvas.js";
-import { PluginDockModal } from "./components/sidebar/PluginSettingsPanel.js";
+import {
+  PluginDockModal,
+  type PluginDockModalDraftDirective,
+  type PluginDockModalToastEvent,
+} from "./components/sidebar/PluginSettingsPanel.js";
 import { RevertConfirmModal } from "./components/chat/RevertConfirmModal.js";
 import { SessionProgressBar } from "./components/chat/SessionProgressBar.js";
 import {
@@ -239,8 +246,15 @@ export function App({ client: injectedClient }: AppProps = {}) {
     readonly pluginId: string;
     readonly title: string;
     readonly html: string;
+    readonly panelId?: string;
+    readonly width?: number;
+    readonly height?: number;
+    readonly placement?: "modal" | "popover" | "drawer-right" | "composer-above";
+    readonly closable?: boolean;
   } | null>(null);
   const composerActionPluginMapRef = useRef<Map<string, string>>(new Map());
+  const [pluginSlots, setPluginSlots] = useState<readonly PluginUiSlotContract[]>([]);
+  const [pluginMascots, setPluginMascots] = useState<readonly PluginMascotContract[]>([]);
   const [gitStatus, setGitStatus] = useState<WorkspaceGitStatus | null>(null);
   const [routeTraces, setRouteTraces] = useState<readonly RouteTraceRecord[]>([]);
   const [browserState, setBrowserState] = useState<BrowserSnapshotState | null>(null);
@@ -359,7 +373,14 @@ export function App({ client: injectedClient }: AppProps = {}) {
   const [contextCandidates, setContextCandidates] = useState<
     readonly ContextMentionCandidate[]
   >([]);
-  const [statusNotice, setStatusNotice] = useState<string | null>(null);
+  interface ToastItem {
+    readonly id: string;
+    readonly message: string;
+    readonly status: "info" | "success" | "warning" | "error" | "loading";
+    readonly dismissible: boolean;
+  }
+  const [toasts, setToasts] = useState<readonly ToastItem[]>([]);
+  const toastTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
   const [splitPane, setSplitPane] = useState<{
     readonly sessionId: string;
     readonly direction: SplitDirection;
@@ -428,15 +449,131 @@ export function App({ client: injectedClient }: AppProps = {}) {
     });
   }, [navIndex]);
 
-  const showNotice = useCallback((message: string) => {
-    setStatusNotice(message);
+  const dismissToast = useCallback((id: string) => {
+    const existingTimer = toastTimersRef.current.get(id);
+    if (existingTimer) {
+      clearTimeout(existingTimer);
+      toastTimersRef.current.delete(id);
+    }
+    setToasts((prev) => prev.filter((item) => item.id !== id));
   }, []);
 
+  const showToast = useCallback(
+    (input: {
+      readonly id?: string;
+      readonly message: string;
+      readonly status?: "info" | "success" | "warning" | "error" | "loading";
+      readonly durationMs?: number;
+      readonly dismissible?: boolean;
+    }) => {
+      const id = input.id?.trim() || `toast-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+      const status = input.status ?? "info";
+      const dismissible = input.dismissible !== false;
+      const existingTimer = toastTimersRef.current.get(id);
+      if (existingTimer) {
+        clearTimeout(existingTimer);
+        toastTimersRef.current.delete(id);
+      }
+      setToasts((prev) => {
+        const nextItem: ToastItem = { id, message: input.message, status, dismissible };
+        const idx = prev.findIndex((item) => item.id === id);
+        if (idx >= 0) {
+          const copy = prev.slice();
+          copy[idx] = nextItem;
+          return copy;
+        }
+        return [...prev.slice(-4), nextItem];
+      });
+      const defaultDuration = status === "loading" ? 0 : 2800;
+      const durationMs = input.durationMs !== undefined ? input.durationMs : defaultDuration;
+      if (durationMs > 0) {
+        const timer = setTimeout(() => {
+          toastTimersRef.current.delete(id);
+          setToasts((prev) => prev.filter((item) => item.id !== id));
+        }, durationMs);
+        toastTimersRef.current.set(id, timer);
+      }
+      return id;
+    },
+    [],
+  );
+
+  const handlePluginToast = useCallback(
+    (ev: PluginDockModalToastEvent | PluginUiToastContract) => {
+      if ("action" in ev) {
+        if (ev.action === "dismiss") {
+          if (ev.id) dismissToast(ev.id);
+          return;
+        }
+        if (ev.message) {
+          showToast({
+            ...(ev.id ? { id: ev.id } : {}),
+            message: ev.message,
+            ...(ev.status ? { status: ev.status } : {}),
+            ...(ev.durationMs !== undefined ? { durationMs: ev.durationMs } : {}),
+            ...(ev.dismissible !== undefined ? { dismissible: ev.dismissible } : {}),
+          });
+        }
+        return;
+      }
+      showToast({
+        id: ev.id,
+        message: ev.message,
+        ...(ev.status ? { status: ev.status } : {}),
+        ...(ev.durationMs !== undefined ? { durationMs: ev.durationMs } : {}),
+        ...(ev.dismissible !== undefined ? { dismissible: ev.dismissible } : {}),
+      });
+    },
+    [dismissToast, showToast],
+  );
+
+  const showNotice = useCallback(
+    (message: string) => {
+      showToast({ message, status: "info", durationMs: 2600 });
+    },
+    [showToast],
+  );
+
   useEffect(() => {
-    if (!statusNotice) return;
-    const timer = setTimeout(() => setStatusNotice(null), 2600);
-    return () => clearTimeout(timer);
-  }, [statusNotice]);
+    return () => {
+      for (const timer of toastTimersRef.current.values()) {
+        clearTimeout(timer);
+      }
+      toastTimersRef.current.clear();
+    };
+  }, []);
+
+  const handleCloseSettings = useCallback(() => {
+    setSettingsModalOpen(false);
+  }, []);
+
+  // Load declarative plugin UI slots & custom plugin mascots whenever plugins or active session change
+  useEffect(() => {
+    let cancelled = false;
+    void client
+      .invoke("plugins.listComposerActions", {
+        ...(activeSessionId ? { sessionId: activeSessionId } : {}),
+      })
+      .then((res) => {
+        if (cancelled) return;
+        const nextMap = new Map<string, string>();
+        for (const act of res.actions) {
+          nextMap.set(act.id, act.pluginId);
+        }
+        composerActionPluginMapRef.current = nextMap;
+        setPluginSlots(res.slots ?? []);
+        setPluginMascots(res.mascots ?? []);
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setPluginSlots([]);
+          setPluginMascots([]);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeSessionId, client, plugins]);
 
   // Pause background CSS shimmer & halo animations when window loses OS focus
   useEffect(() => {
@@ -2054,8 +2191,45 @@ export function App({ client: injectedClient }: AppProps = {}) {
     setAuxPaneOpen(true);
   }, []);
 
+  const handleOpenInBrowser = useCallback(
+    (rawPath: string) => {
+      const trimmed = rawPath.trim();
+      if (!trimmed) return;
+      let targetUrl = trimmed;
+      if (!/^(?:https?|file):\/\//i.test(trimmed)) {
+        const rootDir = (
+          activeProject?.path ??
+          activeSessionRef.current?.summary.cwd ??
+          ""
+        )
+          .replace(/\\/g, "/")
+          .replace(/\/+$/, "");
+        let absPath = trimmed.replace(/\\/g, "/");
+        const isAbsolute = /^[A-Za-z]:\//.test(absPath) || absPath.startsWith("/");
+        if (!isAbsolute && rootDir) {
+          absPath = `${rootDir}/${absPath.replace(/^\.\//, "")}`;
+        }
+        const encoded = absPath
+          .split("/")
+          .map((seg, idx) =>
+            idx === 0 && /^[A-Za-z]:$/.test(seg) ? seg : encodeURIComponent(seg),
+          )
+          .join("/");
+        targetUrl = encoded.startsWith("/") ? `file://${encoded}` : `file:///${encoded}`;
+      }
+      setActiveSection("chat");
+      setAuxPaneTab("browser");
+      setAuxPaneOpen(true);
+      void client
+        .invoke("browser.act", { action: "navigate", url: targetUrl })
+        .then((snap) => setBrowserState(snap))
+        .catch(() => {});
+    },
+    [activeProject?.path, client],
+  );
+
   const handleOpenWorkspaceFile = useCallback(
-    (rawPath: string, line = 1) => {
+    (rawPath: string, line?: number) => {
       let cleanPath = rawPath.trim().replace(/^file:\/\/\/?/i, "");
       const rootDir = (activeProject?.path ?? activeSessionRef.current?.summary.cwd ?? "").replace(
         /\\/g,
@@ -2067,12 +2241,16 @@ export function App({ client: injectedClient }: AppProps = {}) {
       } else {
         cleanPath = normClean.replace(/^\.\//, "");
       }
+      if (line === undefined && /\.html?$/i.test(cleanPath)) {
+        handleOpenInBrowser(rawPath);
+        return;
+      }
       setActiveSection("chat");
-      setRequestedEditorFile({ path: cleanPath, line: Math.max(1, line), nonce: Date.now() });
+      setRequestedEditorFile({ path: cleanPath, line: Math.max(1, line ?? 1), nonce: Date.now() });
       setAuxPaneTab("editor");
       setAuxPaneOpen(true);
     },
-    [activeProject?.path],
+    [activeProject?.path, handleOpenInBrowser],
   );
 
   const handleReadWorkspaceFile = useCallback(
@@ -3288,6 +3466,7 @@ export function App({ client: injectedClient }: AppProps = {}) {
           <Sidebar
             open={sidebarOpen}
             widthPx={isCompactSidebar ? Math.min(264, Math.max(220, viewportWidth - 48)) : sidebarWidth}
+            isDraggingSash={draggingSidebarSash}
             projects={projects}
             activeProjectId={activeProjectId}
             sessions={sessions}
@@ -3960,6 +4139,8 @@ export function App({ client: injectedClient }: AppProps = {}) {
                     ...(activeSessionId ? { sessionId: activeSessionId } : {}),
                   })
                 }
+                pluginSlots={pluginSlots}
+                pluginMascots={pluginMascots}
                 onListComposerActions={() =>
                   client
                     .invoke("plugins.listComposerActions", {
@@ -3971,6 +4152,8 @@ export function App({ client: injectedClient }: AppProps = {}) {
                         nextMap.set(act.id, act.pluginId);
                       }
                       composerActionPluginMapRef.current = nextMap;
+                      setPluginSlots(res.slots ?? []);
+                      setPluginMascots(res.mascots ?? []);
                       return res.actions;
                     })
                 }
@@ -3980,10 +4163,14 @@ export function App({ client: injectedClient }: AppProps = {}) {
                     actionId,
                     draft,
                   });
-                  if (res.notice) {
+                  if (res.toast) {
+                    handlePluginToast(res.toast);
+                  } else if (res.notice) {
                     showNotice(res.notice);
                   }
-                  if (res.action === "openPanel" && res.html) {
+                  if (res.action === "closePanel") {
+                    setPluginPanelModal(null);
+                  } else if (res.action === "openPanel" && res.html) {
                     const pluginId =
                       composerActionPluginMapRef.current.get(actionId) ??
                       (actionId.includes(":") ? actionId.split(":")[0]! : actionId);
@@ -3991,6 +4178,11 @@ export function App({ client: injectedClient }: AppProps = {}) {
                       pluginId,
                       title: res.title || actionId,
                       html: res.html,
+                      ...(res.panelId ? { panelId: res.panelId } : {}),
+                      ...(res.width !== undefined ? { width: res.width } : {}),
+                      ...(res.height !== undefined ? { height: res.height } : {}),
+                      ...(res.placement ? { placement: res.placement } : {}),
+                      ...(res.closable !== undefined ? { closable: res.closable } : {}),
                     });
                   }
                   return res;
@@ -4099,6 +4291,10 @@ export function App({ client: injectedClient }: AppProps = {}) {
                 setAuxPaneOpen(true);
                 pushNavEntry({ section: "chat", sessionId: activeSessionId });
               }}
+              onOpenMcpSettings={() => {
+                setSettingsTab("mcp-servers");
+                setSettingsModalOpen(true);
+              }}
               onPluginUpserted={(saved) => {
                 setPlugins((prev) => [saved, ...prev.filter((p) => p.id !== saved.id)]);
                 showNotice(tApp("notice.savedItem", { name: saved.name }));
@@ -4159,13 +4355,15 @@ export function App({ client: injectedClient }: AppProps = {}) {
           )}
           </main>
 
-          {/* Right Unified-Sheet Omnibox Launcher & Auxiliary Pane */}
-          {auxPaneOpen && activeSection === "chat" ? (
+          {/* Right Unified-Sheet Omnibox Launcher & Auxiliary Pane (kept mounted in chat for smooth slide) */}
+          {activeSection === "chat" ? (
             <Suspense fallback={null}>
               <LazyAuxPane
                 open={auxPaneOpen && activeSection === "chat"}
-            compactOverlay={isCompactAux}
-            activeTab={auxPaneTab}
+                compactOverlay={isCompactAux}
+                isDraggingSash={draggingSidebarSash}
+                onOpenInBrowser={handleOpenInBrowser}
+                activeTab={auxPaneTab}
             onTabChange={setAuxPaneTab}
             onClose={() => setAuxPaneOpen(false)}
             widthPx={auxPaneWidth}
@@ -4294,6 +4492,7 @@ export function App({ client: injectedClient }: AppProps = {}) {
         sessions={sessions}
         initialRouteTraces={routeTraces}
         plugins={plugins}
+        pluginMascots={pluginMascots}
         activeTab={settingsTab}
         onTabChange={setSettingsTab}
         onSettingsChange={(next) => {
@@ -4319,7 +4518,7 @@ export function App({ client: injectedClient }: AppProps = {}) {
             return next;
           });
         }}
-        onClose={() => setSettingsModalOpen(false)}
+        onClose={handleCloseSettings}
       />
         </Suspense>
       ) : null}
@@ -4391,16 +4590,182 @@ export function App({ client: injectedClient }: AppProps = {}) {
         </Suspense>
       ) : null}
 
-      {/* Lightweight Toast Status Banner */}
-      {statusNotice ? (
+      {/* Declarative Plugin Slot Strip: titlebar.right */}
+      {(() => {
+        const titlebarSlots = pluginSlots
+          .filter((s) => s.slot === "titlebar.right")
+          .slice()
+          .sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
+        if (titlebarSlots.length === 0) return null;
+        return (
+          <div
+            data-testid="plugin-slot-titlebar-right"
+            className="fixed top-1.5 right-36 z-30 flex items-center gap-1"
+          >
+            {titlebarSlots.map((slot) => (
+              <button
+                key={`${slot.pluginId}:${slot.id}`}
+                type="button"
+                title={slot.tooltip ?? slot.label}
+                onClick={() => {
+                  if (!slot.actionId) return;
+                  const curText = activeSessionId
+                    ? getThreadDraft(threadDrafts, activeSessionId).text
+                    : "";
+                  void client
+                    .invoke("plugins.invokeComposerAction", {
+                      ...(activeSessionId ? { sessionId: activeSessionId } : {}),
+                      actionId: slot.actionId,
+                      draft: {
+                        text: curText,
+                        selectionStart: curText.length,
+                        selectionEnd: curText.length,
+                        selectedText: "",
+                      },
+                    })
+                    .then((res) => {
+                      if (res.toast) handlePluginToast(res.toast);
+                      else if (res.notice) showNotice(res.notice);
+                      if (res.action === "closePanel") {
+                        setPluginPanelModal(null);
+                      } else if (res.action === "openPanel" && res.html) {
+                        setPluginPanelModal({
+                          pluginId: slot.pluginId,
+                          title: res.title || slot.label,
+                          html: res.html,
+                          ...(res.panelId ? { panelId: res.panelId } : {}),
+                          ...(res.width !== undefined ? { width: res.width } : {}),
+                          ...(res.height !== undefined ? { height: res.height } : {}),
+                          ...(res.placement ? { placement: res.placement } : {}),
+                          ...(res.closable !== undefined ? { closable: res.closable } : {}),
+                        });
+                      } else if (
+                        activeSessionId &&
+                        typeof res.text === "string" &&
+                        (res.action === "insert" ||
+                          res.action === "replaceAll" ||
+                          res.action === "replaceSelection")
+                      ) {
+                        const nextText =
+                          res.action === "insert" ? `${curText}${res.text}` : res.text;
+                        setThreadDrafts((prev) =>
+                          updateThreadDraft(prev, activeSessionId, nextText),
+                        );
+                      }
+                    })
+                    .catch(() => {});
+                }}
+                className="inline-flex h-7 items-center gap-1 rounded-md border border-zenshi-border bg-zenshi-card px-2 text-xs text-zenshi-fg-secondary outline-none transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none"
+              >
+                <span>{slot.label}</span>
+              </button>
+            ))}
+          </div>
+        );
+      })()}
+
+      {/* Declarative Plugin Slot Strip: statusbar.right */}
+      {(() => {
+        const statusSlots = pluginSlots
+          .filter((s) => s.slot === "statusbar.right")
+          .slice()
+          .sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
+        if (statusSlots.length === 0) return null;
+        return (
+          <div
+            data-testid="plugin-slot-statusbar-right"
+            className="fixed right-4 bottom-12 z-30 flex items-center gap-1.5"
+          >
+            {statusSlots.map((slot) => (
+              <button
+                key={`${slot.pluginId}:${slot.id}`}
+                type="button"
+                title={slot.tooltip ?? slot.label}
+                onClick={() => {
+                  if (!slot.actionId) return;
+                  const curText = activeSessionId
+                    ? getThreadDraft(threadDrafts, activeSessionId).text
+                    : "";
+                  void client
+                    .invoke("plugins.invokeComposerAction", {
+                      ...(activeSessionId ? { sessionId: activeSessionId } : {}),
+                      actionId: slot.actionId,
+                      draft: {
+                        text: curText,
+                        selectionStart: curText.length,
+                        selectionEnd: curText.length,
+                        selectedText: "",
+                      },
+                    })
+                    .then((res) => {
+                      if (res.toast) handlePluginToast(res.toast);
+                      else if (res.notice) showNotice(res.notice);
+                      if (res.action === "closePanel") {
+                        setPluginPanelModal(null);
+                      } else if (res.action === "openPanel" && res.html) {
+                        setPluginPanelModal({
+                          pluginId: slot.pluginId,
+                          title: res.title || slot.label,
+                          html: res.html,
+                          ...(res.panelId ? { panelId: res.panelId } : {}),
+                          ...(res.width !== undefined ? { width: res.width } : {}),
+                          ...(res.height !== undefined ? { height: res.height } : {}),
+                          ...(res.placement ? { placement: res.placement } : {}),
+                          ...(res.closable !== undefined ? { closable: res.closable } : {}),
+                        });
+                      }
+                    })
+                    .catch(() => {});
+                }}
+                className="inline-flex h-6 items-center gap-1 rounded-full border border-zenshi-border bg-zenshi-card px-2.5 text-[11px] text-zenshi-fg-secondary outline-none transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none"
+                style={{ boxShadow: "var(--zenshi-shadow-sm)" }}
+              >
+                <span>{slot.label}</span>
+              </button>
+            ))}
+          </div>
+        );
+      })()}
+
+      {/* Keyed Toast Notification Queue */}
+      {toasts.length > 0 ? (
         <div
-          role="status"
           aria-live="polite"
-          data-testid="toast-notification"
-          className="fixed right-4 bottom-4 z-50 rounded-md border border-zenshi-border-strong bg-zenshi-card px-3 py-2 text-xs text-zenshi-fg"
-          style={{ boxShadow: "var(--zenshi-shadow-md)" }}
+          data-testid="toast-queue"
+          className="fixed right-4 bottom-4 z-50 flex max-w-sm flex-col items-end gap-2"
         >
-          {statusNotice}
+          {toasts.map((toast) => {
+            const accentClass =
+              toast.status === "success"
+                ? "border-zenshi-success/40 text-zenshi-fg"
+                : toast.status === "warning"
+                  ? "border-zenshi-warning/40 text-zenshi-fg"
+                  : toast.status === "error"
+                    ? "border-zenshi-danger/40 text-zenshi-danger"
+                    : "border-zenshi-border-strong text-zenshi-fg";
+            return (
+              <div
+                key={toast.id}
+                role="status"
+                data-testid="toast-notification"
+                data-toast-status={toast.status}
+                className={`flex items-center gap-2 rounded-md border bg-zenshi-card px-3 py-2 text-xs ${accentClass}`}
+                style={{ boxShadow: "var(--zenshi-shadow-md)" }}
+              >
+                <span className="min-w-0 flex-1 break-words">{toast.message}</span>
+                {toast.dismissible ? (
+                  <button
+                    type="button"
+                    onClick={() => dismissToast(toast.id)}
+                    aria-label="Dismiss notification"
+                    className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-zenshi-muted outline-none hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--zenshi-focus-ring)]"
+                  >
+                    <X className="h-3 w-3" aria-hidden="true" />
+                  </button>
+                ) : null}
+              </div>
+            );
+          })}
         </div>
       ) : null}
       <RevertConfirmModal
@@ -4423,6 +4788,11 @@ export function App({ client: injectedClient }: AppProps = {}) {
         pluginId={pluginPanelModal?.pluginId ?? ""}
         title={pluginPanelModal?.title ?? ""}
         html={pluginPanelModal?.html ?? ""}
+        {...(pluginPanelModal?.panelId ? { panelId: pluginPanelModal.panelId } : {})}
+        {...(pluginPanelModal?.width !== undefined ? { width: pluginPanelModal.width } : {})}
+        {...(pluginPanelModal?.height !== undefined ? { height: pluginPanelModal.height } : {})}
+        {...(pluginPanelModal?.placement ? { placement: pluginPanelModal.placement } : {})}
+        {...(pluginPanelModal?.closable !== undefined ? { closable: pluginPanelModal.closable } : {})}
         sessionId={activeSessionId}
         providers={(settings?.routing.endpoints ?? []).map((ep) => ({
           id: ep.id,
@@ -4433,6 +4803,53 @@ export function App({ client: injectedClient }: AppProps = {}) {
           enabled: ep.enabled !== false,
         }))}
         client={client}
+        onGetDraft={() => {
+          const text = activeSessionId
+            ? getThreadDraft(threadDrafts, activeSessionId).text
+            : "";
+          return {
+            text,
+            selectionStart: text.length,
+            selectionEnd: text.length,
+            selectedText: "",
+            ...(activeSessionId ? { sessionId: activeSessionId } : {}),
+          };
+        }}
+        onApplyDraft={(directive: PluginDockModalDraftDirective) => {
+          if (directive.notice) {
+            showNotice(directive.notice);
+          }
+          if (directive.action === "closePanel") {
+            setPluginPanelModal(null);
+            return { applied: true };
+          }
+          if (
+            directive.expectedSessionId &&
+            activeSessionId &&
+            directive.expectedSessionId !== activeSessionId
+          ) {
+            return { applied: false, reason: "session_mismatch" };
+          }
+          if (!activeSessionId) {
+            return { applied: false, reason: "no_active_session" };
+          }
+          if (
+            typeof directive.text === "string" &&
+            (directive.action === "insert" ||
+              directive.action === "replaceAll" ||
+              directive.action === "replaceSelection")
+          ) {
+            setThreadDrafts((prev) => {
+              const cur = getThreadDraft(prev, activeSessionId);
+              const nextText =
+                directive.action === "insert" ? `${cur.text}${directive.text}` : directive.text!;
+              return updateThreadDraft(prev, activeSessionId, nextText);
+            });
+            return { applied: true };
+          }
+          return { applied: false, reason: "noop" };
+        }}
+        onToast={handlePluginToast}
         onClose={() => setPluginPanelModal(null)}
       />
       <TooltipLayer />

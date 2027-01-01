@@ -827,11 +827,11 @@ export function CommandPalette(props: CommandPaletteProps) {
         data-testid="command-palette"
         data-state={presence.state}
         onKeyDown={handleKeyDown}
-        className="zenshi-dialog flex max-h-[540px] w-full max-w-xl flex-col overflow-hidden rounded-lg border border-zenshi-border-strong bg-zenshi-card text-zenshi-fg"
+        className="zenshi-dialog flex max-h-[540px] w-[640px] max-w-[calc(100vw-32px)] flex-col overflow-hidden rounded-lg border border-zenshi-border-strong bg-zenshi-card text-zenshi-fg"
         style={{ boxShadow: "var(--zenshi-shadow-md)" }}
       >
         {/* Search Input Row */}
-        <div className="flex items-center gap-2 border-b border-zenshi-border px-3 py-2.5">
+        <div className="flex shrink-0 items-center gap-2 border-b border-zenshi-border px-3 py-2.5">
           <Search className="h-4 w-4 shrink-0 text-zenshi-muted" />
           <input
             ref={inputRef}
@@ -863,29 +863,40 @@ export function CommandPalette(props: CommandPaletteProps) {
         </div>
 
         {/* Category Filter Strip */}
-        <div className="flex items-center gap-1 overflow-x-auto border-b border-zenshi-border px-3 py-1.5">
-          {FILTER_TAB_IDS.map((id) => {
-            const tab = {
-              id,
-              label: id === "all" ? t("palette.catAll") : categoryLabels[id],
-            };
-            const selected = categoryFilter === tab.id;
-            return (
-              <button
-                key={tab.id}
-                type="button"
-                onClick={() => setCategoryFilter(tab.id)}
-                className={`shrink-0 rounded px-2 py-1 text-[11px] font-medium transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none ${
-                  selected
-                    ? "bg-[var(--zenshi-fill-muted)] text-zenshi-fg"
-                    : "text-zenshi-muted hover:text-zenshi-fg"
-                }`}
-              >
-                {tab.label}
-              </button>
-            );
-          })}
-          <span className="ml-auto shrink-0 font-mono text-[11px] tabular-nums text-zenshi-muted">
+        <div
+          data-testid="command-palette-filter-bar"
+          className="flex shrink-0 items-center justify-between gap-2 border-b border-zenshi-border px-3 py-1.5"
+        >
+          <div
+            data-testid="command-palette-filter-tabs"
+            className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto"
+          >
+            {FILTER_TAB_IDS.map((id) => {
+              const tab = {
+                id,
+                label: id === "all" ? t("palette.catAll") : categoryLabels[id],
+              };
+              const selected = categoryFilter === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setCategoryFilter(tab.id)}
+                  className={`shrink-0 rounded px-2 py-1 text-[11px] font-medium outline-none transition-colors duration-150 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none ${
+                    selected
+                      ? "bg-[var(--zenshi-fill-muted)] text-zenshi-fg"
+                      : "text-zenshi-muted hover:text-zenshi-fg"
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              );
+            })}
+          </div>
+          <span
+            data-testid="command-palette-result-count"
+            className="shrink-0 pl-2 font-mono text-[11px] tabular-nums text-zenshi-muted"
+          >
             {rankedItems.length}
           </span>
         </div>
@@ -969,7 +980,7 @@ export function CommandPalette(props: CommandPaletteProps) {
         </div>
 
         {/* Footer Keyboard Hints */}
-        <footer className="flex items-center justify-between border-t border-zenshi-border px-3 py-1.5 text-[11px] text-zenshi-muted">
+        <footer className="flex shrink-0 items-center justify-between border-t border-zenshi-border px-3 py-1.5 text-[11px] text-zenshi-muted">
           <div className="flex items-center gap-3">
             <span className="inline-flex items-center gap-1">
               <kbd className="zenshi-kbd">↑</kbd>

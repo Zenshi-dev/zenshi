@@ -359,11 +359,42 @@ export interface PluginLlmFacade {
   complete(options: PluginLlmCompleteOptions): Promise<PluginLlmCompleteResult>;
 }
 
+export type PluginUiToastStatus = "info" | "success" | "warning" | "error" | "loading";
+
+export interface PluginUiToastDescriptor {
+  readonly id?: string;
+  readonly message: string;
+  readonly status?: PluginUiToastStatus;
+  readonly durationMs?: number;
+  readonly dismissible?: boolean;
+}
+
+export interface PluginUiToastSnapshot {
+  readonly id: string;
+  readonly pluginId: string;
+  readonly message: string;
+  readonly status: PluginUiToastStatus;
+  readonly durationMs?: number;
+  readonly dismissible?: boolean;
+  readonly updatedAt: number;
+}
+
+export interface PluginUiToastFacade {
+  show(toast: PluginUiToastDescriptor | string): string;
+  update(id: string, patch: Partial<Omit<PluginUiToastDescriptor, "id">>): boolean;
+  dismiss(id?: string): boolean;
+}
+
+export type PluginComposerActionPlacement = "menu" | "toolbar-left" | "toolbar-right";
+export type PluginPanelPlacement = "modal" | "popover" | "drawer-right" | "composer-above";
+
 export interface PluginComposerDraftSnapshot {
   readonly text: string;
   readonly selectionStart: number;
   readonly selectionEnd: number;
   readonly selectedText: string;
+  readonly sessionId?: string;
+  readonly version?: number;
 }
 
 export type PluginComposerEditDirective =
@@ -372,21 +403,40 @@ export type PluginComposerEditDirective =
       readonly text: string;
       readonly cursor?: number;
       readonly notice?: string;
+      readonly expectedSessionId?: string;
+      readonly expectedVersion?: number;
+      readonly toast?: PluginUiToastDescriptor;
     }
   | {
       readonly action: "setCursor";
       readonly cursor: number;
       readonly notice?: string;
+      readonly expectedSessionId?: string;
+      readonly expectedVersion?: number;
+      readonly toast?: PluginUiToastDescriptor;
     }
   | {
       readonly action: "openPanel";
       readonly title: string;
       readonly html: string;
+      readonly panelId?: string;
+      readonly width?: number;
+      readonly height?: number;
+      readonly placement?: PluginPanelPlacement;
+      readonly closable?: boolean;
       readonly notice?: string;
+      readonly toast?: PluginUiToastDescriptor;
+    }
+  | {
+      readonly action: "closePanel";
+      readonly panelId?: string;
+      readonly notice?: string;
+      readonly toast?: PluginUiToastDescriptor;
     }
   | {
       readonly action: "noop";
       readonly notice?: string;
+      readonly toast?: PluginUiToastDescriptor;
     };
 
 export interface PluginComposerActionDefinition {
@@ -395,6 +445,13 @@ export interface PluginComposerActionDefinition {
   readonly tooltip?: string;
   /** Optional sandboxed HTML panel opened directly when triggered (backed by `window.zenshiPlugin.call`). */
   readonly panelHtml?: string;
+  readonly icon?: string;
+  readonly placement?: PluginComposerActionPlacement;
+  readonly defaultPinned?: boolean;
+  readonly shortcut?: string;
+  readonly order?: number;
+  readonly loadingLabel?: string;
+  readonly allowConcurrent?: boolean;
   readonly onTrigger: (
     draft: PluginComposerDraftSnapshot,
   ) => Promise<PluginComposerEditDirective | void> | PluginComposerEditDirective | void;
@@ -406,11 +463,105 @@ export interface PluginComposerActionSnapshot {
   readonly label: string;
   readonly tooltip?: string;
   readonly panelHtml?: string;
+  readonly icon?: string;
+  readonly placement?: PluginComposerActionPlacement;
+  readonly defaultPinned?: boolean;
+  readonly shortcut?: string;
+  readonly order?: number;
+  readonly loadingLabel?: string;
+  readonly allowConcurrent?: boolean;
+}
+
+export interface PluginUiDraftApplyResult {
+  readonly applied: boolean;
+  readonly reason?: string;
+  readonly draft: PluginComposerDraftSnapshot;
+}
+
+export type PluginUiDraftChangeListener = (draft: PluginComposerDraftSnapshot) => void;
+
+export interface PluginUiDraftFacade {
+  get(): PluginComposerDraftSnapshot;
+  apply(directive: PluginComposerEditDirective): PluginUiDraftApplyResult;
+  watch(listener: PluginUiDraftChangeListener): Disposable;
+  undo(sessionId?: string): PluginUiDraftApplyResult;
+}
+
+export type PluginUiSlotLocation =
+  | "composer.above"
+  | "composer.below"
+  | "titlebar.right"
+  | "statusbar.left"
+  | "statusbar.right"
+  | "contextMenu.message"
+  | "contextMenu.composer";
+
+export interface PluginUiSlotDefinition {
+  readonly id: string;
+  readonly slot: PluginUiSlotLocation;
+  readonly kind: "button" | "badge" | "chip" | "menuItem";
+  readonly label: string;
+  readonly tooltip?: string;
+  readonly icon?: string;
+  readonly tone?: "neutral" | "primary" | "success" | "warning" | "danger";
+  readonly order?: number;
+  readonly priority?: number;
+  readonly actionId?: string;
+}
+
+export interface PluginUiSlotSnapshot extends PluginUiSlotDefinition {
+  readonly pluginId: string;
+}
+
+export interface PluginMascotPoseDefinition {
+  readonly frames: readonly string[];
+  readonly fps?: number;
+  readonly loop?: boolean;
+}
+
+export interface PluginMascotDefinition {
+  readonly id: string;
+  readonly name: string;
+  readonly description?: string;
+  readonly width?: number;
+  readonly height?: number;
+  readonly defaultFps?: number;
+  readonly spriteSheet?: string;
+  readonly frameWidth?: number;
+  readonly frameHeight?: number;
+  readonly staticFrame?: string;
+  readonly poses: Readonly<Record<string, PluginMascotPoseDefinition>>;
+}
+
+export interface PluginMascotSnapshot extends PluginMascotDefinition {
+  readonly pluginId: string;
+}
+
+export interface PluginPanelOpenOptions {
+  readonly panelId?: string;
+  readonly title: string;
+  readonly html: string;
+  readonly width?: number;
+  readonly height?: number;
+  readonly placement?: PluginPanelPlacement;
+  readonly closable?: boolean;
 }
 
 export interface PluginUiFacade {
   /** Register a declarative action button/item inside the chat composer toolbar. */
   registerComposerAction(action: PluginComposerActionDefinition): Disposable;
+  /** Ephemeral status toasts with show / update / dismiss lifecycle. */
+  readonly toast: PluginUiToastFacade;
+  /** Guarded composer draft read / CAS apply / watch / undo facade. */
+  readonly draft: PluginUiDraftFacade;
+  /** Register a declarative UI slot item (`composer.above`, `composer.below`, etc.). */
+  registerSlot(slot: PluginUiSlotDefinition): Disposable;
+  /** Register a custom animated mascot companion. */
+  registerMascot(mascot: PluginMascotDefinition): Disposable;
+  /** Programmatically open a sandboxed plugin panel. */
+  openPanel(options: PluginPanelOpenOptions): string;
+  /** Programmatically close a sandboxed plugin panel by id (or active panel if omitted). */
+  closePanel(panelId?: string): boolean;
 }
 
 export interface PluginSessionFacade {

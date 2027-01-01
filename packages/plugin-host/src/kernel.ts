@@ -38,7 +38,10 @@ import {
   type PluginLlmCompleteResult,
   type PluginLlmFacade,
   type PluginLogger,
+  type PluginMascotDefinition,
+  type PluginMascotSnapshot,
   type PluginModuleExport,
+  type PluginPanelOpenOptions,
   type PluginProviderInfo,
   type PluginProvidersChangeListener,
   type PluginProvidersFacade,
@@ -61,7 +64,14 @@ import {
   type PluginToolDefinition,
   type PluginToolExecutionContext,
   type PluginToolResult,
+  type PluginUiDraftApplyResult,
+  type PluginUiDraftChangeListener,
   type PluginUiFacade,
+  type PluginUiSlotDefinition,
+  type PluginUiSlotLocation,
+  type PluginUiSlotSnapshot,
+  type PluginUiToastDescriptor,
+  type PluginUiToastSnapshot,
   type SeamConsumerHandler,
   type SeamToken,
 } from "@zenshi/plugin-sdk";
@@ -292,6 +302,24 @@ export class MicroSeamKernel {
       readonly failurePolicy: FailurePolicy;
     }
   >();
+  private readonly uiSlots = new Map<string, PluginUiSlotSnapshot>();
+  private readonly mascots = new Map<string, PluginMascotSnapshot>();
+  private readonly activeToasts = new Map<string, PluginUiToastSnapshot>();
+  private readonly openPanels = new Map<
+    string,
+    { readonly panelId: string; readonly pluginId: string; readonly options: PluginPanelOpenOptions }
+  >();
+  private readonly draftWatchers = new Set<PluginUiDraftChangeListener>();
+  private currentDraft: PluginComposerDraftSnapshot = Object.freeze({
+    text: "",
+    selectionStart: 0,
+    selectionEnd: 0,
+    selectedText: "",
+    version: 0,
+  });
+  private readonly draftUndoStacks = new Map<string, PluginComposerDraftSnapshot[]>();
+  private toastSeq = 0;
+  private panelSeq = 0;
   private readonly rpcHandlers = new Map<
     string,
     {
@@ -660,13 +688,287 @@ export class MicroSeamKernel {
   }
 
   listComposerActions(): readonly PluginComposerActionSnapshot[] {
-    return Array.from(this.composerActions.values()).map((entry) => ({
-      id: `${entry.pluginId}:${entry.action.id}`,
-      pluginId: entry.pluginId,
-      label: entry.action.label,
-      ...(entry.action.tooltip ? { tooltip: entry.action.tooltip } : {}),
-      ...(entry.action.panelHtml ? { panelHtml: entry.action.panelHtml } : {}),
-    }));
+    return Array.from(this.composerActions.values())
+      .map((entry) => ({
+        id: `${entry.pluginId}:${entry.action.id}`,
+        pluginId: entry.pluginId,
+        label: entry.action.label,
+        ...(entry.action.tooltip ? { tooltip: entry.action.tooltip } : {}),
+        ...(entry.action.panelHtml ? { panelHtml: entry.action.panelHtml } : {}),
+        ...(entry.action.icon ? { icon: entry.action.icon } : {}),
+        ...(entry.action.placement ? { placement: entry.action.placement } : {}),
+        ...(entry.action.defaultPinned !== undefined
+          ? { defaultPinned: entry.action.defaultPinned }
+          : {}),
+        ...(entry.action.shortcut ? { shortcut: entry.action.shortcut } : {}),
+        ...(entry.action.order !== undefined ? { order: entry.action.order } : {}),
+        ...(entry.action.loadingLabel ? { loadingLabel: entry.action.loadingLabel } : {}),
+        ...(entry.action.allowConcurrent !== undefined
+          ? { allowConcurrent: entry.action.allowConcurrent }
+          : {}),
+      }))
+      .sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
+  }
+
+  listUiSlots(slot?: PluginUiSlotLocation): readonly PluginUiSlotSnapshot[] {
+    const items = Array.from(this.uiSlots.values());
+    const filtered = slot ? items.filter((item) => item.slot === slot) : items;
+    return filtered.sort((a, b) => (a.order ?? a.priority ?? 0) - (b.order ?? b.priority ?? 0));
+  }
+
+  listMascots(): readonly PluginMascotSnapshot[] {
+    return Array.from(this.mascots.values());
+  }
+
+  listActiveToasts(): readonly PluginUiToastSnapshot[] {
+    return Array.from(this.activeToasts.values());
+  }
+
+  listOpenPanels(): readonly {
+    readonly panelId: string;
+    readonly pluginId: string;
+    readonly options: PluginPanelOpenOptions;
+  }[] {
+    return Array.from(this.openPanels.values());
+  }
+
+  getDraftSnapshot(): PluginComposerDraftSnapshot {
+    return this.currentDraft;
+  }
+
+  updateDraftSnapshot(
+    next: Partial<PluginComposerDraftSnapshot> & { readonly text: string },
+  ): PluginComposerDraftSnapshot {
+    const text = next.text;
+    const selectionStart = Math.max(0, Math.min(text.length, next.selectionStart ?? text.length));
+    const selectionEnd = Math.max(selectionStart, Math.min(text.length, next.selectionEnd ?? selectionStart));
+    const sessionId = next.sessionId !== undefined ? next.sessionId : this.currentDraft.sessionId;
+    const version =
+      typeof next.version === "number" && Number.isFinite(next.version)
+        ? next.version
+        : (this.currentDraft.version ?? 0) + 1;
+    this.currentDraft = Object.freeze({
+      text,
+      selectionStart,
+      selectionEnd,
+      selectedText: next.selectedText ?? text.slice(selectionStart, selectionEnd),
+      ...(sessionId !== undefined ? { sessionId } : {}),
+      version,
+    });
+    for (const watcher of Array.from(this.draftWatchers)) {
+      try {
+        watcher(this.currentDraft);
+      } catch {
+        // Isolate watcher errors
+      }
+    }
+    return this.currentDraft;
+  }
+
+  applyDraftDirective(
+    directive: PluginComposerEditDirective,
+    pluginId?: string,
+  ): PluginUiDraftApplyResult {
+    if (directive.toast && pluginId) {
+      this.showPluginToast(pluginId, directive.toast);
+    }
+    if (directive.action === "noop") {
+      return {
+        applied: false,
+        reason: directive.notice ?? "noop",
+        draft: this.currentDraft,
+      };
+    }
+    if (directive.action === "openPanel") {
+      if (pluginId) {
+        this.openPluginPanel(pluginId, {
+          ...(directive.panelId ? { panelId: directive.panelId } : {}),
+          title: directive.title,
+          html: directive.html,
+          ...(directive.width !== undefined ? { width: directive.width } : {}),
+          ...(directive.height !== undefined ? { height: directive.height } : {}),
+          ...(directive.placement ? { placement: directive.placement } : {}),
+          ...(directive.closable !== undefined ? { closable: directive.closable } : {}),
+        });
+      }
+      return { applied: true, draft: this.currentDraft };
+    }
+    if (directive.action === "closePanel") {
+      if (pluginId) {
+        this.closePluginPanel(pluginId, directive.panelId);
+      }
+      return { applied: true, draft: this.currentDraft };
+    }
+
+    // CAS sessionId / version check
+    if (
+      directive.expectedSessionId !== undefined &&
+      directive.expectedSessionId !== this.currentDraft.sessionId
+    ) {
+      return {
+        applied: false,
+        reason: `Draft sessionId mismatch (expected "${directive.expectedSessionId}", actual "${this.currentDraft.sessionId ?? ""}").`,
+        draft: this.currentDraft,
+      };
+    }
+    if (
+      directive.expectedVersion !== undefined &&
+      directive.expectedVersion !== (this.currentDraft.version ?? 0)
+    ) {
+      return {
+        applied: false,
+        reason: `Draft version mismatch (expected ${directive.expectedVersion}, actual ${this.currentDraft.version ?? 0}).`,
+        draft: this.currentDraft,
+      };
+    }
+
+    const prev = this.currentDraft;
+    const stackKey = prev.sessionId ?? "__default__";
+    let stack = this.draftUndoStacks.get(stackKey);
+    if (!stack) {
+      stack = [];
+      this.draftUndoStacks.set(stackKey, stack);
+    }
+    stack.push(prev);
+    if (stack.length > 20) {
+      stack.shift();
+    }
+
+    let nextText = prev.text;
+    let nextPos = prev.selectionEnd;
+    if (directive.action === "setCursor") {
+      nextPos = Math.max(0, Math.min(prev.text.length, directive.cursor));
+    } else if (directive.action === "replaceAll") {
+      nextText = directive.text;
+      nextPos = directive.cursor ?? nextText.length;
+    } else if (directive.action === "replaceSelection") {
+      nextText = `${prev.text.slice(0, prev.selectionStart)}${directive.text}${prev.text.slice(prev.selectionEnd)}`;
+      nextPos = directive.cursor ?? prev.selectionStart + directive.text.length;
+    } else if (directive.action === "insert") {
+      nextText = `${prev.text.slice(0, prev.selectionEnd)}${directive.text}${prev.text.slice(prev.selectionEnd)}`;
+      nextPos = directive.cursor ?? prev.selectionEnd + directive.text.length;
+    }
+    const clampedPos = Math.max(0, Math.min(nextText.length, nextPos));
+    const updated = this.updateDraftSnapshot({
+      text: nextText,
+      selectionStart: clampedPos,
+      selectionEnd: clampedPos,
+      selectedText: "",
+      ...(prev.sessionId !== undefined ? { sessionId: prev.sessionId } : {}),
+      version: (prev.version ?? 0) + 1,
+    });
+    return { applied: true, draft: updated };
+  }
+
+  undoDraftEdit(sessionId?: string): PluginUiDraftApplyResult {
+    const stackKey = sessionId ?? this.currentDraft.sessionId ?? "__default__";
+    const stack = this.draftUndoStacks.get(stackKey);
+    if (!stack || stack.length === 0) {
+      return { applied: false, reason: "Nothing to undo.", draft: this.currentDraft };
+    }
+    const previous = stack.pop()!;
+    const restored = this.updateDraftSnapshot({
+      text: previous.text,
+      selectionStart: previous.selectionStart,
+      selectionEnd: previous.selectionEnd,
+      selectedText: previous.selectedText,
+      ...(previous.sessionId !== undefined ? { sessionId: previous.sessionId } : {}),
+      version: (this.currentDraft.version ?? 0) + 1,
+    });
+    return { applied: true, draft: restored };
+  }
+
+  private showPluginToast(
+    pluginId: string,
+    toastOrMessage: PluginUiToastDescriptor | string,
+  ): string {
+    const desc: PluginUiToastDescriptor =
+      typeof toastOrMessage === "string" ? { message: toastOrMessage } : toastOrMessage;
+    const id = desc.id?.trim() || `${pluginId}:toast-${++this.toastSeq}`;
+    const snapshot: PluginUiToastSnapshot = Object.freeze({
+      id,
+      pluginId,
+      message: desc.message,
+      status: desc.status ?? "info",
+      ...(desc.durationMs !== undefined ? { durationMs: desc.durationMs } : {}),
+      ...(desc.dismissible !== undefined ? { dismissible: desc.dismissible } : {}),
+      updatedAt: Date.now(),
+    });
+    this.activeToasts.set(id, snapshot);
+    void this.emitHook("ui:toast", { action: "show", toast: snapshot });
+    return id;
+  }
+
+  private updatePluginToast(
+    pluginId: string,
+    id: string,
+    patch: Partial<Omit<PluginUiToastDescriptor, "id">>,
+  ): boolean {
+    const existing = this.activeToasts.get(id);
+    if (!existing || existing.pluginId !== pluginId) {
+      return false;
+    }
+    const updated: PluginUiToastSnapshot = Object.freeze({
+      ...existing,
+      ...(patch.message !== undefined ? { message: patch.message } : {}),
+      ...(patch.status !== undefined ? { status: patch.status } : {}),
+      ...(patch.durationMs !== undefined ? { durationMs: patch.durationMs } : {}),
+      ...(patch.dismissible !== undefined ? { dismissible: patch.dismissible } : {}),
+      updatedAt: Date.now(),
+    });
+    this.activeToasts.set(id, updated);
+    void this.emitHook("ui:toast", { action: "update", toast: updated });
+    return true;
+  }
+
+  private dismissPluginToast(pluginId: string, id?: string): boolean {
+    if (id !== undefined) {
+      const existing = this.activeToasts.get(id);
+      if (!existing || existing.pluginId !== pluginId) {
+        return false;
+      }
+      this.activeToasts.delete(id);
+      void this.emitHook("ui:toast", { action: "dismiss", id, pluginId });
+      return true;
+    }
+    let removed = false;
+    for (const [key, toast] of Array.from(this.activeToasts.entries())) {
+      if (toast.pluginId === pluginId) {
+        this.activeToasts.delete(key);
+        void this.emitHook("ui:toast", { action: "dismiss", id: key, pluginId });
+        removed = true;
+      }
+    }
+    return removed;
+  }
+
+  private openPluginPanel(pluginId: string, options: PluginPanelOpenOptions): string {
+    const panelId = options.panelId?.trim() || `${pluginId}:panel-${++this.panelSeq}`;
+    const record = { panelId, pluginId, options: Object.freeze({ ...options, panelId }) };
+    this.openPanels.set(panelId, record);
+    void this.emitHook("ui:panel", { action: "open", panelId, pluginId, options: record.options });
+    return panelId;
+  }
+
+  private closePluginPanel(pluginId: string, panelId?: string): boolean {
+    if (panelId !== undefined) {
+      const existing = this.openPanels.get(panelId);
+      if (!existing || existing.pluginId !== pluginId) {
+        return false;
+      }
+      this.openPanels.delete(panelId);
+      void this.emitHook("ui:panel", { action: "close", panelId, pluginId });
+      return true;
+    }
+    let removed = false;
+    for (const [key, panel] of Array.from(this.openPanels.entries())) {
+      if (panel.pluginId === pluginId) {
+        this.openPanels.delete(key);
+        void this.emitHook("ui:panel", { action: "close", panelId: key, pluginId });
+        removed = true;
+      }
+    }
+    return removed;
   }
 
   async invokeComposerAction(
@@ -691,6 +993,9 @@ export class MicroSeamKernel {
       return { action: "noop", notice: guarded.error.message };
     }
     if (guarded.value) {
+      if (guarded.value.toast) {
+        this.showPluginToast(entry.pluginId, guarded.value.toast);
+      }
       return guarded.value;
     }
     if (entry.action.panelHtml) {
@@ -1210,6 +1515,87 @@ export class MicroSeamKernel {
             }
           });
         },
+        toast: Object.freeze({
+          show: (toast: PluginUiToastDescriptor | string): string => {
+            assertActive();
+            return this.showPluginToast(pluginId, toast);
+          },
+          update: (
+            id: string,
+            patch: Partial<Omit<PluginUiToastDescriptor, "id">>,
+          ): boolean => {
+            assertActive();
+            return this.updatePluginToast(pluginId, id, patch);
+          },
+          dismiss: (id?: string): boolean => {
+            assertActive();
+            return this.dismissPluginToast(pluginId, id);
+          },
+        }),
+        draft: Object.freeze({
+          get: (): PluginComposerDraftSnapshot => this.getDraftSnapshot(),
+          apply: (directive: PluginComposerEditDirective): PluginUiDraftApplyResult => {
+            assertActive();
+            return this.applyDraftDirective(directive, pluginId);
+          },
+          watch: (listener: PluginUiDraftChangeListener): Disposable => {
+            assertActive();
+            this.draftWatchers.add(listener);
+            return pluginScope.onDispose(() => {
+              this.draftWatchers.delete(listener);
+            });
+          },
+          undo: (sessionId?: string): PluginUiDraftApplyResult => {
+            assertActive();
+            return this.undoDraftEdit(sessionId);
+          },
+        }),
+        registerSlot: (slot: PluginUiSlotDefinition): Disposable => {
+          assertActive();
+          const cleanId = slot.id.trim();
+          if (!cleanId) {
+            throw new Error("UI slot registration requires a non-empty id.");
+          }
+          const qualifiedId = `${pluginId}:${cleanId}`;
+          const snapshot: PluginUiSlotSnapshot = Object.freeze({
+            ...slot,
+            id: qualifiedId,
+            pluginId,
+          });
+          this.uiSlots.set(qualifiedId, snapshot);
+          return pluginScope.onDispose(() => {
+            if (this.uiSlots.get(qualifiedId) === snapshot) {
+              this.uiSlots.delete(qualifiedId);
+            }
+          });
+        },
+        registerMascot: (mascot: PluginMascotDefinition): Disposable => {
+          assertActive();
+          const cleanId = mascot.id.trim();
+          if (!cleanId) {
+            throw new Error("Mascot registration requires a non-empty id.");
+          }
+          const qualifiedId = `${pluginId}:${cleanId}`;
+          const snapshot: PluginMascotSnapshot = Object.freeze({
+            ...mascot,
+            id: qualifiedId,
+            pluginId,
+          });
+          this.mascots.set(qualifiedId, snapshot);
+          return pluginScope.onDispose(() => {
+            if (this.mascots.get(qualifiedId) === snapshot) {
+              this.mascots.delete(qualifiedId);
+            }
+          });
+        },
+        openPanel: (panelOpts: PluginPanelOpenOptions): string => {
+          assertActive();
+          return this.openPluginPanel(pluginId, panelOpts);
+        },
+        closePanel: (panelId?: string): boolean => {
+          assertActive();
+          return this.closePluginPanel(pluginId, panelId);
+        },
       }),
       rpc: Object.freeze<PluginRpcFacade>({
         handle: (method: string, handler: PluginRpcHandler): Disposable => {
@@ -1342,6 +1728,32 @@ export class MicroSeamKernel {
       ...(options.entryPath ? { entryPath: options.entryPath } : {}),
       ...(compatReport ? { compatibility: compatReport } : {}),
     };
+
+    // Clean up any plugin-owned toasts / panels on unmount
+    pluginScope.onDispose(() => {
+      this.dismissPluginToast(pluginId);
+      this.closePluginPanel(pluginId);
+    });
+
+    // Auto-register declarative mascots declared in manifest.contributes.mascots
+    if (options.manifest?.contributes?.mascots) {
+      for (const mascot of options.manifest.contributes.mascots) {
+        const cleanId = mascot.id?.trim();
+        if (!cleanId) continue;
+        const qualifiedId = `${pluginId}:${cleanId}`;
+        const snapshot: PluginMascotSnapshot = Object.freeze({
+          ...mascot,
+          id: qualifiedId,
+          pluginId,
+        });
+        this.mascots.set(qualifiedId, snapshot);
+        pluginScope.onDispose(() => {
+          if (this.mascots.get(qualifiedId) === snapshot) {
+            this.mascots.delete(qualifiedId);
+          }
+        });
+      }
+    }
 
     this.mounted.set(pluginId, record);
 

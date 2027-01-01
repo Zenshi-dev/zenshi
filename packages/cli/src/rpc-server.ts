@@ -1343,11 +1343,14 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
           typeof params["sessionId"] === "string" && sessions.has(params["sessionId"])
             ? params["sessionId"]
             : activeSessionId;
-        if (targetSid && sessions.has(targetSid)) {
-          return { actions: sessions.get(targetSid)!.handle.listPluginComposerActions() };
-        }
-        const first = sessions.values().next().value;
-        return { actions: first ? first.handle.listPluginComposerActions() : [] };
+        const managed =
+          (targetSid && sessions.has(targetSid) ? sessions.get(targetSid) : undefined) ??
+          sessions.values().next().value;
+        return {
+          actions: managed ? managed.handle.listPluginComposerActions() : [],
+          slots: managed ? managed.handle.listPluginUiSlots() : [],
+          mascots: managed ? managed.handle.listPluginMascots() : [],
+        };
       }
 
       case "plugins.invokeComposerAction": {
@@ -1377,11 +1380,19 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
           typeof rawDraft["selectedText"] === "string"
             ? rawDraft["selectedText"]
             : text.slice(selectionStart, selectionEnd);
+        const draftSessionId =
+          typeof rawDraft["sessionId"] === "string" ? rawDraft["sessionId"] : undefined;
+        const draftVersion =
+          typeof rawDraft["version"] === "number" && Number.isFinite(rawDraft["version"])
+            ? rawDraft["version"]
+            : undefined;
         return await managed.handle.invokePluginComposerAction(actionId, {
           text,
           selectionStart,
           selectionEnd,
           selectedText,
+          ...(draftSessionId !== undefined ? { sessionId: draftSessionId } : {}),
+          ...(draftVersion !== undefined ? { version: draftVersion } : {}),
         });
       }
 

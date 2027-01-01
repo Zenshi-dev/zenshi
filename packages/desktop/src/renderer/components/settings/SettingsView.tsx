@@ -29,6 +29,7 @@ import {
   Moon,
   Palette,
   Pencil,
+  Plug,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -72,6 +73,7 @@ import {
   type MemoryRuleTargetId,
   type ModelEndpointConfig,
   type PluginCatalogItem,
+  type PluginMascotContract,
   type PluginRegistrySettings,
   type ProjectSettingsOverride,
   type ProjectWorkspace,
@@ -115,6 +117,7 @@ import { StudioSelect } from "../common/StudioSelect.js";
 import { RouteGraphCanvas } from "../route-graph/RouteGraphCanvas.js";
 import { RoutingGroupsCard } from "./RoutingGroupsCard.js";
 import { SkillsSettingsTab } from "./SkillsSettingsTab.js";
+import { McpSettingsTab } from "./McpSettingsTab.js";
 import { ProjectSettingsTab } from "./ProjectSettingsTab.js";
 import { AboutAppTab } from "./AboutAppTab.js";
 import { parseCurlProviderSnippet } from "../../lib/curl-import.js";
@@ -132,6 +135,7 @@ export interface SettingsViewProps {
   readonly initialRouteTraces?: readonly RouteTraceRecord[];
   readonly routeTraces?: readonly RouteTraceRecord[];
   readonly plugins?: readonly PluginCatalogItem[];
+  readonly pluginMascots?: readonly PluginMascotContract[];
   readonly activeTab?: SettingsTabId;
   readonly initialTab?: SettingsTabId;
   readonly onTabChange?: (tab: SettingsTabId) => void;
@@ -637,6 +641,7 @@ export function SettingsView({
   initialRouteTraces,
   routeTraces,
   plugins = [],
+  pluginMascots = [],
   activeTab: controlledTab,
   initialTab = "general",
   onTabChange,
@@ -653,6 +658,8 @@ export function SettingsView({
   const previousFocusRef = useRef<HTMLElement | null>(null);
   const latestSettingsRef = useRef<DesktopSettings>(settings);
   latestSettingsRef.current = settings;
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
   const normalizeTab = (tab: SettingsTabId): SettingsTabId => {
     if (tab === "plugins-registry") return "about";
@@ -685,7 +692,7 @@ export function SettingsView({
       if (ev.key === "Escape") {
         ev.preventDefault();
         ev.stopPropagation();
-        onClose?.();
+        onCloseRef.current?.();
         return;
       }
       if (ev.key === "Tab" && dialogRef.current) {
@@ -712,7 +719,7 @@ export function SettingsView({
       window.removeEventListener("keydown", handleKeyDown);
       previousFocusRef.current?.focus?.();
     };
-  }, [open, modal, onClose]);
+  }, [open, modal]);
 
   const [scope, setScope] = useState<"global" | string>("global");
   const [selectedEndpointId, setSelectedEndpointId] = useState<string | null>(
@@ -967,12 +974,33 @@ export function SettingsView({
     return activeProj?.path;
   }, [activeProjectId, projects]);
 
+  const [memoryWorkspaceId, setMemoryWorkspaceId] = useState<string>(
+    () => activeProjectId ?? projects[0]?.id ?? "",
+  );
+
+  useEffect(() => {
+    if (projects.length === 0) {
+      setMemoryWorkspaceId("");
+      return;
+    }
+    if (!memoryWorkspaceId || !projects.some((p) => p.id === memoryWorkspaceId)) {
+      setMemoryWorkspaceId(activeProjectId ?? projects[0]?.id ?? "");
+    }
+  }, [activeProjectId, memoryWorkspaceId, projects]);
+
+  const memoryWorkspaceCwd = useMemo(() => {
+    const selected = memoryWorkspaceId
+      ? projects.find((p) => p.id === memoryWorkspaceId)
+      : undefined;
+    return selected?.path ?? activeWorkspaceCwd;
+  }, [activeWorkspaceCwd, memoryWorkspaceId, projects]);
+
   const loadMemoryFiles = useCallback(async () => {
     if (!client) return;
     setMemoryLoading(true);
     try {
       const files = await client.invoke("memory.getFiles", {
-        ...(activeWorkspaceCwd ? { cwd: activeWorkspaceCwd } : {}),
+        ...(memoryWorkspaceCwd ? { cwd: memoryWorkspaceCwd } : {}),
       });
       setMemoryFiles(files);
       setMemoryDrafts((prev) => {
@@ -989,7 +1017,7 @@ export function SettingsView({
     } finally {
       setMemoryLoading(false);
     }
-  }, [activeWorkspaceCwd, client]);
+  }, [client, memoryWorkspaceCwd]);
 
   useEffect(() => {
     if (!open || currentTab !== "memory-rules") return;
@@ -2170,6 +2198,12 @@ export function SettingsView({
             Icon: Sparkles,
           },
           {
+            id: "mcp-servers" as SettingsTabId,
+            label: locale.startsWith("zh") ? "MCP 服务器" : "MCP Servers",
+            keywords: "mcp server http stdio mcp.json hub tools protocol 服务器 工具 协议",
+            Icon: Plug,
+          },
+          {
             id: "usage" as SettingsTabId,
             label: t("settings.tab.usage"),
             keywords: "usage tokens cost quota cache 用量 额度 成本 缓存",
@@ -3042,22 +3076,70 @@ export function SettingsView({
                 </div>
 
                 {/* Mascot Companion */}
-                <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3.5">
-                  <span className="text-[13px] font-medium text-zenshi-fg">
-                    {t("settings.mascot.label")}
-                  </span>
-                  <SegmentedPill<MascotCompanionStyle>
-                    ariaLabel={t("settings.mascot.label")}
-                    value={settings.appearance.mascotStyle ?? "obsidian"}
-                    options={[
-                      { id: "obsidian", label: t("settings.mascot.obsidian") },
-                      { id: "cobalt", label: t("settings.mascot.cobalt") },
-                      { id: "off", label: t("settings.mascot.off") },
-                    ]}
-                    onChange={(next) => {
-                      void updateAppearance({ mascotStyle: next });
-                    }}
-                  />
+                <div className="space-y-3 px-4 py-3.5">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <span className="text-[13px] font-medium text-zenshi-fg">
+                      {t("settings.mascot.label")}
+                    </span>
+                    <SegmentedPill<MascotCompanionStyle>
+                      ariaLabel={t("settings.mascot.label")}
+                      value={settings.appearance.mascotStyle ?? "obsidian"}
+                      options={[
+                        { id: "obsidian", label: t("settings.mascot.obsidian") },
+                        { id: "cobalt", label: t("settings.mascot.cobalt") },
+                        { id: "off", label: t("settings.mascot.off") },
+                      ]}
+                      onChange={(next) => {
+                        void updateAppearance({ mascotStyle: next });
+                      }}
+                    />
+                  </div>
+                  {pluginMascots.length > 0 ? (
+                    <div
+                      data-testid="settings-plugin-mascots-list"
+                      className="grid grid-cols-2 gap-2 sm:grid-cols-3"
+                    >
+                      {pluginMascots.map((mascot) => {
+                        const styleId = (
+                          mascot.id.startsWith("plugin:")
+                            ? mascot.id
+                            : `plugin:${mascot.id}`
+                        ) as MascotCompanionStyle;
+                        const active =
+                          (settings.appearance.mascotStyle ?? "obsidian") === styleId;
+                        return (
+                          <button
+                            key={mascot.id}
+                            type="button"
+                            data-testid={`plugin-mascot-card-${mascot.id}`}
+                            aria-pressed={active}
+                            onClick={() => {
+                              void updateAppearance({ mascotStyle: styleId });
+                            }}
+                            className={`flex flex-col items-start gap-1 rounded-md border px-3 py-2.5 text-left outline-none transition-colors duration-150 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none ${
+                              active
+                                ? "border-zenshi-border-strong bg-[var(--zenshi-fill-subtle)] text-zenshi-fg"
+                                : "border-zenshi-border bg-zenshi-bg text-zenshi-fg-secondary hover:bg-[var(--zenshi-hover)]"
+                            }`}
+                          >
+                            <div className="flex w-full items-center justify-between gap-2">
+                              <span className="truncate text-xs font-medium text-zenshi-fg">
+                                {mascot.name}
+                              </span>
+                              <span className="shrink-0 rounded-md bg-[var(--zenshi-fill-muted)] px-1.5 py-0.5 text-[11px] text-zenshi-muted">
+                                {locale.startsWith("zh") ? "插件" : "Plugin"}
+                              </span>
+                            </div>
+                            {mascot.description ? (
+                              <span className="line-clamp-2 text-[11px] text-zenshi-muted">
+                                {mascot.description}
+                              </span>
+                            ) : null}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  ) : null}
                 </div>
 
                 {/* 3 Official Zenshi App Icons */}
@@ -7349,13 +7431,51 @@ export function SettingsView({
             />
           ) : null}
 
+          {/* 6.25 MCP SERVERS (`MCP 服务器`) */}
+          {currentTab === "mcp-servers" ? (
+            <McpSettingsTab
+              {...(client ? { client } : {})}
+              {...(activeWorkspaceCwd ? { activeCwd: activeWorkspaceCwd } : {})}
+              initialServers={plugins.filter((p) => p.category === "mcp")}
+              onOpenPermissionsMcp={() => {
+                setPermSubview("mcp");
+                setTab("execution-permissions");
+              }}
+              onNotify={(msg) => setSaveFeedback(msg)}
+            />
+          ) : null}
+
           {/* 6.5 MEMORY & RULES (`记忆与规则`) */}
           {currentTab === "memory-rules" ? (
             <div className="space-y-5">
               <div className="flex flex-wrap items-center justify-between gap-3">
-                <h2 className="font-display text-xl font-medium tracking-tight text-zenshi-fg">
-                  {t("settings.tab.memoryRules")}
-                </h2>
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <h2 className="font-display text-xl font-medium tracking-tight text-zenshi-fg">
+                    {t("settings.tab.memoryRules")}
+                  </h2>
+                  {projects.length > 0 ? (
+                    <select
+                      data-testid="memory-workspace-switcher"
+                      aria-label={
+                        locale.startsWith("zh")
+                          ? "切换记忆所属工作区"
+                          : "Select memory workspace"
+                      }
+                      value={memoryWorkspaceId}
+                      onChange={(ev) => {
+                        setMemoryWorkspaceId(ev.target.value);
+                        setMemoryDrafts({});
+                      }}
+                      className="h-8 max-w-[220px] truncate rounded-md border border-zenshi-border bg-zenshi-bg px-2.5 text-xs text-zenshi-fg outline-none transition-colors duration-150 hover:bg-[var(--zenshi-hover)] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none"
+                    >
+                      {projects.map((proj) => (
+                        <option key={proj.id} value={proj.id}>
+                          {proj.name || proj.path}
+                        </option>
+                      ))}
+                    </select>
+                  ) : null}
+                </div>
                 <SegmentedPill<MemoryRuleTargetId>
                   ariaLabel={t("settings.memoryFileAria")}
                   value={activeMemoryId}
@@ -7565,7 +7685,7 @@ export function SettingsView({
                     const saved = await client.invoke("memory.saveFile", {
                       id: activeMemoryId,
                       content: draftVal,
-                      ...(activeWorkspaceCwd ? { cwd: activeWorkspaceCwd } : {}),
+                      ...(memoryWorkspaceCwd ? { cwd: memoryWorkspaceCwd } : {}),
                     });
                     setMemoryFiles((prev) =>
                       prev.some((f) => f.id === saved.id)

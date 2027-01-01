@@ -99,6 +99,7 @@ export type SettingsTabId =
   | "general"
   | "models-routing"
   | "skills"
+  | "mcp-servers"
   | "memory-rules"
   | "usage"
   | "execution-permissions"
@@ -1775,7 +1776,60 @@ export type SurfacePaletteId =
   | "obsidian"
   | "warm";
 
-export type MascotCompanionStyle = "obsidian" | "cobalt" | "off";
+export type MascotCompanionStyle = "obsidian" | "cobalt" | "off" | `plugin:${string}`;
+
+export type PluginUiSlotLocation =
+  | "composer.above"
+  | "composer.below"
+  | "titlebar.right"
+  | "statusbar.left"
+  | "statusbar.right"
+  | "contextMenu.message"
+  | "contextMenu.composer";
+
+export interface PluginUiSlotContract {
+  readonly id: string;
+  readonly pluginId: string;
+  readonly slot: PluginUiSlotLocation;
+  readonly kind: "button" | "badge" | "chip" | "menuItem";
+  readonly label: string;
+  readonly tooltip?: string;
+  readonly icon?: string;
+  readonly tone?: "neutral" | "primary" | "success" | "warning" | "danger";
+  readonly order?: number;
+  readonly priority?: number;
+  readonly actionId?: string;
+}
+
+export interface PluginMascotPoseSpec {
+  readonly frames: readonly string[];
+  readonly fps?: number;
+  readonly loop?: boolean;
+}
+
+export interface PluginMascotContract {
+  readonly id: string;
+  readonly pluginId: string;
+  readonly name: string;
+  readonly description?: string;
+  readonly width?: number;
+  readonly height?: number;
+  readonly defaultFps?: number;
+  readonly spriteSheet?: string;
+  readonly frameWidth?: number;
+  readonly frameHeight?: number;
+  readonly staticFrame?: string;
+  readonly poses: Readonly<Record<string, PluginMascotPoseSpec>>;
+}
+
+export interface PluginUiToastContract {
+  readonly id: string;
+  readonly pluginId?: string;
+  readonly message: string;
+  readonly status?: "info" | "success" | "warning" | "error" | "loading";
+  readonly durationMs?: number;
+  readonly dismissible?: boolean;
+}
 
 export interface ThemeSeedOverrides {
   readonly background?: string;
@@ -2768,7 +2822,16 @@ export interface DesktopRpcMap {
         readonly label: string;
         readonly tooltip?: string;
         readonly panelHtml?: string;
+        readonly icon?: string;
+        readonly placement?: "menu" | "toolbar-left" | "toolbar-right";
+        readonly defaultPinned?: boolean;
+        readonly shortcut?: string;
+        readonly order?: number;
+        readonly loadingLabel?: string;
+        readonly allowConcurrent?: boolean;
       }[];
+      readonly slots?: readonly PluginUiSlotContract[];
+      readonly mascots?: readonly PluginMascotContract[];
     };
   };
   "plugins.invokeComposerAction": {
@@ -2780,6 +2843,8 @@ export interface DesktopRpcMap {
         readonly selectionStart: number;
         readonly selectionEnd: number;
         readonly selectedText: string;
+        readonly sessionId?: string;
+        readonly version?: number;
       };
     };
     readonly result: {
@@ -2789,12 +2854,21 @@ export interface DesktopRpcMap {
         | "replaceAll"
         | "setCursor"
         | "openPanel"
+        | "closePanel"
         | "noop";
       readonly text?: string;
       readonly cursor?: number;
       readonly title?: string;
       readonly html?: string;
       readonly notice?: string;
+      readonly expectedSessionId?: string;
+      readonly expectedVersion?: number;
+      readonly panelId?: string;
+      readonly width?: number;
+      readonly height?: number;
+      readonly placement?: "modal" | "popover" | "drawer-right" | "composer-above";
+      readonly closable?: boolean;
+      readonly toast?: PluginUiToastContract;
     };
   };
   "plugin.rpcCall": {

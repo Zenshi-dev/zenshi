@@ -9,6 +9,7 @@ import {
   FileText,
   FolderOpen,
   GitFork,
+  Globe,
   Layers,
   LayoutTemplate,
 } from "lucide-react";
@@ -28,6 +29,8 @@ export interface ArtifactsTabProps {
   readonly resolvedTheme: ResolvedTheme;
   readonly client?: ZenshiDesktopClient;
   readonly activeCwd?: string;
+  readonly onOpenInBrowser?: (filePath: string) => void;
+  readonly onOpenInEditor?: (filePath: string, line?: number) => void;
 }
 
 /**
@@ -884,6 +887,8 @@ export function ArtifactsTab({
   resolvedTheme,
   client,
   activeCwd,
+  onOpenInBrowser,
+  onOpenInEditor,
 }: ArtifactsTabProps) {
   const { t, locale } = useI18n();
   const isZh = locale.startsWith("zh");
@@ -1126,6 +1131,36 @@ export function ArtifactsTab({
 
               {resolveArtifactTargetPath(activeArtifact) ? (
                 <>
+                  {activeArtifact.kind === "html" && onOpenInBrowser ? (
+                    <button
+                      type="button"
+                      data-testid="artifact-open-in-browser"
+                      onClick={() => {
+                        const target = resolveArtifactTargetPath(activeArtifact);
+                        if (target) onOpenInBrowser(target);
+                      }}
+                      title={isZh ? "在内置浏览器中打开" : "Open in Built-in Browser"}
+                      className="inline-flex h-7 items-center gap-1 rounded border border-zenshi-border px-2 text-[11px] text-zenshi-muted outline-none transition-colors duration-150 motion-reduce:transition-none hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--zenshi-focus-ring)]"
+                    >
+                      <Globe className="h-3 w-3" aria-hidden="true" />
+                      <span>{isZh ? "浏览器" : "Browser"}</span>
+                    </button>
+                  ) : null}
+                  {onOpenInEditor ? (
+                    <button
+                      type="button"
+                      data-testid="artifact-view-source-editor"
+                      onClick={() => {
+                        const target = resolveArtifactTargetPath(activeArtifact);
+                        if (target) onOpenInEditor(target, 1);
+                      }}
+                      title={isZh ? "查看源码" : "View Source"}
+                      className="inline-flex h-7 items-center gap-1 rounded border border-zenshi-border px-2 text-[11px] text-zenshi-muted outline-none transition-colors duration-150 motion-reduce:transition-none hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--zenshi-focus-ring)]"
+                    >
+                      <FileCode2 className="h-3 w-3" aria-hidden="true" />
+                      <span>{isZh ? "查看源码" : "View Source"}</span>
+                    </button>
+                  ) : null}
                   <button
                     type="button"
                     onClick={() => handleRevealArtifact(activeArtifact)}
@@ -1171,6 +1206,36 @@ export function ArtifactsTab({
             >
               {resolveArtifactTargetPath(contextMenu.artifact) ? (
                 <>
+                  {contextMenu.artifact.kind === "html" && onOpenInBrowser ? (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        const target = resolveArtifactTargetPath(contextMenu.artifact);
+                        setContextMenu(null);
+                        if (target) onOpenInBrowser(target);
+                      }}
+                      className="flex h-8 w-full items-center gap-2 rounded-md px-2.5 text-left text-zenshi-fg-secondary hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg"
+                    >
+                      <Globe className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>{isZh ? "在内置浏览器中打开" : "Open in Built-in Browser"}</span>
+                    </button>
+                  ) : null}
+                  {onOpenInEditor ? (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        const target = resolveArtifactTargetPath(contextMenu.artifact);
+                        setContextMenu(null);
+                        if (target) onOpenInEditor(target, 1);
+                      }}
+                      className="flex h-8 w-full items-center gap-2 rounded-md px-2.5 text-left text-zenshi-fg-secondary hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg"
+                    >
+                      <FileCode2 className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>{isZh ? "查看源码" : "View Source"}</span>
+                    </button>
+                  ) : null}
                   <button
                     type="button"
                     role="menuitem"

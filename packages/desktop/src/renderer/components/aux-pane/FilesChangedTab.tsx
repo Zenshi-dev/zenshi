@@ -8,6 +8,7 @@ import {
   FileDiff,
   GitBranch,
   GitCommitHorizontal,
+  Globe,
   Minus,
   Plus,
   RefreshCw,
@@ -30,6 +31,7 @@ export interface FilesChangedTabProps {
   readonly client?: ZenshiDesktopClient;
   readonly onRefresh?: () => void;
   readonly onOpenInEditor?: (filePath: string, line?: number) => void;
+  readonly onOpenInBrowser?: (filePath: string) => void;
 }
 
 export type DiffLineKind = "context" | "add" | "del" | "meta";
@@ -275,9 +277,16 @@ export function FilesChangedTab({
   client,
   onRefresh,
   onOpenInEditor,
+  onOpenInBrowser,
 }: FilesChangedTabProps) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
+  const isZh = locale.startsWith("zh");
   const [selectedPath, setSelectedPath] = useState<string | null>(gitStatus.files[0]?.path ?? null);
+  const [fileContextMenu, setFileContextMenu] = useState<{
+    readonly file: GitChangedFile;
+    readonly x: number;
+    readonly y: number;
+  } | null>(null);
   const [viewMode, setViewMode] = useState<"unified" | "split">("unified");
   const [softWrap, setSoftWrap] = useState(false);
   const [filterText, setFilterText] = useState("");
@@ -293,6 +302,20 @@ export function FilesChangedTab({
       if (copyDiffTimerRef.current) clearTimeout(copyDiffTimerRef.current);
     };
   }, []);
+
+  useEffect(() => {
+    if (!fileContextMenu) return;
+    const close = () => setFileContextMenu(null);
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") setFileContextMenu(null);
+    };
+    window.addEventListener("click", close);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("click", close);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [fileContextMenu]);
 
   const stagedCount = useMemo(
     () => gitStatus.files.filter((f) => f.staged).length,
@@ -514,7 +537,16 @@ export function FilesChangedTab({
                   key={file.path}
                   type="button"
                   onClick={() => setSelectedPath(file.path)}
-                  className={`flex w-full items-center justify-between gap-2 px-4 py-1.5 text-left transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none ${
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                    setSelectedPath(file.path);
+                    setFileContextMenu({
+                      file,
+                      x: Math.min(e.clientX, Math.max(8, window.innerWidth - 200)),
+                      y: Math.min(e.clientY, Math.max(8, window.innerHeight - 160)),
+                    });
+                  }}
+                  className={`flex w-full items-center justify-between gap-2 px-4 py-1.5 text-left outline-none transition-colors duration-150 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none ${
                     isSelected ? "bg-[var(--zenshi-fill-muted)]" : "hover:bg-[var(--zenshi-hover)]"
                   }`}
                 >
@@ -573,6 +605,19 @@ export function FilesChangedTab({
                 {activeFile.oldPath ? `${activeFile.oldPath} -> ${activeFile.path}` : activeFile.path}
               </span>
             </button>
+            {/\.html?$/i.test(activeFile.path) && onOpenInBrowser ? (
+              <button
+                type="button"
+                data-testid="files-preview-in-browser"
+                onClick={() => onOpenInBrowser(activeFile.path)}
+                aria-label={isZh ? "在内置浏览器中打开" : "Open in Built-in Browser"}
+                title={isZh ? "在内置浏览器中打开" : "Open in Built-in Browser"}
+                className="inline-flex h-7 items-center gap-1 rounded border border-zenshi-border px-2 text-[11px] text-zenshi-fg-secondary outline-none transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none"
+              >
+                <Globe className="h-3 w-3 shrink-0" aria-hidden="true" />
+                <span>{isZh ? "预览" : "Preview"}</span>
+              </button>
+            ) : null}
             {client && onOpenInEditor ? (
               <button
                 type="button"
@@ -833,6 +878,71 @@ export function FilesChangedTab({
           {t("files.selectPrompt")}
         </div>
       )}
+
+      {fileContextMenu ? (
+        <div
+          role="menu"
+          style={{
+            left: `${fileContextMenu.x}px`,
+            top: `${fileContextMenu.y}px`,
+            boxShadow: "var(--zenshi-shadow-md)",
+          }}
+          onClick={(e) => e.stopPropagation()}
+          className="fixed z-50 w-48 rounded-lg border border-zenshi-border-strong bg-zenshi-card py-1 text-xs"
+        >
+          {onOpenInEditor ? (
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                const target = fileContextMenu.file.path;
+                setFileContextMenu(null);
+                onOpenInEditor(target, 1);
+              }}
+              className="flex h-7 w-full items-center gap-2 px-2.5 text-left text-zenshi-fg-secondary hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg"
+            >
+              <FileCode2 className="h-3.5 w-3.5 text-zenshi-muted" aria-hidden="true" />
+              <span>{t("files.openEditor")}</span>
+            </button>
+          ) : null}
+          {/\.html?$/i.test(fileContextMenu.file.path) && onOpenInBrowser ? (
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                const target = fileContextMenu.file.path;
+                setFileContextMenu(null);
+                onOpenInBrowser(target);
+              }}
+              className="flex h-7 w-full items-center gap-2 px-2.5 text-left text-zenshi-fg-secondary hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg"
+            >
+              <Globe className="h-3.5 w-3.5 text-zenshi-muted" aria-hidden="true" />
+              <span>{isZh ? "在内置浏览器中打开" : "Open in Built-in Browser"}</span>
+            </button>
+          ) : null}
+          {/\.html?$/i.test(fileContextMenu.file.path) && client ? (
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                const target = fileContextMenu.file.path;
+                setFileContextMenu(null);
+                void client
+                  .invoke("shell.openPath", {
+                    cwd: gitStatus.cwd,
+                    filePath: target,
+                    editor: "system",
+                  })
+                  .catch(() => undefined);
+              }}
+              className="flex h-7 w-full items-center gap-2 px-2.5 text-left text-zenshi-fg-secondary hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg"
+            >
+              <ExternalLink className="h-3.5 w-3.5 text-zenshi-muted" aria-hidden="true" />
+              <span>{isZh ? "在外部浏览器中打开" : "Open in External Browser"}</span>
+            </button>
+          ) : null}
+        </div>
+      ) : null}
     </div>
   );
 }

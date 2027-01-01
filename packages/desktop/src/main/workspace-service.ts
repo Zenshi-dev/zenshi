@@ -6168,6 +6168,31 @@ export class WorkspaceService {
           if (trimmed.startsWith("{")) {
             return JSON.parse(trimmed) as Record<string, unknown>;
           }
+          // Parse multi-line SSE event blocks (RFC 8895 / Streamable HTTP)
+          const blocks = trimmed.split(/\r?\n\r?\n/);
+          let fallbackObj: Record<string, unknown> | null = null;
+          for (const block of blocks) {
+            const dataLines: string[] = [];
+            for (const line of block.split(/\r?\n/)) {
+              if (line.startsWith("data:")) {
+                const rawVal = line.slice(5);
+                dataLines.push(rawVal.startsWith(" ") ? rawVal.slice(1) : rawVal);
+              }
+            }
+            if (dataLines.length === 0) continue;
+            const joined = dataLines.join("\n").trim();
+            if (!joined.startsWith("{")) continue;
+            try {
+              const parsed = JSON.parse(joined) as Record<string, unknown>;
+              if ("result" in parsed || "error" in parsed) {
+                return parsed;
+              }
+              fallbackObj = parsed;
+            } catch {
+              // Continue scanning remaining SSE blocks or lines
+            }
+          }
+          if (fallbackObj) return fallbackObj;
           for (const line of trimmed.split(/\r?\n/)) {
             if (line.startsWith("data:")) {
               const payload = line.slice(5).trim();
@@ -6193,7 +6218,7 @@ export class WorkspaceService {
             id: 1,
             method: "initialize",
             params: {
-              protocolVersion: "2024-11-05",
+              protocolVersion: "2025-03-26",
               capabilities: {},
               clientInfo: { name: "zenshi", version: "0.1.0" },
             },

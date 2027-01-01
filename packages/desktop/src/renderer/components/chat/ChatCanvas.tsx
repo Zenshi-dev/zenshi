@@ -234,7 +234,7 @@ const CodeBlockView = memo(function CodeBlockView({
     if (!streamerMode || !isPlainListingLang) return false;
     return lines.some((l) => splitLocalBlurSegments(l, true, streamerTerms).some((s) => s.kind === "blur"));
   }, [streamerMode, isPlainListingLang, lines, streamerTerms]);
-  const canFold = lines.length >= 36;
+  const canFold = lines.length >= 20;
   const visibleLines = folded && canFold ? lines.slice(0, 12) : lines;
 
   useEffect(() => {
@@ -256,15 +256,21 @@ const CodeBlockView = memo(function CodeBlockView({
   };
 
   return (
-    <div className="my-3 overflow-hidden rounded-xl border border-zenshi-border bg-[var(--zenshi-fill-subtle)]">
-      <div className="sticky top-0 z-10 flex items-center justify-between border-b border-zenshi-border px-3.5 py-1.5 text-[11px] text-zenshi-muted">
+    <div
+      data-testid="code-block-wrapper"
+      className="my-3 overflow-clip rounded-xl border border-zenshi-border bg-[var(--zenshi-fill-subtle)]"
+    >
+      <div
+        data-testid="code-block-header"
+        className="sticky top-0 z-10 flex items-center justify-between border-b border-zenshi-border bg-zenshi-bg px-3.5 py-1.5 text-[11px] text-zenshi-muted"
+      >
         <span className="font-mono">{language?.trim() || "text"}</span>
         <div className="flex items-center gap-1">
           {canFold ? (
             <button
               type="button"
               onClick={() => setFolded((v) => !v)}
-              className="inline-flex h-6 items-center gap-1 rounded-md px-2 tabular-nums text-[11px] text-zenshi-muted transition-colors duration-150 ease-out hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg motion-reduce:transition-none"
+              className="inline-flex h-6 items-center gap-1 rounded-md px-2 tabular-nums text-[11px] text-zenshi-muted outline-none transition-colors duration-150 ease-out hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none"
             >
               {folded ? (
                 <ChevronRight className="h-3 w-3" aria-hidden="true" />
@@ -281,7 +287,7 @@ const CodeBlockView = memo(function CodeBlockView({
           <button
             type="button"
             onClick={handleCopy}
-            className="inline-flex h-6 items-center gap-1 rounded-md px-2 text-[11px] text-zenshi-muted transition-colors duration-150 ease-out hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg motion-reduce:transition-none"
+            className="inline-flex h-6 items-center gap-1 rounded-md px-2 text-[11px] text-zenshi-muted outline-none transition-colors duration-150 ease-out hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none"
           >
             {copied ? (
               <>
@@ -1683,31 +1689,56 @@ function formatThinkingDurationSeconds(
  */
 export function coalesceSegmentRun(segments: readonly ChatTurnSegment[]): readonly ChatTurnSegment[] {
   if (segments.length <= 1) return segments;
+  type ThinkingSeg = Extract<ChatTurnSegment, { readonly kind: "thinking" }>;
+  type TextSeg = Extract<ChatTurnSegment, { readonly kind: "text" }>;
   const out: ChatTurnSegment[] = [];
-  let pendingThinking: Extract<ChatTurnSegment, { readonly kind: "thinking" }>[] = [];
-  let pendingTexts: Extract<ChatTurnSegment, { readonly kind: "text" }>[] = [];
+  let pendingThinking: ThinkingSeg[] = [];
+  let pendingTexts: TextSeg[] = [];
+  let pendingTools: { id: string; toolCallIds: string[] } | null = null;
+  let absorbedToolsThinking: ThinkingSeg[] = [];
+  let afterToolsThinking: ThinkingSeg[] = [];
 
-  const flushRun = (): void => {
+  const emitThinkingBatch = (batch: readonly ThinkingSeg[]): void => {
+    if (batch.length === 0) return;
+    const nonEmptyBodies = batch
+      .map((s) => s.thinking.trim())
+      .filter((s) => s.length > 0);
+    const anyLive = batch.some((s) => s.durationMs === undefined);
+    const firstThink = batch[0]!;
+    const totalDurationMs = anyLive
+      ? undefined
+      : batch.reduce((sum, s) => sum + (s.durationMs ?? 0), 0);
+    if (nonEmptyBodies.length === 0 && !anyLive) return;
+
+    const prev = out[out.length - 1];
+    if (prev && prev.kind === "thinking") {
+      const mergedBody = [prev.thinking.trim(), ...nonEmptyBodies].filter((s) => s.length > 0).join("\n\n");
+      const mergedLive = prev.durationMs === undefined || anyLive;
+      const mergedDur = mergedLive ? undefined : (prev.durationMs ?? 0) + (totalDurationMs ?? 0);
+      out[out.length - 1] = {
+        id: prev.id,
+        kind: "thinking",
+        thinking: mergedBody,
+        startedAt: prev.startedAt,
+        ...(mergedDur !== undefined && mergedDur > 0 ? { durationMs: mergedDur } : {}),
+      };
+      return;
+    }
+
+    out.push({
+      id: firstThink.id,
+      kind: "thinking",
+      thinking: nonEmptyBodies.join("\n\n"),
+      startedAt: firstThink.startedAt,
+      ...(totalDurationMs !== undefined && totalDurationMs > 0
+        ? { durationMs: totalDurationMs }
+        : {}),
+    });
+  };
+
+  const flushTextRun = (): void => {
     if (pendingThinking.length > 0) {
-      const nonEmptyBodies = pendingThinking
-        .map((s) => s.thinking.trim())
-        .filter((s) => s.length > 0);
-      const anyLive = pendingThinking.some((s) => s.durationMs === undefined);
-      const firstThink = pendingThinking[0]!;
-      const totalDurationMs = anyLive
-        ? undefined
-        : pendingThinking.reduce((sum, s) => sum + (s.durationMs ?? 0), 0);
-      if (nonEmptyBodies.length > 0 || anyLive) {
-        out.push({
-          id: firstThink.id,
-          kind: "thinking",
-          thinking: nonEmptyBodies.join("\n\n"),
-          startedAt: firstThink.startedAt,
-          ...(totalDurationMs !== undefined && totalDurationMs > 0
-            ? { durationMs: totalDurationMs }
-            : {}),
-        });
-      }
+      emitThinkingBatch(pendingThinking);
       pendingThinking = [];
     }
     if (pendingTexts.length > 0) {
@@ -1723,17 +1754,67 @@ export function coalesceSegmentRun(segments: readonly ChatTurnSegment[]): readon
     }
   };
 
+  const flushToolsRun = (): void => {
+    if (!pendingTools) return;
+    if (absorbedToolsThinking.length > 0) {
+      emitThinkingBatch(absorbedToolsThinking);
+      absorbedToolsThinking = [];
+    }
+    out.push({
+      id: pendingTools.id,
+      kind: "tools",
+      toolCallIds: pendingTools.toolCallIds,
+    });
+    pendingTools = null;
+    if (afterToolsThinking.length > 0) {
+      pendingThinking.push(...afterToolsThinking);
+      afterToolsThinking = [];
+    }
+  };
+
   for (const seg of segments) {
     if (seg.kind === "thinking") {
-      pendingThinking.push(seg);
+      if (pendingTools) {
+        afterToolsThinking.push(seg);
+      } else {
+        pendingThinking.push(seg);
+      }
     } else if (seg.kind === "text") {
+      if (pendingTools) {
+        if (seg.content.trim().length === 0) {
+          continue;
+        }
+        flushToolsRun();
+      }
       pendingTexts.push(seg);
+    } else if (seg.kind === "tools") {
+      if (pendingTools) {
+        if (afterToolsThinking.length > 0) {
+          absorbedToolsThinking.push(...afterToolsThinking);
+          afterToolsThinking = [];
+        }
+        const seen = new Set(pendingTools.toolCallIds);
+        for (const id of seg.toolCallIds) {
+          if (!seen.has(id)) {
+            seen.add(id);
+            pendingTools.toolCallIds.push(id);
+          }
+        }
+      } else {
+        flushTextRun();
+        pendingTools = {
+          id: seg.id,
+          toolCallIds: [...seg.toolCallIds],
+        };
+      }
     } else {
-      flushRun();
+      flushToolsRun();
+      flushTextRun();
       out.push(seg);
     }
   }
-  flushRun();
+  flushToolsRun();
+  flushTextRun();
   return out;
 }
 
@@ -4400,19 +4481,41 @@ const ChatMessageRow = memo(function ChatMessageRow({
                   )}
                 </p>
                 {userPromptNeedsClamp ? (
-                  <button
-                    type="button"
-                    onClick={() => setUserPromptExpanded((v) => !v)}
-                    className="mt-1 inline-flex h-6 items-center text-xs font-medium text-zenshi-primary hover:underline"
-                  >
-                    {userPromptExpanded
-                      ? isZh
-                        ? "收起"
-                        : "Show less"
-                      : isZh
-                        ? "展开全部"
-                        : "Show more"}
-                  </button>
+                  <div className="mt-1.5 flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setUserPromptExpanded((v) => !v)}
+                      className="inline-flex h-6 items-center text-xs font-medium text-zenshi-primary outline-none hover:underline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--zenshi-focus-ring)]"
+                    >
+                      {userPromptExpanded
+                        ? isZh
+                          ? "收起"
+                          : "Show less"
+                        : isZh
+                          ? "展开全部"
+                          : "Show more"}
+                    </button>
+                    {userPromptExpanded ? (
+                      <button
+                        type="button"
+                        onClick={() => onCopy(msg)}
+                        data-testid="expanded-user-message-copy"
+                        className="inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-xs text-zenshi-muted outline-none transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none"
+                      >
+                        {copied ? (
+                          <>
+                            <Check className="h-3 w-3 text-zenshi-success" aria-hidden="true" />
+                            <span>{t("chat.copied")}</span>
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="h-3 w-3" aria-hidden="true" />
+                            <span>{t("chat.copy")}</span>
+                          </>
+                        )}
+                      </button>
+                    ) : null}
+                  </div>
                 ) : null}
               </div>
             )}
@@ -4697,13 +4800,21 @@ const ChatMessageRow = memo(function ChatMessageRow({
             ) : null;
 
             // While actively streaming, splice the live Steps card directly above the trailing
-            // tool segment so it rides down with the active edge instead of scrolling off-screen.
-            const inlinePlanSplitIdx =
-              consolidatedPlan && isActiveStreaming && !shouldGroupWork
-                ? tailSegments.length > 0 && tailSegments[tailSegments.length - 1]?.kind === "tools"
-                  ? tailSegments.length - 1
-                  : tailSegments.length
-                : -1;
+            // tool segment (ignoring any trailing live thinking) so it rides down with the active edge
+            // instead of jumping below the tool group when a new thinking block starts.
+            const inlinePlanSplitIdx = (() => {
+              if (!consolidatedPlan || !isActiveStreaming || shouldGroupWork) return -1;
+              let lastNonThinkingIdx = tailSegments.length - 1;
+              while (
+                lastNonThinkingIdx >= 0 &&
+                tailSegments[lastNonThinkingIdx]?.kind === "thinking"
+              ) {
+                lastNonThinkingIdx -= 1;
+              }
+              return lastNonThinkingIdx >= 0 && tailSegments[lastNonThinkingIdx]?.kind === "tools"
+                ? lastNonThinkingIdx
+                : tailSegments.length;
+            })();
             const hideTailFinishedThinking = isActiveStreaming || shouldGroupWork;
 
             return (
@@ -5042,6 +5153,17 @@ export const ChatCanvas = memo(function ChatCanvas({
   const [inspectedAttachment, setInspectedAttachment] = useState<ConversationAttachment | null>(
     null,
   );
+  const [inspectedCopied, setInspectedCopied] = useState(false);
+  const inspectedCopyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => {
+    setInspectedCopied(false);
+    return () => {
+      if (inspectedCopyTimerRef.current) {
+        clearTimeout(inspectedCopyTimerRef.current);
+        inspectedCopyTimerRef.current = null;
+      }
+    };
+  }, [inspectedAttachment]);
   const [greetingVariant] = useState<number>(() => {
     try {
       if (typeof window !== "undefined" && window.localStorage) {
@@ -5269,19 +5391,45 @@ export const ChatCanvas = memo(function ChatCanvas({
   );
 
   return (
-    <div
-      ref={scrollRef}
-      onScroll={handleScroll}
-      onMouseUp={() => setTimeout(updateSelectionPill, 20)}
-      onKeyUp={updateSelectionPill}
-      onWheel={(e) => {
-        if (e.deltaY < -4) {
-          stickToBottomRef.current = false;
-        }
-      }}
-      className="relative z-10 flex min-h-0 flex-1 flex-col overflow-y-auto bg-transparent"
-      data-testid="conversation-view"
-    >
+    <div className="relative z-10 flex min-h-0 flex-1 flex-col overflow-hidden bg-transparent">
+      {/* Right-Gutter Conversation Turn Tick Rail (`>= 3` user turns) — container-relative so opening AuxPane shifts it left */}
+      {userTurnMessages.length >= 3 ? (
+        <nav
+          aria-label="Conversation turns"
+          data-testid="conversation-toc"
+          className="pointer-events-auto absolute right-3 top-1/3 z-20 hidden flex-col items-end gap-0.5 lg:flex"
+        >
+          {userTurnMessages.slice(-12).map((uMsg, tIdx) => (
+            <button
+              key={uMsg.id}
+              type="button"
+              title={uMsg.content.slice(0, 64)}
+              aria-label={`Turn ${tIdx + 1}`}
+              onClick={() => {
+                const target = document.getElementById(`zenshi-msg-${uMsg.id}`);
+                target?.scrollIntoView({ behavior: reducedMotion ? "auto" : "smooth", block: "center" });
+              }}
+              className="group flex h-6 w-6 items-center justify-end px-1 outline-none focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--zenshi-focus-ring)]"
+            >
+              <span className="h-0.5 w-2.5 rounded-full bg-zenshi-border-strong transition-all duration-150 ease-out group-hover:w-4 group-hover:bg-zenshi-primary motion-reduce:transition-none" />
+            </button>
+          ))}
+        </nav>
+      ) : null}
+
+      <div
+        ref={scrollRef}
+        onScroll={handleScroll}
+        onMouseUp={() => setTimeout(updateSelectionPill, 20)}
+        onKeyUp={updateSelectionPill}
+        onWheel={(e) => {
+          if (e.deltaY < -4) {
+            stickToBottomRef.current = false;
+          }
+        }}
+        className="relative flex min-h-0 flex-1 flex-col overflow-y-auto bg-transparent"
+        data-testid="conversation-view"
+      >
       {/* Floating Selection Quick-Ask (`/btw` | Quote | Copy) Pill */}
       {selectionPill ? (
         <div
@@ -5348,30 +5496,6 @@ export const ChatCanvas = memo(function ChatCanvas({
             <span>{selectionCopied ? t("chat.copied") : t("chat.copy")}</span>
           </button>
         </div>
-      ) : null}
-
-      {/* Right-Gutter Conversation Turn Tick Rail (`>= 3` user turns) */}
-      {userTurnMessages.length >= 3 ? (
-        <nav
-          aria-label="Conversation turns"
-          className="pointer-events-auto fixed right-3 top-1/3 z-10 hidden flex-col items-end gap-0.5 lg:flex"
-        >
-          {userTurnMessages.slice(-12).map((uMsg, tIdx) => (
-            <button
-              key={uMsg.id}
-              type="button"
-              title={uMsg.content.slice(0, 64)}
-              aria-label={`Turn ${tIdx + 1}`}
-              onClick={() => {
-                const target = document.getElementById(`zenshi-msg-${uMsg.id}`);
-                target?.scrollIntoView({ behavior: reducedMotion ? "auto" : "smooth", block: "center" });
-              }}
-              className="group flex h-6 w-6 items-center justify-end px-1"
-            >
-              <span className="h-0.5 w-2.5 rounded-full bg-zenshi-border-strong transition-all duration-150 ease-out group-hover:w-4 group-hover:bg-zenshi-primary motion-reduce:transition-none" />
-            </button>
-          ))}
-        </nav>
       ) : null}
 
       {messages.length === 0 ? (
@@ -5728,14 +5852,52 @@ export const ChatCanvas = memo(function ChatCanvas({
                   <span className="truncate font-mono text-xs font-medium text-zenshi-fg">
                     {inspectedAttachment.name}
                   </span>
-                  <button
-                    type="button"
-                    onClick={() => setInspectedAttachment(null)}
-                    aria-label={t("common.cancel")}
-                    className="inline-flex h-7 w-7 items-center justify-center rounded-md text-zenshi-muted hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg"
-                  >
-                    <X className="h-4 w-4" aria-hidden="true" />
-                  </button>
+                  <div className="flex shrink-0 items-center gap-1">
+                    {!inspectedAttachment.previewDataUrl ? (
+                      <button
+                        type="button"
+                        data-testid="pasted-snippet-copy"
+                        onClick={() => {
+                          const content =
+                            inspectedAttachment.textContent ??
+                            inspectedAttachment.path ??
+                            inspectedAttachment.name;
+                          void copyTextToClipboard(content).then((ok) => {
+                            if (!ok) return;
+                            if (inspectedCopyTimerRef.current) {
+                              clearTimeout(inspectedCopyTimerRef.current);
+                            }
+                            setInspectedCopied(true);
+                            inspectedCopyTimerRef.current = setTimeout(() => {
+                              inspectedCopyTimerRef.current = null;
+                              setInspectedCopied(false);
+                            }, 1400);
+                          });
+                        }}
+                        className="inline-flex h-7 items-center gap-1 rounded-md border border-zenshi-border px-2 text-xs text-zenshi-muted outline-none transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none"
+                      >
+                        {inspectedCopied ? (
+                          <>
+                            <Check className="h-3.5 w-3.5 text-zenshi-success" aria-hidden="true" />
+                            <span>{t("chat.copied")}</span>
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                            <span>{t("chat.copy")}</span>
+                          </>
+                        )}
+                      </button>
+                    ) : null}
+                    <button
+                      type="button"
+                      onClick={() => setInspectedAttachment(null)}
+                      aria-label={t("common.cancel")}
+                      className="inline-flex h-7 w-7 items-center justify-center rounded-md text-zenshi-muted outline-none hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--zenshi-focus-ring)]"
+                    >
+                      <X className="h-4 w-4" aria-hidden="true" />
+                    </button>
+                  </div>
                 </div>
                 {inspectedAttachment.previewDataUrl ? (
                   <div className="flex max-h-[68vh] items-center justify-center overflow-auto rounded-md bg-zenshi-surface p-2">
@@ -5757,6 +5919,7 @@ export const ChatCanvas = memo(function ChatCanvas({
             document.body,
           )
         : null}
+      </div>
     </div>
   );
 });

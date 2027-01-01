@@ -7,25 +7,36 @@ import {
   BookOpen,
   Check,
   ChevronDown,
+  Code2,
   FileText,
   Folder,
   FolderOpen,
   GitBranch,
   Image as ImageIcon,
   Info,
+  Languages,
+  Loader2,
   Lock,
   MessageSquare,
   Monitor,
   Paperclip,
+  Pin,
+  PinOff,
   Plug,
   Plus,
+  Search,
   Settings2,
   Shield,
   ShieldCheck,
   Slash,
+  Sparkles,
   Square,
   Terminal,
+  Undo2,
+  Wand2,
+  Wrench,
   X,
+  Zap,
 } from "lucide-react";
 import {
   inferDesktopModelContextWindow,
@@ -36,6 +47,9 @@ import {
   ExecutionPolicyMode,
   MascotCompanionStyle,
   ModelEndpointConfig,
+  type PluginMascotContract,
+  type PluginUiSlotContract,
+  type PluginUiToastContract,
   ProjectWorkspace,
   QueuedTurnItem,
   ReasoningEffort,
@@ -569,6 +583,13 @@ export interface ComposerProps {
       readonly label: string;
       readonly tooltip?: string;
       readonly panelHtml?: string;
+      readonly icon?: string;
+      readonly placement?: "menu" | "toolbar-left" | "toolbar-right";
+      readonly defaultPinned?: boolean;
+      readonly shortcut?: string;
+      readonly order?: number;
+      readonly loadingLabel?: string;
+      readonly allowConcurrent?: boolean;
     }[]
   >;
   readonly onInvokeComposerAction?: (
@@ -578,6 +599,8 @@ export interface ComposerProps {
       readonly selectionStart: number;
       readonly selectionEnd: number;
       readonly selectedText: string;
+      readonly sessionId?: string;
+      readonly version?: number;
     },
   ) => Promise<{
     readonly action:
@@ -586,13 +609,135 @@ export interface ComposerProps {
       | "replaceAll"
       | "setCursor"
       | "openPanel"
+      | "closePanel"
       | "noop";
     readonly text?: string;
     readonly cursor?: number;
     readonly title?: string;
     readonly html?: string;
     readonly notice?: string;
+    readonly expectedSessionId?: string;
+    readonly expectedVersion?: number;
+    readonly panelId?: string;
+    readonly width?: number;
+    readonly height?: number;
+    readonly placement?: "modal" | "popover" | "drawer-right" | "composer-above";
+    readonly closable?: boolean;
+    readonly toast?: PluginUiToastContract;
   }>;
+  readonly pluginSlots?: readonly PluginUiSlotContract[];
+  readonly pluginMascots?: readonly PluginMascotContract[];
+}
+
+interface PluginComposerActionItem {
+  readonly id: string;
+  readonly pluginId: string;
+  readonly label: string;
+  readonly tooltip?: string;
+  readonly panelHtml?: string;
+  readonly icon?: string;
+  readonly placement?: "menu" | "toolbar-left" | "toolbar-right";
+  readonly defaultPinned?: boolean;
+  readonly shortcut?: string;
+  readonly order?: number;
+  readonly loadingLabel?: string;
+  readonly allowConcurrent?: boolean;
+}
+
+const PINNED_COMPOSER_ACTIONS_KEY = "zenshi.pinnedComposerActions";
+
+function readPinnedActionOverrides(): Record<string, boolean> {
+  if (typeof window === "undefined") return {};
+  try {
+    const raw = window.localStorage.getItem(PINNED_COMPOSER_ACTIONS_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      const out: Record<string, boolean> = {};
+      for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+        if (typeof v === "boolean") out[k] = v;
+      }
+      return out;
+    }
+  } catch {
+    // Ignore malformed localStorage
+  }
+  return {};
+}
+
+function writePinnedActionOverrides(next: Readonly<Record<string, boolean>>): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(PINNED_COMPOSER_ACTIONS_KEY, JSON.stringify(next));
+  } catch {
+    // Ignore quota errors
+  }
+}
+
+function matchesActionShortcut(ev: KeyboardEvent, shortcut: string): boolean {
+  const parts = shortcut
+    .split("+")
+    .map((p) => p.trim().toLowerCase())
+    .filter(Boolean);
+  if (parts.length === 0) return false;
+  const key = parts[parts.length - 1]!;
+  const needsMod = parts.includes("mod");
+  const needsCtrl = parts.includes("ctrl") || parts.includes("control");
+  const needsMeta = parts.includes("meta") || parts.includes("cmd") || parts.includes("command");
+  const needsAlt = parts.includes("alt") || parts.includes("option");
+  const needsShift = parts.includes("shift");
+  if (needsMod && !(ev.ctrlKey || ev.metaKey)) return false;
+  if (needsCtrl && !ev.ctrlKey) return false;
+  if (needsMeta && !ev.metaKey) return false;
+  if (!needsMod && !needsCtrl && !needsMeta && (ev.ctrlKey || ev.metaKey)) return false;
+  if (needsAlt !== ev.altKey) return false;
+  if (needsShift !== ev.shiftKey) return false;
+  return ev.key.toLowerCase() === key;
+}
+
+function PluginActionIcon({
+  name,
+  className = "h-3.5 w-3.5 shrink-0",
+}: {
+  readonly name?: string;
+  readonly className?: string;
+}) {
+  switch ((name ?? "").trim().toLowerCase()) {
+    case "sparkles":
+    case "enhance":
+    case "ai":
+      return <Sparkles className={className} aria-hidden="true" />;
+    case "wand":
+    case "wand2":
+    case "magic":
+      return <Wand2 className={className} aria-hidden="true" />;
+    case "zap":
+    case "bolt":
+    case "fast":
+      return <Zap className={className} aria-hidden="true" />;
+    case "code":
+    case "code2":
+      return <Code2 className={className} aria-hidden="true" />;
+    case "languages":
+    case "translate":
+      return <Languages className={className} aria-hidden="true" />;
+    case "search":
+      return <Search className={className} aria-hidden="true" />;
+    case "wrench":
+    case "tool":
+      return <Wrench className={className} aria-hidden="true" />;
+    case "terminal":
+      return <Terminal className={className} aria-hidden="true" />;
+    case "file":
+    case "file-text":
+      return <FileText className={className} aria-hidden="true" />;
+    case "book":
+      return <BookOpen className={className} aria-hidden="true" />;
+    case "shield":
+      return <Shield className={className} aria-hidden="true" />;
+    default:
+      return <Plug className={className} aria-hidden="true" />;
+  }
 }
 
 const MENTION_CATEGORY_META: Readonly<
@@ -691,16 +836,37 @@ export function Composer({
   onReadMcpResource,
   onListComposerActions,
   onInvokeComposerAction,
+  pluginSlots = [],
+  pluginMascots = [],
 }: ComposerProps) {
   const { t, locale } = useI18n();
   const [pluginComposerActions, setPluginComposerActions] = useState<
-    readonly {
-      readonly id: string;
-      readonly pluginId: string;
-      readonly label: string;
-      readonly tooltip?: string;
-    }[]
+    readonly PluginComposerActionItem[]
   >([]);
+  const [pinnedActionOverrides, setPinnedActionOverrides] = useState<Record<string, boolean>>(() =>
+    readPinnedActionOverrides(),
+  );
+  const [inFlightActionIds, setInFlightActionIds] = useState<ReadonlySet<string>>(() => new Set());
+  const draftVersionMapRef = useRef<Record<string, number>>({});
+  const pluginUndoStackRef = useRef<Record<string, string[]>>({});
+  const [canUndoPluginDraft, setCanUndoPluginDraft] = useState(false);
+
+  const activeDraftSessionKey = session?.id ?? "__default__";
+
+  const getCurrentDraftVersion = useCallback((): number => {
+    return draftVersionMapRef.current[activeDraftSessionKey] ?? 0;
+  }, [activeDraftSessionKey]);
+
+  const bumpDraftVersion = useCallback((): number => {
+    const next = (draftVersionMapRef.current[activeDraftSessionKey] ?? 0) + 1;
+    draftVersionMapRef.current[activeDraftSessionKey] = next;
+    return next;
+  }, [activeDraftSessionKey]);
+
+  useEffect(() => {
+    const stack = pluginUndoStackRef.current[activeDraftSessionKey];
+    setCanUndoPluginDraft(Boolean(stack && stack.length > 0));
+  }, [activeDraftSessionKey]);
 
   useEffect(() => {
     if (!onListComposerActions) {
@@ -710,7 +876,11 @@ export function Composer({
     let cancelled = false;
     void onListComposerActions()
       .then((list) => {
-        if (!cancelled) setPluginComposerActions(list);
+        if (!cancelled) {
+          setPluginComposerActions(
+            [...list].sort((a, b) => (a.order ?? 0) - (b.order ?? 0)),
+          );
+        }
       })
       .catch(() => {
         if (!cancelled) setPluginComposerActions([]);
@@ -720,6 +890,84 @@ export function Composer({
     };
   }, [onListComposerActions, session?.id]);
 
+  const isActionPinned = useCallback(
+    (act: PluginComposerActionItem): boolean => {
+      if (act.id in pinnedActionOverrides) {
+        return Boolean(pinnedActionOverrides[act.id]);
+      }
+      return Boolean(
+        act.defaultPinned ||
+          act.placement === "toolbar-left" ||
+          act.placement === "toolbar-right",
+      );
+    },
+    [pinnedActionOverrides],
+  );
+
+  const togglePinAction = useCallback((act: PluginComposerActionItem) => {
+    setPinnedActionOverrides((prev) => {
+      const currentlyPinned =
+        act.id in prev
+          ? Boolean(prev[act.id])
+          : Boolean(
+              act.defaultPinned ||
+                act.placement === "toolbar-left" ||
+                act.placement === "toolbar-right",
+            );
+      const next = { ...prev, [act.id]: !currentlyPinned };
+      writePinnedActionOverrides(next);
+      return next;
+    });
+  }, []);
+
+  const pinnedLeftActions = useMemo(
+    () =>
+      pluginComposerActions.filter(
+        (act) => isActionPinned(act) && act.placement !== "toolbar-right",
+      ),
+    [pluginComposerActions, isActionPinned],
+  );
+
+  const pinnedRightActions = useMemo(
+    () =>
+      pluginComposerActions.filter(
+        (act) => isActionPinned(act) && act.placement === "toolbar-right",
+      ),
+    [pluginComposerActions, isActionPinned],
+  );
+
+  const abovePluginSlots = useMemo(
+    () =>
+      pluginSlots
+        .filter((s) => s.slot === "composer.above")
+        .sort((a, b) => (a.order ?? a.priority ?? 0) - (b.order ?? b.priority ?? 0)),
+    [pluginSlots],
+  );
+
+  const belowPluginSlots = useMemo(
+    () =>
+      pluginSlots
+        .filter((s) => s.slot === "composer.below")
+        .sort((a, b) => (a.order ?? a.priority ?? 0) - (b.order ?? b.priority ?? 0)),
+    [pluginSlots],
+  );
+
+  const undoLastPluginDraftEdit = useCallback(() => {
+    const stack = pluginUndoStackRef.current[activeDraftSessionKey];
+    if (!stack || stack.length === 0) return;
+    const prevText = stack.pop()!;
+    setCanUndoPluginDraft(stack.length > 0);
+    bumpDraftVersion();
+    setLocalDraftText(prevText);
+    lastSyncedDraftRef.current = prevText;
+    onDraftChange(prevText);
+    requestAnimationFrame(() => {
+      const el = textareaRef.current;
+      el?.focus();
+      el?.setSelectionRange(prevText.length, prevText.length);
+    });
+  }, [activeDraftSessionKey, bumpDraftVersion, onDraftChange]);
+
   const applyPluginComposerDirective = (
     directive: {
       readonly action:
@@ -728,39 +976,89 @@ export function Composer({
         | "replaceAll"
         | "setCursor"
         | "openPanel"
+        | "closePanel"
         | "noop";
       readonly text?: string;
       readonly cursor?: number;
       readonly title?: string;
       readonly html?: string;
       readonly notice?: string;
+      readonly expectedSessionId?: string;
+      readonly expectedVersion?: number;
     },
     start: number,
     end: number,
   ) => {
     const el = textareaRef.current;
-    if (directive.action === "noop" || directive.action === "openPanel") return;
+    if (
+      directive.action === "noop" ||
+      directive.action === "openPanel" ||
+      directive.action === "closePanel"
+    ) {
+      return;
+    }
+
+    // CAS sessionId & version guard: discard stale async plugin edits
+    if (
+      directive.expectedSessionId !== undefined &&
+      directive.expectedSessionId !== (session?.id ?? undefined)
+    ) {
+      onNotice?.(
+        locale.startsWith("zh")
+          ? "草稿已切换会话，已忽略过期的插件修改。"
+          : "Ignored stale plugin draft edit (session changed).",
+      );
+      return;
+    }
+    const currentVersion = getCurrentDraftVersion();
+    if (
+      directive.expectedVersion !== undefined &&
+      directive.expectedVersion !== currentVersion
+    ) {
+      onNotice?.(
+        locale.startsWith("zh")
+          ? "草稿已更新，已忽略过期的插件修改。"
+          : "Ignored stale plugin draft edit (draft changed).",
+      );
+      return;
+    }
+
+    const currentText = draftTextRef.current;
     if (directive.action === "setCursor") {
-      const pos = Math.max(0, Math.min(draftText.length, directive.cursor ?? end));
+      const pos = Math.max(0, Math.min(currentText.length, directive.cursor ?? end));
       requestAnimationFrame(() => {
         el?.focus();
         el?.setSelectionRange(pos, pos);
       });
       return;
     }
+
+    // Push previous draft onto per-session undo stack
+    let stack = pluginUndoStackRef.current[activeDraftSessionKey];
+    if (!stack) {
+      stack = [];
+      pluginUndoStackRef.current[activeDraftSessionKey] = stack;
+    }
+    stack.push(currentText);
+    if (stack.length > 20) stack.shift();
+    setCanUndoPluginDraft(true);
+
     const inserted = directive.text ?? "";
-    let nextText = draftText;
+    let nextText = currentText;
     let nextPos = end;
     if (directive.action === "replaceAll") {
       nextText = inserted;
       nextPos = directive.cursor ?? nextText.length;
     } else if (directive.action === "replaceSelection") {
-      nextText = `${draftText.slice(0, start)}${inserted}${draftText.slice(end)}`;
+      nextText = `${currentText.slice(0, start)}${inserted}${currentText.slice(end)}`;
       nextPos = directive.cursor ?? start + inserted.length;
     } else if (directive.action === "insert") {
-      nextText = `${draftText.slice(0, end)}${inserted}${draftText.slice(end)}`;
+      nextText = `${currentText.slice(0, end)}${inserted}${currentText.slice(end)}`;
       nextPos = directive.cursor ?? end + inserted.length;
     }
+    bumpDraftVersion();
+    setLocalDraftText(nextText);
+    lastSyncedDraftRef.current = nextText;
     onDraftChange(nextText);
     const clampedPos = Math.max(0, Math.min(nextText.length, nextPos));
     requestAnimationFrame(() => {
@@ -768,6 +1066,72 @@ export function Composer({
       el?.setSelectionRange(clampedPos, clampedPos);
     });
   };
+
+  const triggerPluginComposerAction = useCallback(
+    (act: PluginComposerActionItem) => {
+      if (!onInvokeComposerAction) return;
+      if (!act.allowConcurrent && inFlightActionIds.has(act.id)) {
+        return;
+      }
+      const el = textareaRef.current;
+      const currentText = draftTextRef.current;
+      const start = el?.selectionStart ?? currentText.length;
+      const end = el?.selectionEnd ?? currentText.length;
+      const version = getCurrentDraftVersion();
+
+      setInFlightActionIds((prev) => {
+        const next = new Set(prev);
+        next.add(act.id);
+        return next;
+      });
+
+      void onInvokeComposerAction(act.id, {
+        text: currentText,
+        selectionStart: start,
+        selectionEnd: end,
+        selectedText: currentText.slice(start, end),
+        ...(session?.id ? { sessionId: session.id } : {}),
+        version,
+      })
+        .then((directive) => {
+          applyPluginComposerDirective(directive, start, end);
+        })
+        .catch(() => {})
+        .finally(() => {
+          setInFlightActionIds((prev) => {
+            if (!prev.has(act.id)) return prev;
+            const next = new Set(prev);
+            next.delete(act.id);
+            return next;
+          });
+        });
+    },
+    [
+      getCurrentDraftVersion,
+      inFlightActionIds,
+      onInvokeComposerAction,
+      session?.id,
+    ],
+  );
+
+  // Keyboard shortcut listener for plugin composer actions with `shortcut`
+  useEffect(() => {
+    const withShortcut = pluginComposerActions.filter((a) => Boolean(a.shortcut));
+    if (withShortcut.length === 0 || !onInvokeComposerAction) return;
+    const onKeyDown = (ev: KeyboardEvent) => {
+      const root = composerRootRef.current;
+      if (!root || !root.contains(document.activeElement)) return;
+      for (const act of withShortcut) {
+        if (act.shortcut && matchesActionShortcut(ev, act.shortcut)) {
+          ev.preventDefault();
+          triggerPluginComposerAction(act);
+          return;
+        }
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [onInvokeComposerAction, pluginComposerActions, triggerPluginComposerAction]);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const composerRootRef = useRef<HTMLDivElement | null>(null);
@@ -826,12 +1190,14 @@ export function Composer({
       clearTimeout(draftSyncTimerRef.current);
       draftSyncTimerRef.current = null;
     }
+    bumpDraftVersion();
     setLocalDraftText(next);
     lastSyncedDraftRef.current = next;
     onDraftChange(next);
   };
 
   const scheduleDraftSync = (next: string) => {
+    bumpDraftVersion();
     setLocalDraftText(next);
     if (draftSyncTimerRef.current) clearTimeout(draftSyncTimerRef.current);
     draftSyncTimerRef.current = setTimeout(() => {
@@ -1785,10 +2151,74 @@ export function Composer({
           }}
           className="relative"
         >
+          {/* Plugin UI Slot: composer.above */}
+          {abovePluginSlots.length > 0 ? (
+            <div
+              data-testid="composer-plugin-slots-above"
+              className="mb-1.5 flex flex-wrap items-center gap-1.5 px-1"
+            >
+              {abovePluginSlots.map((slot) => {
+                const matchedAction = slot.actionId
+                  ? pluginComposerActions.find(
+                      (a) => a.id === slot.actionId || a.id === `${slot.pluginId}:${slot.actionId}`,
+                    )
+                  : undefined;
+                const clickable = Boolean(matchedAction || (slot.actionId && onInvokeComposerAction));
+                const toneClass =
+                  slot.tone === "primary"
+                    ? "border-zenshi-primary/30 bg-zenshi-primary/10 text-zenshi-primary"
+                    : slot.tone === "success"
+                      ? "border-zenshi-border bg-[var(--zenshi-fill-subtle)] text-zenshi-fg"
+                      : slot.tone === "warning"
+                        ? "border-zenshi-border bg-[var(--zenshi-warning-soft)] text-zenshi-warning"
+                        : slot.tone === "danger"
+                          ? "border-zenshi-border bg-zenshi-danger/10 text-zenshi-danger"
+                          : "border-zenshi-border bg-zenshi-card text-zenshi-fg-secondary";
+                return clickable ? (
+                  <button
+                    key={slot.id}
+                    type="button"
+                    data-testid={`composer-slot-${slot.id}`}
+                    title={slot.tooltip ?? slot.label}
+                    onClick={() => {
+                      if (matchedAction) {
+                        triggerPluginComposerAction(matchedAction);
+                      } else if (slot.actionId && onInvokeComposerAction) {
+                        const targetId = slot.actionId.includes(":")
+                          ? slot.actionId
+                          : `${slot.pluginId}:${slot.actionId}`;
+                        triggerPluginComposerAction({
+                          id: targetId,
+                          pluginId: slot.pluginId,
+                          label: slot.label,
+                        });
+                      }
+                    }}
+                    className={`inline-flex h-6 items-center gap-1.5 rounded-full border px-2.5 text-[11px] font-medium outline-none transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none ${toneClass}`}
+                  >
+                    {slot.icon ? <PluginActionIcon name={slot.icon} className="h-3 w-3 shrink-0" /> : null}
+                    <span className="truncate">{slot.label}</span>
+                  </button>
+                ) : (
+                  <span
+                    key={slot.id}
+                    data-testid={`composer-slot-${slot.id}`}
+                    title={slot.tooltip ?? slot.label}
+                    className={`inline-flex h-6 items-center gap-1.5 rounded-full border px-2.5 text-[11px] font-medium ${toneClass}`}
+                  >
+                    {slot.icon ? <PluginActionIcon name={slot.icon} className="h-3 w-3 shrink-0" /> : null}
+                    <span className="truncate">{slot.label}</span>
+                  </span>
+                );
+              })}
+            </div>
+          ) : null}
+
           {/* Perched Zenshi Starflower Ink Spirit Mascot & Swarm Sprouts along Top Roof Rim (Active Threads Only) */}
           {showMascot ? (
             <ComposerMascotRig
               styleMode={mascotStyle}
+              {...(pluginMascots.length > 0 ? { pluginMascots } : {})}
               isStreaming={isStreaming}
               isThinking={isThinking}
               hasError={hasError}
@@ -2436,35 +2866,86 @@ export function Composer({
 
                       {pluginComposerActions.length > 0 && onInvokeComposerAction ? (
                         <div className="mt-1 border-t border-zenshi-border pt-1" data-testid="composer-plugin-actions">
-                          {pluginComposerActions.map((act) => (
-                            <button
-                              key={act.id}
-                              type="button"
-                              role="menuitem"
-                              data-testid={`composer-plugin-action-${act.id}`}
-                              title={act.tooltip ?? act.label}
-                              onClick={() => {
-                                setOpenMenu(null);
-                                const el = textareaRef.current;
-                                const start = el?.selectionStart ?? draftText.length;
-                                const end = el?.selectionEnd ?? draftText.length;
-                                void onInvokeComposerAction(act.id, {
-                                  text: draftText,
-                                  selectionStart: start,
-                                  selectionEnd: end,
-                                  selectedText: draftText.slice(start, end),
-                                })
-                                  .then((directive) => {
-                                    applyPluginComposerDirective(directive, start, end);
-                                  })
-                                  .catch(() => {});
-                              }}
-                              className="flex h-8 w-full items-center gap-2.5 rounded-md px-2 text-left text-zenshi-fg transition-colors duration-150 hover:bg-[var(--zenshi-hover)] motion-reduce:transition-none"
-                            >
-                              <Plug className="h-3.5 w-3.5 shrink-0 text-zenshi-fg-secondary" aria-hidden="true" />
-                              <span className="truncate">{act.label}</span>
-                            </button>
-                          ))}
+                          {pluginComposerActions.map((act) => {
+                            const pending = inFlightActionIds.has(act.id);
+                            const pinned = isActionPinned(act);
+                            return (
+                              <div
+                                key={act.id}
+                                className="flex items-center gap-1 rounded-md hover:bg-[var(--zenshi-hover)]"
+                              >
+                                <button
+                                  type="button"
+                                  role="menuitem"
+                                  disabled={pending && !act.allowConcurrent}
+                                  data-testid={`composer-plugin-action-${act.id}`}
+                                  title={
+                                    act.shortcut
+                                      ? `${act.tooltip ?? act.label} (${act.shortcut})`
+                                      : (act.tooltip ?? act.label)
+                                  }
+                                  onClick={() => {
+                                    setOpenMenu(null);
+                                    triggerPluginComposerAction(act);
+                                  }}
+                                  className="flex h-8 min-w-0 flex-1 items-center gap-2.5 rounded-md px-2 text-left text-zenshi-fg outline-none transition-colors duration-150 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--zenshi-focus-ring)] disabled:opacity-50 motion-reduce:transition-none"
+                                >
+                                  {pending ? (
+                                    <Loader2
+                                      className="h-3.5 w-3.5 shrink-0 animate-spin text-zenshi-primary"
+                                      aria-hidden="true"
+                                    />
+                                  ) : (
+                                    <PluginActionIcon
+                                      name={act.icon}
+                                      className="h-3.5 w-3.5 shrink-0 text-zenshi-fg-secondary"
+                                    />
+                                  )}
+                                  <span className="truncate">
+                                    {pending && act.loadingLabel ? act.loadingLabel : act.label}
+                                  </span>
+                                  {act.shortcut ? (
+                                    <span className="ml-auto shrink-0 font-mono text-[11px] text-zenshi-muted">
+                                      {act.shortcut}
+                                    </span>
+                                  ) : null}
+                                </button>
+                                <button
+                                  type="button"
+                                  data-testid={`composer-plugin-pin-${act.id}`}
+                                  aria-label={
+                                    pinned
+                                      ? locale.startsWith("zh")
+                                        ? "取消固定到工具栏"
+                                        : "Unpin from toolbar"
+                                      : locale.startsWith("zh")
+                                        ? "固定到工具栏"
+                                        : "Pin to toolbar"
+                                  }
+                                  title={
+                                    pinned
+                                      ? locale.startsWith("zh")
+                                        ? "取消固定"
+                                        : "Unpin"
+                                      : locale.startsWith("zh")
+                                        ? "固定到工具栏"
+                                        : "Pin to toolbar"
+                                  }
+                                  onClick={(ev) => {
+                                    ev.stopPropagation();
+                                    togglePinAction(act);
+                                  }}
+                                  className="mr-1 inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-zenshi-muted outline-none transition-colors duration-150 hover:bg-[var(--zenshi-fill-subtle)] hover:text-zenshi-fg focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none"
+                                >
+                                  {pinned ? (
+                                    <PinOff className="h-3 w-3" aria-hidden="true" />
+                                  ) : (
+                                    <Pin className="h-3 w-3" aria-hidden="true" />
+                                  )}
+                                </button>
+                              </div>
+                            );
+                          })}
                         </div>
                       ) : null}
                     </div>
@@ -2524,10 +3005,102 @@ export function Composer({
                   ) : null}
                 </div>
 
+                {/* Pinned Plugin Actions (toolbar-left) */}
+                {pinnedLeftActions.length > 0 && onInvokeComposerAction ? (
+                  <div
+                    data-testid="composer-pinned-actions-left"
+                    className="flex items-center gap-0.5"
+                  >
+                    {pinnedLeftActions.map((act) => {
+                      const pending = inFlightActionIds.has(act.id);
+                      return (
+                        <button
+                          key={act.id}
+                          type="button"
+                          disabled={pending && !act.allowConcurrent}
+                          data-testid={`composer-pinned-action-${act.id}`}
+                          aria-label={act.label}
+                          title={
+                            act.shortcut
+                              ? `${act.tooltip ?? act.label} (${act.shortcut})`
+                              : (act.tooltip ?? act.label)
+                          }
+                          onClick={() => triggerPluginComposerAction(act)}
+                          className="inline-flex h-7 items-center gap-1 rounded-full px-2 text-xs text-zenshi-fg-secondary outline-none transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--zenshi-focus-ring)] disabled:opacity-50 motion-reduce:transition-none"
+                        >
+                          {pending ? (
+                            <Loader2
+                              className="h-3.5 w-3.5 shrink-0 animate-spin text-zenshi-primary"
+                              aria-hidden="true"
+                            />
+                          ) : (
+                            <PluginActionIcon name={act.icon} className="h-3.5 w-3.5 shrink-0" />
+                          )}
+                          <span className="max-w-24 truncate">
+                            {pending && act.loadingLabel ? act.loadingLabel : act.label}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                ) : null}
+
+                {canUndoPluginDraft ? (
+                  <button
+                    type="button"
+                    data-testid="composer-plugin-undo-btn"
+                    onClick={undoLastPluginDraftEdit}
+                    title={locale.startsWith("zh") ? "撤销插件草稿修改" : "Undo plugin draft edit"}
+                    aria-label={locale.startsWith("zh") ? "撤销插件草稿修改" : "Undo plugin draft edit"}
+                    className="inline-flex h-7 items-center gap-1 rounded-full px-2 text-xs text-zenshi-muted outline-none transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none"
+                  >
+                    <Undo2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                    <span>{locale.startsWith("zh") ? "撤销" : "Undo"}</span>
+                  </button>
+                ) : null}
+
               </div>
 
-              {/* Right Cluster inside Card: Voice Mic + Send / Stop Action Button */}
+              {/* Right Cluster inside Card: Pinned Plugin Actions (toolbar-right) + Voice Mic + Send / Stop Action Button */}
               <div className="flex items-center gap-1">
+                {pinnedRightActions.length > 0 && onInvokeComposerAction ? (
+                  <div
+                    data-testid="composer-pinned-actions-right"
+                    className="flex items-center gap-0.5"
+                  >
+                    {pinnedRightActions.map((act) => {
+                      const pending = inFlightActionIds.has(act.id);
+                      return (
+                        <button
+                          key={act.id}
+                          type="button"
+                          disabled={pending && !act.allowConcurrent}
+                          data-testid={`composer-pinned-action-${act.id}`}
+                          aria-label={act.label}
+                          title={
+                            act.shortcut
+                              ? `${act.tooltip ?? act.label} (${act.shortcut})`
+                              : (act.tooltip ?? act.label)
+                          }
+                          onClick={() => triggerPluginComposerAction(act)}
+                          className="inline-flex h-7 items-center gap-1 rounded-full px-2 text-xs text-zenshi-fg-secondary outline-none transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--zenshi-focus-ring)] disabled:opacity-50 motion-reduce:transition-none"
+                        >
+                          {pending ? (
+                            <Loader2
+                              className="h-3.5 w-3.5 shrink-0 animate-spin text-zenshi-primary"
+                              aria-hidden="true"
+                            />
+                          ) : (
+                            <PluginActionIcon name={act.icon} className="h-3.5 w-3.5 shrink-0" />
+                          )}
+                          <span className="max-w-24 truncate">
+                            {pending && act.loadingLabel ? act.loadingLabel : act.label}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                ) : null}
                 <button
                   type="button"
                   onClick={() => {
@@ -3023,6 +3596,69 @@ export function Composer({
               </div>
             </div>
           </div>
+
+          {/* Plugin UI Slot: composer.below */}
+          {belowPluginSlots.length > 0 ? (
+            <div
+              data-testid="composer-plugin-slots-below"
+              className="mt-1 flex flex-wrap items-center gap-1.5 px-1.5"
+            >
+              {belowPluginSlots.map((slot) => {
+                const matchedAction = slot.actionId
+                  ? pluginComposerActions.find(
+                      (a) => a.id === slot.actionId || a.id === `${slot.pluginId}:${slot.actionId}`,
+                    )
+                  : undefined;
+                const clickable = Boolean(matchedAction || (slot.actionId && onInvokeComposerAction));
+                const toneClass =
+                  slot.tone === "primary"
+                    ? "border-zenshi-primary/30 bg-zenshi-primary/10 text-zenshi-primary"
+                    : slot.tone === "success"
+                      ? "border-zenshi-border bg-[var(--zenshi-fill-subtle)] text-zenshi-fg"
+                      : slot.tone === "warning"
+                        ? "border-zenshi-border bg-[var(--zenshi-warning-soft)] text-zenshi-warning"
+                        : slot.tone === "danger"
+                          ? "border-zenshi-border bg-zenshi-danger/10 text-zenshi-danger"
+                          : "border-zenshi-border bg-zenshi-card text-zenshi-fg-secondary";
+                return clickable ? (
+                  <button
+                    key={slot.id}
+                    type="button"
+                    data-testid={`composer-slot-${slot.id}`}
+                    title={slot.tooltip ?? slot.label}
+                    onClick={() => {
+                      if (matchedAction) {
+                        triggerPluginComposerAction(matchedAction);
+                      } else if (slot.actionId && onInvokeComposerAction) {
+                        const targetId = slot.actionId.includes(":")
+                          ? slot.actionId
+                          : `${slot.pluginId}:${slot.actionId}`;
+                        triggerPluginComposerAction({
+                          id: targetId,
+                          pluginId: slot.pluginId,
+                          label: slot.label,
+                        });
+                      }
+                    }}
+                    className={`inline-flex h-6 items-center gap-1.5 rounded-full border px-2.5 text-[11px] font-medium outline-none transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none ${toneClass}`}
+                  >
+                    {slot.icon ? <PluginActionIcon name={slot.icon} className="h-3 w-3 shrink-0" /> : null}
+                    <span className="truncate">{slot.label}</span>
+                  </button>
+                ) : (
+                  <span
+                    key={slot.id}
+                    data-testid={`composer-slot-${slot.id}`}
+                    title={slot.tooltip ?? slot.label}
+                    className={`inline-flex h-6 items-center gap-1.5 rounded-full border px-2.5 text-[11px] font-medium ${toneClass}`}
+                  >
+                    {slot.icon ? <PluginActionIcon name={slot.icon} className="h-3 w-3 shrink-0" /> : null}
+                    <span className="truncate">{slot.label}</span>
+                  </span>
+                );
+              })}
+            </div>
+          ) : null}
         </div>
       </div>
       {voiceOverlayMode === "stage" && (isDictating || isTranscribing) ? (

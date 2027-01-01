@@ -2,6 +2,7 @@
  * Frozen Zenshi plugin manifest schema (`zenshi-plugin.json`) and strict runtime validator.
  */
 
+import type { PluginMascotDefinition } from "./context.js";
 import type { ApiVersionString } from "./version.js";
 
 export type PluginKind = "declarative" | "code" | "hybrid";
@@ -62,6 +63,7 @@ export interface PluginContributes {
   readonly hooks?: readonly ContributionEntry[];
   readonly commands?: readonly ContributionEntry[];
   readonly uiPanes?: readonly DeclarativeContributionRef[];
+  readonly mascots?: readonly PluginMascotDefinition[];
 }
 
 export interface PluginIntegrity {
@@ -719,6 +721,41 @@ export function validatePluginManifest(
         errors,
       ) as readonly DeclarativeContributionRef[] | undefined;
 
+      let mascots: readonly PluginMascotDefinition[] | undefined;
+      if (contribRaw["mascots"] !== undefined) {
+        const rawMascots = contribRaw["mascots"];
+        if (!Array.isArray(rawMascots)) {
+          errors.push({
+            path: "contributes.mascots",
+            code: "INVALID_CONTRIBUTES",
+            message: "contributes.mascots must be an array of mascot definitions.",
+          });
+        } else {
+          const validMascots: PluginMascotDefinition[] = [];
+          for (let i = 0; i < rawMascots.length; i += 1) {
+            const item = rawMascots[i];
+            const itemPath = `contributes.mascots[${i}]`;
+            if (
+              !isPlainRecord(item) ||
+              typeof item["id"] !== "string" ||
+              item["id"].trim().length === 0 ||
+              typeof item["name"] !== "string" ||
+              item["name"].trim().length === 0 ||
+              !isPlainRecord(item["poses"])
+            ) {
+              errors.push({
+                path: itemPath,
+                code: "INVALID_CONTRIBUTES",
+                message: `${itemPath} must be an object with non-empty id, name, and poses.`,
+              });
+              continue;
+            }
+            validMascots.push(item as unknown as PluginMascotDefinition);
+          }
+          mascots = validMascots;
+        }
+      }
+
       contributes = {
         ...(skills !== undefined ? { skills } : {}),
         ...(rules !== undefined ? { rules } : {}),
@@ -727,6 +764,7 @@ export function validatePluginManifest(
         ...(hooks !== undefined ? { hooks } : {}),
         ...(commands !== undefined ? { commands } : {}),
         ...(uiPanes !== undefined ? { uiPanes } : {}),
+        ...(mascots !== undefined ? { mascots } : {}),
       };
     }
   }

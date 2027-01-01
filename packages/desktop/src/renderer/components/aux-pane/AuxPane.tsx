@@ -64,6 +64,7 @@ export interface AuxPaneProps {
   readonly onTabChange: (tab: AuxPaneTabId) => void;
   readonly onClose: () => void;
   readonly compactOverlay?: boolean;
+  readonly isDraggingSash?: boolean;
   readonly width?: number;
   readonly widthPx?: number;
   readonly maxWidthPx?: number;
@@ -112,6 +113,7 @@ export interface AuxPaneProps {
   readonly onJumpToSubagentTranscript?: (subagent: SubagentItem) => void;
   readonly onTerminalsChange?: (terminals: readonly TerminalSessionInfo[]) => void;
   readonly onBackgroundTasksChange?: (tasks: readonly BackgroundTaskItem[]) => void;
+  readonly onOpenInBrowser?: (filePath: string) => void;
 }
 
 interface AuxTabMeta {
@@ -215,6 +217,7 @@ export function AuxPane(props: AuxPaneProps) {
     onTabChange,
     onClose,
     compactOverlay = false,
+    isDraggingSash = false,
     width,
     widthPx,
     maxWidthPx,
@@ -248,6 +251,7 @@ export function AuxPane(props: AuxPaneProps) {
     onRefreshSwarm,
     onRefreshGit,
     onOpenPlugins,
+    onOpenInBrowser,
     onOpenFileQuickSearch,
     requestedEditorFile,
     onAskSideQuestion,
@@ -557,9 +561,7 @@ export function AuxPane(props: AuxPaneProps) {
     };
   }, [activeAuxPlugin, activeCwd, activeTab, client, open]);
 
-  if (!open) {
-    return null;
-  }
+  const isAnyDragging = dragState.dragging || isDraggingSash;
 
   const normalizedOmnibox = omniboxQuery.trim().toLowerCase();
   const visibleActions = normalizedOmnibox
@@ -618,18 +620,32 @@ export function AuxPane(props: AuxPaneProps) {
   return (
     <aside
       aria-label="Auxiliary Workbench Pane"
+      aria-hidden={!open}
       data-testid="aux-pane"
+      data-open={open ? "true" : "false"}
       className={
         compactOverlay
-          ? "absolute inset-0 z-20 flex overflow-hidden bg-zenshi-card text-zenshi-fg"
-          : "relative flex h-full shrink-0 overflow-hidden border-l border-zenshi-border bg-zenshi-card text-zenshi-fg"
+          ? `absolute inset-0 z-20 flex overflow-hidden bg-zenshi-card text-zenshi-fg transition-opacity duration-200 ease-expo-out motion-reduce:transition-none ${
+              open ? "opacity-100" : "pointer-events-none opacity-0"
+            }`
+          : `relative flex h-full shrink-0 overflow-hidden bg-zenshi-card text-zenshi-fg ${
+              open ? "border-l border-zenshi-border" : "pointer-events-none border-l-0"
+            } ${
+              isAnyDragging
+                ? ""
+                : "transition-[width] duration-200 ease-expo-out"
+            } motion-reduce:transition-none`
       }
-      style={compactOverlay ? undefined : { width: `${effectiveWidth}px` }}
+      style={
+        compactOverlay
+          ? undefined
+          : { width: open ? `${effectiveWidth}px` : "0px" }
+      }
     >
       <AuxSashDragShield dragging={dragState.dragging} />
 
       {/* Drag-Resizable Left Hairline Sash (desktop split mode) */}
-      {!compactOverlay ? (
+      {open && !compactOverlay ? (
         <div
           role="separator"
           aria-orientation="vertical"
@@ -662,7 +678,12 @@ export function AuxPane(props: AuxPaneProps) {
         />
       ) : null}
 
-      <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
+      <div
+        className={`flex min-w-0 flex-1 flex-col overflow-hidden transition-opacity duration-150 motion-reduce:transition-none ${
+          open ? "opacity-100" : "opacity-0"
+        }`}
+        style={compactOverlay ? undefined : { minWidth: `${effectiveWidth}px` }}
+      >
         {activeTab === "launcher" ? (
           /* Default Omnibox & Action Launcher Home View */
           <div
@@ -1370,6 +1391,15 @@ export function AuxPane(props: AuxPaneProps) {
                   resolvedTheme={effectiveTheme}
                   client={client}
                   activeCwd={activeCwd ?? gitStatus.cwd}
+                  onOpenInBrowser={onOpenInBrowser}
+                  onOpenInEditor={(filePath, line) => {
+                    setInternalEditorFile({
+                      path: filePath,
+                      ...(line !== undefined ? { line } : {}),
+                      nonce: Date.now(),
+                    });
+                    onTabChange("editor");
+                  }}
                 />
               ) : null}
               {activeTab === "files" ? (
@@ -1377,6 +1407,7 @@ export function AuxPane(props: AuxPaneProps) {
                   gitStatus={gitStatus}
                   client={client}
                   onRefresh={onRefreshGit}
+                  onOpenInBrowser={onOpenInBrowser}
                   onOpenInEditor={(filePath, line) => {
                     setInternalEditorFile({
                       path: filePath,
@@ -1426,6 +1457,7 @@ export function AuxPane(props: AuxPaneProps) {
               cwd={activeCwd ?? gitStatus.cwd}
               client={client}
               requestedFile={effectiveEditorFile}
+              onOpenInBrowser={onOpenInBrowser}
             />
           </div>
         ) : null}

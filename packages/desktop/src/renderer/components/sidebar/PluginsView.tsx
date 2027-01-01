@@ -54,6 +54,7 @@ export interface PluginsPanelProps {
   readonly selectedPluginId?: string | null;
   readonly onSelectPlugin?: (pluginId: string | null) => void;
   readonly onOpenInAuxPane?: (plugin: PluginCatalogItem) => void;
+  readonly onOpenMcpSettings?: () => void;
   readonly onPluginUpserted?: (plugin: PluginCatalogItem) => void;
   readonly onTogglePlugin: (id: string, enabled: boolean) => Promise<void>;
   readonly onUninstallPlugin?: (id: string) => Promise<void>;
@@ -130,6 +131,7 @@ export function PluginsView({
   selectedPluginId: controlledPluginId,
   onSelectPlugin,
   onOpenInAuxPane,
+  onOpenMcpSettings,
   onPluginUpserted,
   onTogglePlugin,
   onUninstallPlugin,
@@ -2140,26 +2142,41 @@ export function PluginsView({
 
             {/* Section 4: MCP Servers */}
             <div className="flex flex-col gap-2.5">
-              <div className="flex items-center justify-between gap-2 px-2">
+              <div className="flex flex-wrap items-center justify-between gap-2 px-2">
                 <div className="flex items-center gap-2">
                   <h2 className="text-sm font-medium text-zenshi-fg">{t("plugins.catMcp")}</h2>
                   <span className="font-mono text-xs tabular-nums text-zenshi-muted">
                     {installedGroups.mcp.length}
                   </span>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setStudioError(null);
-                    setMcpTestResult(null);
-                    setStudioInputMode(client ? "builder" : "path");
-                    setAddModalMode("mcp");
-                  }}
-                  className="inline-flex h-7 items-center gap-1 rounded-md px-2 text-xs text-zenshi-fg-secondary transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg motion-reduce:transition-none"
-                >
-                  <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-                  <span>{t("plugins.addMcpServer")}</span>
-                </button>
+                <div className="flex items-center gap-1.5">
+                  {onOpenMcpSettings ? (
+                    <button
+                      type="button"
+                      data-testid="plugins-open-mcp-settings-btn"
+                      onClick={onOpenMcpSettings}
+                      className="inline-flex h-7 items-center gap-1 rounded-md border border-zenshi-border px-2 text-xs text-zenshi-fg-secondary outline-none transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none"
+                    >
+                      <SlidersHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>
+                        {isZh ? "在设置中管理 → MCP 服务器" : "Manage in Settings → MCP Servers"}
+                      </span>
+                    </button>
+                  ) : null}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setStudioError(null);
+                      setMcpTestResult(null);
+                      setStudioInputMode(client ? "builder" : "path");
+                      setAddModalMode("mcp");
+                    }}
+                    className="inline-flex h-7 items-center gap-1 rounded-md px-2 text-xs text-zenshi-fg-secondary outline-none transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none"
+                  >
+                    <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>{t("plugins.addMcpServer")}</span>
+                  </button>
+                </div>
               </div>
               {installedGroups.mcp.length === 0 ? (
                 <div className="px-2 text-xs text-zenshi-muted">{t("plugins.empty")}</div>

@@ -492,7 +492,16 @@ interface LoadedPluginHostAdapter {
     readonly label: string;
     readonly tooltip?: string;
     readonly panelHtml?: string;
+    readonly icon?: string;
+    readonly placement?: "menu" | "toolbar-left" | "toolbar-right";
+    readonly defaultPinned?: boolean;
+    readonly shortcut?: string;
+    readonly order?: number;
+    readonly loadingLabel?: string;
+    readonly allowConcurrent?: boolean;
   }[];
+  listUiSlots(): readonly Record<string, unknown>[];
+  listMascots(): readonly Record<string, unknown>[];
   invokeComposerAction(
     actionId: string,
     draft: {
@@ -500,14 +509,37 @@ interface LoadedPluginHostAdapter {
       readonly selectionStart: number;
       readonly selectionEnd: number;
       readonly selectedText: string;
+      readonly sessionId?: string;
+      readonly version?: number;
     },
   ): Promise<{
-    readonly action: "insert" | "replaceSelection" | "replaceAll" | "setCursor" | "openPanel" | "noop";
+    readonly action:
+      | "insert"
+      | "replaceSelection"
+      | "replaceAll"
+      | "setCursor"
+      | "openPanel"
+      | "closePanel"
+      | "noop";
     readonly text?: string;
     readonly cursor?: number;
     readonly title?: string;
     readonly html?: string;
     readonly notice?: string;
+    readonly expectedSessionId?: string;
+    readonly expectedVersion?: number;
+    readonly panelId?: string;
+    readonly width?: number;
+    readonly height?: number;
+    readonly placement?: "modal" | "popover" | "drawer-right" | "composer-above";
+    readonly closable?: boolean;
+    readonly toast?: {
+      readonly id?: string;
+      readonly message: string;
+      readonly status?: "info" | "success" | "warning" | "error" | "loading";
+      readonly durationMs?: number;
+      readonly dismissible?: boolean;
+    };
   }>;
   callPluginRpc(
     pluginId: string,
@@ -1136,7 +1168,16 @@ async function loadOptionalLocalPlugins(
                 readonly label: string;
                 readonly tooltip?: string;
                 readonly panelHtml?: string;
+                readonly icon?: string;
+                readonly placement?: "menu" | "toolbar-left" | "toolbar-right";
+                readonly defaultPinned?: boolean;
+                readonly shortcut?: string;
+                readonly order?: number;
+                readonly loadingLabel?: string;
+                readonly allowConcurrent?: boolean;
               }[];
+              listUiSlots?(): readonly Record<string, unknown>[];
+              listMascots?(): readonly Record<string, unknown>[];
               invokeComposerAction?(
                 actionId: string,
                 draft: {
@@ -1144,6 +1185,8 @@ async function loadOptionalLocalPlugins(
                   readonly selectionStart: number;
                   readonly selectionEnd: number;
                   readonly selectedText: string;
+                  readonly sessionId?: string;
+                  readonly version?: number;
                 },
               ): Promise<{
                 readonly action:
@@ -1152,12 +1195,27 @@ async function loadOptionalLocalPlugins(
                   | "replaceAll"
                   | "setCursor"
                   | "openPanel"
+                  | "closePanel"
                   | "noop";
                 readonly text?: string;
                 readonly cursor?: number;
                 readonly title?: string;
                 readonly html?: string;
                 readonly notice?: string;
+                readonly expectedSessionId?: string;
+                readonly expectedVersion?: number;
+                readonly panelId?: string;
+                readonly width?: number;
+                readonly height?: number;
+                readonly placement?: "modal" | "popover" | "drawer-right" | "composer-above";
+                readonly closable?: boolean;
+                readonly toast?: {
+                  readonly id?: string;
+                  readonly message: string;
+                  readonly status?: "info" | "success" | "warning" | "error" | "loading";
+                  readonly durationMs?: number;
+                  readonly dismissible?: boolean;
+                };
               }>;
               callPluginRpc?(
                 pluginId: string,
@@ -1422,6 +1480,8 @@ async function loadOptionalLocalPlugins(
               host.kernel.setLlmCompleter?.(completer);
             },
             listComposerActions: () => host.kernel.listComposerActions?.() ?? [],
+            listUiSlots: () => host.kernel.listUiSlots?.() ?? [],
+            listMascots: () => host.kernel.listMascots?.() ?? [],
             invokeComposerAction: async (actionId, draft) => {
               if (!host.kernel.invokeComposerAction) {
                 return { action: "noop", notice: "Composer action host unavailable." };
@@ -1733,7 +1793,16 @@ export interface AgentSessionHandle {
     readonly label: string;
     readonly tooltip?: string;
     readonly panelHtml?: string;
+    readonly icon?: string;
+    readonly placement?: "menu" | "toolbar-left" | "toolbar-right";
+    readonly defaultPinned?: boolean;
+    readonly shortcut?: string;
+    readonly order?: number;
+    readonly loadingLabel?: string;
+    readonly allowConcurrent?: boolean;
   }[];
+  listPluginUiSlots(): readonly Record<string, unknown>[];
+  listPluginMascots(): readonly Record<string, unknown>[];
   invokePluginComposerAction(
     actionId: string,
     draft: {
@@ -1741,6 +1810,8 @@ export interface AgentSessionHandle {
       readonly selectionStart: number;
       readonly selectionEnd: number;
       readonly selectedText: string;
+      readonly sessionId?: string;
+      readonly version?: number;
     },
   ): Promise<{
     readonly action:
@@ -1749,12 +1820,27 @@ export interface AgentSessionHandle {
       | "replaceAll"
       | "setCursor"
       | "openPanel"
+      | "closePanel"
       | "noop";
     readonly text?: string;
     readonly cursor?: number;
     readonly title?: string;
     readonly html?: string;
     readonly notice?: string;
+    readonly expectedSessionId?: string;
+    readonly expectedVersion?: number;
+    readonly panelId?: string;
+    readonly width?: number;
+    readonly height?: number;
+    readonly placement?: "modal" | "popover" | "drawer-right" | "composer-above";
+    readonly closable?: boolean;
+    readonly toast?: {
+      readonly id?: string;
+      readonly message: string;
+      readonly status?: "info" | "success" | "warning" | "error" | "loading";
+      readonly durationMs?: number;
+      readonly dismissible?: boolean;
+    };
   }>;
   callPluginRpc(
     pluginId: string,
@@ -5511,6 +5597,8 @@ export async function createAgentSession(
     },
     listPluginSettingsPages: () => pluginHostHandle?.listSettingsPages() ?? [],
     listPluginComposerActions: () => pluginHostHandle?.listComposerActions() ?? [],
+    listPluginUiSlots: () => pluginHostHandle?.listUiSlots() ?? [],
+    listPluginMascots: () => pluginHostHandle?.listMascots() ?? [],
     invokePluginComposerAction: async (actionId, draft) => {
       if (!pluginHostHandle) {
         return { action: "noop", notice: "Plugin host not loaded." };

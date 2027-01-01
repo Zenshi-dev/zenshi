@@ -135,6 +135,7 @@ describe("Execution stream, command summary, tool-group, timer & Steps behavior"
           ],
           segments: [
             { id: "s1", kind: "tools", toolCallIds: ["tc-read-done"] },
+            { id: "s-mid", kind: "text", content: "继续编辑文件。" },
             { id: "s2", kind: "tools", toolCallIds: ["tc-edit-run"] },
           ],
         },

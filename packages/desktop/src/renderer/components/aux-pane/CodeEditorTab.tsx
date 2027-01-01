@@ -15,6 +15,7 @@ import {
   Folder,
   FolderOpen,
   FolderPlus,
+  Globe,
   PanelLeft,
   Pencil,
   RefreshCw,
@@ -38,6 +39,7 @@ export interface CodeEditorTabProps {
   readonly cwd?: string;
   readonly client?: ZenshiDesktopClient;
   readonly requestedFile?: { readonly path: string; readonly line?: number; readonly nonce: number } | null;
+  readonly onOpenInBrowser?: (filePath: string) => void;
 }
 
 interface OpenEditorBuffer {
@@ -63,7 +65,7 @@ interface TreeContextMenuState {
 }
 
 export function CodeEditorTab(props: CodeEditorTabProps) {
-  const { cwd = ".", client: providedClient, requestedFile } = props;
+  const { cwd = ".", client: providedClient, requestedFile, onOpenInBrowser } = props;
   const { t, locale } = useI18n();
   const isZh = locale.startsWith("zh");
   const client = useMemo(() => providedClient ?? getDesktopClient(), [providedClient]);
@@ -833,6 +835,19 @@ export function CodeEditorTab(props: CodeEditorTabProps) {
               </>
             ) : null}
 
+            {activeBuffer && /\.html?$/i.test(activeBuffer.relPath) && onOpenInBrowser ? (
+              <button
+                type="button"
+                data-testid="editor-preview-in-browser"
+                onClick={() => onOpenInBrowser(activeBuffer.relPath)}
+                title={isZh ? "在内置浏览器中预览" : "Preview in Built-in Browser"}
+                className="inline-flex h-7 items-center gap-1 rounded-md border border-zenshi-border px-2 text-xs text-zenshi-fg-secondary outline-none transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none"
+              >
+                <Globe className="h-3 w-3 shrink-0" aria-hidden="true" />
+                <span className="hidden sm:inline">{isZh ? "预览" : "Preview"}</span>
+              </button>
+            ) : null}
+
             {/* Split External Editor Launcher (Zed / VS Code / System) */}
             <div ref={editorMenuRef} className="relative inline-flex items-center">
               <button
@@ -1388,6 +1403,46 @@ export function CodeEditorTab(props: CodeEditorTabProps) {
                 <span>{t("editor.newFolder")}</span>
               </button>
             </>
+          ) : null}
+
+          {treeContextMenu.entry.kind === "file" &&
+          /\.html?$/i.test(treeContextMenu.entry.relPath) ? (
+            <div className="mb-0.5 border-b border-zenshi-border pb-0.5">
+              {onOpenInBrowser ? (
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    const target = treeContextMenu.entry.relPath;
+                    setTreeContextMenu(null);
+                    onOpenInBrowser(target);
+                  }}
+                  className="flex h-7 w-full items-center gap-2 px-2.5 text-left text-zenshi-fg-secondary hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg"
+                >
+                  <Globe className="h-3.5 w-3.5 text-zenshi-muted" aria-hidden="true" />
+                  <span>{isZh ? "在内置浏览器中打开" : "Open in Built-in Browser"}</span>
+                </button>
+              ) : null}
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  const target = treeContextMenu.entry.relPath;
+                  setTreeContextMenu(null);
+                  void client
+                    .invoke("shell.openPath", {
+                      cwd,
+                      filePath: target,
+                      editor: "system",
+                    })
+                    .catch(() => undefined);
+                }}
+                className="flex h-7 w-full items-center gap-2 px-2.5 text-left text-zenshi-fg-secondary hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg"
+              >
+                <ExternalLink className="h-3.5 w-3.5 text-zenshi-muted" aria-hidden="true" />
+                <span>{isZh ? "在外部浏览器中打开" : "Open in External Browser"}</span>
+              </button>
+            </div>
           ) : null}
 
           <button

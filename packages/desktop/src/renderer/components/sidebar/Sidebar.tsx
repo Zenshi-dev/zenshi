@@ -64,6 +64,7 @@ export type SplitDirection = "horizontal" | "vertical";
 export interface SidebarProps {
   readonly open: boolean;
   readonly widthPx: number;
+  readonly isDraggingSash?: boolean;
   readonly projects: readonly ProjectWorkspace[];
   readonly activeProjectId: string | null;
   readonly sessions: readonly SessionSummary[];
@@ -190,6 +191,7 @@ interface ContextMenuState {
 export const Sidebar = memo(function Sidebar({
   open,
   widthPx,
+  isDraggingSash = false,
   projects,
   activeProjectId,
   sessions,
@@ -535,8 +537,6 @@ export const Sidebar = memo(function Sidebar({
       updateViewPrefs({ sortBy: "manual" });
     }
   };
-
-  if (!open) return null;
 
   const commitInlineRename = (sessionId: string) => {
     const trimmed = editingTitle.trim();
@@ -1192,12 +1192,23 @@ export const Sidebar = memo(function Sidebar({
             : null;
 
   return (
-    <aside
-      aria-label="Workbench navigation"
-      className="flex h-full shrink-0 select-none flex-col bg-zenshi-sidebar text-zenshi-fg"
-      style={{ width: `${widthPx}px` }}
-      data-testid="workbench-sidebar"
+    <div
+      data-testid="workbench-sidebar-container"
+      data-open={open ? "true" : "false"}
+      aria-hidden={!open}
+      className={`h-full shrink-0 overflow-hidden ${
+        isDraggingSash ? "" : "transition-[width] duration-200 ease-expo-out"
+      } motion-reduce:transition-none ${open ? "" : "pointer-events-none"}`}
+      style={{ width: open ? `${widthPx}px` : "0px" }}
     >
+      <aside
+        aria-label="Workbench navigation"
+        className={`flex h-full shrink-0 select-none flex-col bg-zenshi-sidebar text-zenshi-fg transition-opacity duration-150 motion-reduce:transition-none ${
+          open ? "opacity-100" : "opacity-0"
+        }`}
+        style={{ width: `${widthPx}px` }}
+        data-testid="workbench-sidebar"
+      >
       {/* Top Primary Block — top edge aligned flush with main inset sheet */}
       <div className="space-y-1 px-2.5 pt-0 pb-2">
         <button
@@ -2261,6 +2272,7 @@ export const Sidebar = memo(function Sidebar({
           </button>
         ) : null}
       </div>
-    </aside>
+      </aside>
+    </div>
   );
 });

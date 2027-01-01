@@ -3,6 +3,11 @@
 All notable changes to Zenshi are documented in this file.
 Full release downloads and platform installers are published on [GitHub Releases](https://github.com/Zenshi-dev/zenshi/releases).
 
+## [0.1.27] - 2027-01-01
+
+### Fixed
+- **Cross-Platform Test Fixture Portability:** Replaced a Windows-only hardcoded drive path in the packaged sidecar path-resolution test with `os.tmpdir()` so CI gates pass identically across Linux, macOS, and Windows. Includes all `v0.1.26` fixes (strict work-fold boundaries, prose/thinking coalescing, and packaged sidecar `plugin-host` / `skills` / `bundles` resolution for `#55`).
+
 ## [0.1.26] - 2027-01-01
 
 ### Fixed

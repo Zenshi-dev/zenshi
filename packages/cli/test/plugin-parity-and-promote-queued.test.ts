@@ -405,8 +405,8 @@ export default {
   });
 
   it("Issue #55: resolves packaged sidecar plugin-host, skills, and bundle paths from esbuild chunks/ dir", () => {
-    const chunksDir = path.join("C:", "Program Files", "Zenshi", "resources", "sidecar", "cli", "dist", "chunks");
-    const resourcesDir = path.join("C:", "Program Files", "Zenshi", "resources");
+    const resourcesDir = path.resolve(os.tmpdir(), "zenshi-app", "resources");
+    const chunksDir = path.join(resourcesDir, "sidecar", "cli", "dist", "chunks");
 
     const pluginHostFromChunks = resolveSidecarPackageCandidates("plugin-host", chunksDir, undefined);
     expect(pluginHostFromChunks).toContain(

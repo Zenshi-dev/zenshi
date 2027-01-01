@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -56,7 +57,13 @@ describe("Rust zenshi-native OS Kernel Sandbox, Zero-Spawn Search & Symbol Outli
       return;
     }
     expect(status.available).toBe(true);
-    expect(status.capabilities).toEqual(["glob", "grep", "symbols", "sandbox.exec"]);
+    expect(status.capabilities).toEqual([
+      "glob",
+      "grep",
+      "symbols",
+      "sandbox.exec",
+      "sandbox.repair",
+    ]);
 
     const cwd = makeTempDir("zenshi-rust-search-");
     fs.mkdirSync(path.join(cwd, "src"), { recursive: true });
@@ -159,6 +166,13 @@ describe("Rust zenshi-native OS Kernel Sandbox, Zero-Spawn Search & Symbol Outli
     );
     expect(denied.isError).toBe(true);
     expect(fs.existsSync(outsideFile)).toBe(false);
+
+    // 3. After sandboxed execution finishes, neither the workspace root nor created file
+    //    retains Low Mandatory Level!
+    const wsAcl = execFileSync("icacls", [ws], { encoding: "utf8" });
+    const fileAcl = execFileSync("icacls", [insideFile], { encoding: "utf8" });
+    expect(wsAcl).not.toContain("Low Mandatory Level");
+    expect(fileAcl).not.toContain("Low Mandatory Level");
   });
 });
 

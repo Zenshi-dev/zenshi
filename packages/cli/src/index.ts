@@ -93,3 +93,8 @@ export {
   type AcpServerOptions,
 } from "./acp-server.js";
 export { runTuiMode, type TuiModeOptions } from "./tui.js";
+export {
+  repairSandboxWorkspace,
+  runSandboxCliCommand,
+  type SandboxRepairReport,
+} from "./sandbox-cmd.js";

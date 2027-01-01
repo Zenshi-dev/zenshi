@@ -294,8 +294,22 @@ export function SubagentsTab({
                                 </div>
                                 <div className="mt-0.5 truncate text-[11px] text-zenshi-muted">
                                   {sub.role} ·{" "}
-                                  <span className="font-mono text-zenshi-fg-secondary" title={sub.model}>
+                                  <span
+                                    className="font-mono text-zenshi-fg-secondary"
+                                    title={
+                                      sub.requestedModel && sub.resolvedEndpointId
+                                        ? `${sub.requestedModel} → ${sub.resolvedEndpointId} (${sub.model})`
+                                        : sub.resolvedEndpointId
+                                          ? `${sub.resolvedEndpointId} (${sub.model})`
+                                          : sub.model
+                                    }
+                                  >
                                     {formatModelDisplayName(sub.model, endpoints)}
+                                    {sub.resolvedEndpointId ? (
+                                      <span className="ml-1 text-[11px] text-zenshi-muted">
+                                        ({sub.resolvedEndpointId})
+                                      </span>
+                                    ) : null}
                                   </span>
                                 </div>
                               </div>

@@ -557,19 +557,21 @@ samp,
   text-autospace: no-autospace;
 }
 
-h1,
-h2,
-h3 {
-  text-wrap: balance;
-}
+@layer base {
+  h1,
+  h2,
+  h3 {
+    text-wrap: balance;
+  }
 
-h1,
-h2 {
-  letter-spacing: -0.015em;
-}
+  h1,
+  h2 {
+    letter-spacing: -0.015em;
+  }
 
-h3 {
-  letter-spacing: -0.008em;
+  h3 {
+    letter-spacing: -0.008em;
+  }
 }
 
 /* Titlebar inline conversation rename input */

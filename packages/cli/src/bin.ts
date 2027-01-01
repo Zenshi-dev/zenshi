@@ -10,6 +10,11 @@ async function main(): Promise<void> {
     const code = await runPluginCliCommand(rawArgs.slice(1));
     process.exit(code);
   }
+  if (rawArgs[0] === "sandbox") {
+    const { runSandboxCliCommand } = await import("./sandbox-cmd.js");
+    const code = await runSandboxCliCommand(rawArgs.slice(1));
+    process.exit(code);
+  }
 
   const parsed = parseCliArgs(rawArgs);
 

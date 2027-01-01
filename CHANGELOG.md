@@ -3,6 +3,17 @@
 All notable changes to Zenshi are documented in this file.
 Full release downloads and platform installers are published on [GitHub Releases](https://github.com/Zenshi-dev/zenshi/releases).
 
+## [0.1.43] - 2027-01-01
+
+### Added
+- **Session-Level Compaction Status Strip (#119):** Added per-session `compactionStatusBySession` tracking (`idle | running | done | error | skipped`) with an independent status strip directly above the Composer (shimmer while running, before/after token summary when done, clear skip/error reason, dismissible). Sidebar session rows now prioritize `正在压缩` / `Compacting` while running, and the context usage popover notes `自上次回复后已压缩` until the next assistant reply. Manual compact and `/compact` are strictly disabled/blocked with clear inline guidance while a reply is streaming, awaiting approval, or already compacting.
+- **Surgical Windows Sandbox Workspace Repair Command (#117):** Added `sandbox.repair` JSON-RPC method, `zenshi-native sandbox-repair`, and `zenshi sandbox repair [path] [--json]` to remove only Zenshi's exact derived capability SID ACE and explicit `Low Mandatory Level` label from previously affected workspaces without modifying unrelated ACLs.
+
+### Fixed
+- **Windows Sandbox Workspace Integrity Persistence (#117):** Added pre-grant SACL/DACL snapshotting and refcounted RAII restoration (`WorkspaceCleanupGuard`) in `sandbox_win.rs` so exiting a sandboxed command (normal exit, timeout, error, or consecutive runs) always revokes Zenshi's capability SID ACE and restores the original mandatory label SACL instead of leaving `Low Mandatory Level:(OI)(CI)(NW)` on the workspace and inherited executables. Fixed a non-elevated `ERROR_PRIVILEGE_NOT_HELD` (1314) edge case on consecutive runs by clearing labels with `UNPROTECTED_SACL_SECURITY_INFORMATION`.
+- **Subagent Explicit `model` Validation & Telemetry (#118):** Added `strictModelMatch` and `UnrecognizedModelError` to `SmartRouter` (`resolveExplicitModelReference`, `listValidModelReferences`, `hasModelReference`) while keeping default/unspecified fallback behavior unchanged. When `invoke_subagent` receives an explicit `model` that matches no registered routing group, enabled endpoint ID, `model/<endpoint.id>`, or non-empty `auto/<model>` pool, it now fails immediately with an actionable error listing valid IDs instead of silently falling back to the default group. Subagent telemetry and `SubagentsTab` now distinguish `requestedModel` from actual `resolvedEndpointId`.
+- **Swarm Goal CSS Truncation on Small Laptop Screens (#120):** Moved `h1, h2, h3` base `text-wrap: balance` and `letter-spacing` rules inside `@layer base` in `design-tokens.css` so Tailwind `@layer utilities` `.truncate` rules properly take effect across the app. Made the Swarm goal header single-line truncated by default and click-expandable inside a capped `max-h-36 overflow-y-auto` box so long goals never push the tabs or topology graph off-screen.
+
 ## [0.1.42] - 2027-01-01
 
 ### Fixed

@@ -3587,6 +3587,32 @@ export async function createAgentSession(
       getSwarmModel: () => currentSwarmModel,
       getReasoningEffort: () => agentRef?.reasoningEffort,
       getSubagentReasoningEffort: () => currentSubagentReasoningEffort,
+      resolveSubagentModel: (rawModel) => {
+        if (!activeRouter) {
+          return { ok: true, executionModel: rawModel };
+        }
+        try {
+          const plan = activeRouter.resolveExplicitModelReference(rawModel);
+          const primary = plan.candidates[0];
+          const isRegisteredGroup = activeRouter.pool.hasGroupReference(rawModel.trim());
+          const executionModel = isRegisteredGroup
+            ? plan.groupId
+            : plan.strategy === "direct" && primary
+              ? primary.id
+              : plan.groupId;
+          return {
+            ok: true,
+            executionModel,
+            ...(primary?.id !== undefined ? { resolvedEndpointId: primary.id } : {}),
+            ...(primary?.model !== undefined ? { resolvedModel: primary.model } : {}),
+          };
+        } catch (err) {
+          return {
+            ok: false,
+            error: err instanceof Error ? err.message : String(err),
+          };
+        }
+      },
       ...(options.maxParallelWorkers !== undefined
         ? { maxConcurrentWorkers: options.maxParallelWorkers }
         : {}),

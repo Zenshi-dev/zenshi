@@ -222,6 +222,7 @@ export const CLI_HELP_TEXT = [
   "  zenshi --mode rpc                   Alias for bidirectional JSON-RPC 2.0 over stdio",
   "  zenshi --mode acp                   Agent Client Protocol (ACP) stdio adapter",
   "  zenshi plugin <cmd>                 Manage plugins/skills (list | discover | add | import | remove)",
+  "  zenshi sandbox repair [path]        Remove leftover Windows sandbox ACE and Low Mandatory Level label",
   "",
   "Options:",
   "  -p, --print <prompt>     Run a single prompt non-interactively",

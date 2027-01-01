@@ -674,6 +674,18 @@ export interface TurnErrorNotice {
   readonly timestamp: number;
 }
 
+export type SessionCompactionPhase = "idle" | "running" | "done" | "error" | "skipped";
+
+export interface SessionCompactionStatus {
+  readonly phase: SessionCompactionPhase;
+  readonly tokensBefore?: number;
+  readonly tokensAfter?: number;
+  readonly error?: string;
+  readonly reason?: string;
+  readonly updatedAt: number;
+  readonly recentlyCompacted: boolean;
+}
+
 export interface ChatMessageItem {
   readonly id: string;
   readonly parentId: string | null;
@@ -1410,6 +1422,8 @@ export interface SubagentItem {
   readonly role: string;
   readonly status: "running" | "waiting" | "done" | "error";
   readonly model: string;
+  readonly requestedModel?: string;
+  readonly resolvedEndpointId?: string;
   readonly tokenUsage: DesktopTokenUsage;
   readonly startedAt: number;
   readonly completedAt?: number;

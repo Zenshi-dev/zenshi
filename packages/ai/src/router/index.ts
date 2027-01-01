@@ -49,8 +49,11 @@ export {
 } from "./failover.js";
 export {
   SmartRouter,
+  UnrecognizedModelError,
+  type PeekRouteOptions,
   type RouterStreamOptions,
   type SmartRouterOptions,
+  type ValidModelReferences,
 } from "./client.js";
 export {
   createLocalAwareFetch,

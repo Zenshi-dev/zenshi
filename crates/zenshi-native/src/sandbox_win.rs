@@ -1,13 +1,16 @@
 #![cfg(windows)]
 
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::fs;
 use std::io::Read;
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::fs::MetadataExt;
 use std::os::windows::io::FromRawHandle;
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::slice;
+use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -24,7 +27,7 @@ use windows_sys::Win32::Security::Authorization::{
 };
 use windows_sys::Win32::Security::{
     AddMandatoryAce, CopySid, CreateRestrictedToken, CreateWellKnownSid, GetAclInformation,
-    GetAce, GetLengthSid, GetSidSubAuthority, GetTokenInformation,
+    GetAce, GetLengthSid, GetSecurityDescriptorControl, GetSidSubAuthority, GetTokenInformation,
     InitializeAcl, InitializeSid, IsValidSid, SetTokenInformation,
     WinLowLabelSid, WinWorldSid, ACL, ACL_REVISION, ACL_SIZE_INFORMATION, ACE_HEADER,
     CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, DISABLE_MAX_PRIVILEGE,
@@ -51,9 +54,18 @@ use windows_sys::Win32::System::Threading::{
     STARTF_USESTDHANDLES, STARTUPINFOW,
 };
 
-use crate::sandbox::{SandboxExecRequest, SandboxExecResponse, SandboxMode};
+use crate::sandbox::{
+    SandboxExecRequest, SandboxExecResponse, SandboxMode, SandboxRepairResponse,
+};
 
 const SYSTEM_MANDATORY_LABEL_NO_WRITE_UP: u32 = 0x0000_0001;
+const UNPROTECTED_SACL_SECURITY_INFORMATION: u32 = 0x2000_0000;
+const SE_SACL_PROTECTED: u16 = 0x2000;
+const ACCESS_ALLOWED_ACE_TYPE: u8 = 0x00;
+const SYSTEM_MANDATORY_LABEL_ACE_TYPE: u8 = 0x11;
+const INHERITED_ACE_FLAG: u8 = 0x10;
+const ACL_SIZE_INFORMATION_CLASS: i32 = 2;
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
 
 const SECURITY_MAX_SID_SIZE: usize = 68;
 const SE_GROUP_LOGON_ID: u32 = 0xC000_0000;
@@ -208,13 +220,74 @@ unsafe fn sid_bytes_equal(sid_ptr: *mut c_void, expected: &[u8]) -> bool {
     raw == expected
 }
 
-/// Check if target directory already carries our exact capability allow ACE + Low Mandatory Label SACL
-/// so repeated commands in the same workspace skip redundant NTFS tree propagation!
-fn check_standing_grant_and_low_label(
-    dir_wide: &[u16],
+#[derive(Clone)]
+struct DirectorySecuritySnapshot {
+    /// True if an explicit ACCESS_ALLOWED ACE matching our derived capability SID existed.
+    had_cap_ace: bool,
+    /// True if that explicit capability ACE already carried full write + inherit flags.
+    has_standing_cap_ace: bool,
+    /// True if an explicit Low Mandatory Label ACE existed on the directory.
+    had_low_label: bool,
+    /// Exact raw ACL bytes if an explicit mandatory label ACE existed before mutation.
+    original_sacl: Option<Vec<u8>>,
+    /// Whether SE_SACL_PROTECTED was set on the original security descriptor.
+    original_sacl_protected: bool,
+}
+
+unsafe fn read_sacl_bytes_if_explicit(sacl: *mut ACL, low_sid: &[u8]) -> (bool, bool, Option<Vec<u8>>) {
+    if sacl.is_null() {
+        return (false, false, None);
+    }
+    let mut info = ACL_SIZE_INFORMATION {
+        AceCount: 0,
+        AclBytesInUse: 0,
+        AclBytesFree: 0,
+    };
+    if unsafe {
+        GetAclInformation(
+            sacl,
+            &mut info as *mut _ as *mut c_void,
+            std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
+            ACL_SIZE_INFORMATION_CLASS,
+        )
+    } != TRUE
+    {
+        return (false, false, None);
+    }
+    let mut has_explicit_low = false;
+    let mut has_any_explicit_label = false;
+    for i in 0..info.AceCount {
+        let mut ace_ptr: *mut c_void = null_mut();
+        if unsafe { GetAce(sacl, i, &mut ace_ptr) } == TRUE && !ace_ptr.is_null() {
+            let hdr = unsafe { &*(ace_ptr as *const ACE_HEADER) };
+            if hdr.AceType == SYSTEM_MANDATORY_LABEL_ACE_TYPE
+                && (hdr.AceFlags & INHERITED_ACE_FLAG) == 0
+            {
+                has_any_explicit_label = true;
+                let sid_start = unsafe { (ace_ptr as *mut u8).add(8) as *mut c_void };
+                if unsafe { sid_bytes_equal(sid_start, low_sid) } {
+                    has_explicit_low = true;
+                }
+            }
+        }
+    }
+    if !has_any_explicit_label {
+        return (false, false, None);
+    }
+    let acl_size = unsafe { (*sacl).AclSize } as usize;
+    if acl_size < std::mem::size_of::<ACL>() {
+        return (has_explicit_low, true, None);
+    }
+    let bytes = unsafe { slice::from_raw_parts(sacl as *const u8, acl_size) }.to_vec();
+    (has_explicit_low, true, Some(bytes))
+}
+
+fn capture_directory_security_state(
+    target_dir: &Path,
     cap_sid: &[u8],
     low_sid: &[u8],
-) -> bool {
+) -> Result<DirectorySecuritySnapshot, String> {
+    let dir_wide = to_wide_null(&target_dir.to_string_lossy());
     let mut dacl: *mut ACL = null_mut();
     let mut sacl: *mut ACL = null_mut();
     let mut sd: *mut c_void = null_mut();
@@ -230,11 +303,24 @@ fn check_standing_grant_and_low_label(
             &mut sd,
         );
         if rc != ERROR_SUCCESS {
-            return false;
+            return Err(format!(
+                "GetNamedSecurityInfoW('{}') failed with error {}",
+                target_dir.display(),
+                rc
+            ));
         }
         let _sd_guard = OwnedLocalPtr(sd);
 
-        let mut has_cap_ace = false;
+        let mut control: u16 = 0;
+        let mut revision: u32 = 0;
+        let original_sacl_protected = if GetSecurityDescriptorControl(sd, &mut control, &mut revision) == TRUE {
+            (control & SE_SACL_PROTECTED) != 0
+        } else {
+            false
+        };
+
+        let mut had_cap_ace = false;
+        let mut has_standing_cap_ace = false;
         if !dacl.is_null() {
             let mut info = ACL_SIZE_INFORMATION {
                 AceCount: 0,
@@ -245,25 +331,27 @@ fn check_standing_grant_and_low_label(
                 dacl,
                 &mut info as *mut _ as *mut c_void,
                 std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
-                2, // AclSizeInformation
+                ACL_SIZE_INFORMATION_CLASS,
             ) == TRUE
             {
                 for i in 0..info.AceCount {
                     let mut ace_ptr: *mut c_void = null_mut();
                     if GetAce(dacl, i, &mut ace_ptr) == TRUE && !ace_ptr.is_null() {
                         let hdr = &*(ace_ptr as *const ACE_HEADER);
-                        // ACCESS_ALLOWED_ACE_TYPE == 0
-                        if hdr.AceType == 0
-                            && (hdr.AceFlags & (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE) as u8)
-                                == (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE) as u8
+                        if hdr.AceType == ACCESS_ALLOWED_ACE_TYPE
+                            && (hdr.AceFlags & INHERITED_ACE_FLAG) == 0
                         {
-                            let mask = *((ace_ptr as *const u8).add(4) as *const u32);
                             let sid_start = (ace_ptr as *mut u8).add(8) as *mut c_void;
-                            if (mask & CAPABILITY_WRITE_MASK) == CAPABILITY_WRITE_MASK
-                                && sid_bytes_equal(sid_start, cap_sid)
-                            {
-                                has_cap_ace = true;
-                                break;
+                            if sid_bytes_equal(sid_start, cap_sid) {
+                                had_cap_ace = true;
+                                let mask = *((ace_ptr as *const u8).add(4) as *const u32);
+                                if (hdr.AceFlags
+                                    & (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE) as u8)
+                                    == (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE) as u8
+                                    && (mask & CAPABILITY_WRITE_MASK) == CAPABILITY_WRITE_MASK
+                                {
+                                    has_standing_cap_ace = true;
+                                }
                             }
                         }
                     }
@@ -271,38 +359,16 @@ fn check_standing_grant_and_low_label(
             }
         }
 
-        let mut has_low_label = false;
-        if !sacl.is_null() {
-            let mut info = ACL_SIZE_INFORMATION {
-                AceCount: 0,
-                AclBytesInUse: 0,
-                AclBytesFree: 0,
-            };
-            if GetAclInformation(
-                sacl,
-                &mut info as *mut _ as *mut c_void,
-                std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
-                2,
-            ) == TRUE
-            {
-                for i in 0..info.AceCount {
-                    let mut ace_ptr: *mut c_void = null_mut();
-                    if GetAce(sacl, i, &mut ace_ptr) == TRUE && !ace_ptr.is_null() {
-                        let hdr = &*(ace_ptr as *const ACE_HEADER);
-                        // SYSTEM_MANDATORY_LABEL_ACE_TYPE == 0x11 (17)
-                        if hdr.AceType == 0x11 {
-                            let sid_start = (ace_ptr as *mut u8).add(8) as *mut c_void;
-                            if sid_bytes_equal(sid_start, low_sid) {
-                                has_low_label = true;
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        let (had_low_label, _has_explicit_label, original_sacl) =
+            read_sacl_bytes_if_explicit(sacl, low_sid);
 
-        has_cap_ace && has_low_label
+        Ok(DirectorySecuritySnapshot {
+            had_cap_ace,
+            has_standing_cap_ace,
+            had_low_label,
+            original_sacl,
+            original_sacl_protected,
+        })
     }
 }
 
@@ -313,12 +379,20 @@ fn apply_directory_capability_grant(
     cap_sid: &[u8],
     low_sid: &[u8],
 ) -> Result<(), String> {
-    let dir_str = target_dir.to_string_lossy();
-    let mut dir_wide = to_wide_null(&dir_str);
-
-    if check_standing_grant_and_low_label(&dir_wide, cap_sid, low_sid) {
+    let pre = capture_directory_security_state(target_dir, cap_sid, low_sid)?;
+    if pre.has_standing_cap_ace && pre.had_low_label {
         return Ok(());
     }
+    apply_directory_capability_grant_unchecked(target_dir, cap_sid, low_sid)
+}
+
+fn apply_directory_capability_grant_unchecked(
+    target_dir: &Path,
+    cap_sid: &[u8],
+    low_sid: &[u8],
+) -> Result<(), String> {
+    let dir_str = target_dir.to_string_lossy();
+    let mut dir_wide = to_wide_null(&dir_str);
 
     unsafe {
         let mut old_dacl: *mut ACL = null_mut();
@@ -403,12 +477,12 @@ fn apply_directory_capability_grant(
     Ok(())
 }
 
-fn revoke_temp_grant(temp_dir: &Path, temp_sid: &[u8]) {
-    let mut dir_wide = to_wide_null(&temp_dir.to_string_lossy());
+fn revoke_capability_sid(target_dir: &Path, cap_sid: &[u8]) -> Result<(), String> {
+    let mut dir_wide = to_wide_null(&target_dir.to_string_lossy());
     unsafe {
         let mut old_dacl: *mut ACL = null_mut();
         let mut sd: *mut c_void = null_mut();
-        if GetNamedSecurityInfoW(
+        let rc = GetNamedSecurityInfoW(
             dir_wide.as_ptr(),
             SE_FILE_OBJECT,
             DACL_SECURITY_INFORMATION,
@@ -417,9 +491,13 @@ fn revoke_temp_grant(temp_dir: &Path, temp_sid: &[u8]) {
             &mut old_dacl,
             null_mut(),
             &mut sd,
-        ) != ERROR_SUCCESS
-        {
-            return;
+        );
+        if rc != ERROR_SUCCESS {
+            return Err(format!(
+                "GetNamedSecurityInfoW('{}') failed with error {}",
+                target_dir.display(),
+                rc
+            ));
         }
         let _sd_guard = OwnedLocalPtr(sd);
         let ea = EXPLICIT_ACCESS_W {
@@ -431,23 +509,330 @@ fn revoke_temp_grant(temp_dir: &Path, temp_sid: &[u8]) {
                 MultipleTrusteeOperation: NO_MULTIPLE_TRUSTEE,
                 TrusteeForm: TRUSTEE_IS_SID,
                 TrusteeType: TRUSTEE_IS_UNKNOWN,
-                ptstrName: temp_sid.as_ptr() as *mut u16,
+                ptstrName: cap_sid.as_ptr() as *mut u16,
             },
         };
         let mut new_dacl: *mut ACL = null_mut();
-        if SetEntriesInAclW(1, &ea, old_dacl, &mut new_dacl) == ERROR_SUCCESS {
-            let _dacl_guard = OwnedLocalPtr(new_dacl as *mut c_void);
-            let _ = SetNamedSecurityInfoW(
-                dir_wide.as_mut_ptr(),
-                SE_FILE_OBJECT,
-                DACL_SECURITY_INFORMATION,
-                null_mut(),
-                null_mut(),
-                new_dacl,
-                null_mut(),
-            );
+        let acl_rc = SetEntriesInAclW(1, &ea, old_dacl, &mut new_dacl);
+        if acl_rc != ERROR_SUCCESS {
+            return Err(format!("SetEntriesInAclW(REVOKE_ACCESS) failed: {acl_rc}"));
+        }
+        let _dacl_guard = OwnedLocalPtr(new_dacl as *mut c_void);
+        let set_rc = SetNamedSecurityInfoW(
+            dir_wide.as_mut_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            null_mut(),
+            null_mut(),
+            new_dacl,
+            null_mut(),
+        );
+        if set_rc != ERROR_SUCCESS {
+            return Err(format!(
+                "SetNamedSecurityInfoW(DACL revoke, '{}') failed with error {}",
+                target_dir.display(),
+                set_rc
+            ));
         }
     }
+    Ok(())
+}
+
+fn revoke_temp_grant(temp_dir: &Path, temp_sid: &[u8]) {
+    let _ = revoke_capability_sid(temp_dir, temp_sid);
+}
+
+fn set_directory_label_sacl(
+    target_path: &Path,
+    sacl_bytes: Option<&[u8]>,
+    _protected: bool,
+) -> Result<(), String> {
+    let mut path_wide = to_wide_null(&target_path.to_string_lossy());
+    // Never pass PROTECTED_SACL_SECURITY_INFORMATION here: on non-elevated tokens
+    // without SeSecurityPrivilege, Win32 rejects it with ERROR_PRIVILEGE_NOT_HELD (1314).
+    // Clearing a mandatory label uses LABEL_SECURITY_INFORMATION | UNPROTECTED_SACL_SECURITY_INFORMATION
+    // so NTFS propagates removal to inherited child labels without requiring elevation.
+    unsafe {
+        if let Some(raw) = sacl_bytes {
+            let mut copy = raw.to_vec();
+            let set_rc = SetNamedSecurityInfoW(
+                path_wide.as_mut_ptr(),
+                SE_FILE_OBJECT,
+                LABEL_SECURITY_INFORMATION,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                copy.as_mut_ptr() as *mut ACL,
+            );
+            if set_rc != ERROR_SUCCESS {
+                return Err(format!(
+                    "SetNamedSecurityInfoW(restore SACL, '{}') failed with error {}",
+                    target_path.display(),
+                    set_rc
+                ));
+            }
+        } else {
+            let set_rc = SetNamedSecurityInfoW(
+                path_wide.as_mut_ptr(),
+                SE_FILE_OBJECT,
+                LABEL_SECURITY_INFORMATION | UNPROTECTED_SACL_SECURITY_INFORMATION,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+            );
+            if set_rc != ERROR_SUCCESS {
+                return Err(format!(
+                    "SetNamedSecurityInfoW(clear SACL, '{}') failed with error {}",
+                    target_path.display(),
+                    set_rc
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Inspect a single file/dir's mandatory label SACL.
+/// Returns `(has_inherited_low_label, has_explicit_low_label, has_any_non_low_explicit_label)`.
+fn inspect_low_label_flags(target_path: &Path, low_sid: &[u8]) -> (bool, bool, bool) {
+    let path_wide = to_wide_null(&target_path.to_string_lossy());
+    let mut sacl: *mut ACL = null_mut();
+    let mut sd: *mut c_void = null_mut();
+    unsafe {
+        let rc = GetNamedSecurityInfoW(
+            path_wide.as_ptr(),
+            SE_FILE_OBJECT,
+            LABEL_SECURITY_INFORMATION,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            &mut sacl,
+            &mut sd,
+        );
+        if rc != ERROR_SUCCESS {
+            return (false, false, false);
+        }
+        let _sd_guard = OwnedLocalPtr(sd);
+        if sacl.is_null() {
+            return (false, false, false);
+        }
+        let mut info = ACL_SIZE_INFORMATION {
+            AceCount: 0,
+            AclBytesInUse: 0,
+            AclBytesFree: 0,
+        };
+        if GetAclInformation(
+            sacl,
+            &mut info as *mut _ as *mut c_void,
+            std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
+            ACL_SIZE_INFORMATION_CLASS,
+        ) != TRUE
+        {
+            return (false, false, false);
+        }
+        let mut has_inherited_low = false;
+        let mut has_explicit_low = false;
+        let mut has_non_low_explicit = false;
+        for i in 0..info.AceCount {
+            let mut ace_ptr: *mut c_void = null_mut();
+            if GetAce(sacl, i, &mut ace_ptr) == TRUE && !ace_ptr.is_null() {
+                let hdr = &*(ace_ptr as *const ACE_HEADER);
+                if hdr.AceType == SYSTEM_MANDATORY_LABEL_ACE_TYPE {
+                    let is_inherited = (hdr.AceFlags & INHERITED_ACE_FLAG) != 0;
+                    let sid_start = (ace_ptr as *mut u8).add(8) as *mut c_void;
+                    let is_low = sid_bytes_equal(sid_start, low_sid);
+                    if is_low {
+                        if is_inherited {
+                            has_inherited_low = true;
+                        } else {
+                            has_explicit_low = true;
+                        }
+                    } else if !is_inherited {
+                        has_non_low_explicit = true;
+                    }
+                }
+            }
+        }
+        (has_inherited_low, has_explicit_low, has_non_low_explicit)
+    }
+}
+
+/// Recursively clear inherited Low Mandatory Level labels on descendants of `root`.
+/// Skips symlinks and reparse points so traversal never escapes the workspace boundary.
+/// Never touches unrelated DACL ACEs or pre-existing explicit non-Low labels.
+fn clear_inherited_low_labels_recursive(root: &Path, low_sid: &[u8]) -> u64 {
+    let mut updated: u64 = 0;
+    let mut stack: Vec<PathBuf> = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry_res in entries {
+            let Ok(entry) = entry_res else {
+                continue;
+            };
+            let child = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&child) else {
+                continue;
+            };
+            // Skip symlinks and NTFS junctions/reparse points so we never leave the workspace.
+            if meta.file_type().is_symlink()
+                || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            {
+                continue;
+            }
+            let (has_inherited_low, has_explicit_low, has_non_low_explicit) =
+                inspect_low_label_flags(&child, low_sid);
+            if has_inherited_low && !has_explicit_low && !has_non_low_explicit {
+                if set_directory_label_sacl(&child, None, false).is_ok() {
+                    updated += 1;
+                }
+            }
+            if meta.is_dir() {
+                stack.push(child);
+            }
+        }
+    }
+    updated
+}
+
+struct ActiveWorkspaceEntry {
+    path: PathBuf,
+    refcount: usize,
+    pre_state: DirectorySecuritySnapshot,
+    applied_dacl: bool,
+    applied_label: bool,
+    workspace_sid: Vec<u8>,
+    low_label_sid: Vec<u8>,
+}
+
+fn active_workspaces() -> &'static Mutex<HashMap<String, ActiveWorkspaceEntry>> {
+    static MAP: OnceLock<Mutex<HashMap<String, ActiveWorkspaceEntry>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+struct WorkspaceCleanupGuard {
+    key: String,
+}
+
+impl Drop for WorkspaceCleanupGuard {
+    fn drop(&mut self) {
+        let entry_opt = {
+            let mut map = active_workspaces()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = map.get_mut(&self.key) {
+                if entry.refcount > 1 {
+                    entry.refcount -= 1;
+                    None
+                } else {
+                    map.remove(&self.key)
+                }
+            } else {
+                None
+            }
+        };
+
+        if let Some(entry) = entry_opt {
+            restore_workspace_security_state(&entry);
+        }
+    }
+}
+
+fn restore_workspace_security_state(entry: &ActiveWorkspaceEntry) {
+    if entry.applied_dacl {
+        if let Err(e) = revoke_capability_sid(&entry.path, &entry.workspace_sid) {
+            eprintln!("[zenshi-native] workspace DACL revoke error: {e}");
+        }
+    }
+    if entry.applied_label {
+        if let Err(e) = set_directory_label_sacl(
+            &entry.path,
+            entry.pre_state.original_sacl.as_deref(),
+            entry.pre_state.original_sacl_protected,
+        ) {
+            eprintln!("[zenshi-native] workspace SACL restore error: {e}");
+        }
+        // If the original workspace had no explicit Low label, ensure any descendants that
+        // inherited Low Mandatory Level during our run have that inherited label cleared too.
+        if !entry.pre_state.had_low_label {
+            let _ = clear_inherited_low_labels_recursive(&entry.path, &entry.low_label_sid);
+        }
+    }
+}
+
+fn acquire_workspace_grant(
+    workspace_path: &Path,
+    workspace_sid: &[u8],
+    low_label_sid: &[u8],
+) -> Result<WorkspaceCleanupGuard, String> {
+    let key = workspace_path.to_string_lossy().to_lowercase();
+    let mut map = active_workspaces()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(entry) = map.get_mut(&key) {
+        entry.refcount += 1;
+        return Ok(WorkspaceCleanupGuard { key });
+    }
+
+    let pre_state = capture_directory_security_state(workspace_path, workspace_sid, low_label_sid)?;
+    let need_grant = !(pre_state.has_standing_cap_ace && pre_state.had_low_label);
+    let applied_dacl = need_grant && !pre_state.had_cap_ace;
+    let applied_label = need_grant && !pre_state.had_low_label;
+
+    if need_grant {
+        apply_directory_capability_grant_unchecked(workspace_path, workspace_sid, low_label_sid)?;
+    }
+
+    map.insert(
+        key.clone(),
+        ActiveWorkspaceEntry {
+            path: workspace_path.to_path_buf(),
+            refcount: 1,
+            pre_state,
+            applied_dacl,
+            applied_label,
+            workspace_sid: workspace_sid.to_vec(),
+            low_label_sid: low_label_sid.to_vec(),
+        },
+    );
+    Ok(WorkspaceCleanupGuard { key })
+}
+
+/// Surgically repair a workspace left tainted by a prior Zenshi sandbox run:
+/// - Removes only Zenshi's exact derived capability SID ACE from the workspace DACL.
+/// - Removes an explicit `Low Mandatory Level` (`S-1-16-4096`) mandatory label from the workspace SACL.
+/// - Clears inherited `Low Mandatory Level` labels from descendants without touching unrelated ACLs
+///   or explicit non-Low labels.
+pub fn repair_workspace_security(raw_path: &str) -> Result<SandboxRepairResponse, String> {
+    let workspace_path = canonical_clean_path(raw_path)?;
+    let low_label_sid = create_well_known_sid_bytes(WinLowLabelSid)?;
+    let workspace_sid = derive_capability_sid("workspace", &workspace_path, false)?;
+
+    let snapshot = capture_directory_security_state(&workspace_path, &workspace_sid, &low_label_sid)?;
+    let mut removed_capability_ace = false;
+    let mut removed_low_label = false;
+
+    if snapshot.had_cap_ace {
+        revoke_capability_sid(&workspace_path, &workspace_sid)?;
+        removed_capability_ace = true;
+    }
+
+    if snapshot.had_low_label {
+        set_directory_label_sacl(&workspace_path, None, false)?;
+        removed_low_label = true;
+    }
+
+    let updated_children = clear_inherited_low_labels_recursive(&workspace_path, &low_label_sid);
+
+    Ok(SandboxRepairResponse {
+        repaired: removed_capability_ace || removed_low_label || updated_children > 0,
+        workspace_dir: workspace_path.to_string_lossy().into_owned(),
+        removed_capability_ace,
+        removed_low_label,
+        updated_children,
+    })
 }
 
 fn patch_token_default_dacl(token: HANDLE, grant_sid: &[u8]) -> Result<(), String> {
@@ -731,14 +1116,26 @@ pub fn execute_windows_sandbox(req: &SandboxExecRequest) -> Result<SandboxExecRe
         }
     };
 
-    // Apply capability ACL + Low Mandatory Label SACL grants before spawning
+    // Apply capability ACL + Low Mandatory Label SACL grants before spawning.
+    // Declaration order ensures `_temp_cleanup` drops BEFORE `_workspace_cleanup`, so any
+    // nested `private_temp` is removed before restoring `workspace_path`'s security descriptor.
+    let _workspace_cleanup = if req.mode == SandboxMode::WorkspaceWrite {
+        Some(acquire_workspace_grant(
+            &workspace_path,
+            &workspace_sid,
+            &low_label_sid,
+        )?)
+    } else {
+        None
+    };
+
     if req.mode == SandboxMode::WorkspaceWrite {
-        apply_directory_capability_grant(&workspace_path, &workspace_sid, &low_label_sid)?;
         apply_directory_capability_grant(&private_temp, &temp_sid, &low_label_sid)?;
     }
 
     struct TempCleanupGuard {
         dir: PathBuf,
+        temp_base: PathBuf,
         sid: Vec<u8>,
         granted: bool,
     }
@@ -748,10 +1145,13 @@ pub fn execute_windows_sandbox(req: &SandboxExecRequest) -> Result<SandboxExecRe
                 revoke_temp_grant(&self.dir, &self.sid);
             }
             let _ = fs::remove_dir_all(&self.dir);
+            // Remove the parent `zenshi-sbx` container only if empty (safe with concurrent runs).
+            let _ = fs::remove_dir(&self.temp_base);
         }
     }
     let _temp_cleanup = TempCleanupGuard {
         dir: private_temp.clone(),
+        temp_base: temp_base.clone(),
         sid: temp_sid.clone(),
         granted: req.mode == SandboxMode::WorkspaceWrite,
     };
@@ -950,5 +1350,469 @@ pub fn execute_windows_sandbox(req: &SandboxExecRequest) -> Result<SandboxExecRe
             duration_ms: started.elapsed().as_millis() as u64,
             enforcement: enforcement_label.to_string(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    fn icacls_output(target: &Path) -> String {
+        let out = Command::new("icacls")
+            .arg(target)
+            .output()
+            .expect("failed to invoke icacls");
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    }
+
+    fn sid_to_string(sid_bytes: &[u8]) -> String {
+        // S-<rev>-<auth>-<sub0>-<sub1>...
+        let rev = sid_bytes[0];
+        let sub_count = sid_bytes[1] as usize;
+        let auth = u64::from_be_bytes([
+            0,
+            0,
+            sid_bytes[2],
+            sid_bytes[3],
+            sid_bytes[4],
+            sid_bytes[5],
+            sid_bytes[6],
+            sid_bytes[7],
+        ]);
+        let mut s = format!("S-{rev}-{auth}");
+        for i in 0..sub_count {
+            let off = 8 + i * 4;
+            let sub = u32::from_le_bytes([
+                sid_bytes[off],
+                sid_bytes[off + 1],
+                sid_bytes[off + 2],
+                sid_bytes[off + 3],
+            ]);
+            s.push('-');
+            s.push_str(&sub.to_string());
+        }
+        s
+    }
+
+    #[test]
+    fn workspace_security_is_restored_on_drop_including_new_children() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!(
+            "zenshi-issue117-restore-{}-{:x}",
+            std::process::id(),
+            nonce
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let ws = base.join("ws");
+        let existing_dir = ws.join("existing-dir");
+        fs::create_dir_all(&existing_dir).unwrap();
+        let existing_file = ws.join("existing.txt");
+        fs::write(&existing_file, "before").unwrap();
+
+        let ws_canon = canonical_clean_path(&ws.to_string_lossy()).unwrap();
+        let ws_sid = derive_capability_sid("workspace", &ws_canon, false).unwrap();
+        let ws_sid_str = sid_to_string(&ws_sid);
+
+        let before_icacls = icacls_output(&ws);
+        eprintln!("=== BEFORE SANDBOX ===\n{before_icacls}");
+        assert!(
+            !before_icacls.contains("Low Mandatory Level"),
+            "temp dir already had Low Mandatory Level"
+        );
+
+        let new_file = ws.join("created.txt");
+        let new_subdir = ws.join("nested").join("deep");
+        let new_nested_file = new_subdir.join("child.txt");
+
+        let res = execute_windows_sandbox(&SandboxExecRequest {
+            mode: SandboxMode::WorkspaceWrite,
+            workspace_dir: ws.to_string_lossy().to_string(),
+            cwd: Some(ws.to_string_lossy().to_string()),
+            command: format!(
+                "Set-Content -LiteralPath '{}' -Value 'hi' -ErrorAction Stop; New-Item -ItemType Directory -Force -Path '{}' | Out-Null; Set-Content -LiteralPath '{}' -Value 'deep' -ErrorAction Stop",
+                new_file.display(),
+                new_subdir.display(),
+                new_nested_file.display()
+            ),
+            args: None,
+            env_overrides: None,
+            timeout_ms: Some(15_000),
+            max_processes: Some(16),
+        })
+        .unwrap();
+        assert_eq!(
+            res.exit_code, 0,
+            "sandboxed write failed: stdout={} stderr={}",
+            res.stdout, res.stderr
+        );
+        assert!(new_file.exists());
+        assert!(new_nested_file.exists());
+
+        for (label, target) in [
+            ("ws root", ws.as_path()),
+            ("existing file", existing_file.as_path()),
+            ("existing dir", existing_dir.as_path()),
+            ("created file", new_file.as_path()),
+            ("nested subdir", new_subdir.as_path()),
+            ("nested file", new_nested_file.as_path()),
+        ] {
+            let out = icacls_output(target);
+            eprintln!("=== AFTER SANDBOX ({label}) ===\n{out}");
+            assert!(
+                !out.contains("Low Mandatory Level"),
+                "{label} still has Low Mandatory Level:\n{out}"
+            );
+            assert!(
+                !out.contains(&ws_sid_str),
+                "{label} still has capability SID {ws_sid_str}:\n{out}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn repair_removes_taint_and_preserves_unrelated_ace() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!(
+            "zenshi-issue117-repair-{}-{:x}",
+            std::process::id(),
+            nonce
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let ws = base.join("ws");
+        let sub = ws.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        let child = sub.join("file.txt");
+        fs::write(&child, "data").unwrap();
+
+        let ws_canon = canonical_clean_path(&ws.to_string_lossy()).unwrap();
+        let low_sid = create_well_known_sid_bytes(WinLowLabelSid).unwrap();
+        let ws_sid = derive_capability_sid("workspace", &ws_canon, false).unwrap();
+        let ws_sid_str = sid_to_string(&ws_sid);
+
+        // Add an unrelated custom SID ACE (S-1-4-...) via Win32 DACL API so we prove repair
+        // removes ONLY Zenshi's exact derived capability SID and leaves every other ACE intact.
+        let unrelated_sid = derive_capability_sid("unrelated-marker", &ws_canon, false).unwrap();
+        let unrelated_sid_str = sid_to_string(&unrelated_sid);
+        unsafe {
+            let mut dir_wide = to_wide_null(&ws_canon.to_string_lossy());
+            let mut old_dacl: *mut ACL = null_mut();
+            let mut sd: *mut c_void = null_mut();
+            assert_eq!(
+                GetNamedSecurityInfoW(
+                    dir_wide.as_ptr(),
+                    SE_FILE_OBJECT,
+                    DACL_SECURITY_INFORMATION,
+                    null_mut(),
+                    null_mut(),
+                    &mut old_dacl,
+                    null_mut(),
+                    &mut sd,
+                ),
+                ERROR_SUCCESS
+            );
+            let _sd_guard = OwnedLocalPtr(sd);
+            let ea = EXPLICIT_ACCESS_W {
+                grfAccessPermissions: 0x0012_00A9, // FILE_GENERIC_READ | FILE_GENERIC_EXECUTE
+                grfAccessMode: GRANT_ACCESS,
+                grfInheritance: SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+                Trustee: TRUSTEE_W {
+                    pMultipleTrustee: null_mut(),
+                    MultipleTrusteeOperation: NO_MULTIPLE_TRUSTEE,
+                    TrusteeForm: TRUSTEE_IS_SID,
+                    TrusteeType: TRUSTEE_IS_UNKNOWN,
+                    ptstrName: unrelated_sid.as_ptr() as *mut u16,
+                },
+            };
+            let mut new_dacl: *mut ACL = null_mut();
+            assert_eq!(SetEntriesInAclW(1, &ea, old_dacl, &mut new_dacl), ERROR_SUCCESS);
+            let _dacl_guard = OwnedLocalPtr(new_dacl as *mut c_void);
+            assert_eq!(
+                SetNamedSecurityInfoW(
+                    dir_wide.as_mut_ptr(),
+                    SE_FILE_OBJECT,
+                    DACL_SECURITY_INFORMATION,
+                    null_mut(),
+                    null_mut(),
+                    new_dacl,
+                    null_mut(),
+                ),
+                ERROR_SUCCESS
+            );
+        }
+
+        // Taint workspace with Zenshi's capability SID + Low Mandatory Level
+        apply_directory_capability_grant_unchecked(&ws_canon, &ws_sid, &low_sid).unwrap();
+        let tainted_root = icacls_output(&ws);
+        let tainted_child = icacls_output(&child);
+        eprintln!("=== TAINTED ROOT ===\n{tainted_root}");
+        eprintln!("=== TAINTED CHILD ===\n{tainted_child}");
+        assert!(tainted_root.contains("Low Mandatory Level"));
+        assert!(tainted_root.contains(&ws_sid_str));
+        assert!(tainted_root.contains(&unrelated_sid_str));
+
+        // Repair!
+        let report = repair_workspace_security(&ws.to_string_lossy()).unwrap();
+        eprintln!("=== REPAIR REPORT ===\n{report:?}");
+        assert!(report.repaired);
+        assert!(report.removed_capability_ace);
+        assert!(report.removed_low_label);
+
+        let repaired_root = icacls_output(&ws);
+        let repaired_child = icacls_output(&child);
+        eprintln!("=== REPAIRED ROOT ===\n{repaired_root}");
+        eprintln!("=== REPAIRED CHILD ===\n{repaired_child}");
+        assert!(!repaired_root.contains("Low Mandatory Level"));
+        assert!(!repaired_root.contains(&ws_sid_str));
+        assert!(
+            repaired_root.contains(&unrelated_sid_str),
+            "repair stripped unrelated ACE!"
+        );
+        assert!(!repaired_child.contains("Low Mandatory Level"));
+        assert!(!repaired_child.contains(&ws_sid_str));
+        assert!(
+            repaired_child.contains(&unrelated_sid_str),
+            "repair stripped unrelated inherited ACE on child!"
+        );
+
+        // Repairing again should be a clean no-op
+        let report2 = repair_workspace_security(&ws.to_string_lossy()).unwrap();
+        assert!(!report2.repaired);
+        assert!(!report2.removed_capability_ace);
+        assert!(!report2.removed_low_label);
+        assert_eq!(report2.updated_children, 0);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn concurrent_guards_refcount_workspace_grant() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!(
+            "zenshi-issue117-refcount-{}-{:x}",
+            std::process::id(),
+            nonce
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let ws_canon = canonical_clean_path(&base.to_string_lossy()).unwrap();
+        let low_sid = create_well_known_sid_bytes(WinLowLabelSid).unwrap();
+        let ws_sid = derive_capability_sid("workspace", &ws_canon, false).unwrap();
+
+        let g1 = acquire_workspace_grant(&ws_canon, &ws_sid, &low_sid).unwrap();
+        let g2 = acquire_workspace_grant(&ws_canon, &ws_sid, &low_sid).unwrap();
+
+        let mid_snap = capture_directory_security_state(&ws_canon, &ws_sid, &low_sid).unwrap();
+        assert!(mid_snap.had_cap_ace && mid_snap.had_low_label);
+
+        drop(g2);
+        // g1 still active: ACE and Low label must remain in place!
+        let still_held = capture_directory_security_state(&ws_canon, &ws_sid, &low_sid).unwrap();
+        assert!(
+            still_held.had_cap_ace && still_held.had_low_label,
+            "second guard drop revoked grant while first guard was still held"
+        );
+
+        drop(g1);
+        // Both dropped: grant and Low label must be cleanly removed!
+        let after_all = capture_directory_security_state(&ws_canon, &ws_sid, &low_sid).unwrap();
+        assert!(!after_all.had_cap_ace, "capability ACE remained after last guard dropped");
+        assert!(!after_all.had_low_label, "Low label remained after last guard dropped");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn nested_temp_base_cleaned_up_inside_workspace() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!(
+            "zenshi-issue117-nestedtmp-{}-{:x}",
+            std::process::id(),
+            nonce
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let ws = base.join("ws");
+        let sbx_tmp = ws.join(".zenshi").join("sandbox-home").join("tmp");
+        fs::create_dir_all(&sbx_tmp).unwrap();
+
+        let mut env_overrides = HashMap::new();
+        env_overrides.insert(
+            "TEMP".to_string(),
+            Some(sbx_tmp.to_string_lossy().to_string()),
+        );
+        env_overrides.insert(
+            "TMP".to_string(),
+            Some(sbx_tmp.to_string_lossy().to_string()),
+        );
+
+        let res = execute_windows_sandbox(&SandboxExecRequest {
+            mode: SandboxMode::WorkspaceWrite,
+            workspace_dir: ws.to_string_lossy().to_string(),
+            cwd: Some(ws.to_string_lossy().to_string()),
+            command: "Write-Output ok".to_string(),
+            args: None,
+            env_overrides: Some(env_overrides),
+            timeout_ms: Some(15_000),
+            max_processes: Some(16),
+        })
+        .unwrap();
+        assert_eq!(res.exit_code, 0, "stderr={}", res.stderr);
+        assert!(
+            !sbx_tmp.join("zenshi-sbx").exists(),
+            "nested temp_base zenshi-sbx was not removed"
+        );
+
+        let ws_out = icacls_output(&ws);
+        assert!(!ws_out.contains("Low Mandatory Level"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn consecutive_sandbox_calls_restore_workspace_every_time() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!(
+            "zenshi-issue117-consec-{}-{:x}",
+            std::process::id(),
+            nonce
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let ws = base.join("ws");
+        let outside = base.join("outside");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let ws_canon = canonical_clean_path(&ws.to_string_lossy()).unwrap();
+        let low_sid = create_well_known_sid_bytes(WinLowLabelSid).unwrap();
+        let ws_sid = derive_capability_sid("workspace", &ws_canon, false).unwrap();
+        let ws_sid_str = sid_to_string(&ws_sid);
+
+        let inside = ws.join("a.txt");
+        let outside_file = outside.join("out.txt");
+
+        let snap0 = capture_directory_security_state(&ws_canon, &ws_sid, &low_sid).unwrap();
+        eprintln!(
+            "BEFORE R1: had_cap={} had_low={} orig_sacl_some={} prot={}",
+            snap0.had_cap_ace,
+            snap0.had_low_label,
+            snap0.original_sacl.is_some(),
+            snap0.original_sacl_protected
+        );
+
+        let r1 = execute_windows_sandbox(&SandboxExecRequest {
+            mode: SandboxMode::WorkspaceWrite,
+            workspace_dir: ws.to_string_lossy().to_string(),
+            cwd: Some(ws.to_string_lossy().to_string()),
+            command: format!("Set-Content -LiteralPath '{}' -Value 'ok' -ErrorAction Stop", inside.display()),
+            args: None,
+            env_overrides: None,
+            timeout_ms: Some(15_000),
+            max_processes: Some(16),
+        })
+        .unwrap();
+        assert_eq!(r1.exit_code, 0, "stderr={}", r1.stderr);
+        let snap1 = capture_directory_security_state(&ws_canon, &ws_sid, &low_sid).unwrap();
+        eprintln!(
+            "AFTER R1: had_cap={} had_low={} orig_sacl_some={} prot={} icacls=\n{}",
+            snap1.had_cap_ace,
+            snap1.had_low_label,
+            snap1.original_sacl.is_some(),
+            snap1.original_sacl_protected,
+            icacls_output(&ws)
+        );
+
+        let r2 = execute_windows_sandbox(&SandboxExecRequest {
+            mode: SandboxMode::WorkspaceWrite,
+            workspace_dir: ws.to_string_lossy().to_string(),
+            cwd: Some(ws.to_string_lossy().to_string()),
+            command: format!("Set-Content -LiteralPath '{}' -Value 'no' -ErrorAction Stop", outside_file.display()),
+            args: None,
+            env_overrides: None,
+            timeout_ms: Some(15_000),
+            max_processes: Some(16),
+        })
+        .unwrap();
+        assert_ne!(r2.exit_code, 0);
+        let snap2 = capture_directory_security_state(&ws_canon, &ws_sid, &low_sid).unwrap();
+        let after2 = icacls_output(&ws);
+        eprintln!(
+            "AFTER R2: had_cap={} had_low={} orig_sacl_some={} prot={} icacls=\n{}",
+            snap2.had_cap_ace,
+            snap2.had_low_label,
+            snap2.original_sacl.is_some(),
+            snap2.original_sacl_protected,
+            after2
+        );
+        eprintln!("AFTER R2 (a.txt): icacls=\n{}", icacls_output(&inside));
+
+        let _ = fs::remove_dir_all(&base);
+        assert!(!after2.contains("Low Mandatory Level"), "R2 left Low Mandatory Level:\n{after2}");
+        assert!(!after2.contains(&ws_sid_str), "R2 left cap SID:\n{after2}");
+    }
+
+    #[test]
+    fn timeout_path_still_restores_workspace_security() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!(
+            "zenshi-issue117-timeout-{}-{:x}",
+            std::process::id(),
+            nonce
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let ws = base.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+
+        let ws_canon = canonical_clean_path(&ws.to_string_lossy()).unwrap();
+        let ws_sid = derive_capability_sid("workspace", &ws_canon, false).unwrap();
+        let ws_sid_str = sid_to_string(&ws_sid);
+
+        let res = execute_windows_sandbox(&SandboxExecRequest {
+            mode: SandboxMode::WorkspaceWrite,
+            workspace_dir: ws.to_string_lossy().to_string(),
+            cwd: Some(ws.to_string_lossy().to_string()),
+            command: "Start-Sleep -Seconds 5".to_string(),
+            args: None,
+            env_overrides: None,
+            timeout_ms: Some(500),
+            max_processes: Some(16),
+        })
+        .unwrap();
+        assert!(res.timed_out, "expected command to time out");
+
+        let ws_out = icacls_output(&ws);
+        assert!(
+            !ws_out.contains("Low Mandatory Level"),
+            "timeout left Low Mandatory Level:\n{ws_out}"
+        );
+        assert!(
+            !ws_out.contains(&ws_sid_str),
+            "timeout left capability SID {ws_sid_str}:\n{ws_out}"
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

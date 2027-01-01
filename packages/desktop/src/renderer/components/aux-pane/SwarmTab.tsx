@@ -2247,6 +2247,11 @@ export function SwarmTab({
   const [editModelsOpen, setEditModelsOpen] = useState(false);
   const [localPaused, setLocalPaused] = useState(false);
   const [pauseBusy, setPauseBusy] = useState(false);
+  const [goalExpanded, setGoalExpanded] = useState(false);
+
+  useEffect(() => {
+    setGoalExpanded(false);
+  }, [swarm.sessionId]);
 
   useEffect(() => {
     return () => {
@@ -2472,8 +2477,27 @@ export function SwarmTab({
                 ) : null}
               </div>
               {swarm.goal.trim().length > 0 && (
-                <h2 className="mt-0.5 truncate text-sm font-medium text-zenshi-fg" title={swarm.goal}>
-                  {swarm.goal}
+                <h2
+                  data-testid="swarm-goal-heading"
+                  data-expanded={goalExpanded ? "true" : "false"}
+                  className={`mt-0.5 text-sm font-medium text-zenshi-fg ${
+                    goalExpanded
+                      ? "max-h-36 overflow-y-auto break-words pr-1 leading-snug"
+                      : "min-w-0 truncate"
+                  }`}
+                  title={goalExpanded ? undefined : swarm.goal}
+                >
+                  <button
+                    type="button"
+                    data-testid="swarm-goal-toggle"
+                    aria-expanded={goalExpanded}
+                    onClick={() => setGoalExpanded((prev) => !prev)}
+                    className={`cursor-pointer w-full min-w-0 rounded-sm text-left text-sm font-medium text-zenshi-fg outline-none transition-colors duration-150 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none ${
+                      goalExpanded ? "break-words leading-snug" : "block truncate"
+                    }`}
+                  >
+                    {swarm.goal}
+                  </button>
                 </h2>
               )}
             </div>

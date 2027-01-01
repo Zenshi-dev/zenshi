@@ -8,7 +8,9 @@ use std::io::{self, BufRead, Write};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::sandbox::{execute_sandboxed, SandboxExecRequest};
+use crate::sandbox::{
+    execute_sandboxed, repair_sandbox_workspace, SandboxExecRequest, SandboxRepairRequest,
+};
 use crate::search::{run_glob, run_grep, run_symbols, GlobRequest, GrepRequest, SymbolsRequest};
 
 const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -49,7 +51,8 @@ fn dispatch_method(method: &str, params: Value) -> Result<Value, String> {
                 "glob",
                 "grep",
                 "symbols",
-                "sandbox.exec"
+                "sandbox.exec",
+                "sandbox.repair"
             ]
         })),
         "glob" => {
@@ -74,6 +77,12 @@ fn dispatch_method(method: &str, params: Value) -> Result<Value, String> {
             let req: SandboxExecRequest = serde_json::from_value(params)
                 .map_err(|e| format!("Invalid sandbox.exec params: {e}"))?;
             let res = execute_sandboxed(&req)?;
+            serde_json::to_value(res).map_err(|e| e.to_string())
+        }
+        "sandbox.repair" => {
+            let req: SandboxRepairRequest = serde_json::from_value(params)
+                .map_err(|e| format!("Invalid sandbox.repair params: {e}"))?;
+            let res = repair_sandbox_workspace(&req)?;
             serde_json::to_value(res).map_err(|e| e.to_string())
         }
         other => Err(format!("Unknown method '{other}'")),
@@ -187,8 +196,25 @@ fn main() {
                 }
             }
         }
+        "sandbox-repair" | "repair-workspace" => {
+            let target = args.get(2).map(|s| s.as_str()).unwrap_or(".");
+            match repair_sandbox_workspace(&SandboxRepairRequest {
+                workspace_dir: target.to_string(),
+            }) {
+                Ok(res) => {
+                    println!(
+                        "{}",
+                        serde_json::to_string(&res).unwrap_or_else(|_| "{}".to_string())
+                    );
+                }
+                Err(err) => {
+                    eprintln!("Error: {err}");
+                    std::process::exit(1);
+                }
+            }
+        }
         other => {
-            eprintln!("Unknown subcommand '{other}'. Supported: rpc | call | --version");
+            eprintln!("Unknown subcommand '{other}'. Supported: rpc | call | sandbox-repair | --version");
             std::process::exit(2);
         }
     }

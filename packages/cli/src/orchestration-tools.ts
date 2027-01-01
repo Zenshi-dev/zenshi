@@ -51,12 +51,26 @@ export interface SubagentTelemetrySnapshot {
   readonly role: string;
   readonly status: "running" | "waiting" | "done" | "error";
   readonly model: string;
+  readonly requestedModel?: string;
+  readonly resolvedEndpointId?: string;
   readonly tokenUsage: SubagentUsageSnapshot;
   readonly startedAt: number;
   readonly completedAt?: number;
   readonly summary: string;
   readonly transcript?: readonly SubagentTranscriptItem[];
 }
+
+export type SubagentModelResolutionResult =
+  | {
+      readonly ok: true;
+      readonly executionModel: string;
+      readonly resolvedEndpointId?: string;
+      readonly resolvedModel?: string;
+    }
+  | {
+      readonly ok: false;
+      readonly error: string;
+    };
 
 export interface StructuredQuestionSpec {
   readonly id: string;
@@ -209,6 +223,12 @@ export interface OrchestrationToolsetOptions {
   readonly getSwarmModel?: () => string | undefined;
   readonly getReasoningEffort?: () => ReasoningEffort | undefined;
   readonly getSubagentReasoningEffort?: () => ReasoningEffort | undefined;
+  /**
+   * Optional strict validator/resolver invoked when `invoke_subagent` receives
+   * an explicit non-empty `model` argument. Returning `{ ok: false, error }`
+   * rejects the call immediately before spawning a child agent.
+   */
+  readonly resolveSubagentModel?: (rawModel: string) => SubagentModelResolutionResult;
   readonly maxConcurrentWorkers?: number;
   readonly streamFn: StreamGeneratorFn;
   readonly searchTools: readonly CoreTool[];
@@ -518,7 +538,8 @@ export function createOrchestrationToolset(
           },
           model: {
             type: "string",
-            description: "Optional model or routing group override (defaults to parent model).",
+            description:
+              "Optional model or routing group override (defaults to parent model). Accepted formats: routing group ID (e.g. 'group/coding'), endpoint ID, 'model/<endpoint.id>', or 'auto/<model>'.",
           },
           reasoningEffort: {
             type: "string",
@@ -536,10 +557,12 @@ export function createOrchestrationToolset(
         typeof args["typeName"] === "string" ? args["typeName"].trim().toLowerCase() : "explore";
       const role = typeof args["role"] === "string" ? args["role"].trim() : typeName;
       const promptText = typeof args["prompt"] === "string" ? args["prompt"].trim() : "";
-      const requestedModel =
+      const explicitModelArg =
         typeof args["model"] === "string" && args["model"].trim().length > 0
           ? args["model"].trim()
-          : (options.getSubagentModel?.() || options.getModel());
+          : undefined;
+      const requestedModel =
+        explicitModelArg ?? (options.getSubagentModel?.() || options.getModel());
       const rawEffort = typeof args["reasoningEffort"] === "string" ? args["reasoningEffort"].trim() : "";
       const validEfforts = new Set<ReasoningEffort>(["none", "low", "medium", "high", "xhigh", "max"]);
       const requestedEffort: ReasoningEffort | undefined = validEfforts.has(rawEffort as ReasoningEffort)
@@ -548,6 +571,19 @@ export function createOrchestrationToolset(
 
       if (!promptText) {
         return { content: "Subagent 'prompt' must be non-empty.", isError: true };
+      }
+
+      let executionModel = requestedModel;
+      let resolvedEndpointId: string | undefined;
+      let resolvedModel: string | undefined;
+      if (explicitModelArg !== undefined && options.resolveSubagentModel) {
+        const resolution = options.resolveSubagentModel(explicitModelArg);
+        if (!resolution.ok) {
+          return { content: resolution.error, isError: true };
+        }
+        executionModel = resolution.executionModel;
+        resolvedEndpointId = resolution.resolvedEndpointId;
+        resolvedModel = resolution.resolvedModel;
       }
 
       const profile = profiles.get(typeName) ?? BUILTIN_SUBAGENT_PROFILES[0]!;
@@ -574,7 +610,9 @@ export function createOrchestrationToolset(
           name: `${profile.name}#${subId.slice(-4)}`,
           role,
           status,
-          model: requestedModel,
+          model: resolvedModel ?? resolvedEndpointId ?? requestedModel,
+          requestedModel,
+          ...(resolvedEndpointId !== undefined ? { resolvedEndpointId } : {}),
           tokenUsage: usage,
           startedAt,
           ...(completedAt !== undefined ? { completedAt } : {}),
@@ -600,7 +638,7 @@ export function createOrchestrationToolset(
       const childSession = SessionStore.inMemory({ cwd: ctx.cwd });
       const childAgent = new ZenshiAgent({
         cwd: ctx.cwd,
-        model: requestedModel,
+        model: executionModel,
         ...(requestedEffort !== undefined ? { reasoningEffort: requestedEffort } : {}),
         session: childSession,
         streamFn: options.streamFn,
@@ -648,6 +686,11 @@ export function createOrchestrationToolset(
       };
 
       const unsubChild = childAgent.subscribe((ev) => {
+        if (ev.type === "route_selected") {
+          if (ev.route.nodeId) resolvedEndpointId = ev.route.nodeId;
+          if (ev.route.model) resolvedModel = ev.route.model;
+          return;
+        }
         if (ev.type === "turn_start") {
           activeAssistantTurnIdx = -1;
           return;

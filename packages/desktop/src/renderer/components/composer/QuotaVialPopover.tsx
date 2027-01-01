@@ -4,6 +4,8 @@ import {
   type ContextBreakdownSnapshot,
   type ModelEndpointConfig,
   type RouteTraceRecord,
+  type SessionCompactionPhase,
+  type SessionCompactionStatus,
 } from "../../../shared/contracts.js";
 import { useI18n } from "../../lib/i18n.js";
 import { ModelBrandIcon } from "../common/ModelBrandIcon.js";
@@ -18,6 +20,58 @@ function formatShortTok(tokens: number): string {
     return `${k >= 100 ? Math.round(k) : k.toFixed(1)}k`;
   }
   return String(tokens);
+}
+
+function formatCompactWholeTok(tokens: number): string {
+  if (tokens >= 1_000_000) {
+    const m = tokens / 1_000_000;
+    return `${Number.isInteger(m) ? m : m.toFixed(1)}M`;
+  }
+  if (tokens >= 1_000) {
+    const k = tokens / 1_000;
+    return `${Math.round(k) === k ? k : k >= 10 ? Math.round(k) : k.toFixed(1)}k`;
+  }
+  return String(tokens);
+}
+
+export function getCompactionBlockReason(params: {
+  readonly isStreaming: boolean;
+  readonly hasPendingApproval: boolean;
+  readonly compactionPhase?: SessionCompactionPhase | undefined;
+  readonly isZh: boolean;
+}): string | null {
+  if (params.compactionPhase === "running") {
+    return params.isZh ? "正在压缩上下文…" : "Compacting context…";
+  }
+  if (params.isStreaming) {
+    return params.isZh
+      ? "本轮回复结束后可用"
+      : "Available after this reply finishes";
+  }
+  if (params.hasPendingApproval) {
+    return params.isZh
+      ? "请先处理待审批项"
+      : "Resolve pending approvals first";
+  }
+  return null;
+}
+
+export function formatCompactionDoneLabel(
+  status: Pick<SessionCompactionStatus, "tokensBefore" | "tokensAfter">,
+  isZh: boolean,
+): string {
+  const base = isZh ? "已压缩上下文" : "Context compacted";
+  if (
+    typeof status.tokensBefore === "number" &&
+    typeof status.tokensAfter === "number" &&
+    status.tokensBefore > 0
+  ) {
+    return `${base} · ${formatCompactWholeTok(status.tokensBefore)} → ${formatCompactWholeTok(status.tokensAfter)} tokens`;
+  }
+  if (typeof status.tokensAfter === "number" && status.tokensAfter > 0) {
+    return `${base} · ${formatCompactWholeTok(status.tokensAfter)} tokens`;
+  }
+  return base;
 }
 
 /**
@@ -103,6 +157,8 @@ export interface QuotaVialPopoverProps {
   readonly estCostUsd: number;
   readonly messageCount: number;
   readonly isStreaming: boolean;
+  readonly hasPendingApproval?: boolean;
+  readonly compactionStatus?: SessionCompactionStatus | null;
   readonly activeGroupLabel: string;
   readonly enabledEndpoints: readonly ModelEndpointConfig[];
   readonly latestRouteTrace?: RouteTraceRecord | null;
@@ -122,6 +178,8 @@ export function QuotaVialPopover({
   estCostUsd,
   messageCount,
   isStreaming,
+  hasPendingApproval = false,
+  compactionStatus = null,
   activeGroupLabel,
   enabledEndpoints,
   latestRouteTrace,
@@ -539,18 +597,51 @@ export function QuotaVialPopover({
               </div>
             ) : null}
 
-            {onCompactSession && messageCount > 0 ? (
-              <button
-                type="button"
-                onClick={() => {
-                  onClose();
-                  onCompactSession();
-                }}
-                className="h-7 w-full rounded-md border border-zenshi-border bg-[var(--zenshi-fill-subtle)] text-center text-xs font-medium text-zenshi-fg transition-colors duration-150 hover:bg-[var(--zenshi-hover)] motion-reduce:transition-none"
+            {compactionStatus?.recentlyCompacted ? (
+              <div
+                data-testid="context-recently-compacted"
+                className="border-t border-zenshi-border pt-2 text-center text-[11px] text-zenshi-muted"
               >
-                {t("composer.compact")}
-              </button>
+                {isZh ? "自上次回复后已压缩" : "Compacted since last response"}
+              </div>
             ) : null}
+
+            {onCompactSession && messageCount > 0 ? (() => {
+              const blockReason = getCompactionBlockReason({
+                isStreaming,
+                hasPendingApproval,
+                compactionPhase: compactionStatus?.phase,
+                isZh,
+              });
+              const isDisabled = Boolean(blockReason);
+              return (
+                <div className="space-y-1">
+                  <button
+                    type="button"
+                    data-testid="composer-compact-btn"
+                    disabled={isDisabled}
+                    aria-disabled={isDisabled}
+                    title={blockReason ?? undefined}
+                    onClick={() => {
+                      if (isDisabled) return;
+                      onClose();
+                      onCompactSession();
+                    }}
+                    className="h-7 w-full rounded-md border border-zenshi-border bg-[var(--zenshi-fill-subtle)] text-center text-xs font-medium text-zenshi-fg outline-none transition-colors duration-150 hover:bg-[var(--zenshi-hover)] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--zenshi-focus-ring)] disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:bg-[var(--zenshi-fill-subtle)] motion-reduce:transition-none"
+                  >
+                    {t("composer.compact")}
+                  </button>
+                  {blockReason ? (
+                    <p
+                      data-testid="composer-compact-blocked-hint"
+                      className="text-center text-[11px] text-zenshi-muted"
+                    >
+                      {blockReason}
+                    </p>
+                  ) : null}
+                </div>
+              );
+            })() : null}
           </div>
         </div>
       ) : null}

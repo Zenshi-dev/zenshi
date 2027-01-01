@@ -53,10 +53,55 @@ export interface SmartRouterOptions {
   readonly onCompactBeforeRetry?: () => Promise<boolean>;
 }
 
+export interface ValidModelReferences {
+  readonly groupIds: readonly string[];
+  readonly endpointIds: readonly string[];
+  readonly autoModels: readonly string[];
+}
+
+export class UnrecognizedModelError extends Error {
+  readonly requestedModel: string;
+  readonly validReferences: ValidModelReferences;
+
+  constructor(requestedModel: string, validReferences: ValidModelReferences) {
+    const parts: string[] = [];
+    if (validReferences.groupIds.length > 0) {
+      parts.push(`groups: ${validReferences.groupIds.join(", ")}`);
+    }
+    if (validReferences.endpointIds.length > 0) {
+      parts.push(`endpoints: ${validReferences.endpointIds.join(", ")}`);
+    }
+    if (validReferences.autoModels.length > 0) {
+      parts.push(
+        `auto models: ${validReferences.autoModels.map((m) => `auto/${m}`).join(", ")}`,
+      );
+    }
+    const summary = parts.length > 0 ? parts.join("; ") : "none configured";
+    super(
+      `Unrecognized model or routing reference "${requestedModel}". Valid references — ${summary}.`,
+    );
+    this.name = "UnrecognizedModelError";
+    this.requestedModel = requestedModel;
+    this.validReferences = validReferences;
+  }
+}
+
 export interface RouterStreamOptions {
   readonly signal?: AbortSignal;
   /** Optional per-call secret masker override (pass `null` to explicitly disable). */
   readonly secretMasker?: SecretMasker | null;
+  /**
+   * When true, require `request.model` to match a registered routing group, a
+   * non-empty enabled `auto/<model>` pool, or an enabled direct endpoint ID
+   * (including `model/<endpoint.id>`). Throws `UnrecognizedModelError` instead
+   * of silently falling back to `defaultGroupId`.
+   */
+  readonly strictModelMatch?: boolean;
+}
+
+export interface PeekRouteOptions {
+  /** When true, throw `UnrecognizedModelError` if `request.model` is unmatched. */
+  readonly strictModelMatch?: boolean;
 }
 
 /**
@@ -112,6 +157,57 @@ export class SmartRouter {
     return this.pool.listEndpoints();
   }
 
+  /** List all valid group, endpoint, and `auto/<model>` references currently enabled. */
+  listValidModelReferences(): ValidModelReferences {
+    const groupIds = this.pool.listGroups().map((g) => g.id);
+    const enabledEndpoints = this.pool
+      .listEndpoints()
+      .filter((ep) => ep.enabled !== false);
+    const endpointIds = enabledEndpoints.map((ep) => ep.id);
+    const autoModelsSet = new Set<string>();
+    for (const ep of enabledEndpoints) {
+      const modelName = ep.model.trim();
+      if (modelName.length > 0) {
+        autoModelsSet.add(modelName);
+      }
+    }
+    return {
+      groupIds,
+      endpointIds,
+      autoModels: [...autoModelsSet],
+    };
+  }
+
+  /**
+   * Return true when `ref` explicitly matches a registered routing group, a
+   * non-empty enabled `auto/<model>` pool, or an enabled endpoint ID
+   * (including `model/<endpoint.id>`).
+   */
+  hasModelReference(ref: string): boolean {
+    try {
+      this.resolveExplicitModelReference(ref);
+      return true;
+    } catch (err) {
+      if (err instanceof UnrecognizedModelError) {
+        return false;
+      }
+      throw err;
+    }
+  }
+
+  /**
+   * Strictly resolve an explicit model, routing group, `model/<endpoint.id>`,
+   * or `auto/<model>` reference without falling back to `defaultGroupId`.
+   * Throws `UnrecognizedModelError` when unmatched.
+   */
+  resolveExplicitModelReference(ref: string): RoutePlanResult {
+    const trimmed = ref.trim();
+    if (!trimmed) {
+      throw new UnrecognizedModelError(ref, this.listValidModelReferences());
+    }
+    return this.resolveRoute({ model: trimmed, messages: [] }, false, true);
+  }
+
   /** Stream unified IR `StreamEvent`s for a `GenerationRequest`. */
   stream(
     request: GenerationRequest,
@@ -124,7 +220,11 @@ export class SmartRouter {
         : (options?.secretMasker ?? this.secretMasker);
 
     const maskedRequest = masker ? masker.maskRequest(request) : request;
-    const resolution = this.resolveRoute(maskedRequest, true);
+    const resolution = this.resolveRoute(
+      maskedRequest,
+      true,
+      Boolean(options?.strictModelMatch),
+    );
     const effectiveRequest =
       resolution.effortOverride !== undefined
         ? { ...maskedRequest, reasoningEffort: resolution.effortOverride }
@@ -185,8 +285,8 @@ export class SmartRouter {
   }
 
   /** Side-effect-free Dry-Run route preview returning exact candidate rank order and explanation. */
-  peekRoute(request: GenerationRequest): RoutePlanResult {
-    const res = this.resolveRoute(request, false);
+  peekRoute(request: GenerationRequest, options?: PeekRouteOptions): RoutePlanResult {
+    const res = this.resolveRoute(request, false, Boolean(options?.strictModelMatch));
     return {
       groupId: res.groupId,
       strategy: res.strategy,
@@ -210,9 +310,13 @@ export class SmartRouter {
   private resolveRoute(
     request: GenerationRequest,
     mutateState = true,
+    strictModelMatch = false,
   ): RoutePlanResult {
+    const rawModel = request.model;
+    const trimmedModel = rawModel.trim();
+
     // 1. Exact routing group match (also supports `auto/<model>` virtual pools directly).
-    const directGroup = this.pool.findGroupByReference(request.model);
+    const directGroup = this.pool.findGroupByReference(trimmedModel);
     if (directGroup) {
       const selection = mutateState
         ? this.planner.selectCandidates(directGroup, request, this.pool)
@@ -239,23 +343,26 @@ export class SmartRouter {
     }
 
     // 1b. Virtual `auto/<model>` routing across all enabled endpoints with matching canonical model.
-    if (request.model.trim().toLowerCase().startsWith("auto/")) {
-      const autoEndpoints = this.pool.resolveAutoModelEndpoints(request.model);
+    if (trimmedModel.toLowerCase().startsWith("auto/")) {
+      const autoEndpoints = this.pool.resolveAutoModelEndpoints(trimmedModel);
+      if (strictModelMatch && autoEndpoints.length === 0) {
+        throw new UnrecognizedModelError(rawModel, this.listValidModelReferences());
+      }
       const healthy = autoEndpoints.filter((ep) => this.pool.isHealthy(ep.id));
       const ordered = healthy.length > 0 ? healthy : autoEndpoints;
       return {
-        groupId: request.model,
+        groupId: trimmedModel,
         strategy: "sequential",
-        selectionReason: ordered.length > 0 ? `auto:${request.model.slice(5)}` : "auto:empty",
+        selectionReason: ordered.length > 0 ? `auto:${trimmedModel.slice(5)}` : "auto:empty",
         candidates: ordered,
         decisionSteps: [
-          `Expanded virtual pool "${request.model}" -> ${ordered.map((ep) => ep.id).join(", ") || "none"}`,
+          `Expanded virtual pool "${trimmedModel}" -> ${ordered.map((ep) => ep.id).join(", ") || "none"}`,
         ],
       };
     }
 
-    // 2. Direct endpoint id match.
-    const directEndpoint = this.pool.getEndpoint(request.model);
+    // 2. Direct endpoint id match (and `model/<endpoint.id>` in strict mode).
+    const directEndpoint = this.pool.getEndpoint(trimmedModel);
     if (directEndpoint && directEndpoint.enabled !== false) {
       return {
         groupId: directEndpoint.id,
@@ -265,6 +372,25 @@ export class SmartRouter {
         decisionSteps: [`Direct endpoint match: ${directEndpoint.id}`],
         maxAttempts: 1,
       };
+    }
+    if (strictModelMatch && trimmedModel.startsWith("model/")) {
+      const prefixedId = trimmedModel.slice("model/".length).trim();
+      const prefixedEndpoint = prefixedId ? this.pool.getEndpoint(prefixedId) : undefined;
+      if (prefixedEndpoint && prefixedEndpoint.enabled !== false) {
+        return {
+          groupId: trimmedModel,
+          strategy: "direct",
+          selectionReason: "direct:endpoint_id",
+          candidates: [prefixedEndpoint],
+          decisionSteps: [`Direct endpoint match: ${prefixedEndpoint.id}`],
+          maxAttempts: 1,
+        };
+      }
+    }
+
+    // 2b. Strict mode: reject unmatched explicit identifier instead of falling back.
+    if (strictModelMatch) {
+      throw new UnrecognizedModelError(rawModel, this.listValidModelReferences());
     }
 
     // 3. Fallback to configured default routing group.

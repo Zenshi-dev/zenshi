@@ -41,6 +41,22 @@ pub struct SandboxExecResponse {
     pub enforcement: String,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SandboxRepairRequest {
+    pub workspace_dir: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SandboxRepairResponse {
+    pub repaired: bool,
+    pub workspace_dir: String,
+    pub removed_capability_ace: bool,
+    pub removed_low_label: bool,
+    pub updated_children: u64,
+}
+
 pub fn execute_sandboxed(req: &SandboxExecRequest) -> Result<SandboxExecResponse, String> {
     #[cfg(windows)]
     {
@@ -49,6 +65,25 @@ pub fn execute_sandboxed(req: &SandboxExecRequest) -> Result<SandboxExecResponse
     #[cfg(not(windows))]
     {
         execute_posix_sandbox(req)
+    }
+}
+
+pub fn repair_sandbox_workspace(
+    req: &SandboxRepairRequest,
+) -> Result<SandboxRepairResponse, String> {
+    #[cfg(windows)]
+    {
+        crate::sandbox_win::repair_workspace_security(&req.workspace_dir)
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(SandboxRepairResponse {
+            repaired: false,
+            workspace_dir: req.workspace_dir.clone(),
+            removed_capability_ace: false,
+            removed_low_label: false,
+            updated_children: 0,
+        })
     }
 }
 

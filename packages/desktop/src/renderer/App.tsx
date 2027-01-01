@@ -35,6 +35,7 @@ import {
   RevertFilePreviewItem,
   RouteTraceRecord,
   ScheduledTaskItem,
+  SessionCompactionStatus,
   SessionDetail,
   SessionSummary,
   SettingsTabId,
@@ -107,6 +108,7 @@ import {
   Composer,
   createThreadDraftMap,
   DEFAULT_SLASH_COMMANDS,
+  getCompactionBlockReason,
   getDraftSessionIds,
   getThreadDraft,
   applyComposerDraftDirective,
@@ -290,6 +292,16 @@ export function App({ client: injectedClient }: AppProps = {}) {
   const [pendingApprovals, setPendingApprovals] = useState<readonly PendingToolApprovalItem[]>([]);
   const [pendingQuestions, setPendingQuestions] = useState<readonly PendingQuestionRequest[]>([]);
   const [goalBySession, setGoalBySession] = useState<Readonly<Record<string, DesktopGoalSnapshot>>>({});
+  const [compactionStatusBySession, setCompactionStatusBySession] = useState<
+    Readonly<Record<string, SessionCompactionStatus>>
+  >({});
+  const compactionStatusBySessionRef = useRef<
+    Readonly<Record<string, SessionCompactionStatus>>
+  >({});
+  compactionStatusBySessionRef.current = compactionStatusBySession;
+  const compactingSessionsRef = useRef<Set<string>>(new Set());
+  const lastSeenCompactionKeyBySessionRef = useRef<Map<string, string>>(new Map());
+  const compactionSourceMsgIdBySessionRef = useRef<Map<string, string>>(new Map());
   const [checkpointsBySession, setCheckpointsBySession] = useState<
     Readonly<Record<string, readonly DesktopCheckpointItem[]>>
   >({});
@@ -927,6 +939,108 @@ export function App({ client: injectedClient }: AppProps = {}) {
             messages: upsertMessage(prev.messages, message),
           };
         });
+        const lastCompactionSeg = message.segments
+          ? [...message.segments].reverse().find((s) => s.kind === "compaction")
+          : undefined;
+        const inlineCompaction = message.compaction;
+        if (lastCompactionSeg && lastCompactionSeg.kind === "compaction") {
+          const key = `${message.id}:${lastCompactionSeg.id}:${lastCompactionSeg.status}`;
+          if (lastSeenCompactionKeyBySessionRef.current.get(sessionId) !== key) {
+            lastSeenCompactionKeyBySessionRef.current.set(sessionId, key);
+            if (lastCompactionSeg.status === "running") {
+              compactionSourceMsgIdBySessionRef.current.set(sessionId, message.id);
+              setCompactionStatusBySession((prev) => ({
+                ...prev,
+                [sessionId]: {
+                  phase: "running",
+                  ...(lastCompactionSeg.reason ? { reason: lastCompactionSeg.reason } : {}),
+                  updatedAt: Date.now(),
+                  recentlyCompacted: prev[sessionId]?.recentlyCompacted ?? false,
+                },
+              }));
+            } else if (lastCompactionSeg.status === "done") {
+              compactionSourceMsgIdBySessionRef.current.set(sessionId, message.id);
+              setCompactionStatusBySession((prev) => ({
+                ...prev,
+                [sessionId]: {
+                  phase: "done",
+                  ...(lastCompactionSeg.reason ? { reason: lastCompactionSeg.reason } : {}),
+                  ...(lastCompactionSeg.tokensBefore !== undefined
+                    ? { tokensBefore: lastCompactionSeg.tokensBefore }
+                    : {}),
+                  ...(lastCompactionSeg.tokensAfter !== undefined
+                    ? { tokensAfter: lastCompactionSeg.tokensAfter }
+                    : {}),
+                  updatedAt: Date.now(),
+                  recentlyCompacted: true,
+                },
+              }));
+            } else if (lastCompactionSeg.status === "error") {
+              setCompactionStatusBySession((prev) => ({
+                ...prev,
+                [sessionId]: {
+                  phase: "error",
+                  ...(lastCompactionSeg.reason ? { reason: lastCompactionSeg.reason } : {}),
+                  updatedAt: Date.now(),
+                  recentlyCompacted: prev[sessionId]?.recentlyCompacted ?? false,
+                },
+              }));
+            } else if (lastCompactionSeg.status === "cancelled") {
+              setCompactionStatusBySession((prev) => {
+                const cur = prev[sessionId];
+                if (!cur || cur.phase !== "running") return prev;
+                return {
+                  ...prev,
+                  [sessionId]: {
+                    phase: "idle",
+                    updatedAt: Date.now(),
+                    recentlyCompacted: cur.recentlyCompacted,
+                  },
+                };
+              });
+            }
+          }
+        } else if (inlineCompaction) {
+          const key = `${message.id}:msg:${inlineCompaction.status}`;
+          if (lastSeenCompactionKeyBySessionRef.current.get(sessionId) !== key) {
+            lastSeenCompactionKeyBySessionRef.current.set(sessionId, key);
+            compactionSourceMsgIdBySessionRef.current.set(sessionId, message.id);
+            setCompactionStatusBySession((prev) => ({
+              ...prev,
+              [sessionId]: {
+                phase: inlineCompaction.status === "running" ? "running" : "done",
+                ...(inlineCompaction.reason ? { reason: inlineCompaction.reason } : {}),
+                ...(inlineCompaction.tokensBefore !== undefined
+                  ? { tokensBefore: inlineCompaction.tokensBefore }
+                  : {}),
+                ...(inlineCompaction.tokensAfter !== undefined
+                  ? { tokensAfter: inlineCompaction.tokensAfter }
+                  : {}),
+                updatedAt: Date.now(),
+                recentlyCompacted:
+                  inlineCompaction.status === "done"
+                    ? true
+                    : (prev[sessionId]?.recentlyCompacted ?? false),
+              },
+            }));
+          }
+        } else if (
+          message.role === "assistant" &&
+          compactionStatusBySessionRef.current[sessionId]?.recentlyCompacted &&
+          compactionSourceMsgIdBySessionRef.current.get(sessionId) !== message.id
+        ) {
+          setCompactionStatusBySession((prev) => {
+            const cur = prev[sessionId];
+            if (!cur?.recentlyCompacted) return prev;
+            return {
+              ...prev,
+              [sessionId]: {
+                ...cur,
+                recentlyCompacted: false,
+              },
+            };
+          });
+        }
       }),
       client.on("session:delta", ({ sessionId, messageId, delta, thinkingDelta }) => {
         const nowTs = Date.now();
@@ -2598,18 +2712,128 @@ export function App({ client: injectedClient }: AppProps = {}) {
         }
       }
 
-      if (firstWord === "/compact" && !isStreaming) {
-        const res = await client.invoke("session.compact", {
-          sessionId: sid,
-          ...(argText ? { customInstructions: argText } : {}),
+      if (firstWord === "/compact") {
+        const isZh = resolveLocale(settings?.appearance.locale ?? "system") === "zh-CN";
+        const hasPendingDecision =
+          pendingApprovals.some((a) => a.sessionId === sid) ||
+          pendingQuestions.some((q) => q.sessionId === sid);
+        const runningLocally = compactingSessionsRef.current.has(sid);
+        const blockReason = getCompactionBlockReason({
+          isStreaming,
+          hasPendingApproval: hasPendingDecision,
+          compactionPhase: runningLocally
+            ? "running"
+            : compactionStatusBySessionRef.current[sid]?.phase,
+          isZh,
         });
-        const refreshed = await client.invoke("session.get", { sessionId: sid }).catch(() => null);
-        if (refreshed) {
-          activeSessionRef.current = refreshed;
-          setActiveSession(refreshed);
+        if (blockReason) {
+          showNotice(blockReason);
+          return;
         }
-        setThreadDrafts((prev) => clearThreadDraftText(prev, sid));
-        showNotice(res.summary ?? tApp("notice.sessionCompacted"));
+
+        compactingSessionsRef.current.add(sid);
+        setCompactionStatusBySession((prev) => ({
+          ...prev,
+          [sid]: {
+            phase: "running",
+            reason: "manual",
+            updatedAt: Date.now(),
+            recentlyCompacted: prev[sid]?.recentlyCompacted ?? false,
+          },
+        }));
+        try {
+          const res = await client.invoke("session.compact", {
+            sessionId: sid,
+            ...(argText ? { customInstructions: argText } : {}),
+          });
+          if (!res.ok) {
+            const errText =
+              res.summary || (isZh ? "上下文压缩失败" : "Context compaction failed");
+            setCompactionStatusBySession((prev) => ({
+              ...prev,
+              [sid]: {
+                phase: "error",
+                reason: "manual",
+                error: errText,
+                updatedAt: Date.now(),
+                recentlyCompacted: prev[sid]?.recentlyCompacted ?? false,
+              },
+            }));
+            showNotice(errText);
+            return;
+          }
+          if (res.compacted) {
+            const refreshed = await client
+              .invoke("session.get", { sessionId: sid })
+              .catch(() => null);
+            if (refreshed) {
+              if (activeSessionRef.current?.summary.id === sid) {
+                activeSessionRef.current = refreshed;
+                setActiveSession(refreshed);
+              }
+              const lastCompactMsg = [...refreshed.messages]
+                .reverse()
+                .find((m) => Boolean(m.compaction));
+              if (lastCompactMsg) {
+                compactionSourceMsgIdBySessionRef.current.set(sid, lastCompactMsg.id);
+              }
+            }
+            setCompactionStatusBySession((prev) => ({
+              ...prev,
+              [sid]: {
+                phase: "done",
+                reason: "manual",
+                ...(res.tokensBefore !== undefined
+                  ? { tokensBefore: res.tokensBefore }
+                  : {}),
+                ...(res.tokensAfter !== undefined
+                  ? { tokensAfter: res.tokensAfter }
+                  : {}),
+                updatedAt: Date.now(),
+                recentlyCompacted: true,
+              },
+            }));
+            setThreadDrafts((prev) => clearThreadDraftText(prev, sid));
+            showNotice(res.summary ?? tApp("notice.sessionCompacted"));
+          } else {
+            setCompactionStatusBySession((prev) => ({
+              ...prev,
+              [sid]: {
+                phase: "skipped",
+                reason: "manual",
+                updatedAt: Date.now(),
+                recentlyCompacted: prev[sid]?.recentlyCompacted ?? false,
+              },
+            }));
+            setThreadDrafts((prev) => clearThreadDraftText(prev, sid));
+            showNotice(
+              res.summary ??
+                (isZh
+                  ? "无需压缩，当前上下文尚未达到压缩阈值"
+                  : "No compaction needed — context is below the threshold"),
+            );
+          }
+        } catch (err) {
+          const errMsg =
+            err instanceof Error
+              ? err.message
+              : isZh
+                ? "上下文压缩失败"
+                : "Context compaction failed";
+          setCompactionStatusBySession((prev) => ({
+            ...prev,
+            [sid]: {
+              phase: "error",
+              reason: "manual",
+              error: errMsg,
+              updatedAt: Date.now(),
+              recentlyCompacted: prev[sid]?.recentlyCompacted ?? false,
+            },
+          }));
+          showNotice(errMsg);
+        } finally {
+          compactingSessionsRef.current.delete(sid);
+        }
         return;
       }
 
@@ -2711,6 +2935,8 @@ export function App({ client: injectedClient }: AppProps = {}) {
       activeSessionId,
       client,
       midTurnMode,
+      pendingApprovals,
+      pendingQuestions,
       settings,
       showNotice,
       tApp,
@@ -3662,6 +3888,7 @@ export function App({ client: injectedClient }: AppProps = {}) {
             scheduledTasksCount={scheduledTasks.length}
             enabledPluginsCount={enabledPluginsCount}
             threadDraftIds={threadDraftIds}
+            compactionStatusBySession={compactionStatusBySession}
             pendingApprovals={pendingApprovals}
             onRespondApproval={handleRespondApproval}
             onNewConversation={(pid) => {
@@ -4411,6 +4638,26 @@ export function App({ client: injectedClient }: AppProps = {}) {
                 }}
                 onCompactSession={() => {
                   void executeSlashOrPrompt("/compact", []);
+                }}
+                compactionStatus={
+                  activeSessionId
+                    ? (compactionStatusBySession[activeSessionId] ?? null)
+                    : null
+                }
+                onDismissCompactionStatus={() => {
+                  if (!activeSessionId) return;
+                  setCompactionStatusBySession((prev) => {
+                    const cur = prev[activeSessionId];
+                    if (!cur) return prev;
+                    return {
+                      ...prev,
+                      [activeSessionId]: {
+                        ...cur,
+                        phase: "idle",
+                        updatedAt: Date.now(),
+                      },
+                    };
+                  });
                 }}
               />
             </>

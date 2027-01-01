@@ -32,6 +32,7 @@ import type {
   AppUpdaterState,
   PendingToolApprovalItem,
   ProjectWorkspace,
+  SessionCompactionStatus,
   SessionSearchHit,
   SessionSummary,
   SettingsTabId,
@@ -76,6 +77,7 @@ export interface SidebarProps {
   readonly scheduledTasksCount: number;
   readonly enabledPluginsCount: number;
   readonly threadDraftIds: ReadonlySet<string>;
+  readonly compactionStatusBySession?: Readonly<Record<string, SessionCompactionStatus>>;
   readonly pendingApprovals?: readonly PendingToolApprovalItem[];
   readonly onRespondApproval?: (requestId: string, decision: ApprovalDecisionType) => void;
   readonly onNewConversation: (projectId?: string) => void;
@@ -201,6 +203,7 @@ export const Sidebar = memo(function Sidebar({
   splitSessionId = null,
   activeSection,
   threadDraftIds,
+  compactionStatusBySession,
   pendingApprovals = [],
   onRespondApproval,
   onNewConversation,
@@ -556,11 +559,17 @@ export const Sidebar = memo(function Sidebar({
   const renderSessionRow = (session: SessionSummary) => {
     const isSelected = activeSection === "chat" && session.id === activeSessionId;
     const hasDraft = Boolean(threadDraftIds?.has(session.id)) && !isSelected;
+    const isCompacting = compactionStatusBySession?.[session.id]?.phase === "running";
     const isWorking = session.status === "working";
     const isWaiting = session.status === "waiting";
     const isError = session.status === "error";
     const hasUnread =
-      session.unreadCount > 0 && !isSelected && !isWorking && !isWaiting && !isError;
+      session.unreadCount > 0 &&
+      !isSelected &&
+      !isCompacting &&
+      !isWorking &&
+      !isWaiting &&
+      !isError;
     const isEditing = editingSessionId === session.id;
 
     if (isEditing) {
@@ -601,6 +610,7 @@ export const Sidebar = memo(function Sidebar({
         key={session.id}
         data-selected={isSelected ? "true" : undefined}
         data-thread-status={session.status}
+        data-compacting={isCompacting ? "true" : undefined}
         draggable={!isEditing}
         onDragStart={(e) => {
           setDragSessionId(session.id);
@@ -704,11 +714,13 @@ export const Sidebar = memo(function Sidebar({
           }}
           aria-current={isSelected ? "page" : undefined}
           title={session.title}
-          className="flex min-h-9 min-w-0 flex-1 items-center py-1.5 pr-12 pl-2.5 text-left"
+          className={`flex min-h-9 min-w-0 flex-1 items-center py-1.5 pl-2.5 text-left ${
+            isCompacting ? "pr-20" : "pr-12"
+          }`}
         >
           <span
             className={`min-w-0 flex-1 truncate ${
-              hasUnread || isWorking || isWaiting ? "text-zenshi-fg" : ""
+              hasUnread || isCompacting || isWorking || isWaiting ? "text-zenshi-fg" : ""
             }`}
           >
             {session.title === "New Conversation" ? t("sidebar.newConversation") : session.title}
@@ -716,7 +728,19 @@ export const Sidebar = memo(function Sidebar({
         </button>
 
         <span className="pointer-events-none absolute right-2.5 flex items-center transition-opacity duration-150 group-focus-within/thread:opacity-0 group-hover/thread:opacity-0 motion-reduce:transition-none">
-          {isWorking ? (
+          {isCompacting ? (
+            <span
+              data-testid="status-compacting"
+              aria-label={isZh ? "正在压缩" : "Compacting"}
+              className="zenshi-shimmer-text whitespace-nowrap text-[11px] font-medium"
+            >
+              <span className="shimmer-text-mask">
+                <span className="shimmer-text-track">
+                  {isZh ? "正在压缩" : "Compacting"}
+                </span>
+              </span>
+            </span>
+          ) : isWorking ? (
             <AgentPulseMatrix
               className="text-zenshi-fg-secondary"
               testId="status-loading-spinner"

@@ -51,7 +51,7 @@ function makeEndpoint(overrides: Partial<ModelEndpointConfig> = {}): ModelEndpoi
 describe("Issues #68, #69, #70, #72, #73, #74, #75, #78 regressions", () => {
   it("#68 renders HTTP status, errorCode, and reason inline on ReconnectingStatusLine", () => {
     const html = renderToStaticMarkup(
-      <I18nProvider locale="zh-CN">
+      <I18nProvider mode="zh-CN">
         <ReconnectingStatusLine
           notice={{
             attempt: 21,
@@ -159,7 +159,7 @@ describe("Issues #68, #69, #70, #72, #73, #74, #75, #78 regressions", () => {
 
   it("#70 ConsolidatedStepsHeaderAndCard renders open when live and removes mount early-return guard", () => {
     const html = renderToStaticMarkup(
-      <I18nProvider locale="en-US">
+      <I18nProvider mode="en-US">
         <ConsolidatedStepsHeaderAndCard
           plan={{
             focus: "Applying fixes",
@@ -242,7 +242,7 @@ describe("Issues #68, #69, #70, #72, #73, #74, #75, #78 regressions", () => {
 
   it("#73 SessionProgressBar caps custom goal turn input max at 999", () => {
     const html = renderToStaticMarkup(
-      <I18nProvider locale="en-US">
+      <I18nProvider mode="en-US">
         <SessionProgressBar
           widthPreset="760px"
           goal={{
@@ -315,7 +315,7 @@ describe("Issues #68, #69, #70, #72, #73, #74, #75, #78 regressions", () => {
       screenshots: [],
     };
     const html = renderToStaticMarkup(
-      <I18nProvider locale="en-US">
+      <I18nProvider mode="en-US">
         <SwarmTab
           swarm={swarm}
           endpoints={endpoints}

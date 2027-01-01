@@ -3,6 +3,11 @@
 All notable changes to Zenshi are documented in this file.
 Full release downloads and platform installers are published on [GitHub Releases](https://github.com/Zenshi-dev/zenshi/releases).
 
+## [0.1.36] - 2027-01-01
+
+### Fixed
+- **Cross-Locale CI Test Determinism:** Fixed the `I18nProvider` prop (`locale` → `mode`) in the `#68`–`#78` regression test so CI passes identically on both English and Chinese OS locales. Ships all `v0.1.34`–`v0.1.35` fixes and features (#68–#79, slimmed `app.asar`, and sidebar `项目` label).
+
 ## [0.1.35] - 2027-01-01
 
 ### Fixed

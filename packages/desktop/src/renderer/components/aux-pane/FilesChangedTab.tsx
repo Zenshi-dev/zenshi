@@ -22,6 +22,7 @@ import type {
   GitChangedFile,
   WorkspaceGitStatus,
 } from "../../../shared/contracts.js";
+import { gitHunkPatches } from "../../../shared/git-hunks.js";
 import type { ZenshiDesktopClient } from "../../lib/client.js";
 import { useI18n } from "../../lib/i18n.js";
 import { tokenizeCodeLine } from "../../lib/syntax-highlight.js";
@@ -75,6 +76,7 @@ export function parseUnifiedDiff(diffText: string): ParsedDiffResult {
   }
 
   const rawLines = diffText.split(/\r?\n/);
+  if (rawLines.at(-1) === "") rawLines.pop();
   const hunks: ParsedDiffHunk[] = [];
   let currentHunk: {
     header: string;
@@ -124,8 +126,7 @@ export function parseUnifiedDiff(diffText: string): ParsedDiffResult {
     if (
       raw.startsWith("diff --git ") ||
       raw.startsWith("index ") ||
-      raw.startsWith("--- ") ||
-      raw.startsWith("+++ ") ||
+      (!currentHunk && (raw.startsWith("--- ") || raw.startsWith("+++ "))) ||
       raw.startsWith("new file mode") ||
       raw.startsWith("deleted file mode")
     ) {
@@ -256,20 +257,9 @@ function splitPath(filePath: string): { readonly name: string; readonly dir: str
   return { name: normalized.slice(idx + 1), dir: normalized.slice(0, idx) };
 }
 
-function buildSingleHunkPatch(filePath: string, hunk: ParsedDiffHunk): string {
-  const body = hunk.lines.map((line) => {
-    if (line.kind === "add") return `+${line.content}`;
-    if (line.kind === "del") return `-${line.content}`;
-    if (line.kind === "meta") return line.content;
-    return ` ${line.content}`;
-  });
-  return [
-    `diff --git a/${filePath} b/${filePath}`,
-    `--- a/${filePath}`,
-    `+++ b/${filePath}`,
-    hunk.header,
-    ...body,
-  ].join("\n");
+function openTarget(file: GitChangedFile): string | null {
+  if (file.readOnly || file.status === "deleted") return null;
+  return file.openPath === undefined ? file.path : file.openPath;
 }
 
 export function FilesChangedTab({
@@ -292,8 +282,9 @@ export function FilesChangedTab({
   const [filterText, setFilterText] = useState("");
   const [copiedDiff, setCopiedDiff] = useState(false);
   const copyDiffTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const [confirmDiscardPath, setConfirmDiscardPath] = useState<string | null>(null);
-  const [confirmRevertHunkIdx, setConfirmRevertHunkIdx] = useState<number | null>(null);
+  const [confirmDiscard, setConfirmDiscard] = useState<GitChangedFile | null>(null);
+  const [confirmRevert, setConfirmRevert] = useState<ParsedDiffHunk | null>(null);
+  const [actionFailed, setActionFailed] = useState(false);
   const [commitMsg, setCommitMsg] = useState("");
   const [gitBusy, setGitBusy] = useState(false);
 
@@ -317,19 +308,22 @@ export function FilesChangedTab({
     };
   }, [fileContextMenu]);
 
-  const stagedCount = useMemo(
-    () => gitStatus.files.filter((f) => f.staged).length,
-    [gitStatus.files],
-  );
+  const actionable = useMemo(() => gitStatus.files.filter((f) => !f.readOnly), [gitStatus.files]);
+  const stageAll = actionable.some((f) => !f.staged);
+  const stagedCount = actionable.filter((f) => f.staged).length;
+  const canCommit = stagedCount > 0 && !gitStatus.files.some((f) => f.readOnly && f.staged);
 
   const runGitAction = async (fn: () => Promise<unknown>): Promise<void> => {
     if (!client || gitBusy) return;
     setGitBusy(true);
+    setActionFailed(false);
     try {
       await fn();
-      onRefresh?.();
+    } catch {
+      setActionFailed(true);
     } finally {
       setGitBusy(false);
+      onRefresh?.();
     }
   };
 
@@ -359,6 +353,12 @@ export function FilesChangedTab({
     () => (activeFile ? parseUnifiedDiff(activeFile.diff) : { hunks: [], additions: 0, deletions: 0 }),
     [activeFile],
   );
+
+  const activeTarget = activeFile && openTarget(activeFile);
+  const menuTarget = fileContextMenu && gitStatus.files.includes(fileContextMenu.file)
+    ? openTarget(fileContextMenu.file) : null;
+  const patches = useMemo(() => activeFile && !activeFile.readOnly && activeFile.status === "modified"
+    ? gitHunkPatches(activeFile.diff) : [], [activeFile]);
 
   const handleCopyDiff = async (): Promise<void> => {
     if (!activeFile) return;
@@ -465,7 +465,7 @@ export function FilesChangedTab({
               className="h-7 w-full rounded border border-zenshi-border bg-zenshi-surface pl-7 pr-2 text-xs text-zenshi-fg placeholder:text-[var(--zenshi-placeholder)] focus-visible:ring-2 focus-visible:ring-[var(--zenshi-focus-ring)]"
             />
           </div>
-          {client && gitStatus.files.length > 0 ? (
+          {client && actionable.length > 0 ? (
             <button
               type="button"
               disabled={gitBusy}
@@ -473,19 +473,24 @@ export function FilesChangedTab({
                 void runGitAction(() =>
                   client.invoke("git.stage", {
                     cwd: gitStatus.cwd,
-                    paths: gitStatus.files.map((f) => f.path),
-                    stage: stagedCount < gitStatus.files.length,
+                    paths: actionable.map((f) => f.path),
+                    stage: stageAll,
                   }),
                 )
               }
               className="h-7 shrink-0 rounded border border-zenshi-border bg-zenshi-surface px-2 text-[11px] font-medium text-zenshi-fg-secondary transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg motion-reduce:transition-none"
             >
-              {stagedCount < gitStatus.files.length ? t("files.stageAll") : t("files.unstageAll")}
+              {stageAll ? t("files.stageAll") : t("files.unstageAll")}
             </button>
           ) : null}
         </div>
 
-        {client && stagedCount > 0 ? (
+        {actionFailed ? (
+          <p role="alert" className="mt-2 text-xs text-zenshi-danger">
+            {isZh ? "Git 操作失败，请检查当前变更。" : "Git action failed. Check the current changes."}
+          </p>
+        ) : null}
+        {client && canCommit ? (
           <form
             onSubmit={(e) => {
               e.preventDefault();
@@ -540,6 +545,7 @@ export function FilesChangedTab({
                   onContextMenu={(e) => {
                     e.preventDefault();
                     setSelectedPath(file.path);
+                    if (!openTarget(file)) return;
                     setFileContextMenu({
                       file,
                       x: Math.min(e.clientX, Math.max(8, window.innerWidth - 200)),
@@ -566,6 +572,7 @@ export function FilesChangedTab({
                     </div>
                   </div>
                   <div className="flex shrink-0 items-center gap-1.5 font-mono text-[11px] tabular-nums">
+                    {file.readOnly && <span className="text-zenshi-muted">{t("editor.viewing")}</span>}
                     {file.staged && (
                       <span className="rounded border border-zenshi-border px-1 text-[11px] text-zenshi-muted">
                         S
@@ -588,28 +595,30 @@ export function FilesChangedTab({
             <button
               type="button"
               onClick={() => {
+                if (!activeTarget) return;
                 const firstLine = parsedDiff.hunks[0]?.newStart ?? 1;
                 if (onOpenInEditor) {
-                  onOpenInEditor(activeFile.path, firstLine);
+                  onOpenInEditor(activeTarget, firstLine);
                 } else if (client) {
                   void client
-                    .invoke("shell.openPath", { cwd: gitStatus.cwd, filePath: activeFile.path })
+                    .invoke("shell.openPath", { cwd: gitStatus.cwd, filePath: activeTarget })
                     .catch(() => undefined);
                 }
               }}
               className="inline-flex h-7 min-w-0 flex-1 items-center gap-1.5 truncate text-left font-mono text-xs text-zenshi-fg-secondary hover:text-zenshi-primary"
-              title={`${t("files.openEditor")}: ${activeFile.path}`}
+              disabled={!activeTarget}
+              title={activeTarget ? `${t("files.openEditor")}: ${activeFile.path}` : activeFile.path}
             >
               <FileCode2 className="h-3.5 w-3.5 shrink-0 opacity-75" aria-hidden="true" />
               <span className="truncate">
                 {activeFile.oldPath ? `${activeFile.oldPath} -> ${activeFile.path}` : activeFile.path}
               </span>
             </button>
-            {/\.html?$/i.test(activeFile.path) && onOpenInBrowser ? (
+            {activeTarget && /\.html?$/i.test(activeTarget) && onOpenInBrowser ? (
               <button
                 type="button"
                 data-testid="files-preview-in-browser"
-                onClick={() => onOpenInBrowser(activeFile.path)}
+                onClick={() => onOpenInBrowser(activeTarget)}
                 aria-label={isZh ? "在内置浏览器中打开" : "Open in Built-in Browser"}
                 title={isZh ? "在内置浏览器中打开" : "Open in Built-in Browser"}
                 className="inline-flex h-7 items-center gap-1 rounded border border-zenshi-border px-2 text-[11px] text-zenshi-fg-secondary outline-none transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none"
@@ -618,14 +627,14 @@ export function FilesChangedTab({
                 <span>{isZh ? "预览" : "Preview"}</span>
               </button>
             ) : null}
-            {client && onOpenInEditor ? (
+            {client && activeTarget && onOpenInEditor ? (
               <button
                 type="button"
                 onClick={() => {
                   void client
                     .invoke("shell.openPath", {
                       cwd: gitStatus.cwd,
-                      filePath: activeFile.path,
+                      filePath: activeTarget,
                       line: parsedDiff.hunks[0]?.newStart ?? 1,
                     })
                     .catch(() => undefined);
@@ -639,7 +648,7 @@ export function FilesChangedTab({
             ) : null}
 
             <div className="flex shrink-0 items-center gap-1">
-              {client ? (
+              {client && !activeFile.readOnly ? (
                 <>
                   <button
                     type="button"
@@ -659,11 +668,11 @@ export function FilesChangedTab({
                     <span>{activeFile.staged ? t("files.unstage") : t("files.stage")}</span>
                   </button>
 
-                  {confirmDiscardPath === activeFile.path ? (
+                  {confirmDiscard === activeFile ? (
                     <button
                       type="button"
                       onClick={() => {
-                        setConfirmDiscardPath(null);
+                        setConfirmDiscard(null);
                         void runGitAction(() =>
                           client.invoke("git.discard", {
                             cwd: gitStatus.cwd,
@@ -671,7 +680,7 @@ export function FilesChangedTab({
                           }),
                         );
                       }}
-                      onBlur={() => setConfirmDiscardPath(null)}
+                      onBlur={() => setConfirmDiscard(null)}
                       className="inline-flex h-7 items-center gap-1 rounded border border-zenshi-danger bg-[var(--zenshi-danger-soft)] px-2 text-[11px] font-medium text-zenshi-danger"
                     >
                       <span>{t("common.confirm")}</span>
@@ -680,7 +689,7 @@ export function FilesChangedTab({
                     <button
                       type="button"
                       disabled={gitBusy}
-                      onClick={() => setConfirmDiscardPath(activeFile.path)}
+                      onClick={() => setConfirmDiscard(activeFile)}
                       className="inline-flex h-7 items-center gap-1 rounded border border-zenshi-border px-2 text-[11px] text-zenshi-danger transition-colors duration-150 hover:bg-[var(--zenshi-danger-soft)] motion-reduce:transition-none"
                     >
                       <RotateCcw className="h-3 w-3" />
@@ -714,10 +723,10 @@ export function FilesChangedTab({
                       className="flex items-center justify-between gap-2 px-3 py-1 text-[11px] text-zenshi-muted"
                       style={{ backgroundColor: "var(--zenshi-fill-subtle)" }}
                     >
-                      {onOpenInEditor ? (
+                      {onOpenInEditor && activeTarget ? (
                         <button
                           type="button"
-                          onClick={() => onOpenInEditor(activeFile.path, hunk.newStart)}
+                          onClick={() => onOpenInEditor(activeTarget, hunk.newStart)}
                           className="truncate text-left hover:text-zenshi-primary"
                         >
                           {hunk.header}
@@ -725,22 +734,24 @@ export function FilesChangedTab({
                       ) : (
                         <span className="truncate">{hunk.header}</span>
                       )}
-                      {client && activeFile.status === "modified" ? (
-                        confirmRevertHunkIdx === hunkIdx ? (
+                      {client && patches[hunkIdx] ? (
+                        confirmRevert === hunk ? (
                           <button
                             type="button"
                             onClick={() => {
-                              setConfirmRevertHunkIdx(null);
-                              const patch = buildSingleHunkPatch(activeFile.path, hunk);
+                              setConfirmRevert(null);
+                              const patch = patches[hunkIdx];
+                              if (!patch) return;
                               void runGitAction(() =>
                                 client.invoke("git.discard", {
                                   cwd: gitStatus.cwd,
+                                  paths: [activeFile.path],
                                   patch,
                                   reverse: true,
                                 }),
                               );
                             }}
-                            onBlur={() => setConfirmRevertHunkIdx(null)}
+                            onBlur={() => setConfirmRevert(null)}
                             className="inline-flex h-7 shrink-0 items-center rounded border border-zenshi-danger bg-[var(--zenshi-danger-soft)] px-2 text-[11px] font-medium text-zenshi-danger"
                           >
                             {t("common.confirm")}
@@ -748,7 +759,8 @@ export function FilesChangedTab({
                         ) : (
                           <button
                             type="button"
-                            onClick={() => setConfirmRevertHunkIdx(hunkIdx)}
+                            disabled={gitBusy}
+                            onClick={() => setConfirmRevert(hunk)}
                             className="inline-flex h-7 shrink-0 items-center rounded border border-zenshi-border px-2 text-[11px] text-zenshi-muted hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg"
                           >
                             {t("files.revertHunk")}
@@ -879,7 +891,7 @@ export function FilesChangedTab({
         </div>
       )}
 
-      {fileContextMenu ? (
+      {fileContextMenu && menuTarget ? (
         <div
           role="menu"
           style={{
@@ -895,9 +907,8 @@ export function FilesChangedTab({
               type="button"
               role="menuitem"
               onClick={() => {
-                const target = fileContextMenu.file.path;
                 setFileContextMenu(null);
-                onOpenInEditor(target, 1);
+                onOpenInEditor(menuTarget, 1);
               }}
               className="flex h-7 w-full items-center gap-2 px-2.5 text-left text-zenshi-fg-secondary hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg"
             >
@@ -905,14 +916,13 @@ export function FilesChangedTab({
               <span>{t("files.openEditor")}</span>
             </button>
           ) : null}
-          {/\.html?$/i.test(fileContextMenu.file.path) && onOpenInBrowser ? (
+          {/\.html?$/i.test(menuTarget) && onOpenInBrowser ? (
             <button
               type="button"
               role="menuitem"
               onClick={() => {
-                const target = fileContextMenu.file.path;
                 setFileContextMenu(null);
-                onOpenInBrowser(target);
+                onOpenInBrowser(menuTarget);
               }}
               className="flex h-7 w-full items-center gap-2 px-2.5 text-left text-zenshi-fg-secondary hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg"
             >
@@ -920,17 +930,16 @@ export function FilesChangedTab({
               <span>{isZh ? "在内置浏览器中打开" : "Open in Built-in Browser"}</span>
             </button>
           ) : null}
-          {/\.html?$/i.test(fileContextMenu.file.path) && client ? (
+          {/\.html?$/i.test(menuTarget) && client ? (
             <button
               type="button"
               role="menuitem"
               onClick={() => {
-                const target = fileContextMenu.file.path;
                 setFileContextMenu(null);
                 void client
                   .invoke("shell.openPath", {
                     cwd: gitStatus.cwd,
-                    filePath: target,
+                    filePath: menuTarget,
                     editor: "system",
                   })
                   .catch(() => undefined);

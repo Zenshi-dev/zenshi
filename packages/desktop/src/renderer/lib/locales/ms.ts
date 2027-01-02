@@ -771,6 +771,8 @@ const messages: Readonly<Record<string, string>> = Object.freeze({
   "settings.models.inheritMain": "Follow Default Chat Model",
   "settings.models.fallbackTitle": "Failover Priority Chain",
   "settings.models.fallbackDesc": "When an upstream returns 429 or 5xx, requests fail over in this exact order.",
+  "settings.models.enableFailover": "Dayakan failover",
+  "settings.models.failoverOff": "Kumpulan masih memilih model bagi setiap permintaan. Percubaan semula hanya menggunakan titik akhir yang dipilih.",
   "settings.models.reorder": "Seret untuk menyusun semula {name} · Alt+↑/↓",
   "settings.models.moveUp": "Move up",
   "settings.models.moveDown": "Move down",

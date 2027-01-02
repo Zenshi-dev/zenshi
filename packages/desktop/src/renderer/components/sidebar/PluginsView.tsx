@@ -40,6 +40,7 @@ import type {
 } from "../../../shared/contracts.js";
 import type { ZenshiDesktopClient } from "../../lib/client.js";
 import { useI18n } from "../../lib/i18n.js";
+import { mcpTestSummary, useMcpTest } from "../../lib/mcp-test.js";
 import { StudioSelect } from "../common/StudioSelect.js";
 import { PluginSettingsPanel } from "./PluginSettingsPanel.js";
 
@@ -250,15 +251,20 @@ export function PluginsView({
   const [mcpUrl, setMcpUrl] = useState("https://");
   const [mcpRawJson, setMcpRawJson] = useState("");
   const [mcpScope, setMcpScope] = useState<"global" | "workspace">("global");
-  const [mcpTesting, setMcpTesting] = useState(false);
+  const studioProbe = useMcpTest(client, `${activeCwd}:${addModalMode}:${studioInputMode}:${mcpTransport}:${mcpScope}`);
+  const [mcpTrusted, setMcpTrusted] = useState(false);
   const [mcpTestResult, setMcpTestResult] = useState<McpConnectionTestResult | null>(null);
+  useEffect(() => {
+    setMcpTrusted(false);
+    setMcpTestResult(null);
+  }, [addModalMode, studioInputMode, activeCwd, mcpTransport, mcpScope]);
 
   // Detail Source & MCP Inspector state
   const [detailSource, setDetailSource] = useState<ExtensionSourceSnapshot | null>(null);
   const [detailSourceDraft, setDetailSourceDraft] = useState("");
   const [detailSaving, setDetailSaving] = useState(false);
   const [detailMcpResult, setDetailMcpResult] = useState<McpConnectionTestResult | null>(null);
-  const [detailMcpTesting, setDetailMcpTesting] = useState(false);
+  const detailProbe = useMcpTest(client, `${activeCwd}:${selectedPluginId}`);
 
   const filterMenuRef = useRef<HTMLDivElement | null>(null);
   const addMenuRef = useRef<HTMLDivElement | null>(null);
@@ -621,27 +627,22 @@ export function PluginsView({
   };
 
   const handleTestVisualMcp = async () => {
-    if (!client || mcpTesting) return;
-    setMcpTesting(true);
+    if (!client) return;
+    if (studioProbe.testing) return studioProbe.cancel();
+    if (!mcpTrusted) return;
     setStudioError(null);
     setMcpTestResult(null);
-    try {
-      const res = await client.invoke("mcp.testServer", buildMcpPayload());
-      setMcpTestResult(res);
-    } catch (err) {
-      setStudioError(err instanceof Error ? err.message : "MCP probe failed.");
-    } finally {
-      setMcpTesting(false);
-    }
+    const res = await studioProbe.run({ ...buildMcpPayload(), trusted: mcpTrusted });
+    if (res) setMcpTestResult(res);
   };
 
   const handleSaveVisualMcp = async (ev: React.FormEvent) => {
     ev.preventDefault();
-    if (!client || studioSaving) return;
+    if (!client || studioSaving || studioProbe.testing || !mcpTrusted) return;
     setStudioSaving(true);
     setStudioError(null);
     try {
-      const saved = await client.invoke("mcp.saveServer", buildMcpPayload());
+      const saved = await client.invoke("mcp.saveServer", { ...buildMcpPayload(), trusted: mcpTrusted });
       onPluginUpserted?.(saved);
       setMcpName("");
       setMcpRawJson("");
@@ -891,22 +892,16 @@ export function PluginsView({
                     <button
                       type="button"
                       data-testid="plugin-detail-test-mcp"
-                      disabled={detailMcpTesting}
                       onClick={() => {
-                        setDetailMcpTesting(true);
-                        void client
-                          .invoke("mcp.testServer", {
-                            pluginId: selectedPlugin.id,
-                            ...(activeCwd ? { cwd: activeCwd } : {}),
-                          })
-                          .then(setDetailMcpResult)
-                          .finally(() => setDetailMcpTesting(false));
+                        if (detailProbe.testing) return detailProbe.cancel();
+                        void detailProbe.run({ pluginId: selectedPlugin.id, cwd: activeCwd, trusted: true })
+                          .then((result) => { if (result) setDetailMcpResult(result); });
                       }}
                       className="inline-flex h-7 items-center gap-1 rounded-md border border-zenshi-border bg-zenshi-bg px-2.5 text-xs text-zenshi-fg hover:bg-[var(--zenshi-hover)] disabled:opacity-45"
                     >
                       <Play className="h-3 w-3" aria-hidden="true" />
                       <span>
-                        {detailMcpTesting ? t("settings.testing") : t("plugins.testMcp")}
+                        {detailProbe.testing ? (isZh ? "取消" : "Cancel") : (isZh ? "信任并测试" : "Trust & test")}
                       </span>
                     </button>
                   ) : null}
@@ -957,9 +952,7 @@ export function PluginsView({
                         : "font-medium text-zenshi-danger"
                     }
                   >
-                    {detailMcpResult.ok
-                      ? `${detailMcpResult.serverName} (${detailMcpResult.latencyMs}ms · ${detailMcpResult.tools.length} tools)`
-                      : (detailMcpResult.error ?? "Connection failed")}
+                    {mcpTestSummary(detailMcpResult, isZh)}
                   </div>
                   {detailMcpResult.tools.length > 0 ? (
                     <div className="flex flex-wrap gap-1.5">
@@ -1726,6 +1719,14 @@ export function PluginsView({
                   onSubmit={(e) => {
                     void handleSaveVisualMcp(e);
                   }}
+                  onChange={(ev) => {
+                    if (ev.target.getAttribute("type") !== "checkbox") {
+                      studioProbe.cancel();
+                      setMcpTestResult(null);
+                      setMcpTrusted(false);
+                    }
+                  }}
+                  data-privacy="sensitive"
                   className="space-y-2.5"
                 >
                   <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
@@ -1805,6 +1806,10 @@ export function PluginsView({
                     />
                   )}
 
+                  <label className="flex items-center gap-2 text-xs text-zenshi-fg-secondary">
+                    <input type="checkbox" checked={mcpTrusted} onChange={(ev) => setMcpTrusted(ev.target.checked)} />
+                    {isZh ? "我信任此服务器并允许连接或启动本地命令" : "I trust this server and allow connecting or starting its local command"}
+                  </label>
                   {mcpTestResult ? (
                     <div className="space-y-1.5 rounded-md border border-zenshi-border bg-zenshi-card px-3 py-2 text-xs">
                       <div
@@ -1812,9 +1817,7 @@ export function PluginsView({
                           mcpTestResult.ok ? "text-zenshi-success" : "text-zenshi-danger"
                         }
                       >
-                        {mcpTestResult.ok
-                          ? `${mcpTestResult.serverName} · ${mcpTestResult.latencyMs}ms · ${mcpTestResult.tools.length} tools`
-                          : (mcpTestResult.error ?? "Connection failed")}
+                        {mcpTestSummary(mcpTestResult, isZh)}
                       </div>
                       {mcpTestResult.tools.length > 0 ? (
                         <div className="flex flex-wrap gap-1">
@@ -1835,7 +1838,7 @@ export function PluginsView({
                     <button
                       type="button"
                       data-testid="mcp-studio-test-btn"
-                      disabled={mcpTesting}
+                      disabled={!studioProbe.testing && !mcpTrusted}
                       onClick={() => {
                         void handleTestVisualMcp();
                       }}
@@ -1843,13 +1846,13 @@ export function PluginsView({
                     >
                       <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
                       <span>
-                        {mcpTesting ? t("settings.testing") : t("aux.testMcpConnection")}
+                        {studioProbe.testing ? (isZh ? "取消" : "Cancel") : t("aux.testMcpConnection")}
                       </span>
                     </button>
                     <button
                       type="submit"
                       data-testid="mcp-studio-save-btn"
-                      disabled={studioSaving}
+                      disabled={studioSaving || studioProbe.testing || !mcpTrusted}
                       className="inline-flex h-8 items-center gap-1.5 rounded-md bg-zenshi-primary px-3 text-xs font-medium text-zenshi-primary-fg disabled:opacity-45"
                     >
                       <Save className="h-3.5 w-3.5" aria-hidden="true" />

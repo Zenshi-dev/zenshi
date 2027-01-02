@@ -1,3 +1,4 @@
+import { withRoutingEndpoints } from "../../shared/routing-membership.js";
 import type {
   AppUpdaterState,
   ArtifactSummary,
@@ -41,9 +42,11 @@ import type {
   WorkspaceGitStatus,
 } from "../../shared/contracts.js";
 
+import { formatSessionAsMarkdown } from "../../shared/session-markdown.js";
 import { RouteActivity } from "../../shared/route-activity.js";
 import { findWorkspaceBlank } from "../../shared/blank-session.js";
-import { deleteArchived } from "../../shared/archive-deletion.js";
+import { duplicateDirectory, sessionDirectory } from "../../shared/session-directory.js";
+import { canDeleteConfirmed, deleteArchived, manageConversations } from "../../shared/archive-deletion.js";
 
 declare global {
   interface Window {
@@ -151,6 +154,18 @@ function createPreviewSettings(): DesktopSettings {
 
 function createBrowserPreviewBridge(): ZenshiDesktopBridge {
   const listeners = new Set<(event: DesktopEvent) => void>();
+  const previewFiles = new Map<string, DesktopRpcMap["workspace.readFile"]["result"]>();
+  let previewRevision = 0;
+  const previewPath = (cwd: string, file: string) => file.startsWith(`${cwd}/`) ? file.slice(cwd.length + 1) : file;
+  const previewFile = (cwd: string, relPath: string, content: string) => {
+    const doc = {
+      relPath, absPath: `${cwd}/${relPath}`, content, isBinary: false, truncated: false,
+      sizeBytes: new TextEncoder().encode(content).length, mtimeMs: Date.now(),
+      revision: String(++previewRevision), format: { encoding: "utf8", eol: "\n" } as const,
+    };
+    previewFiles.set(doc.absPath, doc);
+    return doc;
+  };
   const emit = (event: DesktopEvent): void => {
     for (const listener of [...listeners]) {
       try {
@@ -162,6 +177,15 @@ function createBrowserPreviewBridge(): ZenshiDesktopBridge {
   };
 
   let settings = createPreviewSettings();
+  const scratchRoot = () => {
+    const custom = settings.appearance.defaultScratchDir?.trim();
+    return custom && /^(?:\/|[a-z]:[\\/]|\\\\)/i.test(custom) ? custom : "/workspace/scratch";
+  };
+  const createScratch = () => {
+    const root = scratchRoot();
+    const separator = root.includes("\\") ? "\\" : "/";
+    return { root, cwd: `${root.replace(/[\\/]+$/, "")}${separator}chat-${Math.random().toString(36).slice(2, 10)}` };
+  };
   let zoomLevel = 0;
   let isMaximized = false;
   let resolvedTheme: ResolvedTheme =
@@ -827,7 +851,7 @@ function createBrowserPreviewBridge(): ZenshiDesktopBridge {
     const primary = candidates[0]?.id ?? "ep-flagship-primary";
     const backup =
       candidates[1]?.id ?? (params.triggerFailover ? "ep-reasoning-backup" : primary);
-    const failover = params.triggerFailover === true && backup !== primary;
+    const failover = group?.enableFailover !== false && params.triggerFailover === true && backup !== primary;
     const statusCode = params.statusCode ?? 429;
 
     emit({
@@ -1260,7 +1284,7 @@ function createBrowserPreviewBridge(): ZenshiDesktopBridge {
           }
           case "git.discard": {
             const p = params as DesktopRpcMap["git.discard"]["params"];
-            if (p.paths && p.paths.length > 0) {
+            if (p.patch === undefined && p.reverse === undefined && p.paths && p.paths.length > 0) {
               const set = new Set(p.paths);
               gitStatus = {
                 ...gitStatus,
@@ -1323,31 +1347,36 @@ function createBrowserPreviewBridge(): ZenshiDesktopBridge {
           }
           case "workspace.readFile": {
             const p = params as DesktopRpcMap["workspace.readFile"]["params"];
-            const sample = `// ${p.filePath}\nexport const ZENSHI_PREVIEW = true;\n`;
-            return {
-              relPath: p.filePath,
-              absPath: `${p.cwd}/${p.filePath}`,
-              content: sample,
-              isBinary: false,
-              truncated: false,
-              sizeBytes: sample.length,
-              mtimeMs: Date.now(),
-            };
+            const rel = previewPath(p.cwd, p.filePath);
+            return previewFiles.get(`${p.cwd}/${rel}`) ??
+              previewFile(p.cwd, rel, `// ${rel}\nexport const ZENSHI_PREVIEW = true;\n`);
           }
           case "workspace.writeFile": {
             const p = params as DesktopRpcMap["workspace.writeFile"]["params"];
-            return {
-              ok: true,
-              bytesWritten: p.content.length,
-              mtimeMs: Date.now(),
-            };
+            const rel = previewPath(p.cwd, p.filePath);
+            const current = previewFiles.get(`${p.cwd}/${rel}`);
+            if (p.createOnly && current) return { ok: false, reason: "exists" };
+            if (!p.createOnly && (!current || current.revision !== p.expectedRevision)) {
+              return { ok: false, reason: "conflict" };
+            }
+            const doc = previewFile(p.cwd, rel, p.content);
+            return { ok: true, ...doc, bytesWritten: doc.sizeBytes };
           }
           case "workspace.createEntry": {
             const p = params as DesktopRpcMap["workspace.createEntry"]["params"];
+            if (p.kind === "file") previewFile(p.cwd, p.relPath, p.content ?? "");
             return { ok: true, relPath: p.relPath };
           }
           case "workspace.renameEntry": {
             const p = params as DesktopRpcMap["workspace.renameEntry"]["params"];
+            const from = `${p.cwd}/${p.oldRelPath}`;
+            for (const [key, doc] of [...previewFiles]) {
+              if (key !== from && !key.startsWith(`${from}/`)) continue;
+              const relPath = p.newRelPath + key.slice(from.length);
+              const absPath = `${p.cwd}/${relPath}`;
+              previewFiles.delete(key);
+              previewFiles.set(absPath, { ...doc, relPath, absPath });
+            }
             return { ok: true, relPath: p.newRelPath };
           }
           case "workspace.deleteEntry": {
@@ -1378,24 +1407,23 @@ function createBrowserPreviewBridge(): ZenshiDesktopBridge {
             const { projectId, protectedIds, preferredId, ...defaults } = params as DesktopRpcMap["session.openBlank"]["params"];
             const project = projects.find((p) => p.id === projectId);
             if (projectId && !project) throw new Error("Workspace not found.");
-            const cwd = project?.path ?? "/workspace/scratch";
-            const existing = findWorkspaceBlank(sessions.values(), projectId ?? "", cwd,
+            const existing = findWorkspaceBlank(sessions.values(), projectId ?? "", project?.path ?? scratchRoot(),
               preferredId ?? null, new Set(protectedIds));
-            return existing ? sessions.get(existing.id) : this.invoke("session.create", {
-              projectId: projectId ?? "", cwd, ...defaults,
-            });
+            return existing ? sessions.get(existing.id) : this.invoke("session.create", { projectId, ...defaults });
           }
           case "session.create": {
             const p = params as DesktopRpcMap["session.create"]["params"];
+            const project = projects.find((item) => item.id === p.projectId);
             const id = `sess-${Math.random().toString(36).slice(2, 8)}`;
             const detail: SessionDetail = {
               summary: {
                 id,
-                projectId: p.projectId ?? projects[0]!.id,
+                projectId: project?.id ?? "",
                 title: p.title?.trim() || "New Conversation",
-                cwd: p.cwd ?? projects[0]!.path,
+                ...sessionDirectory(p.cwd ?? project?.path, createScratch),
                 model: p.groupId ?? settings.routing.activeGroupId,
                 groupId: p.groupId ?? settings.routing.activeGroupId,
+                groupSource: p.groupId ? "session" : "inherited",
                 reasoningEffort: p.reasoningEffort ?? "medium",
                 status: "idle",
                 unreadCount: 0,
@@ -1523,7 +1551,9 @@ function createBrowserPreviewBridge(): ZenshiDesktopBridge {
               createdAt: Date.now(),
             };
             const queuedTurns = [...current.queuedTurns, item];
-            sessions.set(p.sessionId, { ...current, queuedTurns });
+            const summary = { ...current.summary, hasSessionActivity: true };
+            sessions.set(p.sessionId, { ...current, summary, queuedTurns });
+            emit({ type: "session:updated", payload: { session: summary } });
             emit({ type: "session:queue", payload: { sessionId: p.sessionId, queuedTurns } });
             return { ok: true, queuedTurns };
           }
@@ -1567,6 +1597,12 @@ function createBrowserPreviewBridge(): ZenshiDesktopBridge {
           case "session.abort": {
             const p = params as DesktopRpcMap["session.abort"]["params"];
             const current = sessions.get(p.sessionId);
+            if (swarmSnapshot.sessionId === p.sessionId) {
+              swarmSnapshot = { ...swarmSnapshot, paused: !p.discardSwarm, active: false, updatedAt: Date.now(),
+                ...(p.discardSwarm ? { pendingCount: 0 } : {}),
+                members: swarmSnapshot.members.map((m) => m.state === "working" ? { ...m, state: "waiting" } : m) };
+              emit({ type: "swarm:updated", payload: swarmSnapshot });
+            }
             if (current) {
               emit({ type: "route:cancel", payload: { sessionId: p.sessionId } });
               const nextSummary: SessionSummary = { ...current.summary, status: "idle", updatedAt: Date.now() };
@@ -1676,7 +1712,7 @@ function createBrowserPreviewBridge(): ZenshiDesktopBridge {
             const p = params as DesktopRpcMap["session.setGroup"]["params"];
             const current = sessions.get(p.sessionId);
             if (!current) throw new Error(`Unknown session "${p.sessionId}".`);
-            const summary: SessionSummary = { ...current.summary, groupId: p.groupId, model: p.groupId, updatedAt: Date.now() };
+            const summary: SessionSummary = { ...current.summary, groupId: p.groupId, groupSource: "session", model: p.groupId, updatedAt: Date.now() };
             sessions.set(p.sessionId, { ...current, summary });
             emit({ type: "session:updated", payload: { session: summary } });
             return summary;
@@ -1689,7 +1725,7 @@ function createBrowserPreviewBridge(): ZenshiDesktopBridge {
             const summary: SessionSummary = {
               ...current.summary,
               projectId: proj?.id ?? "",
-              cwd: p.cwd ?? proj?.path ?? current.summary.cwd,
+              ...sessionDirectory(p.cwd ?? proj?.path, createScratch, current.summary),
               updatedAt: Date.now(),
             };
             sessions.set(p.sessionId, { ...current, summary });
@@ -1759,14 +1795,33 @@ function createBrowserPreviewBridge(): ZenshiDesktopBridge {
             emit({ type: "session:updated", payload: { session: summary } });
             return summary;
           }
+          case "session.manage": {
+            const request = params as DesktopRpcMap["session.manage"]["params"];
+            const result = manageConversations(request, sessions, new Set(), (id) => sessions.delete(id), (id) => {
+              const current = sessions.get(id);
+              if (!current) return false;
+              const summary = { ...current.summary, archived: true, pinned: false };
+              sessions.set(id, { ...current, summary });
+              emit({ type: "session:updated", payload: { session: summary } });
+              return true;
+            });
+            if (sessions.size === 0) await this.invoke("session.create", {});
+            return result;
+          }
           case "session.deleteArchived": {
             const request = params as DesktopRpcMap["session.deleteArchived"]["params"];
-            return deleteArchived(request, sessions, new Set(), (id) => sessions.delete(id));
+            const result = deleteArchived(request, sessions, new Set(), (id) => sessions.delete(id));
+            if (sessions.size === 0) await this.invoke("session.create", {});
+            return result;
           }
           case "session.delete": {
             const p = params as DesktopRpcMap["session.delete"]["params"];
-            sessions.delete(p.sessionId);
-            return { ok: true };
+            if (p.expected && (p.expected.id !== p.sessionId || !canDeleteConfirmed(sessions.get(p.sessionId), p.expected))) {
+              return { ok: false };
+            }
+            const ok = sessions.delete(p.sessionId);
+            if (sessions.size === 0) await this.invoke("session.create", {});
+            return { ok };
           }
           case "session.search": {
             const p = params as DesktopRpcMap["session.search"]["params"];
@@ -1794,6 +1849,7 @@ function createBrowserPreviewBridge(): ZenshiDesktopBridge {
               ...src,
               summary: {
                 ...src.summary,
+                ...duplicateDirectory(src.summary, createScratch),
                 id,
                 title: `${src.summary.title} (Fork)`,
                 pinned: false,
@@ -1809,9 +1865,7 @@ function createBrowserPreviewBridge(): ZenshiDesktopBridge {
             const p = params as DesktopRpcMap["session.exportMarkdown"]["params"];
             const src = sessions.get(p.sessionId);
             if (!src) throw new Error(`Unknown session "${p.sessionId}".`);
-            const md = `# ${src.summary.title}\n\n${src.messages
-              .map((m) => `## ${m.role}\n\n${m.content}`)
-              .join("\n\n")}\n`;
+            const md = formatSessionAsMarkdown(src, settings.appearance.streamerMode);
             return { ok: true, filePath: p.targetPath ?? `${src.summary.id}.md`, markdown: md };
           }
           case "session.getContextBreakdown": {
@@ -1918,7 +1972,9 @@ function createBrowserPreviewBridge(): ZenshiDesktopBridge {
             return settings.routing;
           case "router.updateConfig": {
             const p = params as DesktopRpcMap["router.updateConfig"]["params"];
-            settings = { ...settings, routing: p.routing };
+            settings = { ...settings, routing: withRoutingEndpoints(
+              { ...p.routing, endpoints: settings.routing.endpoints }, p.routing.endpoints,
+            ) };
             emit({ type: "settings:updated", payload: settings });
             return settings.routing;
           }
@@ -2084,7 +2140,7 @@ function createBrowserPreviewBridge(): ZenshiDesktopBridge {
             ];
             settings = {
               ...settings,
-              routing: { ...settings.routing, endpoints: nextEndpoints },
+              routing: withRoutingEndpoints(settings.routing, nextEndpoints),
             };
             emit({ type: "settings:updated", payload: settings });
             return {
@@ -2144,7 +2200,10 @@ function createBrowserPreviewBridge(): ZenshiDesktopBridge {
             const p = params as DesktopRpcMap["settings.update"]["params"];
             settings = {
               schemaVersion: 1,
-              routing: p.patch.routing ? { ...settings.routing, ...p.patch.routing } : settings.routing,
+              routing: p.patch.routing ? withRoutingEndpoints(
+                { ...settings.routing, ...p.patch.routing, endpoints: settings.routing.endpoints },
+                p.patch.routing.endpoints ?? settings.routing.endpoints,
+              ) : settings.routing,
               execution: p.patch.execution ? { ...settings.execution, ...p.patch.execution } : settings.execution,
               appearance: p.patch.appearance ? { ...settings.appearance, ...p.patch.appearance } : settings.appearance,
               pluginsRegistry: p.patch.pluginsRegistry
@@ -2208,6 +2267,16 @@ function createBrowserPreviewBridge(): ZenshiDesktopBridge {
             };
             return swarmSnapshot;
           }
+          case "swarm.resume": {
+            const { sessionId } = params as DesktopRpcMap["swarm.resume"]["params"];
+            if (sessionId !== swarmSnapshot.sessionId || !swarmSnapshot.paused) throw new Error("No paused swarm.");
+            swarmSnapshot = { ...swarmSnapshot, paused: false, updatedAt: Date.now() };
+            emit({ type: "swarm:updated", payload: swarmSnapshot });
+            return swarmSnapshot;
+          }
+          case "swarm.readBoard":
+            return { messages: swarmSnapshot.messages, total: swarmSnapshot.messages.length,
+              raw: swarmSnapshot.messages.map((m) => JSON.stringify(m)).join("\n") };
           case "swarm.getOverview":
             return swarmSnapshot;
           case "tasks.list":
@@ -2477,6 +2546,8 @@ function createBrowserPreviewBridge(): ZenshiDesktopBridge {
             plugins = [item, ...plugins.filter((pl) => pl.id !== item.id)];
             return item;
           }
+          case "mcp.cancelTest":
+            return { ok: true };
           case "mcp.testServer": {
             const p = params as DesktopRpcMap["mcp.testServer"]["params"];
             return {

@@ -20,6 +20,7 @@ import {
   EMPTY_USAGE,
   inferModelCapabilities,
   isProviderContextOverflowError,
+  lookupCatalogContextWindow,
   parsePersistentDeadlineMs,
 } from "@zenshi/ai";
 import {
@@ -44,6 +45,7 @@ import { McpFailureStreak } from "./mcp-failure-streak.js";
 import type { OutputBudgetOptions } from "./output-budget.js";
 import { createLocalTrustGuard, type ToolGuard } from "./policy.js";
 import { buildStablePromptPrefix, type StablePromptPrefix } from "./prompt.js";
+import { computeContextBreakdown, contextStatusTool } from "./tools/context-status.js";
 import {
   createToolRegistry,
   type CoreTool,
@@ -64,7 +66,7 @@ export type StreamGeneratorFn = (
  * Structured events yielded by {@link runAgentLoop}.
  */
 export type AgentEvent =
-  | { readonly type: "agent_start"; readonly sessionId: string; readonly model: string }
+  | { readonly type: "agent_start"; readonly sessionId: string; readonly model: string; readonly queuedTurnIds?: readonly string[] }
   | { readonly type: "turn_start"; readonly turnIndex: number; readonly prefixHash: string }
   | { readonly type: "route_selected"; readonly route: RouteSelectedEvent }
   | {
@@ -102,8 +104,8 @@ export type AgentEvent =
       readonly name: string;
       readonly reason: string;
     }
-  | { readonly type: "steering_injected"; readonly text: string; readonly texts?: readonly string[] }
-  | { readonly type: "followup_started"; readonly text: string }
+  | { readonly type: "steering_injected"; readonly text: string; readonly texts?: readonly string[]; readonly turnIds?: readonly string[] }
+  | { readonly type: "followup_started"; readonly text: string; readonly turnId?: string; readonly internal?: boolean }
   | {
       readonly type: "compaction_start";
       readonly reason: "manual" | "auto" | "overflow";
@@ -128,7 +130,7 @@ export type AgentEvent =
       readonly ttftMs?: number;
     }
   | { readonly type: "error"; readonly error: StreamErrorInfo }
-  | { readonly type: "agent_end"; readonly summary: AgentRunSummary };
+  | { readonly type: "agent_end"; readonly summary: AgentRunSummary; readonly queuedTurnIds?: readonly string[] };
 
 /**
  * Final summary emitted on `agent_end`.
@@ -154,6 +156,24 @@ export interface AgentRunSummary {
 export interface PromptImageInput {
   readonly mimeType: string;
   readonly base64: string;
+}
+
+export interface QueuedTurnOptions {
+  readonly turnId?: string;
+  readonly images?: readonly PromptImageInput[];
+}
+
+export interface QueuedTurn extends QueuedTurnOptions {
+  readonly turnId: string;
+  readonly text: string;
+}
+
+function userParts(text: string, images?: readonly PromptImageInput[]): SessionContentPart[] {
+  const parts: SessionContentPart[] = text ? [{ type: "text", text }] : [];
+  for (const img of images ?? []) {
+    if (img.base64 && img.mimeType) parts.push({ type: "image", mimeType: img.mimeType, data: img.base64 });
+  }
+  return parts;
 }
 
 /**
@@ -194,6 +214,7 @@ export interface AgentLoopConfig {
   readonly streamFn: StreamGeneratorFn;
   readonly prompt?: string;
   readonly promptImages?: readonly PromptImageInput[];
+  readonly queuedTurnIds?: readonly string[];
   readonly stablePrefix?: StablePromptPrefix;
   readonly getLivePrefix?: () => StablePromptPrefix;
   readonly extraTools?: readonly CoreTool[];
@@ -215,14 +236,16 @@ export interface AgentLoopConfig {
   readonly persistentReasoningMode?: PersistentReasoningMode;
   readonly persistentReasoningDeadline?: string;
   readonly contextWindow?: number;
+  /** Resolve the caller's selected route for reporting only. The policy budget may be a fallback. */
+  readonly resolveStatusWindow?: (model: string, endpointId?: string) => number | undefined;
   readonly reserveTokens?: number;
   readonly keepRecentTokens?: number;
   readonly autoCompact?: boolean;
   readonly compactionSummarizer?: CompactionSummarizer;
   readonly signal?: AbortSignal;
   readonly hasSteering?: () => boolean;
-  readonly drainSteering?: () => readonly string[];
-  readonly dequeueFollowUp?: () => string | undefined;
+  readonly drainSteering?: () => readonly (string | QueuedTurn)[];
+  readonly dequeueFollowUp?: () => string | QueuedTurn | undefined;
   /**
    * Optional callback invoked whenever the loop enters/leaves an interruptible
    * step (LLM stream or tool batch) so explicit steer-with-interrupt can abort
@@ -943,8 +966,7 @@ export async function* runAgentLoop(
       toolRegistry.set(persistentClockTool.schema.name, persistentClockTool);
     }
   };
-  const buildTurnAiTools = (): ToolDefinition[] => {
-    refreshTools();
+  const activeExtraTools = (): ToolDefinition[] => {
     const extras: ToolDefinition[] = [];
     if (deferredList.length > 0) {
       const activeNames = config.getActiveDeferredToolNames?.();
@@ -967,6 +989,11 @@ export async function* runAgentLoop(
         parameters: persistentClockTool.schema.parameters,
       });
     }
+    return extras;
+  };
+  const buildTurnAiTools = (): ToolDefinition[] => {
+    refreshTools();
+    const extras = activeExtraTools();
     const tools = extras.length > 0 ? [...coreAiTools, ...extras] : coreAiTools;
     return config.persistentReasoning && !usePersistentReasoning
       ? tools.filter((t) => t.name.toLowerCase() !== CLIENT_CLOCK_SLEEP_TOOL_NAME)
@@ -974,38 +1001,41 @@ export async function* runAgentLoop(
   };
 
   const sessionId = session.getHeader().sessionId;
-  yield { type: "agent_start", sessionId, model };
+  const queuedOrigin = config.queuedTurnIds?.length ? { queuedTurnIds: config.queuedTurnIds } : {};
+  const start: AgentEvent = { type: "agent_start", sessionId, model, ...queuedOrigin };
+  if (!config.queuedTurnIds?.length) yield start;
 
-  const hasPromptText = config.prompt !== undefined && config.prompt.length > 0;
-  const hasPromptImages = config.promptImages !== undefined && config.promptImages.length > 0;
-  if (hasPromptText || hasPromptImages) {
-    const initialParts: SessionContentPart[] = [];
-    if (hasPromptText) {
-      initialParts.push({ type: "text", text: config.prompt! });
-    }
-    if (hasPromptImages) {
-      for (const img of config.promptImages!) {
-        if (img.base64 && img.mimeType) {
-          initialParts.push({
-            type: "image",
-            mimeType: img.mimeType,
-            data: img.base64,
-          });
-        }
-      }
-    }
-    if (initialParts.length > 0) {
-      await session.appendMessage({
-        role: "user",
-        content: initialParts,
-      });
-    }
+  const initialParts = userParts(config.prompt ?? "", config.promptImages);
+  if (initialParts.length > 0) {
+    await session.appendMessage({ role: "user", content: initialParts, ...queuedOrigin });
   }
+  // An idle promotion acknowledges ownership only once its message is committed.
+  if (config.queuedTurnIds?.length) yield start;
 
   let totalUsage: AiTokenUsage = EMPTY_USAGE;
   let totalTurns = 0;
   let totalToolCalls = 0;
   const mcpFailures = new McpFailureStreak();
+  const injectSteering = async (batch: readonly (string | QueuedTurn)[]): Promise<AgentEvent> => {
+    const texts = batch.map((item) => typeof item === "string" ? item : item.text);
+    const text = texts.filter(Boolean).join("\n\n");
+    const images = batch.flatMap((item) => typeof item === "string" ? [] : item.images ?? []);
+    const turnIds = batch.flatMap((item) => typeof item === "string" ? [] : [item.turnId]);
+    mcpFailures.reset();
+    await session.appendMessage({
+      role: "user", content: userParts(text, images), ...(turnIds.length ? { queuedTurnIds: turnIds } : {}),
+    });
+    return { type: "steering_injected", text, texts, ...(turnIds.length ? { turnIds } : {}) };
+  };
+  const startFollowUp = async (item: string | QueuedTurn): Promise<AgentEvent> => {
+    const { text, images, turnId }: QueuedTurnOptions & { text: string } =
+      typeof item === "string" ? { text: item } : item;
+    mcpFailures.reset();
+    await session.appendMessage({
+      role: "user", content: userParts(text, images), ...(turnId ? { queuedTurnIds: [turnId] } : {}),
+    });
+    return { type: "followup_started", text, ...(turnId ? { turnId } : {}) };
+  };
   let lastStopReason: StopReason = "end_turn";
   let lastAssistantText = "";
   let lastTtftMs: number | undefined;
@@ -1299,6 +1329,7 @@ export async function* runAgentLoop(
     let turnStopReason: StopReason = "end_turn";
     let turnError: StreamErrorInfo | undefined;
     let resolvedModel = model;
+    let resolvedEndpointId: string | undefined;
     let steeredDuringStream = false;
 
     const streamStepController = new AbortController();
@@ -1367,6 +1398,7 @@ export async function* runAgentLoop(
         switch (event.type) {
           case "route_selected":
             resolvedModel = event.model;
+            resolvedEndpointId = event.nodeId;
             if (event.persistentReasoningFallback && usePersistentReasoning) {
               usePersistentReasoning = false;
               for (const name of toolRegistry.keys()) {
@@ -1468,13 +1500,7 @@ export async function* runAgentLoop(
       if (config.hasSteering?.() && config.drainSteering) {
         const steered = config.drainSteering();
         if (steered.length > 0) {
-          mcpFailures.reset();
-          const merged = steered.join("\n\n");
-          await session.appendMessage({
-            role: "user",
-            content: [{ type: "text", text: merged }],
-          });
-          yield { type: "steering_injected", text: merged, texts: [...steered] };
+          yield await injectSteering(steered);
         }
       }
       continue outerLoop;
@@ -1925,9 +1951,18 @@ export async function* runAgentLoop(
                   name: slot.tc.name,
                   args: slot.effectiveArgs,
                 });
+                const contextStatus = slot.tool === contextStatusTool
+                  ? {
+                      totalTokens: computeContextBreakdown(session, stablePrefix, activeExtraTools()).totalTokens,
+                      windowTokens: config.resolveStatusWindow
+                        ? config.resolveStatusWindow(resolvedModel, resolvedEndpointId)
+                        : config.contextWindow ?? lookupCatalogContextWindow(resolvedModel),
+                    }
+                  : undefined;
                 const execPromise = Promise.resolve(
                   slot.tool.execute(slot.effectiveArgs, {
                     ...(extraCtx ?? {}),
+                    ...(contextStatus ? { contextStatus } : {}),
                     cwd,
                     signal: toolStepController.signal,
                     ...(config.outputBudget !== undefined ? { outputBudget: config.outputBudget } : {}),
@@ -2086,13 +2121,7 @@ export async function* runAgentLoop(
     if (config.hasSteering?.() && config.drainSteering) {
       const steered = config.drainSteering();
       if (steered.length > 0) {
-        mcpFailures.reset();
-        const merged = steered.join("\n\n");
-        await session.appendMessage({
-          role: "user",
-          content: [{ type: "text", text: merged }],
-        });
-        yield { type: "steering_injected", text: merged, texts: [...steered] };
+        yield await injectSteering(steered);
         continue outerLoop;
       }
     }
@@ -2140,13 +2169,8 @@ export async function* runAgentLoop(
 
     // Current turn settled with no tool calls — check follow-up queue
     const nextFollowUp = config.dequeueFollowUp?.();
-    if (nextFollowUp !== undefined && nextFollowUp.length > 0) {
-      mcpFailures.reset();
-      await session.appendMessage({
-        role: "user",
-        content: [{ type: "text", text: nextFollowUp }],
-      });
-      yield { type: "followup_started", text: nextFollowUp };
+    if (nextFollowUp) {
+      yield await startFollowUp(nextFollowUp);
       continue outerLoop;
     }
 
@@ -2175,7 +2199,7 @@ export async function* runAgentLoop(
           role: "user",
           content: [{ type: "text", text: nudge }],
         });
-        yield { type: "followup_started", text: nudge };
+        yield { type: "followup_started", text: nudge, internal: true };
         continue outerLoop;
       }
     }
@@ -2184,13 +2208,15 @@ export async function* runAgentLoop(
     if (!config.signal?.aborted && config.hasSteering?.() && config.drainSteering) {
       const lateSteered = config.drainSteering();
       if (lateSteered.length > 0) {
-        mcpFailures.reset();
-        const merged = lateSteered.join("\n\n");
-        await session.appendMessage({
-          role: "user",
-          content: [{ type: "text", text: merged }],
-        });
-        yield { type: "steering_injected", text: merged, texts: [...lateSteered] };
+        yield await injectSteering(lateSteered);
+        continue outerLoop;
+      }
+    }
+    // A user can queue another turn while an asynchronous stop hook is settling.
+    if (config.onStopGate && !config.signal?.aborted && totalTurns < maxTurns) {
+      const lateFollowUp = config.dequeueFollowUp?.();
+      if (lateFollowUp) {
+        yield await startFollowUp(lateFollowUp);
         continue outerLoop;
       }
     }
@@ -2236,6 +2262,6 @@ export async function* runAgentLoop(
     estimatedContextTokens,
   };
 
-  yield { type: "agent_end", summary };
+  yield { type: "agent_end", summary, ...queuedOrigin };
   return summary;
 }

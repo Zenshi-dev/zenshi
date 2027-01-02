@@ -8,6 +8,7 @@ export default defineConfig({
   resolve: {
     alias: {
       "@zenshi/ai": path.resolve(rootDir, "packages/ai/src/index.ts"),
+      "@zenshi/bundle-mcp-client": path.resolve(rootDir, "bundles/mcp-client/src/index.ts"),
       "@zenshi/session": path.resolve(rootDir, "packages/session/src/index.ts"),
       "@zenshi/core": path.resolve(rootDir, "packages/core/src/index.ts"),
       "@zenshi/cli": path.resolve(rootDir, "packages/cli/src/index.ts"),

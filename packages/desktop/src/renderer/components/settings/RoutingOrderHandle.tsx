@@ -184,7 +184,7 @@ export function handleRoutingOrderKey(
 }
 
 interface RoutingOrderHandleProps {
-  readonly kind: "provider" | "provider-model";
+  readonly kind: "provider" | "provider-model" | "failover" | "pipeline";
   readonly enabled?: boolean;
   readonly children?: React.ReactNode;
   readonly name: string;
@@ -199,7 +199,7 @@ export function RoutingOrderHandle({
   const cancel = useRef<(() => void) | undefined>(undefined);
   useEffect(() => () => cancel.current?.(), [enabled]);
   const label = t("settings.models.reorder", { name });
-  const layout = kind === "provider" ? "gap-3 px-4 py-3" : "flex-wrap gap-2";
+  const layout = kind === "provider" || kind === "failover" ? "gap-3 px-4 py-3" : "flex-wrap gap-2";
   return (
     <div
       className={`flex items-center justify-between ${layout} ${enabled ? "cursor-grab touch-none select-none active:cursor-grabbing" : ""}`}

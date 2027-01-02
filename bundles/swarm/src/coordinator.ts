@@ -179,6 +179,9 @@ export interface UpdateMemberModelEntry {
 }
 
 interface RunningWorkerHandle {
+  readonly started: boolean;
+  readonly reserved: boolean;
+  readonly brief: string;
   readonly controller: AbortController;
   readonly completion: Promise<void>;
 }
@@ -234,6 +237,9 @@ export class SwarmRuntime {
   private disposed = false;
   private generation = 0;
   private paused = false;
+  private pauseRevision = 0;
+  private resuming?: Promise<readonly SwarmMemberRecord[]>;
+  private pauseTransition: Promise<readonly SwarmMemberRecord[]> = Promise.resolve([]);
   private monitor: StallMonitor | undefined;
   private initialized = false;
 
@@ -597,14 +603,31 @@ export class SwarmRuntime {
     return JSON.stringify([target, brief.trim()]);
   }
 
+  private isPending(worker: RunningWorkerHandle): boolean {
+    return !worker.started && (this.paused || !worker.reserved);
+  }
+
+  public getPendingCount(): number {
+    let count = this.pending.length;
+    for (const worker of this.runningWorkers.values()) {
+      if (this.isPending(worker) && !worker.controller.signal.aborted) count++;
+    }
+    return count;
+  }
+
   public getWorkStatus(): SwarmWorkStatus {
+    const handles = [...this.runningWorkers].filter(([, worker]) => !worker.controller.signal.aborted);
+    const parked = handles.filter(([, worker]) => this.isPending(worker));
     return {
-      active: [...this.runningWorkers.keys()],
+      active: handles.filter(([, worker]) => !this.isPending(worker)).map(([name]) => name),
       idle: [...this.executors.keys()].filter((name) =>
         !this.runningWorkers.has(name) && !this.blockedWorkers.has(name) && !this.paused,
       ),
       blocked: [...this.blockedWorkers],
-      pending: this.pending.map(({ target, brief }) => ({ target, brief })),
+      pending: [
+        ...parked.map(([target, worker]) => ({ target, brief: worker.brief })),
+        ...this.pending.map(({ target, brief }) => ({ target, brief })),
+      ],
     };
   }
 
@@ -702,11 +725,13 @@ export class SwarmRuntime {
     };
 
     let modelKey = this.resolveMemberModel(record);
+    let reserved = false;
 
     const acquireWorkerSlot = async (): Promise<boolean> => {
       if (controller.signal.aborted) return false;
       if (this.canAcquireSlot(modelKey)) {
         this.reserveSlot(modelKey);
+        reserved = true;
         return true;
       }
       return new Promise<boolean>((resolve) => {
@@ -720,6 +745,7 @@ export class SwarmRuntime {
               return;
             }
             this.reserveSlot(modelKey);
+            reserved = true;
             resolve(true);
           },
         };
@@ -734,11 +760,12 @@ export class SwarmRuntime {
       });
     };
 
+    let started = false;
     const completion = (async () => {
       let acquired = false;
       let hitError = false;
       let hitRateLimit = false;
-      let started = false;
+      let postedBrief = !assignment;
       try {
         for (;;) {
           acquired = await acquireWorkerSlot();
@@ -746,20 +773,32 @@ export class SwarmRuntime {
           const latest = await this.roster.getMember(record.name);
           if (!latest || latest.state === "killed" || controller.signal.aborted) return;
           const latestKey = this.resolveMemberModel(latest);
-          if (modelKey === latestKey) break;
+          if (modelKey === latestKey && !this.paused) {
+            if (assignment && !postedBrief) {
+              await this.board.append({ agent: assignment.caller, text: `@${record.name} ${brief}`, kind: "brief" });
+              postedBrief = true;
+            }
+            if (controller.signal.aborted) return;
+            if (!this.paused) {
+              const current = await this.roster.updateState(record.name, "working", { waitSince: null, brief });
+              if (controller.signal.aborted) return;
+              if (!this.paused) {
+                started = true;
+                this.onStateChange?.();
+                if (!controller.signal.aborted) {
+                  await executor({ ...ctx, model: this.resolveMemberModel(current), reasoningEffort: current.reasoningEffort });
+                }
+                break;
+              }
+            }
+          }
+          // A stop can land during any roster/board write. Keep the original
+          // waiter and its transcript, but reacquire a slot and model on resume.
           this.releaseSlot(modelKey);
+          reserved = false;
           acquired = false;
           modelKey = latestKey;
         }
-        if (assignment) {
-          await this.board.append({ agent: assignment.caller, text: `@${record.name} ${brief}`, kind: "brief" });
-        }
-        if (controller.signal.aborted || this.paused) return;
-        const current = await this.roster.updateState(record.name, "working", { waitSince: null, brief });
-        if (controller.signal.aborted || this.paused) return;
-        this.onStateChange?.();
-        started = true;
-        await executor({ ...ctx, model: this.resolveMemberModel(current), reasoningEffort: current.reasoningEffort });
       } catch (err) {
         hitError = true;
         if (!controller.signal.aborted) {
@@ -796,32 +835,34 @@ export class SwarmRuntime {
           if (generation === this.generation && !controller.signal.aborted && (hitError || stalled)) {
             this.blockedWorkers.add(record.name);
           }
-          if (generation === this.generation && !started && this.paused) {
-            this.pending.unshift(assignment ?? {
-              target: record.name, caller: record.addedBy ?? "coordinator", brief, candidates: [record.name],
-            });
-          }
-          this.dispatchNext(current);
+          if (generation === this.generation) this.dispatchNext(current);
         }
         if (!this.runningWorkers.size) this.board.notifyIdle();
         this.onStateChange?.();
       }
     })();
 
-    this.runningWorkers.set(record.name, { controller, completion });
+    this.runningWorkers.set(record.name, {
+      controller, completion, brief,
+      get started() { return started; },
+      get reserved() { return reserved; },
+    });
     this.onWorkerEnqueued?.({ ...record, model: this.resolveMemberModel(record), brief, state: "waiting" });
     this.onStateChange?.();
   }
 
   public async waitForWorker(name: string): Promise<void> {
     while (this.runningWorkers.has(name)) {
+      if (this.paused && !this.runningWorkers.get(name)!.started) return;
       await this.runningWorkers.get(name)!.completion;
     }
   }
 
   public async waitForAllWorkers(): Promise<void> {
     while (this.runningWorkers.size) {
-      await Promise.all([...this.runningWorkers.values()].map((entry) => entry.completion));
+      const workers = [...this.runningWorkers.values()].filter((worker) => !this.paused || worker.started);
+      if (!workers.length) return;
+      await Promise.all(workers.map((entry) => entry.completion));
     }
   }
 
@@ -873,7 +914,7 @@ export class SwarmRuntime {
     return this.waitForMention(agent, since, {
       ...options,
       ...(agent === "coordinator" && (this.defaultExecutor || this.executors.size)
-        ? { isIdle: () => !this.runningWorkers.size }
+        ? { isIdle: () => this.paused || !this.runningWorkers.size }
         : {}),
     });
   }
@@ -1002,40 +1043,41 @@ export class SwarmRuntime {
     return updated;
   }
 
-  public async pauseAll(
-    reason?: string,
-    caller = "coordinator",
-  ): Promise<readonly SwarmMemberRecord[]> {
-    await this.init();
+  public pauseAll(reason?: string, caller = "coordinator"): Promise<readonly SwarmMemberRecord[]> {
+    // Close dispatch synchronously, before an aborted executor can release a slot.
+    if (this.paused && !this.resuming) return this.pauseTransition;
     this.paused = true;
+    const revision = ++this.pauseRevision;
+    const active: Promise<void>[] = [];
+    for (const [name, worker] of this.runningWorkers) {
+      if (!worker.started) continue;
+      this.pausedWorkers.add(name);
+      worker.controller.abort();
+      active.push(worker.completion);
+    }
+    this.board.notifyIdle();
+    this.pauseTransition = this.pauseTransition.catch(() => []).then(async () => {
+      await Promise.allSettled(active);
+      return this.finishPause(revision, reason, caller);
+    });
+    this.onStateChange?.();
+    return this.pauseTransition;
+  }
+
+  private async finishPause(revision: number, reason: string | undefined, caller: string) {
+    if (revision !== this.pauseRevision || this.disposed) return [];
+    await this.init();
     const members = await this.roster.listMembers();
-    const targets = members.filter(
-      (m) =>
-        m.state !== "killed" &&
-        m.name !== "coordinator" &&
-        (m.state === "working" || m.state === "waiting"),
-    );
-
-    const activeHandles: RunningWorkerHandle[] = [];
-    for (const member of targets) {
-      this.pausedWorkers.add(member.name);
-      const handle = this.runningWorkers.get(member.name);
-      if (handle) {
-        handle.controller.abort();
-        activeHandles.push(handle);
-      }
-    }
-    if (activeHandles.length > 0) {
-      await Promise.allSettled(activeHandles.map((h) => h.completion));
-    }
-
     const updated: SwarmMemberRecord[] = [];
-    for (const member of targets) {
-      const latest = await this.roster.getMember(member.name).catch(() => undefined);
-      if (!latest || latest.state === "killed") continue;
-      const next = await this.roster.updateState(latest.name, "stopped", { waitSince: null });
+    for (const member of members) {
+      if (revision !== this.pauseRevision) return [];
+      if (member.name === "coordinator" || member.state === "killed" ||
+          (member.state === "stopped" && !this.pausedWorkers.has(member.name))) continue;
+      this.pausedWorkers.add(member.name);
+      const next = await this.roster.updateState(member.name, "stopped", { waitSince: null });
       updated.push(next);
     }
+    if (revision !== this.pauseRevision) return [];
 
     const suffix = reason ? ` (${reason})` : "";
     await this.board.append({
@@ -1047,27 +1089,37 @@ export class SwarmRuntime {
     return updated;
   }
 
-  public async resumeAll(
+  public resumeAll(
     reason?: string,
     caller = "coordinator",
   ): Promise<readonly SwarmMemberRecord[]> {
-    await this.init();
-    this.paused = false;
-    const members = await this.roster.listMembers();
-    const targets = members.filter(
-      (m) =>
-        m.state !== "killed" &&
-        m.name !== "coordinator" &&
-        (this.pausedWorkers.has(m.name) || m.state === "stopped"),
-    );
+    if (this.resuming) return this.resuming;
+    const attempt = this.finishResume(reason, caller).finally(() => {
+      if (this.resuming === attempt) this.resuming = undefined;
+    });
+    this.resuming = attempt;
+    return attempt;
+  }
 
+  private async finishResume(reason: string | undefined, caller: string) {
+    const revision = this.pauseRevision;
+    await this.pauseTransition;
+    if (revision !== this.pauseRevision || !this.paused || this.disposed) return [];
+    const members = await this.roster.listMembers();
     const updated: SwarmMemberRecord[] = [];
-    for (const member of targets) {
-      this.pausedWorkers.delete(member.name);
+    for (const member of members) {
+      if (revision !== this.pauseRevision || !this.paused) return [];
+      if (member.state === "killed" || member.name === "coordinator") continue;
+      if (!this.pausedWorkers.has(member.name)) {
+        if (member.state === "waiting") updated.push(member);
+        continue;
+      }
       const next = await this.roster.updateState(member.name, "waiting");
       updated.push(next);
     }
-
+    if (revision !== this.pauseRevision || !this.paused) return [];
+    this.pausedWorkers.clear();
+    this.paused = false;
     this.pumpWaitQueue();
     for (const member of updated) this.dispatchNext(member);
 
@@ -1293,9 +1345,19 @@ export class SwarmRuntime {
 
   public cancelWorkers(): void {
     this.generation++;
+    this.pauseRevision++;
+    this.resuming = undefined;
+    this.paused = false;
     this.pending.length = 0;
     this.seenAssignments.clear();
     for (const worker of this.runningWorkers.values()) worker.controller.abort();
+    for (const name of this.pausedWorkers) {
+      if (!this.runningWorkers.has(name) && this.executors.has(name)) {
+        void this.roster.updateState(name, "waiting").then(() => this.onStateChange?.()).catch(() => undefined);
+      }
+    }
+    this.pausedWorkers.clear();
+    this.onStateChange?.();
   }
 
   public async dispose(options: { readonly cleanupWorktrees?: boolean } = {}): Promise<void> {

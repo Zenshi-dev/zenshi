@@ -1,5 +1,5 @@
 import crypto from "node:crypto";
-import { positiveLimit, providerDefaults, type ProviderDefaults } from "../shared/provider-defaults.js";
+import { keyAllowsModel, positiveLimit, providerDefaults, resolveWireModel, type ProviderDefaults } from "../shared/provider-defaults.js";
 import type {
   ModelEndpointConfig,
   ProviderConnectionSettings as Connection,
@@ -40,6 +40,18 @@ export function connectionOverrides(source: Connection, saved?: Connection): Con
     ...(requestsPerMinute ? { requestsPerMinute } : {}),
     ...(minIntervalMs ? { minIntervalMs } : {}),
   };
+}
+
+type KeyOverrides = Connection & Pick<ProviderKeyEntry, "allowedModels">;
+
+/** Never widen a malformed or empty explicit list into unrestricted access. */
+export function keyOverrides(source: KeyOverrides, saved?: Connection): KeyOverrides {
+  const fields = connectionOverrides(source, saved);
+  if (source.allowedModels === undefined) return fields;
+  const models = Array.isArray(source.allowedModels) ? source.allowedModels : [];
+  const allowedModels = [...new Set(models.flatMap((id) =>
+    typeof id === "string" && id.trim() ? [id.trim()] : []))];
+  return { ...fields, allowedModels };
 }
 
 /** The vault is also used for gateway credentials supplied outside the API key. */
@@ -137,7 +149,8 @@ export function portableConnection(options: Record<string, unknown>, model: unkn
 /** Keep the compatibility pool in exactly the same order as the engine metadata. */
 export function engineKeyPool(ep: ModelEndpointConfig) {
   const seen = new Set<string>();
-  const active = (ep.apiKeyEntries ?? []).filter((e) => e.enabled !== false);
+  const model = resolveWireModel(ep);
+  const active = (ep.apiKeyEntries ?? []).filter((e) => e.enabled !== false && keyAllowsModel(e, model));
   const apiKeyEntries = [
     ...active.filter((e) => e.isPrimary),
     ...active.filter((e) => !e.isPrimary),
@@ -145,7 +158,7 @@ export function engineKeyPool(ep: ModelEndpointConfig) {
     const key = entry.key?.trim();
     if (!key || key.includes("••••") || key.startsWith("enc:") || seen.has(key)) return [];
     seen.add(key);
-    return [{ id: entry.id, key, ...connectionOverrides(entry) }];
+    return [{ id: entry.id, key, ...keyOverrides(entry) }];
   });
   if (!ep.apiKeyEntries?.length) {
     for (const raw of ep.apiKeys ?? []) {

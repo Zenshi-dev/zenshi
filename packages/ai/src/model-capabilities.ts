@@ -159,8 +159,13 @@ function usesGeminiThinkingLevel(modelId: string): boolean {
  * Grok 4-Fast (2M) / 4.20-4.3 (1M) / 4.5-4.7 (500K), and MiMo V2.5/V2.6 / Muse Spark (1M).
  */
 export function resolveCatalogContextWindow(modelId: string, baseUrl = ""): number {
+  return lookupCatalogContextWindow(modelId, baseUrl) ?? 200_000;
+}
+
+/** Leave unmatched limits unknown for reporting, without changing the runtime budget fallback. */
+export function lookupCatalogContextWindow(modelId: string, baseUrl = ""): number | undefined {
   const raw = modelId.trim().toLowerCase();
-  if (!raw) return 200_000;
+  if (!raw) return undefined;
   const id = stripRoutingVariantSuffix(raw);
   const host = baseUrl.trim().toLowerCase();
   const bare = id.split("/").pop() ?? id;
@@ -336,7 +341,7 @@ export function resolveCatalogContextWindow(modelId: string, baseUrl = ""): numb
     return 128_000;
   }
 
-  return 200_000;
+  return undefined;
 }
 
 /**

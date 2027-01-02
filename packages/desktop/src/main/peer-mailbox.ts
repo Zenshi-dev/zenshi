@@ -1,10 +1,16 @@
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
-import type { PeerCommand, PeerContact, PeerMessage, PeerPolicy, PeerSnapshot, PeerStatus } from "../shared/peer-messages.js";
+import type { PeerCommand, PeerContact, PeerGrant, PeerMessage, PeerPolicy, PeerSnapshot, PeerStatus } from "../shared/peer-messages.js";
 
 export interface PeerSession extends PeerContact {
   readonly projectId: string;
+  readonly projectTrusted?: boolean;
   readonly busy: boolean;
+}
+
+interface StoredGrant extends PeerGrant {
+  readonly sourceScope: string;
+  readonly targetScope: string;
 }
 
 interface Preferences {
@@ -12,6 +18,8 @@ interface Preferences {
   trusted: string[];
   blocked: string[];
   paused: boolean;
+  autoAcceptTasks: boolean;
+  grants: StoredGrant[];
 }
 
 interface Entry extends PeerMessage {
@@ -19,6 +27,9 @@ interface Entry extends PeerMessage {
   readonly sourceScope: string;
   readonly targetScope: string;
   readonly approved?: boolean;
+  /** Only the host can attach a grant or reserve the single reverse route. */
+  readonly grantId?: string;
+  readonly waitForTask?: boolean;
 }
 
 type Send = Extract<PeerCommand, { action: "send" }>;
@@ -36,11 +47,13 @@ const PENDING = new Set<PeerStatus>(["queued", "held"]);
 const ACTIVE = new Set<PeerStatus>(["sending", "processing"]);
 const TTL = 24 * 60 * 60 * 1000;
 const MAX_HISTORY = 400;
-const defaultPrefs = (): Preferences => ({ policy: "ask", trusted: [], blocked: [], paused: false });
+const defaultPrefs = (): Preferences => ({ policy: "ask", trusted: [], blocked: [], paused: false, autoAcceptTasks: false, grants: [] });
 const scope = (s: PeerSession) => JSON.stringify([s.projectId, s.cwd, s.permission]);
-const sameProject = (a: PeerSession, b: PeerSession) => !!a.projectId && a.projectId === b.projectId;
-const view = ({ requestId, sourceScope, targetScope, approved, ...message }: Entry): PeerMessage => message;
-const contact = ({ projectId, busy, ...publicFields }: PeerSession): PeerContact => publicFields;
+const sameProject = (a: PeerSession, b: PeerSession) => !!a.projectId.trim() && a.projectId === b.projectId;
+const grantScope = (s: PeerSession, kind: PeerGrant["scope"]) => kind === "session" ? scope(s) : JSON.stringify([s.projectId, s.permission]);
+const visible = (m: Entry, sid: string) => m.from === sid || (m.to === sid && !m.awaitingSender && !m.waitForTask);
+const view = ({ requestId, sourceScope, targetScope, approved, grantId, waitForTask, ...message }: Entry): PeerMessage => message;
+const contact = ({ projectId, projectTrusted, busy, ...publicFields }: PeerSession): PeerContact => publicFields;
 const pair = (m: PeerMessage, a: string, b: string) =>
   (m.from === a && m.to === b) || (m.from === b && m.to === a);
 const normalized = (text: string) => text.trim().replace(/\s+/gu, " ").toLowerCase();
@@ -64,14 +77,24 @@ export class PeerMailbox {
       if (data.version !== 1 || !Array.isArray(data.entries) || !Array.isArray(data.preferences)) throw new Error();
       for (const [id, pref] of data.preferences) {
         if (!["ask", "accept", "refuse"].includes(pref.policy) || !Array.isArray(pref.trusted) || !Array.isArray(pref.blocked)) throw new Error();
-        this.prefs.set(id, pref);
+        const grants = pref.grants ?? [];
+        if (!Array.isArray(grants) || grants.some((g) => !g || !["session", "project"].includes(g.scope) ||
+          ![g.id, g.targetId, g.sourceScope, g.targetScope, g.label].every((v) => typeof v === "string" && v.length) ||
+          ["once", "return"].includes(g.id))) throw new Error();
+        this.prefs.set(id, { ...pref, grants, autoAcceptTasks: pref.autoAcceptTasks === true });
       }
-      const live = new Set(host.sessions().map((s) => s.id));
+      const live = new Map(host.sessions().map((s) => [s.id, s]));
       for (const m of data.entries as Entry[]) {
-        if (!live.has(m.from) || !live.has(m.to) || typeof m.text !== "string") continue;
-        // Never replay a turn after a crash. Even previously accepted queued work needs review.
-        if (ACTIVE.has(m.status)) this.entries.push({ ...m, status: "unconfirmed", reason: "Interrupted by restart" });
-        else if (m.status === "queued") this.entries.push({ ...m, status: "held", approved: false, reason: "Review after restart" });
+        const sender = live.get(m.from);
+        const recipient = live.get(m.to);
+        if (!sender || !recipient || typeof m.text !== "string") continue;
+        // Earlier ledgers had no outbound grants. Their cross-project drafts still need sender consent.
+        // Never replay interrupted turns. Previously queued work requires review.
+        if (PENDING.has(m.status) && !m.grantId && sender.projectId !== recipient.projectId) {
+          this.entries.push({ ...m, status: "held", awaitingSender: true, approved: false });
+        } else if (ACTIVE.has(m.status) || (m.waitForTask && PENDING.has(m.status))) {
+          this.entries.push({ ...m, status: "unconfirmed", reason: "Interrupted by restart" });
+        } else if (m.status === "queued") this.entries.push({ ...m, status: "held", approved: false, reason: "Review after restart" });
         else this.entries.push(m);
       }
       this.expire();
@@ -153,13 +176,35 @@ export class PeerMailbox {
     else this.changed(prev.from, prev.to);
   }
 
-  private mayAccept(sender: PeerSession, recipient: PeerSession, m: Entry): boolean {
-    const pref = this.prefs.get(recipient.id) ?? defaultPrefs();
-    return sameProject(sender, recipient) && sender.online && recipient.online && sender.permission === recipient.permission &&
-      m.kind !== "task" && (pref.policy === "accept" || pref.trusted.includes(sender.id));
+  private matchGrant(sender: PeerSession, target: PeerSession, id?: string): StoredGrant | undefined {
+    return this.prefs.get(sender.id)?.grants.find((grant) => (!id || grant.id === id) &&
+      grant.sourceScope === scope(sender) && grant.targetScope === grantScope(target, grant.scope) &&
+      (grant.scope === "session" ? grant.targetId === target.id : !!target.projectId.trim() && grant.targetId === target.projectId));
   }
 
-  private send(input: Send): PeerMessage {
+  private authorized(sender: PeerSession, target: PeerSession, m: Entry): boolean {
+    if (m.awaitingSender) return false;
+    if (!m.grantId) return sender.projectId === target.projectId;
+    if (scope(sender) !== m.sourceScope || scope(target) !== m.targetScope) return false;
+    if (m.grantId === "return") {
+      const original = this.entries.find((e) => e.id === m.replyTo);
+      return !!original && original.kind !== "reply" && original.from === target.id && original.to === sender.id &&
+        original.sourceScope === scope(target) && original.targetScope === scope(sender) &&
+        ["processing", "delivered", "completed"].includes(original.status) && this.authorized(target, sender, original);
+    }
+    return m.grantId === "once" || !!this.matchGrant(sender, target, m.grantId);
+  }
+
+  private mayAccept(sender: PeerSession, recipient: PeerSession, m: Entry): boolean {
+    const pref = this.prefs.get(recipient.id) ?? defaultPrefs();
+    if (!this.authorized(sender, recipient, m) || pref.policy === "refuse" || pref.blocked.includes(sender.id) ||
+        !sender.online || !recipient.online || (m.kind === "task" && !pref.autoAcceptTasks)) return false;
+    if (m.grantId) return true;
+    return sameProject(sender, recipient) && sender.permission === recipient.permission &&
+      ((sender.projectTrusted === true && recipient.projectTrusted === true) || pref.policy === "accept" || pref.trusted.includes(sender.id));
+  }
+
+  private send(input: Send, fromAgent = false): PeerMessage {
     this.checkAvailable();
     const sender = this.session(input.sessionId);
     const recipient = this.session(input.to);
@@ -175,10 +220,20 @@ export class PeerMailbox {
       if (previous.to !== recipient.id || previous.text !== text || previous.kind !== kind || previous.replyTo !== input.replyTo) throw new Error("Message ID already in use.");
       return view(previous);
     }
+    let grantId = sender.projectId !== recipient.projectId ? this.matchGrant(sender, recipient)?.id : undefined;
+    let waitForTask = false;
     if (kind === "reply" || input.replyTo !== undefined) {
       const original = this.entries.find((m) => m.id === input.replyTo);
-      if (kind !== "reply" || !original || original.to !== sender.id || original.from !== recipient.id ||
-          !["delivered", "processing", "completed"].includes(original.status)) throw new Error("Reply must address the original sender of an accepted message.");
+      if (kind !== "reply" || !original || original.kind === "reply" || original.to !== sender.id || original.from !== recipient.id ||
+          !["delivered", "processing", "completed"].includes(original.status) || original.sourceScope !== scope(recipient) ||
+          original.targetScope !== scope(sender) || !this.authorized(recipient, sender, original)) {
+        throw new Error("Reply must address the original sender of an accepted message.");
+      }
+      if (this.entries.some((m) => m.replyTo === original.id && !["cancelled", "declined", "failed", "expired"].includes(m.status))) {
+        throw new Error("This message was already answered.");
+      }
+      if (original.kind === "task" || original.grantId) grantId = "return";
+      waitForTask = fromAgent && original.kind === "task" && original.status === "processing";
     }
     const pref = this.prefs.get(recipient.id) ?? defaultPrefs();
     if (pref.policy === "refuse" || pref.blocked.includes(sender.id)) throw new Error("Recipient declined messages from this conversation.");
@@ -192,6 +247,8 @@ export class PeerMailbox {
       id: randomUUID(), requestId: input.requestId, from: sender.id, to: recipient.id,
       fromTitle: sender.title, toTitle: recipient.title, sourceScope: scope(sender), targetScope: scope(recipient),
       kind, text, ...(input.replyTo ? { replyTo: input.replyTo } : {}),
+      ...(grantId ? { grantId } : sender.projectId !== recipient.projectId ? { awaitingSender: true } : {}),
+      ...(waitForTask ? { waitForTask: true } : {}),
       createdAt: now, updatedAt: now, status: "held",
     };
     const message: Entry = this.mayAccept(sender, recipient, entry) ? { ...entry, status: "queued" } : entry;
@@ -207,8 +264,10 @@ export class PeerMailbox {
         throw new Error("Too many pending messages. Review the inbox before sending more.");
       }
     }
-    this.changed(sender.id, recipient.id);
-    this.wake(recipient.id);
+    if (visible(message, recipient.id)) {
+      this.changed(sender.id, recipient.id);
+      this.wake(recipient.id);
+    } else this.changed(sender.id);
     return view(message);
   }
 
@@ -222,9 +281,46 @@ export class PeerMailbox {
     switch (command.action) {
       case "send": this.send(command); break;
       case "list": break;
+      case "authorize": {
+        const item = this.entries.find((m) => m.id === command.id && m.from === sid && m.awaitingSender && m.status === "held");
+        if (!item || !["once", "session", "project"].includes(command.scope)) throw new Error("Invalid outgoing request.");
+        const target = this.session(item.to);
+        if (scope(current) !== item.sourceScope || scope(target) !== item.targetScope) throw new Error("PEER_SCOPE_CHANGED");
+        const receiver = this.prefs.get(target.id);
+        if (receiver?.policy === "refuse" || receiver?.blocked.includes(sid)) throw new Error("Recipient declined messages from this conversation.");
+        let grantId = "once";
+        if (command.scope !== "once") {
+          const project = command.scope === "project";
+          if (project && !target.projectId.trim()) throw new Error("A project is required.");
+          const targetId = project ? target.projectId : target.id;
+          const existing = pref.grants.find((g) => g.scope === command.scope && g.targetId === targetId && this.matchGrant(current, target, g.id));
+          grantId = existing?.id ?? randomUUID();
+          if (!existing) pref.grants.push({ id: grantId, scope: command.scope, targetId,
+            label: project ? target.project : `${target.title} · ${target.project}`,
+            sourceScope: scope(current), targetScope: grantScope(target, command.scope) });
+          this.prefs.set(sid, pref);
+        }
+        const granted = { ...item, grantId, awaitingSender: undefined };
+        this.patch(item.id, { grantId, awaitingSender: undefined, status: this.mayAccept(current, target, granted) ? "queued" : "held" });
+        this.wake(target.id);
+        break;
+      }
+      case "revoke": {
+        if (!pref.grants.some((g) => g.id === command.grantId)) throw new Error("Unknown permission.");
+        pref.grants = pref.grants.filter((g) => g.id !== command.grantId);
+        const affected = [sid];
+        const originals = new Set(this.entries.filter((m) => m.from === sid && m.grantId === command.grantId).map((m) => m.id));
+        this.entries = this.entries.map((m) => {
+          if (!PENDING.has(m.status) || !(originals.has(m.id) || (m.replyTo && originals.has(m.replyTo)))) return m;
+          affected.push(m.from, m.to);
+          return { ...m, status: "cancelled", updatedAt: this.now() };
+        });
+        this.changed(...affected);
+        break;
+      }
       case "read": case "accept": case "decline": case "cancel": {
         const item = this.entries.find((m) => m.id === command.id);
-        if (!item || (command.action === "cancel" ? item.from : item.to) !== sid) throw new Error("Message unavailable.");
+        if (!item || !visible(item, sid) || (command.action === "cancel" ? item.from : item.to) !== sid) throw new Error("Message unavailable.");
         if (command.action === "read") {
           if (!item.readAt) this.patch(item.id, { readAt: this.now() });
           break;
@@ -233,13 +329,17 @@ export class PeerMailbox {
         if (command.action === "accept") {
           const sender = this.session(item.from);
           if (pref.policy === "refuse" || pref.blocked.includes(sender.id)) throw new Error("Sender is blocked.");
+          if (!this.authorized(sender, current, item)) throw new Error("PEER_SCOPE_CHANGED");
           this.patch(item.id, { status: "queued", approved: true, reason: undefined, readAt: item.readAt ?? this.now(), sourceScope: scope(sender), targetScope: scope(current) });
           this.wake(sid);
         } else this.patch(item.id, { status: command.action === "cancel" ? "cancelled" : "declined" });
         break;
       }
-      case "pause": case "resume": case "policy": case "trust": case "reset": case "block": {
-        if (command.action === "policy") {
+      case "pause": case "resume": case "policy": case "trust": case "reset": case "block": case "autoAcceptTasks": {
+        if (command.action === "autoAcceptTasks") {
+          if (typeof command.enabled !== "boolean") throw new Error("Invalid task preference.");
+          pref.autoAcceptTasks = command.enabled;
+        } else if (command.action === "policy") {
           if (!["ask", "refuse", "accept"].includes(command.policy)) throw new Error("Invalid receipt policy.");
           pref.policy = command.policy;
         } else if ("peerId" in command) {
@@ -256,6 +356,9 @@ export class PeerMailbox {
           if (m.to !== sid || !PENDING.has(m.status)) return m;
           affected.push(m.from);
           if (pref.policy === "refuse" || pref.blocked.includes(m.from)) return { ...m, status: "declined", updatedAt: this.now() };
+          if (m.kind === "task" && !pref.autoAcceptTasks && !m.approved && m.status === "queued") {
+            return { ...m, status: "held", updatedAt: this.now() };
+          }
           return m;
         });
         this.changed(...affected);
@@ -266,15 +369,18 @@ export class PeerMailbox {
     }
     const pendingBySession: Record<string, number> = {};
     for (const m of this.entries) {
+      if (m.waitForTask) continue;
       if (m.status === "held" || m.status === "queued" || (!m.readAt && ["processing", "delivered", "completed"].includes(m.status))) {
-        pendingBySession[m.to] = (pendingBySession[m.to] ?? 0) + 1;
+        const owner = m.awaitingSender ? m.from : m.to;
+        pendingBySession[owner] = (pendingBySession[owner] ?? 0) + 1;
       }
     }
     return {
       sessionId: sid,
-      messages: this.entries.filter((m) => m.from === sid || m.to === sid).map(view),
+      messages: this.entries.filter((m) => visible(m, sid)).map(view),
       contacts: this.host.sessions().filter((s) => s.id !== sid).map(contact),
-      ...pref, pendingBySession,
+      ...pref, pendingBySession, projectTrusted: current.projectTrusted === true,
+      grants: pref.grants.map(({ sourceScope, targetScope, ...grant }) => grant),
     };
   }
 
@@ -290,7 +396,7 @@ export class PeerMailbox {
         return { ok: true, sessions };
       }
       if (args.action === "events") {
-        const events = this.entries.filter((m) => (m.from === senderId || m.to === senderId) &&
+        const events = this.entries.filter((m) => visible(m, senderId) &&
           (!args.to || pair(m, senderId, String(args.to)))).slice(-30).map((m) => {
           const { text, ...receipt } = view(m);
           return m.to === senderId && m.kind === "reply" && m.status === "completed" ? { ...receipt, text } : receipt;
@@ -310,19 +416,29 @@ export class PeerMailbox {
       return { ok: true, receipt: this.send({
         sessionId: senderId, action: "send", to: args.to, message: args.message as string,
         requestId: args.requestId as string, kind: args.kind as PeerMessage["kind"], replyTo: args.replyTo as string | undefined,
-      }) };
+      }, true) };
     } catch (error) {
       return { ok: false, error: error instanceof Error ? error.message : "Message failed." };
     }
+  }
+
+  /** Removing either end of a pending exchange would discard work or consent requests. */
+  hasPendingExchange(sid: string): boolean {
+    return this.preparing.has(sid) || this.entries.some((m) => (m.to === sid || m.from === sid) &&
+      (PENDING.has(m.status) || ACTIVE.has(m.status) || (m.status === "delivered" && !m.readAt)));
   }
 
   active(sid: string): PeerMessage | undefined {
     return this.entries.find((m) => m.to === sid && ACTIVE.has(m.status));
   }
 
+  private nextQueued(sid: string): Entry | undefined {
+    return this.entries.find((m) => m.to === sid && m.status === "queued" && !m.waitForTask);
+  }
+
   wake(sid: string): void {
     if (this.disposed || this.storageError || this.preparing.has(sid) || this.active(sid) || this.prefs.get(sid)?.paused) return;
-    if (!this.entries.some((m) => m.to === sid && m.status === "queued")) return;
+    if (!this.nextQueued(sid)) return;
     this.preparing.add(sid);
     void this.deliver(sid).catch(() => { /* Storage errors disable further automatic delivery. */ }).finally(() => {
       this.preparing.delete(sid);
@@ -331,17 +447,27 @@ export class PeerMailbox {
   }
 
   private async deliver(sid: string): Promise<void> {
-    const item = this.entries.find((m) => m.to === sid && m.status === "queued");
-    if (!item || this.session(sid).busy) return;
+    const next = this.nextQueued(sid);
+    if (!next || this.session(sid).busy) return;
     let ready = false;
     try { ready = await this.host.prepare(sid); } catch { /* A failed warmup is a failed delivery. */ }
-    if (this.disposed || this.storageError || this.prefs.get(sid)?.paused || this.entries.find((m) => m.id === item.id)?.status !== "queued") return;
+    const item = this.entries.find((m) => m.id === next.id);
+    const pref = this.prefs.get(sid);
+    if (this.disposed || this.storageError || pref?.paused || item?.status !== "queued" || item.waitForTask) return;
+    if (pref?.policy === "refuse" || pref?.blocked.includes(item.from)) return this.patch(item.id, { status: "declined" });
     const all = this.host.sessions();
     const target = all.find((s) => s.id === sid);
     const sender = all.find((s) => s.id === item.from);
     if (!ready || !sender || !target) return this.patch(item.id, { status: "failed", reason: "Conversation or engine unavailable" });
     if (target.busy) return;
     if (this.now() - item.createdAt >= TTL) return this.patch(item.id, { status: "expired" });
+    if (!this.authorized(sender, target, item)) {
+      // A move can create a new boundary. Never send the old draft into the new workspace.
+      if (!item.grantId && sender.projectId !== target.projectId) {
+        return this.patch(item.id, { status: "held", approved: false, reason: "Review after a change of project or permissions" });
+      }
+      return this.patch(item.id, { status: "cancelled", reason: "Send permission changed" });
+    }
     if (scope(sender) !== item.sourceScope || scope(target) !== item.targetScope || (!item.approved && !this.mayAccept(sender, target, item))) {
       return this.patch(item.id, { status: "held", approved: false, reason: "Review after a change of project or permissions" });
     }
@@ -358,7 +484,7 @@ export class PeerMailbox {
     if (current?.id === id) this.patch(id, { status: "processing" }, true);
   }
 
-  settle(sid: string, id: string, result: "success" | "failed" | "cancelled" | "unconfirmed"): void {
+  settle(sid: string, id: string, result: "success" | "failed" | "cancelled" | "unconfirmed", peerResult?: string): void {
     const current = this.active(sid);
     if (current?.id !== id) return;
     // A fast reply may finish first. Keep the task active (including its approval context)
@@ -368,6 +494,19 @@ export class PeerMailbox {
     );
     const status = result !== "success" ? result : answered ? "completed" : "delivered";
     this.patch(id, { status }, true);
+    if (current.kind === "task") {
+      const reply = this.entries.findLast((m) => m.replyTo === id && m.from === sid && m.to === current.from);
+      if (reply?.waitForTask && PENDING.has(reply.status)) {
+        this.patch(reply.id, result === "success" ? { waitForTask: false } : { status: "cancelled" }, true);
+        if (result === "success") this.wake(current.from);
+      } else if (result === "success" && peerResult && !reply) {
+        // Never forward the local transcript or retry an uncertain send. A blocked return leaves the task delivered.
+        try {
+          this.send({ action: "send", sessionId: sid, requestId: `result:${id}`, to: current.from,
+            kind: "reply", replyTo: id, message: peerResult });
+        } catch { /* Consent or availability can change while the task is running. */ }
+      }
+    }
     if (result === "success" && current.replyTo) {
       const original = this.entries.find((m) => m.id === current.replyTo && m.to === current.from && m.from === current.to);
       if (original?.status === "delivered") this.patch(original.id, { status: "completed" }, true);
@@ -379,7 +518,7 @@ export class PeerMailbox {
     const current = this.active(sid);
     if (current) this.patch(current.id, { status: "cancelled" }, true);
     if (current || this.entries.some((e) =>
-      (PENDING.has(e.status) && (e.to === sid || e.from === sid)) ||
+      (PENDING.has(e.status) && visible(e, sid)) ||
       (e.from === sid && (ACTIVE.has(e.status) || e.status === "delivered")),
     )) {
       const pref = this.prefs.get(sid) ?? defaultPrefs();
@@ -408,6 +547,9 @@ export class PeerMailbox {
     const previous = this.prefs.delete(sid);
     for (const [id, p] of this.prefs) {
       if (p.trusted.includes(sid) || (deleted && p.blocked.includes(sid))) changed.add(id);
+      const remaining = p.grants.filter((g) => g.scope !== "session" || g.targetId !== sid);
+      if (remaining.length !== p.grants.length) changed.add(id);
+      p.grants = remaining;
       p.trusted = p.trusted.filter((v) => v !== sid);
       if (deleted) p.blocked = p.blocked.filter((v) => v !== sid);
     }
@@ -418,10 +560,10 @@ export class PeerMailbox {
     if (this.storageError || this.disposed) return;
     const affected = new Set<string>();
     this.entries = this.entries.map((m) => {
-      if (!ACTIVE.has(m.status) && m.status !== "queued") return m;
+      if (!ACTIVE.has(m.status) && m.status !== "queued" && !(m.waitForTask && PENDING.has(m.status))) return m;
       affected.add(m.from);
       affected.add(m.to);
-      return m.status === "queued"
+      return m.status === "queued" && !m.waitForTask
         ? { ...m, status: "held", approved: false, reason: "Review after restart", updatedAt: this.now() }
         : { ...m, status: "unconfirmed", reason: "Interrupted by restart", updatedAt: this.now() };
     });

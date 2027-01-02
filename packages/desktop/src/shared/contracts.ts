@@ -208,6 +208,8 @@ export interface ProviderConnectionSettings {
 
 export interface ProviderKeyEntry extends ProviderConnectionSettings {
   readonly id: string;
+  /** Exact upstream model IDs. Omitted includes future models, [] allows none. */
+  readonly allowedModels?: readonly string[];
   readonly key?: string;
   readonly keyMasked?: string;
   readonly note?: string;
@@ -256,6 +258,8 @@ export interface ModelEndpointConfig extends ProviderConnectionSettings {
 export type RoutingRole = "main" | "subagent" | "coordinator" | "worker";
 
 export interface RoutingGroupConfig {
+  /** Allow retries to switch endpoints after selection. Defaults to true. */
+  readonly enableFailover?: boolean;
   readonly allowedRoles?: readonly RoutingRole[];
   readonly memberRoles?: Readonly<Record<string, readonly RoutingRole[]>>;
   readonly id: string;
@@ -1251,6 +1255,8 @@ export interface SessionSummary {
   readonly projectId: string;
   readonly title: string;
   readonly cwd: string;
+  /** Configured root and allocated directory, retained across project switches. Null marks an explicit cwd. */
+  readonly scratch?: { readonly root: string; readonly cwd: string } | null;
   readonly model: string;
   readonly groupId: string;
   /** Older summaries lack provenance. Keep their recorded selection on restore. */
@@ -1315,7 +1321,32 @@ export interface WorkspaceTreeEntry {
   readonly sizeBytes?: number;
 }
 
+export interface WorkspaceTextFormat {
+  readonly encoding: "utf8" | "utf8bom" | "utf16le" | "utf16be";
+  readonly eol: "\n" | "\r\n" | "\r";
+}
+
+export type WorkspaceFileWriteOptions =
+  | { readonly expectedRevision: string; readonly createOnly?: false }
+  | { readonly createOnly: true; readonly format?: WorkspaceTextFormat };
+
+export type WorkspaceFileWriteResult =
+  | {
+      readonly ok: true;
+      readonly relPath: string;
+      readonly absPath: string;
+      readonly revision: string;
+      readonly bytesWritten: number;
+      readonly mtimeMs: number;
+      readonly format: WorkspaceTextFormat;
+    }
+  | { readonly ok: false; readonly reason: "conflict" | "exists" | "readOnly" | "invalidText" | "tooLarge" };
+
 export interface WorkspaceFileDocument {
+  /** Opaque disk identity. Only complete, losslessly decoded text can be saved. */
+  readonly revision?: string;
+  readonly format?: WorkspaceTextFormat;
+  readonly readOnlyReason?: "external" | "encoding" | "gbk" | "mixedEol";
   readonly relPath: string;
   readonly absPath: string;
   readonly content: string;
@@ -1344,8 +1375,12 @@ export interface ContextMentionCandidate {
 export type FileChangeStatus = "modified" | "added" | "deleted" | "renamed" | "untracked";
 
 export interface GitChangedFile {
+  /** Exact repository-relative names, including for nested projects. */
   readonly path: string;
   readonly oldPath?: string;
+  /** Absolute project file for editor/preview actions, or null if unavailable. */
+  readonly openPath?: string | null;
+  readonly readOnly?: boolean;
   readonly status: FileChangeStatus;
   readonly additions: number;
   readonly deletions: number;
@@ -1354,7 +1389,9 @@ export interface GitChangedFile {
 }
 
 export interface WorkspaceGitStatus {
+  /** The open project remains the scope for all actions. */
   readonly cwd: string;
+  readonly repositoryRoot?: string;
   readonly branch: string;
   readonly ahead: number;
   readonly behind: number;
@@ -1434,8 +1471,30 @@ export interface SwarmBoardMessageItem {
   readonly timestamp: string;
 }
 
+export interface SwarmBoardPageRequest {
+  readonly before?: number;
+  readonly search?: string;
+  readonly agent?: string;
+  readonly channel?: string;
+  readonly filter?: "all" | "done" | "stall";
+}
+
+export interface SwarmBoardPage {
+  readonly messages: readonly SwarmBoardMessageItem[];
+  readonly raw: string;
+  readonly total: number;
+  readonly before?: number;
+  readonly channels?: readonly string[];
+}
+
 export interface SwarmOverviewSnapshot {
   readonly active: boolean;
+  /** Present only for an attached, controllable runtime. */
+  readonly paused?: boolean;
+  readonly pendingCount?: number;
+  readonly boardTotal?: number;
+  readonly boardBefore?: number;
+  readonly boardChannels?: readonly string[];
   readonly goal: string;
   readonly cwd?: string;
   readonly sessionId?: string;
@@ -1705,6 +1764,10 @@ export interface McpToolPreviewItem {
 
 export interface McpConnectionTestResult {
   readonly ok: boolean;
+  readonly phase?: "config" | "initialize" | "tools/list" | "complete" | "cancelled";
+  readonly initializeMs?: number;
+  readonly listMs?: number;
+  readonly timeoutMs?: number;
   readonly serverName: string;
   readonly serverVersion?: string;
   readonly latencyMs: number;
@@ -1943,7 +2006,7 @@ export interface AppearanceSettings {
   readonly sendKey?: "enter" | "ctrl-enter";
   readonly midTurnDefault?: "followUp" | "steer";
   readonly autoCheckUpdates?: boolean;
-  /** Optional user-configured default directory for conversations started outside any project workspace. */
+  /** Root for individual working directories of new non-project conversations. */
   readonly defaultScratchDir?: string;
   readonly voiceEngine?: "auto" | "local";
   readonly preferredExternalEditor?: ExternalEditorId;
@@ -2183,6 +2246,14 @@ export interface DesktopBootstrapPayload {
 // Single-Bus Typed RPC Method Map (`zenshi:rpc`)
 // ---------------------------------------------------------------------------
 
+export interface QuickEntryTarget {
+  readonly sessionId: string;
+  readonly projectId: string;
+  readonly cwd: string;
+  readonly label: string;
+  readonly available: boolean;
+}
+
 export interface DesktopRpcMap {
   "peer.manage": {
     readonly params: import("./peer-messages.js").PeerCommand;
@@ -2341,16 +2412,12 @@ export interface DesktopRpcMap {
     readonly result: WorkspaceFileDocument;
   };
   "workspace.writeFile": {
-    readonly params: {
+    readonly params: WorkspaceFileWriteOptions & {
       readonly cwd: string;
       readonly filePath: string;
       readonly content: string;
     };
-    readonly result: {
-      readonly ok: boolean;
-      readonly bytesWritten: number;
-      readonly mtimeMs: number;
-    };
+    readonly result: WorkspaceFileWriteResult;
   };
   "workspace.createEntry": {
     readonly params: {
@@ -2453,7 +2520,7 @@ export interface DesktopRpcMap {
     };
   };
   "session.abort": {
-    readonly params: { readonly sessionId: string };
+    readonly params: { readonly sessionId: string; readonly discardSwarm?: boolean };
     readonly result: { readonly ok: boolean };
   };
   "session.goalCommand": {
@@ -2492,8 +2559,12 @@ export interface DesktopRpcMap {
       readonly project?: ProjectWorkspace;
     };
   };
+  "quickEntry.target": {
+    readonly params: Record<string, never>;
+    readonly result: QuickEntryTarget | null;
+  };
   "quickEntry.submit": {
-    readonly params: { readonly prompt: string };
+    readonly params: { readonly prompt: string; readonly expected?: QuickEntryTarget };
     readonly result: { readonly ok: boolean; readonly sessionId?: string };
   };
   "session.rollback": {
@@ -2587,8 +2658,12 @@ export interface DesktopRpcMap {
     readonly result: SessionSummary;
   };
   "session.delete": {
-    readonly params: { readonly sessionId: string };
+    readonly params: { readonly sessionId: string; readonly expected?: SessionSummary };
     readonly result: { readonly ok: boolean };
+  };
+  "session.manage": {
+    readonly params: import("./archive-deletion.js").ConversationBatch;
+    readonly result: import("./archive-deletion.js").ConversationBatchResult;
   };
   "session.deleteArchived": {
     readonly params: import("./archive-deletion.js").ArchiveDeletion;
@@ -2884,8 +2959,16 @@ export interface DesktopRpcMap {
     };
     readonly result: SwarmOverviewSnapshot;
   };
+  "swarm.resume": {
+    readonly params: { readonly sessionId: string };
+    readonly result: SwarmOverviewSnapshot;
+  };
+  "swarm.readBoard": {
+    readonly params: SwarmBoardPageRequest & { readonly sessionId: string };
+    readonly result: SwarmBoardPage;
+  };
   "swarm.getOverview": {
-    readonly params: { readonly cwd?: string };
+    readonly params: { readonly cwd?: string; readonly sessionId?: string };
     readonly result: SwarmOverviewSnapshot;
   };
   "tasks.list": {
@@ -3113,7 +3196,7 @@ export interface DesktopRpcMap {
     };
   };
   "plugins.readExtensionSource": {
-    readonly params: { readonly id: string; readonly cwd?: string };
+    readonly params: { readonly id: string; readonly cwd?: string; readonly forMcpEdit?: boolean };
     readonly result: ExtensionSourceSnapshot;
   };
   "plugins.saveSkill": {
@@ -3130,6 +3213,12 @@ export interface DesktopRpcMap {
   "mcp.saveServer": {
     readonly params: {
       readonly name: string;
+      readonly editProjectConfig?: boolean;
+      readonly timeoutMs?: number;
+      readonly startupTimeoutMs?: number;
+      readonly toolTimeoutMs?: number;
+      readonly serverCwd?: string;
+      readonly trusted?: boolean;
       readonly transport: "stdio" | "http";
       readonly command?: string;
       readonly args?: readonly string[];
@@ -3142,9 +3231,19 @@ export interface DesktopRpcMap {
     };
     readonly result: PluginCatalogItem;
   };
+  "mcp.cancelTest": {
+    readonly params: { readonly requestId: string };
+    readonly result: { readonly ok: boolean };
+  };
   "mcp.testServer": {
     readonly params: {
       readonly pluginId?: string;
+      readonly requestId?: string;
+      readonly timeoutMs?: number;
+      readonly startupTimeoutMs?: number;
+      readonly toolTimeoutMs?: number;
+      readonly serverCwd?: string;
+      readonly trusted?: boolean;
       readonly name?: string;
       readonly transport?: "stdio" | "http";
       readonly command?: string;

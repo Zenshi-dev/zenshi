@@ -37,6 +37,7 @@ import type {
   SwarmScreenshotItem,
 } from "../../../shared/contracts.js";
 import { useI18n } from "../../lib/i18n.js";
+import { swarmLabels } from "../../lib/swarm-labels.js";
 import { eligibleGroups, swarmDefaultGroups } from "../../lib/delegation.js";
 import { formatModelDisplayName } from "../../lib/model-display.js";
 import {
@@ -44,6 +45,7 @@ import {
   formatEndpointWithProvider,
 } from "../../lib/model-grouping.js";
 import { ModelBrandIcon } from "../common/ModelBrandIcon.js";
+import { useSwarmBoardHistory, type ReadSwarmBoard } from "./SwarmBoardHistory.js";
 
 export type SwarmEffortOption = "default" | "none" | "low" | "medium" | "high" | "xhigh" | "max";
 export type { SwarmMemberModelUpdate };
@@ -63,6 +65,8 @@ export interface SwarmTabProps {
   readonly swarmPaused?: boolean;
   readonly onPauseSwarm?: () => void | Promise<void>;
   readonly onResumeSwarm?: () => void | Promise<void>;
+  readonly onDiscardSwarm?: () => void | Promise<void>;
+  readonly onReadBoard?: ReadSwarmBoard;
   readonly maxParallelWorkers?: number;
   readonly onUpdateMaxParallelWorkers?: (next: number | undefined) => void;
   readonly onOpenConcurrencySettings?: () => void;
@@ -1041,7 +1045,8 @@ export function SwarmEditModelsModal({
     () => members.filter((m) => m.state !== "killed"),
     [members],
   );
-  const canEditMember = (m: SwarmMemberItem) => m.state !== "working" || isPaused;
+  // The pause notification can precede the executor's final roster transition.
+  const canEditMember = (m: SwarmMemberItem) => m.state !== "working";
 
   const normalizeInitialModel = (m: SwarmMemberItem): string | null => {
     const raw = m.model?.trim() ?? "";
@@ -1066,7 +1071,7 @@ export function SwarmEditModelsModal({
 
   const editableSelectable = useMemo(
     () => editableRoster.filter(canEditMember),
-    [editableRoster, isPaused],
+    [editableRoster],
   );
   const hasWorkingMember = useMemo(
     () => editableRoster.some((m) => m.state === "working" && !isPaused),
@@ -2288,6 +2293,8 @@ export function SwarmTab({
   swarmPaused,
   onPauseSwarm,
   onResumeSwarm,
+  onDiscardSwarm,
+  onReadBoard,
   maxParallelWorkers,
   onUpdateMaxParallelWorkers,
   onOpenConcurrencySettings,
@@ -2295,6 +2302,7 @@ export function SwarmTab({
 }: SwarmTabProps) {
   const { t, locale } = useI18n();
   const isZh = locale.startsWith("zh");
+  const labels = swarmLabels(locale);
   const [subView, setSubView] = useState<SwarmSubView>("colony");
   const [selectedAgent, setSelectedAgent] = useState<string | null>(null);
   const [selectedChannel, setSelectedChannel] = useState<string>("all");
@@ -2364,7 +2372,7 @@ export function SwarmTab({
   };
 
   const availableChannels = useMemo(() => {
-    const names = new Set<string>();
+    const names = new Set<string>(swarm.boardChannels);
     for (const ch of swarm.channels ?? []) {
       if (!ch.archived) names.add(ch.name.toLowerCase());
     }
@@ -2372,11 +2380,15 @@ export function SwarmTab({
       if (msg.channel) names.add(msg.channel.toLowerCase());
     }
     return [...names];
-  }, [swarm.channels, swarm.messages]);
+  }, [swarm.channels, swarm.boardChannels, swarm.messages]);
 
   const rosterNames = useMemo(() => swarm.members.map((m) => m.name), [swarm.members]);
 
+  const history = useSwarmBoardHistory(swarm, onReadBoard, subView === "raw" ? {} : {
+    search: boardSearch.trim(), channel: selectedChannel, agent: selectedAgent ?? undefined, filter: boardFilter,
+  });
   const filteredMessages = useMemo((): readonly SwarmBoardMessageItem[] => {
+    if (history.page) return history.page.messages;
     const q = boardSearch.trim().toLowerCase();
     return swarm.messages.filter((msg) => {
       if (selectedChannel !== "all") {
@@ -2407,7 +2419,7 @@ export function SwarmTab({
       }
       return true;
     });
-  }, [swarm.messages, selectedChannel, selectedAgent, boardFilter, boardSearch]);
+  }, [history.page, swarm.messages, selectedChannel, selectedAgent, boardFilter, boardSearch]);
 
   const taskStatusTotals = useMemo(() => {
     let inProgress = 0;
@@ -2430,7 +2442,7 @@ export function SwarmTab({
     return ordered.filter((m) => m.state === "working" || m.state === "waiting");
   }, [summary.memberGroups, hideInactive]);
 
-  const effectivePaused = swarmPaused ?? localPaused;
+  const effectivePaused = swarmPaused ?? swarm.paused ?? localPaused;
   const pausedMemberCount = summary.counts.stopped;
   const canPause = Boolean(onPauseSwarm) && !effectivePaused && !pauseBusy;
   const canResume =
@@ -2481,6 +2493,7 @@ export function SwarmTab({
       );
     }
     if (activeRawFile === "board.jsonl") {
+      if (history.page) return history.page.raw;
       return (
         swarm.rawFiles?.boardJsonl ||
         swarm.messages.map((m) => JSON.stringify(m)).join("\n")
@@ -2498,7 +2511,7 @@ export function SwarmTab({
         2,
       )
     );
-  }, [activeRawFile, swarm]);
+  }, [activeRawFile, history.page, swarm]);
 
   const sessionPicker = onUpdateSwarmModel && (activeSwarmModel || endpoints.some((ep) => ep.enabled)) ? (
     <SwarmModelPicker
@@ -2536,8 +2549,9 @@ export function SwarmTab({
                   aria-hidden="true"
                 />
                 <span className="font-medium text-zenshi-fg-secondary">
-                  {swarm.active ? t("swarm.active") : t("swarm.idle")}
+                  {effectivePaused ? labels.paused : swarm.active ? t("swarm.active") : t("swarm.idle")}
                 </span>
+                {effectivePaused && <span className="tabular-nums">{labels.queued(swarm.pendingCount ?? 0)}</span>}
                 <span className="tabular-nums">
                   {summary.counts.working} / {summary.counts.totalMembers}
                 </span>
@@ -2603,7 +2617,7 @@ export function SwarmTab({
               {
                 id: "board",
                 Icon: MessageSquare,
-                label: `${t("swarm.view.board")} (${swarm.messages.length})`,
+                label: `${t("swarm.view.board")} (${swarm.boardTotal ?? swarm.messages.length})`,
               },
               {
                 id: "raw",
@@ -2711,7 +2725,7 @@ export function SwarmTab({
                         className="inline-flex h-7 items-center gap-1.5 rounded-md border border-zenshi-border bg-zenshi-card px-2.5 text-[11px] font-medium text-zenshi-fg outline-none transition-colors duration-150 hover:border-zenshi-border-strong hover:bg-[var(--zenshi-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--zenshi-focus-ring)] disabled:cursor-not-allowed disabled:opacity-50 motion-reduce:transition-none"
                       >
                         <Pause className="h-3 w-3 text-zenshi-muted" aria-hidden="true" />
-                        <span>{isZh ? "暂停蜂群" : "Pause swarm"}</span>
+                        <span>{onDiscardSwarm ? labels.stopPause : isZh ? "暂停蜂群" : "Pause swarm"}</span>
                       </button>
 
                       <button
@@ -2738,10 +2752,17 @@ export function SwarmTab({
                       >
                         <Play className="h-3 w-3" aria-hidden="true" />
                         <span>
-                          {isZh ? "恢复蜂群" : "Resume swarm"}
+                          {labels.resume}
                           {pausedMemberCount > 0 ? ` (${pausedMemberCount})` : ""}
                         </span>
                       </button>
+                      {onDiscardSwarm && (effectivePaused || swarm.active || Boolean(swarm.pendingCount)) && (
+                        <button type="button" data-testid="swarm-discard-button" disabled={pauseBusy}
+                          onClick={() => void onDiscardSwarm()}
+                          className="inline-flex h-7 items-center rounded-md border border-zenshi-border bg-zenshi-card px-2.5 text-[11px] font-medium text-zenshi-fg outline-none transition-colors duration-150 hover:bg-[var(--zenshi-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--zenshi-focus-ring)] disabled:opacity-50 motion-reduce:transition-none">
+                          {labels.stopDiscard}
+                        </button>
+                      )}
                     </div>
 
                     {sessionPicker}
@@ -3419,6 +3440,7 @@ export function SwarmTab({
                 <span>{copiedRaw ? t("chat.copied") : t("chat.copy")}</span>
               </button>
             </div>
+            {activeRawFile === "board.jsonl" && history.controls}
             <pre className="max-h-[420px] overflow-auto rounded-md border border-zenshi-border bg-zenshi-surface p-2.5 font-mono text-[11px] leading-relaxed text-zenshi-fg-secondary">
               {rawContent}
             </pre>
@@ -3520,15 +3542,16 @@ export function SwarmTab({
               </div>
             )}
 
+            {history.controls}
             {filteredMessages.length === 0 ? (
-              <p className="text-xs text-zenshi-muted">{t("swarm.noMessages")}</p>
+              history.loading ? null : <p className="text-xs text-zenshi-muted">{t("swarm.noMessages")}</p>
             ) : (
               <div className="divide-y divide-zenshi-border">
-                {filteredMessages.map((msg) => {
+                {filteredMessages.map((msg, index) => {
                   const segments = tokenizeBoardMessage(msg.text);
                   const collapsedRecipients = collapseRecipientGroups(msg.mentions, rosterNames);
                   return (
-                    <article key={msg.seq} className="py-2.5 first:pt-1">
+                    <article key={`${msg.seq}-${index}`} className="py-2.5 first:pt-1">
                       <div className="flex items-center justify-between gap-2 text-[11px]">
                         <div className="flex min-w-0 flex-wrap items-center gap-1.5">
                           <span className="font-mono tabular-nums text-zenshi-muted">#{msg.seq}</span>

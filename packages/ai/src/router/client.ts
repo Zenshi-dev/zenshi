@@ -86,6 +86,13 @@ export class UnrecognizedModelError extends Error {
   }
 }
 
+// Limit distinct endpoints only after the strategy, rules and affinity have
+// selected a winner. The retry budget and key rotation stay independent.
+function groupAttemptLimit(group: RoutingGroup): Pick<RoutePlanResult, "maxAttempts"> {
+  const limit = group.enableFailover === false ? 1 : group.maxFailoverAttempts;
+  return limit === undefined ? {} : { maxAttempts: limit };
+}
+
 export interface RouterStreamOptions {
   readonly signal?: AbortSignal;
   /** Hand the caller's first-response watchdog over to the selected endpoints. */
@@ -364,9 +371,7 @@ export class SmartRouter {
         ...(selection.matchedRuleId !== undefined ? { matchedRuleId: selection.matchedRuleId } : {}),
         ...(selection.effortOverride !== undefined ? { effortOverride: selection.effortOverride } : {}),
         ...(selection.cacheAffinityHit !== undefined ? { cacheAffinityHit: selection.cacheAffinityHit } : {}),
-        ...(directGroup.maxFailoverAttempts !== undefined
-          ? { maxAttempts: directGroup.maxFailoverAttempts }
-          : {}),
+        ...groupAttemptLimit(directGroup),
         ...(directGroup.cacheAffinityEnabled !== undefined
           ? { cacheAffinityEnabled: directGroup.cacheAffinityEnabled }
           : {}),
@@ -429,9 +434,7 @@ export class SmartRouter {
           ...(selection.matchedRuleId !== undefined ? { matchedRuleId: selection.matchedRuleId } : {}),
           ...(selection.effortOverride !== undefined ? { effortOverride: selection.effortOverride } : {}),
           ...(selection.cacheAffinityHit !== undefined ? { cacheAffinityHit: selection.cacheAffinityHit } : {}),
-          ...(fallbackGroup.maxFailoverAttempts !== undefined
-            ? { maxAttempts: fallbackGroup.maxFailoverAttempts }
-            : {}),
+          ...groupAttemptLimit(fallbackGroup),
           ...(fallbackGroup.cacheAffinityEnabled !== undefined
             ? { cacheAffinityEnabled: fallbackGroup.cacheAffinityEnabled }
             : {}),

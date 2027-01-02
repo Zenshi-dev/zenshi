@@ -65,7 +65,7 @@ Zenshi 支持 OpenAI Chat、OpenAI Responses、Anthropic Messages、Gemini 及�
 
 打开「插件」浏览市场，或到[插件仓库](https://github.com/Zenshi-dev/zenshi-plugins)提交自己的插件。常用动作可以固定到输入框旁。右键固定的按钮，就能打开插件关联的设置，或隐藏「+」里的重复入口。安装第三方插件前，建议先查看源码和所需权限。
 
-项目专用的 TypeScript 扩展可以放在 `.zenshi/extensions/`，执行 `/reload` 加载。[插件开发指南](./docs/PLUGIN-DEVELOPMENT.md)介绍了草稿操作、设置保存、会话信息和请求钩子。也可以接入 MCP 服务或使用技能。
+项目专用的 TypeScript 扩展可以放在 `.zenshi/extensions/`，执行 `/reload` 加载。[插件开发指南](./docs/PLUGIN-DEVELOPMENT.md)介绍了草稿操作、设置保存、会话信息和请求钩子。也可以[接入 MCP 服务](./docs/MCP.md#连接-mcp-服务器)或使用技能。
 
 ## 从源码运行
 

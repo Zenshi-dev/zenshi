@@ -89,13 +89,16 @@ import {
   type WindowControlResponse,
   type WindowInfo,
 } from "../shared/contracts.js";
+import { DesktopSessionIndex, settleMessages } from "./session-index.js";
+import { formatSessionAsMarkdown } from "../shared/session-markdown.js";
 import { duplicateSessionTranscript } from "./session-transcript.js";
 import { engineKeyPool } from "./routing-connection.js";
 import { classifyTurnError } from "../shared/turn-error.js";
-import { deleteArchived } from "../shared/archive-deletion.js";
+import { canDeleteConfirmed, deleteArchived, manageConversations } from "../shared/archive-deletion.js";
 import { enabledPluginUi, pluginDisabled } from "../shared/plugin-lifecycle.js";
 import { goalBusyMessage, goalCommandKind } from "../shared/goal-command.js";
 import { findWorkspaceBlank, isPristineBlank } from "../shared/blank-session.js";
+import { duplicateDirectory, isCurrentTarget, quickEntryTarget, sessionDirectory } from "../shared/session-directory.js";
 import { readRouteKeyActivity } from "./route-key-activity.js";
 
 const CANCELLED_TOOL_OUTPUT_RE =
@@ -256,7 +259,8 @@ function buildEngineRouterPayload(routing: RoutingPoolConfig): {
       : resolveEndpointApiKey(ep.dialect, ep.apiKey);
     const maxConcurrency = ep.modelMaxConcurrency ?? ep.providerMaxConcurrency ?? ep.maxConcurrency;
     const isLocal = ep.billing === "local" || ep.baseUrl.includes("127.0.0.1") || ep.baseUrl.includes("localhost");
-    if (ep.enabled && (apiKey || cleanPoolKeys.length > 0 || isLocal)) {
+    // Let the router explain a configured pool with no access to this model.
+    if (ep.enabled && (apiKey || cleanPoolKeys.length > 0 || isLocal || ep.apiKeyEntries?.some((e) => e.enabled !== false && e.key))) {
       hasLiveEndpoint = true;
     }
     return {
@@ -268,7 +272,7 @@ function buildEngineRouterPayload(routing: RoutingPoolConfig): {
       model: ep.model,
       ...(apiKey !== undefined ? { apiKey } : {}),
       ...(cleanPoolKeys.length > 0 ? { apiKeys: cleanPoolKeys } : {}),
-      ...(apiKeyEntries.length > 0 ? { apiKeyEntries } : {}),
+      ...(ep.apiKeyEntries?.length ? { apiKeyEntries } : {}),
       ...(ep.keySelectionMode ? { keySelectionMode: ep.keySelectionMode } : {}),
       ...(ep.authMode ? { authMode: ep.authMode } : {}),
       ...(maxConcurrency !== undefined ? { maxConcurrency } : {}),
@@ -298,6 +302,7 @@ function buildEngineRouterPayload(routing: RoutingPoolConfig): {
     ...routing.groups.map((g) => ({
       id: g.id,
       strategy: g.strategy,
+      enableFailover: g.enableFailover !== false,
       ...(g.allowedRoles ? { allowedRoles: g.allowedRoles } : {}),
       ...(g.memberRoles ? { memberRoles: g.memberRoles } : {}),
       endpointIds:
@@ -501,6 +506,8 @@ interface MainSessionRecord {
   summary: SessionSummary;
   messages: ChatMessageItem[];
   queuedTurns: QueuedTurnItem[];
+  localQueueIds?: Set<string>;
+  queuedRun?: { readonly turnId: string; readonly token: string };
   branches: {
     readonly branchId: string;
     readonly leafId: string;
@@ -509,6 +516,12 @@ interface MainSessionRecord {
     readonly updatedAt: number;
   }[];
   remoteSessionId?: string;
+  swarmDispatch?: {
+    readonly remoteId: string;
+    readonly paused: boolean;
+    readonly pendingCount: number;
+    readonly scope?: string;
+  };
   peerMessaging?: boolean;
   hasPeerHistory?: boolean;
   activeGoal?: boolean;
@@ -554,42 +567,6 @@ function addLedgerRollup(
   };
 }
 
-function formatSessionAsMarkdown(rec: MainSessionRecord): string {
-  const lines: string[] = [
-    `# ${rec.summary.title}`,
-    "",
-    `- Workspace: \`${rec.summary.cwd}\``,
-    `- Model: \`${rec.summary.model}\``,
-    `- Exported: ${new Date().toISOString()}`,
-    "",
-    "---",
-    "",
-  ];
-  for (const msg of rec.messages) {
-    const roleTitle =
-      msg.role === "user" ? "User" : msg.role === "assistant" ? "Assistant" : "System";
-    lines.push(`## ${roleTitle} (${new Date(msg.createdAt).toISOString()})`, "");
-    if (msg.thinking && msg.thinking.trim()) {
-      lines.push("<details><summary>Reasoning</summary>", "", msg.thinking.trim(), "", "</details>", "");
-    }
-    if (msg.content.trim()) {
-      lines.push(msg.content.trim(), "");
-    }
-    if (msg.toolCalls && msg.toolCalls.length > 0) {
-      for (const tc of msg.toolCalls) {
-        lines.push(`### Tool: \`${tc.name}\` (${tc.status})`, "");
-        if (tc.argsSummary) lines.push(`Arguments: \`${tc.argsSummary}\``, "");
-        if (tc.diff) {
-          lines.push("```diff", tc.diff.trimEnd(), "```", "");
-        } else if (tc.output) {
-          lines.push("```text", tc.output.slice(0, 4000).trimEnd(), "```", "");
-        }
-      }
-    }
-  }
-  return `${lines.join("\n").trimEnd()}\n`;
-}
-
 interface PendingApprovalEntry {
   readonly item: PendingToolApprovalItem;
   readonly resolve: (decision: ApprovalDecisionType) => void;
@@ -606,7 +583,7 @@ export class DesktopMainRuntime {
   private windowState: PersistedWindowState;
   private readonly windowStatePath: string;
   private readonly sessionsDir: string;
-  private readonly sessionsIndexFile: string;
+  private readonly sessionIndex: DesktopSessionIndex;
   private readonly tracesFile: string;
   private readonly devServers = new DevServerManager();
   private readonly usageLedgerFile: string;
@@ -657,7 +634,7 @@ export class DesktopMainRuntime {
     const dataDir = path.join(app.getPath("userData"), "zenshi-state");
     this.windowStatePath = path.join(dataDir, "window-state.json");
     this.sessionsDir = path.join(dataDir, "sessions");
-    this.sessionsIndexFile = path.join(dataDir, "sessions-index.json");
+    this.sessionIndex = new DesktopSessionIndex(path.join(dataDir, "sessions-index.json"));
     this.tracesFile = path.join(dataDir, "route-traces.json");
     this.usageLedgerFile = path.join(dataDir, "usage-ledger.json");
     this.artifactsFile = path.join(dataDir, "artifacts.json");
@@ -910,15 +887,17 @@ export class DesktopMainRuntime {
 
   private peerSessions(): PeerSession[] {
     const projects = new Map(this.workspace.listProjects().map((p) => [p.id, p.name]));
+    const { projectOverrides } = this.workspace.getSettings();
     const ready = this.sidecar.getStatus().state === "ready";
     return [...this.sessions.values()].filter((r) => !r.summary.archived).map((rec) => {
       const { id, title, projectId, cwd, status } = rec.summary;
       return {
         id, title, projectId, cwd, status,
         project: projects.get(projectId) ?? path.basename(cwd),
+        projectTrusted: projects.has(projectId) && projectOverrides[projectId]?.trusted === true,
         permission: this.workspace.getEffectiveProjectSettings(projectId).execution.policy,
         online: Boolean(ready && rec.remoteSessionId && rec.peerMessaging),
-        busy: Boolean(rec.activeAssistantMsgId || rec.compacting || status === "working" || status === "waiting" || rec.queuedTurns.length),
+        busy: Boolean(rec.activeAssistantMsgId || rec.activeGoal || rec.compacting || status === "working" || status === "waiting" || rec.queuedTurns.length),
       };
     });
   }
@@ -932,6 +911,10 @@ export class DesktopMainRuntime {
   }
 
   private emitEvent(event: DesktopEvent): void {
+    if (event.type === "session:message") {
+      const owner = this.sessions.get(event.payload.sessionId);
+      if (owner) this.sessionIndex?.changed(owner);
+    }
     if (event.type === "goal:updated") {
       const rec = this.sessions.get(event.payload.sessionId);
       if (rec) rec.activeGoal = event.payload.status === "active";
@@ -943,7 +926,8 @@ export class DesktopMainRuntime {
     this.routeActivity.accept(event);
     this.captureRouteTrace(event);
     this.ipcBus.broadcast(event);
-    if (event.type === "session:done" || (event.type === "session:queue" && !event.payload.queuedTurns.length)) {
+    if (event.type === "session:done" || (event.type === "session:queue" && !event.payload.queuedTurns.length) ||
+        (event.type === "goal:updated" && event.payload.status !== "active")) {
       this.peers?.wake(event.payload.sessionId);
     }
     if (event.type === "session:updated" && event.payload.session.archived) this.peers?.detach(event.payload.session.id);
@@ -1019,6 +1003,7 @@ export class DesktopMainRuntime {
   }
 
   private async ensureRemoteSession(rec: MainSessionRecord): Promise<string | undefined> {
+    this.sessionIndex?.open(rec);
     if (this.sidecar.getStatus().state !== "ready") return undefined;
     if (rec.remoteSessionId && this.routerConfigured) return rec.remoteSessionId;
     const inflight = this.pendingRemoteSessions.get(rec.summary.id);
@@ -1112,26 +1097,13 @@ export class DesktopMainRuntime {
       rec.peerMessaging = created.peerMessaging === true;
       if (rec.peerMessaging) this.emitEvent({ type: "peer:changed", payload: { sessionIds: [rec.summary.id] } });
       this.lastEnsureSessionError = null;
-      // Flush any steering/follow-up turns queued before the remote session existed.
-      if (rec.queuedTurns.length > 0) {
-        for (const qt of rec.queuedTurns) {
-          const rpcMethod = qt.mode === "steer" ? "session.steer" : "session.followUp";
-          const hydratedInstruction = this.hydrateQueuedInstruction(
-            rec.summary.id,
-            qt.text,
-            qt.attachments,
-          );
-          await this.sidecar
-            .request(rpcMethod, {
-              sessionId: rec.remoteSessionId,
-              instruction: hydratedInstruction,
-              ...(qt.attachments && qt.attachments.length > 0
-                ? { attachments: qt.attachments }
-                : {}),
-            })
-            .catch(() => undefined);
-        }
+      // Snapshot once. Submissions arriving during replay already have a remote session.
+      const pending = [...new Map(rec.queuedTurns.map((turn) => [turn.id, turn])).values()];
+      if (pending.length !== rec.queuedTurns.length) {
+        rec.queuedTurns = pending;
+        this.publishQueue(rec);
       }
+      await Promise.all(pending.map((turn) => this.deliverQueuedTurn(rec, turn)));
       const mcpErrors = created.mcpStatus?.errors ?? {};
       const mcpErrorKeys = Object.keys(mcpErrors);
       if (mcpErrorKeys.length > 0) {
@@ -1844,6 +1816,19 @@ export class DesktopMainRuntime {
               (s) => s.remoteSessionId === rawSwarmSid || s.summary.id === rawSwarmSid,
             )
           : undefined);
+      if (ownerRec && rawSwarmSid && ownerRec.remoteSessionId === rawSwarmSid &&
+          typeof rawObj["paused"] === "boolean") {
+        const scope = rawObj["scope"];
+        ownerRec.swarmDispatch = {
+          remoteId: rawSwarmSid,
+          paused: rawObj["paused"],
+          pendingCount: typeof rawObj["pendingCount"] === "number" ? rawObj["pendingCount"] : 0,
+          ...(typeof scope === "string" && /^[a-f0-9]{64}$/.test(scope) ? { scope } : {}),
+        };
+        const snapshot = this.resolveSwarmOverviewForCwd(targetCwd, ownerRec.summary.id);
+        this.emitEvent({ type: "swarm:updated", payload: snapshot });
+        return;
+      }
       const rawSnap = this.workspace.getSwarmOverview(targetCwd);
       const hasSnapData =
         rawSnap.active ||
@@ -1888,10 +1873,13 @@ export class DesktopMainRuntime {
             (s) => s.remoteSessionId === parentRawSid || s.summary.id === parentRawSid,
           )
         : undefined;
-      const targetCwd =
+      const directory = sessionDirectory(
         typeof rawObj["cwd"] === "string" && rawObj["cwd"].trim().length > 0
           ? rawObj["cwd"].trim()
-          : (parentRec?.summary.cwd ?? this.resolveScratchDir());
+          : parentRec?.summary.cwd,
+        this.createScratch,
+      );
+      const targetCwd = directory.cwd;
       const matchedProject = this.workspace
         .listProjects()
         .find((p) => p.path.toLowerCase() === targetCwd.toLowerCase());
@@ -1951,7 +1939,7 @@ export class DesktopMainRuntime {
         id: localId,
         projectId: matchedProject?.id ?? parentRec?.summary.projectId ?? "",
         title: customTitle,
-        cwd: targetCwd,
+        ...directory,
         model: modelLabel,
         groupId,
         reasoningEffort:
@@ -2125,6 +2113,30 @@ export class DesktopMainRuntime {
       if (!mappedSession || !ev) return;
 
       const sessionId = mappedSession.summary.id;
+      // An idle promotion starts its own run and has no session.prompt RPC to settle the UI.
+      if (Array.isArray(ev["queuedTurnIds"])) {
+        const ids = ev["queuedTurnIds"].filter((id): id is string => typeof id === "string");
+        if (ev["type"] === "agent_start") {
+          this.beginQueuedRun(mappedSession, ids);
+          return;
+        }
+        const run = mappedSession.queuedRun;
+        if (ev["type"] === "agent_end" && run && run.turnId === ids[0] && run.token === mappedSession.activeRunToken) {
+          const messageId = mappedSession.activeAssistantMsgId ?? run.token;
+          const reason = (ev["summary"] as { stopReason?: string } | undefined)?.stopReason;
+          delete mappedSession.activeRunToken;
+          delete mappedSession.activeAssistantMsgId;
+          delete mappedSession.queuedRun;
+          mappedSession.summary = {
+            ...mappedSession.summary, leafId: messageId, updatedAt: Date.now(),
+            status: reason === "error" ? "error" : reason === "cancelled" ? "idle" : "done",
+          };
+          this.schedulePersistSessions();
+          this.emitEvent({ type: "session:done", payload: { sessionId, messageId } });
+          this.emitEvent({ type: "session:updated", payload: { session: mappedSession.summary } });
+          return;
+        }
+      }
       const msgIdx = mappedSession.activeAssistantMsgId
         ? mappedSession.messages.findIndex((m) => m.id === mappedSession.activeAssistantMsgId)
         : mappedSession.messages.length - 1;
@@ -2440,94 +2452,32 @@ export class DesktopMainRuntime {
         this.schedulePersistSessions();
       };
 
-      if (evType === "steering_injected") {
-        const rawTexts = Array.isArray(ev["texts"])
-          ? ev["texts"].filter((x): x is string => typeof x === "string" && x.trim().length > 0)
-          : [];
-        const singleText = typeof ev["text"] === "string" ? ev["text"].trim() : "";
-        const consumedList =
-          rawTexts.length > 0
-            ? rawTexts
-            : singleText
-              ? singleText.split(/\n\n+/).filter(Boolean)
-              : [];
-        if (consumedList.length > 0) {
-          const consumedSet = new Set(consumedList.map((s) => s.trim()));
-          const matchedSteers: QueuedTurnItem[] = [];
-          const remaining: QueuedTurnItem[] = [];
-          for (const q of mappedSession.queuedTurns) {
-            if (q.mode === "steer") {
-              const trimmedText = q.text.trim();
-              const hydrated = this.hydrateQueuedInstruction(sessionId, q.text, q.attachments).trim();
-              if (
-                (trimmedText && consumedSet.has(trimmedText)) ||
-                (hydrated && consumedSet.has(hydrated)) ||
-                (consumedList.some((c) => hydrated && c.trim() === hydrated))
-              ) {
-                matchedSteers.push(q);
-                continue;
-              }
-            }
-            remaining.push(q);
-          }
-          if (matchedSteers.length === 0) {
-            const firstSteerIdx = remaining.findIndex((q) => q.mode === "steer");
-            if (firstSteerIdx >= 0) {
-              matchedSteers.push(remaining.splice(firstSteerIdx, 1)[0]!);
-            }
-          }
-          mappedSession.queuedTurns = remaining;
-          this.emitEvent({
-            type: "session:queue",
-            payload: { sessionId, queuedTurns: [...mappedSession.queuedTurns] },
+      if (evType === "steering_injected" || evType === "followup_started") {
+        if (ev["internal"] === true) return;
+        const steering = evType === "steering_injected";
+        const ids = Array.isArray(ev["turnIds"]) ? ev["turnIds"]
+          : typeof ev["turnId"] === "string" ? [ev["turnId"]] : undefined;
+        const texts = Array.isArray(ev["texts"]) ? ev["texts"] : [ev["text"] ?? ev["prompt"]];
+        const consumed: QueuedTurnItem[] = [];
+        for (const key of ids ?? texts) {
+          if (typeof key !== "string" || !key.trim()) continue;
+          // Legacy events may match one exact entry only. Never guess the first row.
+          const idx = mappedSession.queuedTurns.findIndex((q) => {
+            if (ids) return q.id === key;
+            if (q.mode !== (steering ? "steer" : "followUp")) return false;
+            if (q.text.trim() === key.trim()) return true;
+            try { return this.queuedPayload(sessionId, q).instruction === key.trim(); }
+            catch { return false; }
           });
-          const mergedAttachments = matchedSteers.flatMap((q) => q.attachments ?? []);
-          const echoedText =
-            matchedSteers.length > 0
-              ? matchedSteers
-                  .map((q) => q.text.trim())
-                  .filter(Boolean)
-                  .join("\n\n") || (mergedAttachments.length > 0 ? "" : singleText || consumedList.join("\n\n"))
-              : singleText || consumedList.join("\n\n");
-          commitMidTurnUserAndStartNextAssistant(
-            echoedText,
-            "steer",
-            mergedAttachments.length > 0 ? mergedAttachments : undefined,
-          );
+          if (idx >= 0) consumed.push(mappedSession.queuedTurns.splice(idx, 1)[0]!);
         }
-        return;
-      }
-
-      if (evType === "followup_started") {
-        const promptText =
-          typeof ev["text"] === "string"
-            ? ev["text"]
-            : typeof ev["prompt"] === "string"
-              ? ev["prompt"]
-              : "";
-        if (promptText.trim().length > 0) {
-          let qIdx = mappedSession.queuedTurns.findIndex(
-            (q) =>
-              q.mode === "followUp" &&
-              (q.text.trim() === promptText.trim() ||
-                this.hydrateQueuedInstruction(sessionId, q.text, q.attachments).trim() ===
-                  promptText.trim()),
+        if (consumed.length) {
+          this.publishQueue(mappedSession);
+          commitMidTurnUserAndStartNextAssistant(
+            consumed.map((turn) => turn.text).filter(Boolean).join("\n\n"),
+            steering ? "steer" : "followup",
+            consumed.flatMap((turn) => turn.attachments ?? []),
           );
-          if (qIdx < 0) {
-            qIdx = mappedSession.queuedTurns.findIndex((q) => q.mode === "followUp");
-          }
-          if (qIdx >= 0) {
-            const dequeued = mappedSession.queuedTurns.splice(qIdx, 1)[0]!;
-            this.emitEvent({
-              type: "session:queue",
-              payload: { sessionId, queuedTurns: [...mappedSession.queuedTurns] },
-            });
-            commitMidTurnUserAndStartNextAssistant(
-              dequeued.text || (dequeued.attachments?.length ? "" : promptText),
-              "followup",
-              dequeued.attachments,
-            );
-          }
         }
         return;
       }
@@ -2888,54 +2838,30 @@ export class DesktopMainRuntime {
 
   private loadPersistedSessions(): boolean {
     try {
-      if (!fs.existsSync(this.sessionsIndexFile)) return false;
-      const raw = JSON.parse(fs.readFileSync(this.sessionsIndexFile, "utf8")) as {
-        activeSessionId?: string | null;
-        sessions?: MainSessionRecord[];
-      };
-      if (!Array.isArray(raw.sessions) || raw.sessions.length === 0) return false;
-
+      const settings = this.workspace.getSettings();
+      const raw = this.sessionIndex.read(settings, this.workspace.listProjects());
       this.sessions.clear();
-      for (const item of raw.sessions.slice(0, 80)) {
-        if (!item?.summary?.id) continue;
+      for (const item of raw.sessions) {
         const messages = Array.isArray(item.messages) ? item.messages : [];
         // Scratch placeholders are transient. Keep zero-message records with user state.
-        if (messages.length === 0 && !item.hasPeerHistory && !item.queuedTurns?.length &&
-            !item.summary.projectId && isPristineBlank(item.summary) && !item.summary.groupId?.startsWith("model/")) {
+        if (!item.snapshot && messages.length === 0 && !item.hasPeerHistory && !item.queuedTurns?.length &&
+            !item.summary.projectId && !item.summary.scratch && item.summary.id !== raw.activeSessionId &&
+            isPristineBlank(item.summary) && !item.summary.groupId?.startsWith("model/")) {
           continue;
         }
         const restoredRouting = resolveSessionRouting(
-          this.workspace.getSettings(), item.summary.projectId,
+          settings, item.summary.projectId,
           item.summary.groupSource === "inherited" ? undefined : item.summary.groupId,
         );
         const wasActiveAtShutdown =
           item.summary.status === "working" || item.summary.status === "waiting";
-        const normalizedMessages = wasActiveAtShutdown
-          ? messages.map((msg) => {
-              if (!msg.toolCalls?.some((tc) => tc.status === "running")) return msg;
-              return {
-                ...msg,
-                toolCalls: msg.toolCalls.map((tc) =>
-                  tc.status === "running"
-                    ? {
-                        ...tc,
-                        status: "error" as const,
-                        output: tc.output || "Interrupted before completion.",
-                        durationMs:
-                          tc.durationMs ??
-                          (tc.startedAt ? Math.max(0, (item.summary.updatedAt || Date.now()) - tc.startedAt) : 0),
-                      }
-                    : tc,
-                ),
-              };
-            })
-          : messages;
+        const normalizedMessages = wasActiveAtShutdown ? settleMessages(messages, item.summary.updatedAt) : messages;
         const normalizedSummary: SessionSummary = {
           ...item.summary,
           ...restoredRouting,
           ...(item.hasPeerHistory || item.queuedTurns?.length || wasActiveAtShutdown ||
-            (item.summary.messageCount > 0 && !normalizedMessages.length) ? { hasSessionActivity: true } : {}),
-          messageCount: normalizedMessages.length,
+            (!item.snapshot && item.summary.messageCount > 0 && !normalizedMessages.length) ? { hasSessionActivity: true } : {}),
+          messageCount: item.snapshot ? item.summary.messageCount : normalizedMessages.length,
           status: wasActiveAtShutdown ? "idle" : item.summary.status,
         };
         for (const msg of normalizedMessages) {
@@ -2965,11 +2891,14 @@ export class DesktopMainRuntime {
             }
           }
         }
-        this.sessions.set(normalizedSummary.id, {
+        const restored: MainSessionRecord = {
           summary: normalizedSummary,
           ...(item.hasPeerHistory ? { hasPeerHistory: true } : {}),
           messages: normalizedMessages,
           queuedTurns: Array.isArray(item.queuedTurns) ? item.queuedTurns : [],
+          // A fresh process has no live queue until replay submits these IDs to its engine.
+          ...(Array.isArray(item.queuedTurns) && item.queuedTurns.length
+            ? { localQueueIds: new Set(item.queuedTurns.map((turn) => turn.id)) } : {}),
           branches:
             Array.isArray(item.branches) && item.branches.length > 0
               ? item.branches
@@ -2978,19 +2907,25 @@ export class DesktopMainRuntime {
                     branchId: "main",
                     leafId: normalizedSummary.leafId ?? "root",
                     label: "main",
-                    messageCount: messages.length,
+                    messageCount: normalizedSummary.messageCount,
                     updatedAt: normalizedSummary.updatedAt,
                   },
                 ],
           ...(restoredLeafMap.size > 0 ? { remoteLeafByMsgId: restoredLeafMap } : {}),
-        });
+        };
+        this.sessionIndex.bind(restored, item, wasActiveAtShutdown);
+        this.sessions.set(normalizedSummary.id, restored);
       }
 
       if (this.sessions.size === 0) return false;
-      this.activeSessionId =
-        raw.activeSessionId && this.sessions.has(raw.activeSessionId)
-          ? raw.activeSessionId
-          : ([...this.sessions.keys()][0] ?? null);
+      const preferred = raw.activeSessionId ? this.sessions.get(raw.activeSessionId) : undefined;
+      // A single unreadable snapshot must not block bootstrap or be replaced by a new conversation.
+      for (const rec of preferred ? [preferred, ...this.sessions.values()] : this.sessions.values()) {
+        try { this.sessionIndex.open(rec); } catch { continue; }
+        this.activeSessionId = rec.summary.id;
+        return true;
+      }
+      this.seedInitialSession(`sess-${crypto.randomUUID().slice(0, 8)}`);
       return true;
     } catch {
       return false;
@@ -3003,33 +2938,7 @@ export class DesktopMainRuntime {
       this.persistSessionsTimer = null;
     }
     try {
-      const serializable = [...this.sessions.values()]
-        .filter(
-          (rec) =>
-            rec.messages.length > 0 ||
-            rec.hasPeerHistory ||
-            !isPristineBlank(rec.summary) ||
-            Boolean(rec.summary.projectId),
-        )
-        .slice(0, 80)
-        .map((rec) => ({
-          summary: rec.summary,
-          ...(rec.hasPeerHistory ? { hasPeerHistory: true } : {}),
-          messages: rec.messages.slice(-200),
-          queuedTurns: rec.queuedTurns,
-          branches: rec.branches,
-          ...(rec.remoteLeafByMsgId && rec.remoteLeafByMsgId.size > 0
-            ? { remoteLeafMap: Object.fromEntries(rec.remoteLeafByMsgId.entries()) }
-            : {}),
-        }));
-      const payload = {
-        schemaVersion: 1,
-        activeSessionId: this.activeSessionId,
-        sessions: serializable,
-      };
-      const tmp = `${this.sessionsIndexFile}.${process.pid}.tmp`;
-      fs.writeFileSync(tmp, `${JSON.stringify(payload, null, 2)}\n`, "utf8");
-      fs.renameSync(tmp, this.sessionsIndexFile);
+      this.sessionIndex.save(this.sessions.values(), this.activeSessionId);
       return true;
     } catch {
       return false;
@@ -3067,6 +2976,7 @@ export class DesktopMainRuntime {
       const sid = m[1];
       if (!sid) continue;
       const found = this.sessions.get(sid);
+      if (found) this.sessionIndex.open(found);
       if (found && found.messages.length > 0) {
         const transcript = found.messages
           .slice(-6)
@@ -3144,21 +3054,96 @@ export class DesktopMainRuntime {
     return blocks.length > 0 ? `${rawPrompt}\n\n${blocks.join("\n\n")}` : rawPrompt;
   }
 
-  private hydrateQueuedInstruction(
-    sessionId: string,
-    text: string,
-    attachments?: readonly ConversationAttachment[],
-  ): string {
-    const trimmed = text.trim();
-    const { textContextSuffix } = extractMultimodalAttachments(attachments, {
-      sessionsDir: this.sessionsDir,
-      sessionId,
+  private publishQueue(rec: MainSessionRecord): void {
+    this.schedulePersistSessions();
+    this.emitEvent({
+      type: "session:queue",
+      payload: { sessionId: rec.summary.id, queuedTurns: [...rec.queuedTurns] },
     });
-    if (!textContextSuffix) return trimmed;
-    return trimmed ? `${trimmed}\n\n${textContextSuffix}` : textContextSuffix;
   }
 
-  private resolveSwarmOverviewForCwd(cwd?: string): import("../shared/contracts.js").SwarmOverviewSnapshot {
+  private queueMessage(zh: string, en: string): string {
+    const locale = this.workspace.getSettings().appearance.locale;
+    return (!locale || locale === "system" ? app.getLocale() : locale).startsWith("zh") ? zh : en;
+  }
+
+  private queuedPayload(sessionId: string, item: QueuedTurnItem) {
+    const parts = [item.text.trim()];
+    const images: { mimeType: string; base64: string }[] = [];
+    for (const attachment of item.attachments ?? []) {
+      const hydrated = extractMultimodalAttachments([attachment], { sessionsDir: this.sessionsDir, sessionId });
+      if (hydrated.images.length) {
+        images.push(...hydrated.images);
+      } else if (attachment.kind === "image" || attachment.chipKind === "image") {
+        throw new Error(this.queueMessage("无法读取图片，请重新添加。", "Could not read the image. Please attach it again."));
+      } else {
+        parts.push(hydrated.textContextSuffix || `[Attachment: ${attachment.name}]`);
+      }
+    }
+    return { turnId: item.id, instruction: parts.filter(Boolean).join("\n\n"), ...(images.length ? { images } : {}) };
+  }
+
+  private async deliverQueuedTurn(
+    rec: MainSessionRecord, item: QueuedTurnItem, interrupt?: boolean,
+    payload?: ReturnType<DesktopMainRuntime["queuedPayload"]>,
+  ): Promise<boolean> {
+    const remote = rec.remoteSessionId;
+    if (!remote || this.sidecar.getStatus().state !== "ready") return false;
+    try {
+      const input = payload ?? this.queuedPayload(rec.summary.id, item);
+      rec.localQueueIds?.delete(item.id);
+      const ack = await this.sidecar.request<{ ok?: boolean; turnId?: string; state?: string }>(
+        item.mode === "steer" ? "session.steer" : "session.followUp",
+        { sessionId: remote, ...input, ...(interrupt !== undefined ? { interrupt } : {}) },
+      );
+      if (rec.remoteSessionId !== remote || ack?.ok !== true || (ack.turnId && ack.turnId !== item.id)) return false;
+      if (ack.state === "consumed" && ack.turnId === item.id && rec.queuedTurns.some((turn) => turn.id === item.id)) {
+        rec.queuedTurns = rec.queuedTurns.filter((turn) => turn.id !== item.id);
+        this.publishQueue(rec);
+      }
+      return true;
+    } catch {
+      // An uncertain delivery stays visible. A reconnect retries the same ID.
+      return false;
+    }
+  }
+
+  private beginQueuedRun(rec: MainSessionRecord, ids: readonly string[]): void {
+    const turns = ids.flatMap((id) => rec.queuedTurns.filter((turn) => turn.id === id));
+    if (!turns.length) return;
+    const now = Date.now();
+    const sessionId = rec.summary.id;
+    const attachments = turns.flatMap((turn) => turn.attachments ?? []);
+    const user: ChatMessageItem = {
+      id: `msg-promoted-${crypto.randomUUID()}`, parentId: rec.messages.at(-1)?.id ?? null,
+      role: "user", content: turns.map((turn) => turn.text).filter(Boolean).join("\n\n"),
+      ...(attachments.length ? { attachments } : {}), createdAt: now,
+    };
+    const assistant: ChatMessageItem = {
+      id: `msg-${crypto.randomUUID()}`, parentId: user.id, role: "assistant", content: "",
+      model: rec.summary.model, createdAt: now + 1,
+    };
+    rec.queuedTurns = rec.queuedTurns.filter((turn) => !ids.includes(turn.id));
+    rec.messages.push(user, assistant);
+    rec.activeAssistantMsgId = rec.activeRunToken = assistant.id;
+    rec.queuedRun = { turnId: ids[0]!, token: assistant.id };
+    rec.summary = {
+      ...rec.summary, status: "working", messageCount: rec.messages.length, leafId: assistant.id,
+      updatedAt: now + 1, lastPromptAt: now,
+    };
+    this.publishQueue(rec);
+    this.emitEvent({ type: "session:message", payload: { sessionId, message: user } });
+    this.emitEvent({ type: "session:message", payload: { sessionId, message: assistant } });
+    this.emitEvent({ type: "session:updated", payload: { session: rec.summary } });
+  }
+
+  private resolveSwarmOverviewForCwd(cwd?: string, sessionId?: string): import("../shared/contracts.js").SwarmOverviewSnapshot {
+    const rec = sessionId ? this.sessions.get(sessionId) : undefined;
+    const live = rec?.swarmDispatch;
+    if (rec && live && rec.remoteSessionId === live.remoteId) {
+      const overview = this.workspace.getSwarmOverview(rec.summary.cwd, live.scope);
+      return { ...overview, sessionId: rec.summary.id, paused: live.paused, pendingCount: live.pendingCount };
+    }
     const rawSnap = this.workspace.getSwarmOverview(cwd);
     const hasSnapData =
       rawSnap.active ||
@@ -3181,31 +3166,57 @@ export class DesktopMainRuntime {
     if (normCwd && ownerId && (hasSnapData || mappedFromSnap)) {
       this.swarmOwnerByCwd.set(normCwd, ownerId);
     }
+    const owner = ownerId ? this.sessions.get(ownerId) : undefined;
+    const dispatch = owner?.swarmDispatch;
+    if (dispatch && dispatch.remoteId === owner?.remoteSessionId && !dispatch.scope) {
+      return { ...rawSnap, sessionId: owner.summary.id, paused: dispatch.paused, pendingCount: dispatch.pendingCount };
+    }
     return ownerId ? { ...rawSnap, sessionId: ownerId } : rawSnap;
   }
 
-  private resolveScratchDir(): string {
+  private scratchRoot(): string {
     const customDir = this.workspace.getSettings().appearance.defaultScratchDir?.trim();
-    let scratchDir =
-      customDir && path.isAbsolute(customDir)
-        ? path.resolve(customDir)
-        : path.join(app.getPath("documents"), "Zenshi", "Scratch");
-    try {
-      fs.mkdirSync(scratchDir, { recursive: true });
-    } catch {
-      scratchDir = os.homedir();
-    }
-    return scratchDir;
+    return customDir && path.isAbsolute(customDir)
+      ? path.resolve(customDir)
+      : path.join(app.getPath("documents"), "Zenshi", "Scratch");
   }
 
-  private seedInitialSession(): void {
-    const id = "sess-main";
+  private resolveScratchDir(): string {
+    const root = this.scratchRoot();
+    try {
+      fs.mkdirSync(root, { recursive: true });
+      return root;
+    } catch {
+      return os.homedir();
+    }
+  }
+
+  private readonly createScratch = () => {
+    const root = this.scratchRoot();
+    // Reserve a fresh child atomically, even when the startup session ID is reused.
+    const create = (base: string) => {
+      fs.mkdirSync(base, { recursive: true });
+      return fs.mkdtempSync(path.join(base, "chat-"));
+    };
+    try {
+      return { root, cwd: create(root) };
+    } catch {
+      return { root, cwd: create(path.join(app.getPath("userData"), "zenshi-state", "Scratch")) };
+    }
+  };
+
+  private workspaceCwd(cwd: string): string {
+    if (cwd && cwd !== ".") return cwd;
+    return this.getSessionOrThrow(this.activeSessionId ?? "").summary.cwd;
+  }
+
+  private seedInitialSession(id = "sess-main"): void {
     const fullSettings = this.workspace.getSettings();
     const summary: SessionSummary = {
       id,
       projectId: "",
       title: "New Conversation",
-      cwd: this.resolveScratchDir(),
+      ...sessionDirectory(undefined, this.createScratch),
       ...resolveSessionRouting(fullSettings, ""),
       reasoningEffort: fullSettings.appearance.defaultReasoningEffort ?? "medium",
       ...(fullSettings.appearance.defaultPersistentReasoning
@@ -3461,10 +3472,12 @@ export class DesktopMainRuntime {
   private getSessionOrThrow(sessionId: string): MainSessionRecord {
     const rec = this.sessions.get(sessionId);
     if (!rec) throw new Error(`Unknown session "${sessionId}".`);
+    this.sessionIndex?.open(rec);
     return rec;
   }
 
   private toSessionDetail(rec: MainSessionRecord): SessionDetail {
+    this.sessionIndex?.open(rec);
     return {
       summary: rec.summary,
       messages: [...rec.messages],
@@ -3575,10 +3588,11 @@ export class DesktopMainRuntime {
     this.dismissEngineRequests(sessionId);
     this.peers.detach(sessionId, true);
     this.emitEvent({ type: "route:cancel", payload: { sessionId } });
+    this.sessionIndex?.forget(existing);
     this.sessions.delete(sessionId);
     this.sessionBrowserTabs.delete(sessionId);
     if (this.sessions.size === 0) {
-      this.seedInitialSession();
+      this.seedInitialSession(`sess-${crypto.randomUUID().slice(0, 8)}`);
     } else if (this.activeSessionId === sessionId) {
       this.activeSessionId = [...this.sessions.keys()][0] ?? null;
     }
@@ -3594,6 +3608,45 @@ export class DesktopMainRuntime {
         ? "正在处理会话消息。请等它结束或先停止，草稿已保留。"
         : "Wait for the incoming message to finish or stop it first. Your draft was kept.");
     };
+    const queueBlocked = (rec: MainSessionRecord) => rec.summary.status === "waiting" ||
+      [...this.pendingApprovals.values(), ...this.pendingQuestions.values()].some(({ item }) => item.sessionId === rec.summary.id);
+    const enqueue = async (
+      mode: QueuedTurnItem["mode"],
+      { sessionId, instruction, attachments, interrupt }: import("../shared/contracts.js").DesktopRpcMap["session.steer"]["params"],
+    ) => {
+      requireInteractiveTurn(sessionId);
+      const rec = this.getSessionOrThrow(sessionId);
+      if (mode === "steer" && queueBlocked(rec)) {
+        throw new Error(this.queueMessage("请先处理等待中的请求。", "Resolve the pending request first."));
+      }
+      const item: QueuedTurnItem = {
+        id: `q-${crypto.randomUUID()}`, text: instruction, mode, createdAt: Date.now(),
+        ...(attachments?.length ? { attachments } : {}),
+      };
+      // Validate before publishing a row so an unreadable image leaves the draft intact.
+      const payload = this.queuedPayload(sessionId, item);
+      if (!payload.instruction && !payload.images?.length) {
+        throw new Error(this.queueMessage("消息不能为空。", "The message is empty."));
+      }
+      rec.queuedTurns.push(item);
+      (rec.localQueueIds ??= new Set()).add(item.id);
+      this.publishQueue(rec);
+      const ok = !rec.remoteSessionId || await this.deliverQueuedTurn(rec, item, interrupt, payload);
+      return { ok, queuedTurns: [...rec.queuedTurns] };
+    };
+    const protectedConversations = (includeOpen: boolean) => {
+      const ids = new Set(this.pendingRemoteSessions.keys());
+      if (includeOpen && this.activeSessionId) ids.add(this.activeSessionId);
+      for (const approval of this.computerController.getSnapshot().pendingApprovals) {
+        if (approval.sessionId) ids.add(approval.sessionId);
+      }
+      for (const { item } of this.pendingApprovals.values()) ids.add(item.sessionId);
+      for (const { item } of this.pendingQuestions.values()) ids.add(item.sessionId);
+      for (const agent of this.subagents) {
+        if (agent.status === "running" || agent.status === "waiting") ids.add(agent.parentSessionId);
+      }
+      return ids;
+    };
     const handlers: DesktopHandlers = {
       "peer.manage": (command) => this.peers.manage(command),
       "system.getBootstrap": async (): Promise<DesktopBootstrapPayload> => {
@@ -3607,6 +3660,7 @@ export class DesktopMainRuntime {
           this.workspace.getGitStatus(defaultCwd),
           this.getMergedSlashCommands(defaultCwd),
         ]);
+        if (activeRec) this.sessionIndex.open(activeRec);
         if (activeRec && activeRec.messages.length > 0) {
           void this.hydrateSessionRuntimeState(activeRec);
         }
@@ -3822,33 +3876,33 @@ export class DesktopMainRuntime {
       },
       "editors.detect": () => this.workspace.detectExternalEditors(),
       "workspace.listTree": ({ cwd, relDir }) => {
-        const safeCwd = cwd && cwd !== "." ? cwd : this.resolveScratchDir();
+        const safeCwd = this.workspaceCwd(cwd);
         return this.workspace.listWorkspaceTree(safeCwd, relDir);
       },
       "workspace.readFile": ({ cwd, filePath, allowExternal }) => {
-        const safeCwd = cwd && cwd !== "." ? cwd : this.resolveScratchDir();
+        const safeCwd = this.workspaceCwd(cwd);
         return this.workspace.readWorkspaceFile(safeCwd, filePath, {
           ...(allowExternal ? { allowExternal: true } : {}),
         });
       },
-      "workspace.writeFile": ({ cwd, filePath, content }) => {
-        const safeCwd = cwd && cwd !== "." ? cwd : this.resolveScratchDir();
-        return this.workspace.writeWorkspaceFile(safeCwd, filePath, content);
+      "workspace.writeFile": ({ cwd, filePath, content, ...options }) => {
+        const safeCwd = this.workspaceCwd(cwd);
+        return this.workspace.writeWorkspaceFile(safeCwd, filePath, content, options);
       },
       "workspace.createEntry": ({ cwd, relPath, kind, content }) => {
-        const safeCwd = cwd && cwd !== "." ? cwd : this.resolveScratchDir();
+        const safeCwd = this.workspaceCwd(cwd);
         return this.workspace.createWorkspaceEntry(safeCwd, relPath, kind, content);
       },
       "workspace.renameEntry": ({ cwd, oldRelPath, newRelPath }) => {
-        const safeCwd = cwd && cwd !== "." ? cwd : this.resolveScratchDir();
+        const safeCwd = this.workspaceCwd(cwd);
         return this.workspace.renameWorkspaceEntry(safeCwd, oldRelPath, newRelPath);
       },
       "workspace.deleteEntry": ({ cwd, relPath }) => {
-        const safeCwd = cwd && cwd !== "." ? cwd : this.resolveScratchDir();
+        const safeCwd = this.workspaceCwd(cwd);
         return this.workspace.deleteWorkspaceEntry(safeCwd, relPath);
       },
       "projects.listContextCandidates": async ({ cwd, query }) => {
-        const safeCwd = cwd && cwd !== "." ? cwd : this.resolveScratchDir();
+        const safeCwd = this.workspaceCwd(cwd);
         const fileHits = await this.workspace.listContextCandidatesAsync(safeCwd, query);
         const q = (query ?? "").trim().toLowerCase();
         const extras: ContextMentionCandidate[] = [];
@@ -3896,13 +3950,13 @@ export class DesktopMainRuntime {
           }
         }
         for (const s of this.sessions.values()) {
-          if (s.summary.id === this.activeSessionId || s.messages.length === 0) continue;
+          if (s.summary.id === this.activeSessionId || s.summary.messageCount === 0) continue;
           if (!q || `${s.summary.title} conversation`.toLowerCase().includes(q)) {
             extras.push({
               id: `conv:${s.summary.id}`,
               kind: "conversation",
               label: s.summary.title,
-              detail: `${s.messages.length} turns`,
+              detail: `${s.summary.messageCount} turns`,
               value: `@conversation:${s.summary.id}`,
             });
           }
@@ -3930,22 +3984,34 @@ export class DesktopMainRuntime {
         return this.toSessionDetail(rec);
       },
 
-      "session.delete": ({ sessionId }) => {
+      "session.delete": ({ sessionId, expected }) => {
+        if (expected && (expected.id !== sessionId || protectedConversations(false).has(sessionId) ||
+            this.peers.hasPendingExchange(sessionId) || !canDeleteConfirmed(this.sessions.get(sessionId), expected))) return { ok: false };
         const ok = this.removeSession(sessionId, false);
         if (ok) this.flushSessionsIndexSync();
         return { ok };
       },
 
-      "session.deleteArchived": (request) => {
-        const protectedIds = new Set(this.pendingRemoteSessions.keys());
-        if (this.activeSessionId) protectedIds.add(this.activeSessionId);
-        for (const { item } of this.pendingApprovals.values()) protectedIds.add(item.sessionId);
-        for (const { item } of this.pendingQuestions.values()) protectedIds.add(item.sessionId);
-        for (const agent of this.subagents) {
-          if (agent.status === "running" || agent.status === "waiting") protectedIds.add(agent.parentSessionId);
+      "session.manage": (request) => {
+        const result = manageConversations(request, this.sessions, protectedConversations(true),
+          (id) => !this.peers.hasPendingExchange(id) && this.removeSession(id, true),
+          (id) => {
+            if (this.peers.hasPendingExchange(id)) return false;
+            const rec = this.getSessionOrThrow(id);
+            rec.summary = { ...rec.summary, archived: true, pinned: false };
+            this.emitEvent({ type: "session:updated", payload: { session: rec.summary } });
+            return true;
+          });
+        if ((result.deleted.length || result.archived?.length) && !this.flushSessionsIndexSync()) {
+          this.schedulePersistSessions();
+          return { ...result, persistenceFailed: true };
         }
-        const result = deleteArchived(request, this.sessions, protectedIds,
-          (id) => !this.peers.active(id) && this.removeSession(id, true));
+        return result;
+      },
+
+      "session.deleteArchived": (request) => {
+        const result = deleteArchived(request, this.sessions, protectedConversations(true),
+          (id) => !this.peers.hasPendingExchange(id) && this.removeSession(id, true));
         if (result.deleted.length && !this.flushSessionsIndexSync()) {
           this.schedulePersistSessions();
           return { ...result, persistenceFailed: true };
@@ -4004,36 +4070,37 @@ export class DesktopMainRuntime {
         return rec.summary;
       },
 
-      "session.search": ({ query, projectId }) => {
+      "session.search": async ({ query, projectId }) => {
         const q = query.trim().toLowerCase();
         if (!q) return [];
         const hits: SessionSearchHit[] = [];
+        const remaining: MainSessionRecord[] = [];
+        // Title matches from the complete index precede any disk reads.
         for (const rec of this.sessions.values()) {
-          if (projectId && rec.summary.projectId !== projectId) continue;
-          if (rec.messages.length === 0 && !rec.summary.pinned) continue;
-          if (rec.summary.title.toLowerCase().includes(q)) {
-            hits.push({ sessionId: rec.summary.id, snippet: rec.summary.title });
-            continue;
-          }
-          let matchedSnippet: string | null = null;
-          for (let i = rec.messages.length - 1; i >= 0; i -= 1) {
-            const msg = rec.messages[i]!;
-            const idx = msg.content.toLowerCase().indexOf(q);
-            if (idx !== -1) {
-              const start = Math.max(0, idx - 24);
-              const end = Math.min(msg.content.length, idx + q.length + 48);
-              matchedSnippet = msg.content
-                .slice(start, end)
-                .replace(/\s+/g, " ")
-                .trim();
-              break;
-            }
-          }
-          if (matchedSnippet !== null) {
-            hits.push({ sessionId: rec.summary.id, snippet: matchedSnippet });
-          }
+          const s = rec.summary;
+          if (projectId && s.projectId !== projectId) continue;
+          if (s.title.toLowerCase().includes(q)) hits.push({ sessionId: s.id, snippet: s.title });
+          else if (s.messageCount || s.hasSessionActivity) remaining.push(rec);
         }
-        return hits.slice(0, 40);
+        remaining.sort((a, b) => b.summary.updatedAt - a.summary.updatedAt);
+        const searchBody = async (rec: MainSessionRecord): Promise<SessionSearchHit | undefined> => {
+          const messages = await this.sessionIndex.forSearch(rec);
+          if (this.sessions.get(rec.summary.id) !== rec || (projectId && rec.summary.projectId !== projectId)) return;
+          for (let i = messages.length - 1; i >= 0; i--) {
+            const msg = messages[i]!;
+            const body = [msg.content, ...(msg.attachments ?? []).filter((a) => a.chipKind === "paste").map((a) => a.textContent)].join("\n");
+            const idx = body.toLowerCase().indexOf(q);
+            if (idx < 0) continue;
+            const snippet = body.slice(Math.max(0, idx - 24), idx + q.length + 48).replace(/\s+/g, " ").trim();
+            return { sessionId: rec.summary.id, snippet };
+          }
+        };
+        // Bound concurrent reads without changing recency order or keeping every body in memory.
+        for (let start = 0; start < remaining.length && hits.length < 40; start += 6) {
+          const batch = await Promise.allSettled(remaining.slice(start, start + 6).map(searchBody));
+          for (const hit of batch) if (hit.status === "fulfilled" && hit.value) hits.push(hit.value);
+        }
+        return hits.filter((hit) => this.sessions.has(hit.sessionId)).slice(0, 40);
       },
 
       "session.duplicate": ({ sessionId }) => {
@@ -4043,6 +4110,7 @@ export class DesktopMainRuntime {
         const clonedMessages = src.messages.map((m) => ({ ...m }));
         const clonedSummary: SessionSummary = {
           ...src.summary,
+          ...duplicateDirectory(src.summary, this.createScratch),
           id: newId,
           title: `${src.summary.title} (Fork)`,
           status: "idle",
@@ -4052,7 +4120,7 @@ export class DesktopMainRuntime {
         };
         const srcJsonl = path.join(this.sessionsDir, `${src.summary.id}.jsonl`);
         const dstJsonl = path.join(this.sessionsDir, `${newId}.jsonl`);
-        if (fs.existsSync(srcJsonl)) duplicateSessionTranscript(srcJsonl, dstJsonl);
+        if (fs.existsSync(srcJsonl)) duplicateSessionTranscript(srcJsonl, dstJsonl, clonedSummary.cwd);
         const rec: MainSessionRecord = {
           summary: clonedSummary,
           messages: clonedMessages,
@@ -4071,7 +4139,7 @@ export class DesktopMainRuntime {
 
       "session.exportMarkdown": async ({ sessionId, targetPath }) => {
         const rec = this.getSessionOrThrow(sessionId);
-        const markdown = formatSessionAsMarkdown(rec);
+        const markdown = formatSessionAsMarkdown(rec, this.workspace.getSettings().appearance.streamerMode);
         let chosenPath = targetPath?.trim();
         if (!chosenPath) {
           const safeSlug =
@@ -4165,7 +4233,7 @@ export class DesktopMainRuntime {
       "session.openBlank": ({ projectId, protectedIds, preferredId, ...defaults }) => {
         const project = projectId ? this.workspace.listProjects().find((p) => p.id === projectId) : undefined;
         if (projectId && !project) throw new Error("Workspace not found.");
-        const cwd = project?.path ?? this.resolveScratchDir();
+        const root = project?.path ?? this.scratchRoot();
         const excluded = new Set(protectedIds);
         for (const { item } of this.pendingApprovals.values()) excluded.add(item.sessionId);
         for (const { item } of this.pendingQuestions.values()) excluded.add(item.sessionId);
@@ -4174,17 +4242,16 @@ export class DesktopMainRuntime {
               this.peers.active(rec.summary.id)) excluded.add(rec.summary.id);
         }
         // Lookup and insertion both happen before any await, including during sidecar warmup.
-        const existing = findWorkspaceBlank(this.sessions.values(), project?.id ?? "", cwd,
+        const existing = findWorkspaceBlank(this.sessions.values(), project?.id ?? "", root,
           preferredId ?? this.activeSessionId, excluded);
         return existing ? handlers["session.get"]!({ sessionId: existing.id })
-          : handlers["session.create"]!({ projectId, cwd, ...defaults });
+          : handlers["session.create"]!({ projectId, ...defaults });
       },
 
       "session.create": async (params) => {
         const project = params.projectId
           ? this.workspace.listProjects().find((p) => p.id === params.projectId)
           : undefined;
-        const cwd = params.cwd ?? project?.path ?? this.resolveScratchDir();
         const fullSettings = this.workspace.getSettings();
         const reasoningEffort: ReasoningEffort =
           params.reasoningEffort ?? fullSettings.appearance.defaultReasoningEffort ?? "medium";
@@ -4196,7 +4263,7 @@ export class DesktopMainRuntime {
           id,
           projectId: project?.id ?? "",
           title: params.title?.trim() || "New Conversation",
-          cwd,
+          ...sessionDirectory(params.cwd ?? project?.path, this.createScratch),
           ...resolveSessionRouting(fullSettings, project?.id ?? "", params.groupId),
           reasoningEffort,
           ...(persistentReasoning ? { persistentReasoning: true } : {}),
@@ -4337,6 +4404,7 @@ export class DesktopMainRuntime {
             .request<{
               readonly leafId?: string | null;
               readonly finalText?: string;
+              readonly peerResult?: string;
               readonly stopReason?: string;
               readonly cacheHitRatio?: number;
               readonly estimatedContextTokens?: number;
@@ -4447,7 +4515,8 @@ export class DesktopMainRuntime {
                 (endStopReason === "error" || endStopReason === "content_filter");
               const endedTruncated = !wasAborted && endStopReason === "max_tokens";
               if (peer) this.peers.settle(sessionId, peer.id,
-                wasAborted ? "cancelled" : endedWithFailure || endedTruncated ? "failed" : "success",
+                wasAborted ? "cancelled" : !isCurrentRun || !["end_turn", "stop_sequence"].includes(endStopReason) ? "failed" : "success",
+                peer.kind === "task" && typeof runSummary?.peerResult === "string" ? runSummary.peerResult : undefined,
               );
               // Reconcile any orphaned running tool call spinners and compaction segments when the turn settles.
               if (!newerTurnRunning) {
@@ -4523,13 +4592,7 @@ export class DesktopMainRuntime {
                 estimatedCostUsd: Number((rec.summary.estimatedCostUsd + costUsd).toFixed(6)),
                 updatedAt: Date.now(),
               };
-              if (!newerTurnRunning && rec.queuedTurns.length > 0) {
-                rec.queuedTurns = [];
-                this.emitEvent({
-                  type: "session:queue",
-                  payload: { sessionId, queuedTurns: [] },
-                });
-              }
+              // A settled prompt is not an acknowledgement for still-pending or failed submissions.
               this.schedulePersistSessions();
               this.emitEvent({
                 type: "session:done",
@@ -4804,237 +4867,83 @@ export class DesktopMainRuntime {
         return { ok: true, messageId: userMsg.id };
       },
 
-      "session.steer": async ({ sessionId, instruction, attachments, interrupt }) => {
-        requireInteractiveTurn(sessionId);
-        const rec = this.getSessionOrThrow(sessionId);
-        const item: QueuedTurnItem = {
-          id: `q-${crypto.randomUUID().slice(0, 8)}`,
-          text: instruction,
-          mode: "steer",
-          ...(attachments && attachments.length > 0 ? { attachments } : {}),
-          createdAt: Date.now(),
-        };
-        rec.queuedTurns.push(item);
-        this.emitEvent({
-          type: "session:queue",
-          payload: { sessionId, queuedTurns: [...rec.queuedTurns] },
-        });
-        if (this.sidecar.getStatus().state === "ready" && rec.remoteSessionId) {
-          const hydratedInstruction = this.hydrateQueuedInstruction(
-            sessionId,
-            instruction,
-            attachments,
-          );
-          await this.sidecar
-            .request("session.steer", {
-              sessionId: rec.remoteSessionId,
-              instruction: hydratedInstruction,
-              ...(attachments && attachments.length > 0 ? { attachments } : {}),
-              ...(interrupt !== undefined ? { interrupt } : {}),
-            })
-            .catch(() => undefined);
-        }
-        return { ok: true, queuedTurns: [...rec.queuedTurns] };
-      },
-
-      "session.followUp": async ({ sessionId, instruction, attachments }) => {
-        requireInteractiveTurn(sessionId);
-        const rec = this.getSessionOrThrow(sessionId);
-        const item: QueuedTurnItem = {
-          id: `q-${crypto.randomUUID().slice(0, 8)}`,
-          text: instruction,
-          mode: "followUp",
-          ...(attachments && attachments.length > 0 ? { attachments } : {}),
-          createdAt: Date.now(),
-        };
-        rec.queuedTurns.push(item);
-        this.emitEvent({
-          type: "session:queue",
-          payload: { sessionId, queuedTurns: [...rec.queuedTurns] },
-        });
-        if (this.sidecar.getStatus().state === "ready" && rec.remoteSessionId) {
-          const hydratedInstruction = this.hydrateQueuedInstruction(
-            sessionId,
-            instruction,
-            attachments,
-          );
-          await this.sidecar
-            .request("session.followUp", {
-              sessionId: rec.remoteSessionId,
-              instruction: hydratedInstruction,
-              ...(attachments && attachments.length > 0 ? { attachments } : {}),
-            })
-            .catch(() => undefined);
-        }
-        return { ok: true, queuedTurns: [...rec.queuedTurns] };
-      },
+      "session.steer": (params) => enqueue("steer", params),
+      "session.followUp": (params) => enqueue("followUp", params),
 
       "session.cancelQueued": async ({ sessionId, turnId }) => {
         const rec = this.getSessionOrThrow(sessionId);
         const target = rec.queuedTurns.find((t) => t.id === turnId);
-        rec.queuedTurns = rec.queuedTurns.filter((t) => t.id !== turnId);
-        if (target) this.emitEvent({ type: "session:queue", payload: { sessionId, queuedTurns: [...rec.queuedTurns] } });
-        this.schedulePersistSessions();
-        if (target && this.sidecar.getStatus().state === "ready" && rec.remoteSessionId) {
-          await this.sidecar
-            .request("session.cancelQueued", {
-              sessionId: rec.remoteSessionId,
-              mode: target.mode === "steer" ? "steer" : "queue",
-              text: target.text,
-            })
-            .catch(() => undefined);
+        const failed = () => ({ ok: false, queuedTurns: [...rec.queuedTurns] });
+        if (!target) return failed();
+        // Only a row that never left this process can be removed without an engine ACK.
+        if (!rec.localQueueIds?.has(turnId)) {
+          const remote = rec.remoteSessionId;
+          if (!remote || this.sidecar.getStatus().state !== "ready") return failed();
+          const ack = await this.sidecar.request<{ ok?: boolean; removed?: boolean; turnId?: string }>(
+            "session.cancelQueued", { sessionId: remote, turnId, mode: target.mode === "steer" ? "steer" : "queue" },
+          ).catch(() => undefined);
+          if (remote !== rec.remoteSessionId || ack?.ok !== true || ack.removed !== true ||
+              (ack.turnId !== undefined && ack.turnId !== turnId)) return failed();
         }
+        rec.localQueueIds?.delete(turnId);
+        rec.queuedTurns = rec.queuedTurns.filter((turn) => turn.id !== turnId);
+        this.publishQueue(rec);
         return { ok: true, queuedTurns: [...rec.queuedTurns] };
       },
 
       "session.reorderQueued": async ({ sessionId, orderedIds }) => {
         requireInteractiveTurn(sessionId);
         const rec = this.getSessionOrThrow(sessionId);
-        const byId = new Map(rec.queuedTurns.map((t) => [t.id, t]));
-        const reordered: QueuedTurnItem[] = [];
-        for (const id of orderedIds) {
-          const item = byId.get(id);
-          if (item) {
-            reordered.push(item);
-            byId.delete(id);
-          }
+        const failed = () => ({ ok: false, queuedTurns: [...rec.queuedTurns] });
+        if (!Array.isArray(orderedIds) || new Set(orderedIds).size !== orderedIds.length ||
+            orderedIds.some((id) => !rec.queuedTurns.some((turn) => turn.id === id))) return failed();
+        const ids = [...orderedIds, ...rec.queuedTurns.map((turn) => turn.id).filter((id) => !orderedIds.includes(id))];
+        const remote = rec.remoteSessionId;
+        if (remote) {
+          if (this.sidecar.getStatus().state !== "ready") return failed();
+          const ack = await this.sidecar.request<{ ok?: boolean; reordered?: boolean }>(
+            "session.reorderQueued", { sessionId: remote, orderedIds: ids },
+          ).catch(() => undefined);
+          if (remote !== rec.remoteSessionId || ack?.ok !== true || ack.reordered !== true) return failed();
         }
-        for (const rem of byId.values()) reordered.push(rem);
-        rec.queuedTurns = reordered;
-        this.schedulePersistSessions();
-        if (this.sidecar.getStatus().state === "ready" && rec.remoteSessionId) {
-          await this.sidecar
-            .request("session.reorderQueued", {
-              sessionId: rec.remoteSessionId,
-              steering: reordered.filter((t) => t.mode === "steer").map((t) => t.text),
-              followUp: reordered.filter((t) => t.mode === "followUp").map((t) => t.text),
-            })
-            .catch(() => undefined);
-        }
+        // Reconcile against live rows. Dequeue and enqueue events can arrive before this response.
+        const rank = new Map(ids.map((id, index) => [id, index]));
+        rec.queuedTurns.sort((a, b) => (rank.get(a.id) ?? ids.length) - (rank.get(b.id) ?? ids.length));
+        this.publishQueue(rec);
         return { ok: true, queuedTurns: [...rec.queuedTurns] };
       },
 
       "session.promoteQueued": async ({ sessionId, turnId }) => {
         requireInteractiveTurn(sessionId);
         const rec = this.getSessionOrThrow(sessionId);
-        const idx = rec.queuedTurns.findIndex((t) => t.id === turnId);
-        if (idx === -1) {
-          return { ok: false, error: "Queued turn not found.", queuedTurns: [...rec.queuedTurns] };
-        }
-        const target = rec.queuedTurns[idx]!;
-        if (target.mode === "steer") {
-          return { ok: true, mode: "steered", queuedTurns: [...rec.queuedTurns] };
-        }
-        if (this.sidecar.getStatus().state !== "ready" || !rec.remoteSessionId) {
-          return {
-            ok: false,
-            error: "Session engine is not ready to promote this queued message.",
-            queuedTurns: [...rec.queuedTurns],
-          };
-        }
-
-        const prevQueued = [...rec.queuedTurns];
-        const promoted: QueuedTurnItem = { ...target, mode: "steer" };
-        rec.queuedTurns = [
-          promoted,
-          ...rec.queuedTurns.filter((t) => t.id !== turnId),
-        ];
-        this.schedulePersistSessions();
-        this.emitEvent({
-          type: "session:queue",
-          payload: { sessionId, queuedTurns: [...rec.queuedTurns] },
+        const target = rec.queuedTurns.find((turn) => turn.id === turnId);
+        const remote = rec.remoteSessionId;
+        const failed = () => ({
+          ok: false, queuedTurns: [...rec.queuedTurns],
+          error: this.queueMessage("暂时无法立即发送这条消息。", "Could not send this queued message now."),
         });
-
-        try {
-          const hydratedInstruction = this.hydrateQueuedInstruction(
-            sessionId,
-            target.text,
-            target.attachments,
-          );
-          const rpcRes = await this.sidecar.request<{
-            readonly ok?: boolean;
-            readonly mode?: "steered" | "prompted";
-            readonly error?: string;
-          }>("session.promoteQueued", {
-            sessionId: rec.remoteSessionId,
-            text: target.text,
-            instruction: hydratedInstruction,
-            ...(target.attachments && target.attachments.length > 0
-              ? { attachments: target.attachments }
-              : {}),
-            interrupt: true,
-          });
-          if (!rpcRes || rpcRes.ok === false) {
-            throw new Error(rpcRes?.error || "Failed to promote queued message.");
-          }
-          if (rpcRes.mode === "prompted") {
-            rec.queuedTurns = rec.queuedTurns.filter((t) => t.id !== turnId);
-            const now = Date.now();
-            const lastMsg = rec.messages[rec.messages.length - 1];
-            const alreadyEmitted =
-              lastMsg?.role === "user" && lastMsg.content.trim() === target.text.trim();
-            if (!alreadyEmitted) {
-              const userMsg: ChatMessageItem = {
-                id: `msg-promoted-${crypto.randomUUID().slice(0, 8)}`,
-                parentId: lastMsg?.id ?? null,
-                role: "user",
-                content: target.text,
-                ...(target.attachments && target.attachments.length > 0
-                  ? { attachments: target.attachments }
-                  : {}),
-                createdAt: now,
-              };
-              const asstId = `msg-${crypto.randomUUID().slice(0, 8)}`;
-              const asstMsg: ChatMessageItem = {
-                id: asstId,
-                parentId: userMsg.id,
-                role: "assistant",
-                content: "",
-                model: rec.summary.model,
-                createdAt: now + 1,
-              };
-              rec.messages.push(userMsg, asstMsg);
-              rec.activeAssistantMsgId = asstId;
-              rec.activeRunToken = asstId;
-              rec.summary = {
-                ...rec.summary,
-                status: "working",
-                messageCount: rec.messages.length,
-                leafId: asstId,
-                updatedAt: now + 1,
-                lastPromptAt: now,
-              };
-              this.emitEvent({ type: "session:message", payload: { sessionId, message: userMsg } });
-              this.emitEvent({ type: "session:message", payload: { sessionId, message: asstMsg } });
-              this.emitEvent({ type: "session:updated", payload: { session: rec.summary } });
-            }
-            this.schedulePersistSessions();
-            this.emitEvent({
-              type: "session:queue",
-              payload: { sessionId, queuedTurns: [...rec.queuedTurns] },
-            });
-            return { ok: true, mode: "prompted", queuedTurns: [...rec.queuedTurns] };
-          }
-          return { ok: true, mode: "steered", queuedTurns: [...rec.queuedTurns] };
-        } catch (err) {
-          rec.queuedTurns = prevQueued;
-          this.schedulePersistSessions();
-          this.emitEvent({
-            type: "session:queue",
-            payload: { sessionId, queuedTurns: [...rec.queuedTurns] },
-          });
-          return {
-            ok: false,
-            error: err instanceof Error ? err.message : String(err),
-            queuedTurns: [...rec.queuedTurns],
-          };
+        if (!target || queueBlocked(rec) || !remote || this.sidecar.getStatus().state !== "ready") return failed();
+        if (target.mode === "steer") return { ok: true, mode: "steered", queuedTurns: [...rec.queuedTurns] };
+        const ack = await this.sidecar.request<{
+          ok?: boolean; turnId?: string; mode?: "steered" | "prompted";
+        }>("session.promoteQueued", { sessionId: remote, turnId, interrupt: true }).catch(() => undefined);
+        if (remote !== rec.remoteSessionId || ack?.ok !== true || (ack.turnId !== undefined && ack.turnId !== turnId) ||
+            (ack.mode !== "prompted" && ack.mode !== "steered")) return failed();
+        if (ack.mode === "prompted") {
+          this.beginQueuedRun(rec, [turnId]);
+        } else if (rec.queuedTurns.includes(target)) {
+          rec.queuedTurns = [{ ...target, mode: "steer" }, ...rec.queuedTurns.filter((turn) => turn.id !== turnId)];
+          this.publishQueue(rec);
         }
+        return { ok: true, mode: ack.mode, queuedTurns: [...rec.queuedTurns] };
       },
 
-      "session.abort": async ({ sessionId }) => {
+      "session.abort": async ({ sessionId, discardSwarm }) => {
         const rec = this.getSessionOrThrow(sessionId);
         this.emitEvent({ type: "route:cancel", payload: { sessionId } });
         this.peers.stop(sessionId);
+        delete rec.queuedRun;
+        rec.localQueueIds?.clear();
         this.computerController.endTurn(sessionId);
         rec.activeAttemptToolIds?.clear();
         delete rec.activeRunToken;
@@ -5062,6 +4971,7 @@ export class DesktopMainRuntime {
             this.sidecar
               .request<{ readonly ok?: boolean; readonly idle?: boolean }>("session.abort", {
                 sessionId: targetRemoteId,
+                swarm: discardSwarm ? "discard" : "pause",
               })
               .catch(() => undefined),
             new Promise<undefined>((resolve) => {
@@ -5397,9 +5307,28 @@ export class DesktopMainRuntime {
         }
       },
 
-      "quickEntry.submit": async ({ prompt }) => {
+      "quickEntry.target": () => quickEntryTarget(this.workspace.listProjects(),
+        this.activeSessionId ? this.sessions.get(this.activeSessionId)?.summary : undefined),
+
+      "quickEntry.submit": async ({ prompt, expected }) => {
         const cleanPrompt = prompt.trim();
-        if (!cleanPrompt) return { ok: false };
+        const rec = this.activeSessionId ? this.sessions.get(this.activeSessionId) : undefined;
+        const current = quickEntryTarget(this.workspace.listProjects(), rec?.summary);
+        if (!cleanPrompt || !rec || !current || !isCurrentTarget(current, expected)) return { ok: false };
+        const busy = rec.summary.status === "working" || rec.summary.status === "waiting" || rec.summary.archived ||
+          rec.activeRunToken || rec.activeAssistantMsgId || rec.compacting || rec.activeGoal || rec.queuedTurns.length ||
+          this.peers.active(current.sessionId);
+        let targetId = current.sessionId;
+        if (busy) {
+          // An occupied project stays in the same directory. A new Scratch chat gets its own child.
+          const args = current.projectId ? { projectId: current.projectId, cwd: current.cwd }
+            : rec.summary.scratch?.cwd === current.cwd ? {} : { cwd: current.cwd };
+          const created = await handlers["session.create"]!(args);
+          targetId = created.summary.id;
+        }
+        const target = quickEntryTarget(this.workspace.listProjects(), this.sessions.get(targetId)?.summary);
+        if (!target?.available || target.projectId !== current.projectId ||
+            (current.projectId && target.cwd !== current.cwd) || this.activeSessionId !== targetId) return { ok: false };
         if (this.quickEntryWindow && !this.quickEntryWindow.isDestroyed()) {
           this.quickEntryWindow.hide();
         }
@@ -5411,25 +5340,9 @@ export class DesktopMainRuntime {
           this.mainWindow.focus();
         }
 
-        const handlers = this.buildRpcHandlers();
-        const createFn = handlers["session.create"];
-        const promptFn = handlers["session.prompt"];
-        const activeProj = this.workspace.listProjects()[0];
-        let targetId = this.activeSessionId;
-        const existingRec = targetId ? this.sessions.get(targetId) : undefined;
-        if ((!existingRec || existingRec.summary.status === "working") && createFn) {
-          const created = await createFn({
-            ...(activeProj ? { projectId: activeProj.id, cwd: activeProj.path } : {}),
-          });
-          targetId = created.summary.id;
-        }
-        if (targetId && promptFn) {
-          await promptFn({
-            sessionId: targetId,
-            prompt: cleanPrompt,
-          });
-        }
-        return { ok: true, ...(targetId ? { sessionId: targetId } : {}) };
+        if (busy) this.emitEvent({ type: "app:focusSession", payload: { sessionId: targetId } });
+        const result = await handlers["session.prompt"]({ sessionId: targetId, prompt: cleanPrompt });
+        return { ok: result.ok, sessionId: targetId };
       },
 
       "session.rollback": async ({ sessionId, count, checkpointId, forceAll }) => {
@@ -5683,13 +5596,16 @@ export class DesktopMainRuntime {
       },
 
       "session.setWorkspace": async ({ sessionId, projectId, cwd }) => {
+        // A warmup started in the previous directory must be disposed before switching.
+        const pending = this.pendingRemoteSessions.get(sessionId);
+        if (pending) await pending;
         const rec = this.getSessionOrThrow(sessionId);
         if (this.peers.active(sessionId)) throw new Error("Stop the current task before moving this conversation.");
         this.peers.detach(sessionId);
         const project = projectId
           ? this.workspace.listProjects().find((p) => p.id === projectId)
           : undefined;
-        const nextCwd = cwd ?? project?.path ?? this.resolveScratchDir();
+        const directory = sessionDirectory(cwd ?? project?.path, this.createScratch, rec.summary);
         if (rec.remoteSessionId) {
           const oldRemote = rec.remoteSessionId;
           delete rec.remoteSessionId;
@@ -5702,7 +5618,7 @@ export class DesktopMainRuntime {
         rec.summary = {
           ...rec.summary,
           projectId: project?.id ?? "",
-          cwd: nextCwd,
+          ...directory,
           ...resolveSessionRouting(this.workspace.getSettings(), project?.id ?? "",
             rec.summary.groupSource === "inherited" ? undefined : rec.summary.groupId),
           updatedAt: Date.now(),
@@ -6133,12 +6049,29 @@ export class DesktopMainRuntime {
         const rec = this.getSessionOrThrow(sessionId);
         const remoteId = await this.ensureRemoteSession(rec);
         if (!remoteId) throw new Error("Swarm session unavailable.");
-        const owner = this.resolveSwarmOverviewForCwd(rec.summary.cwd).sessionId;
+        const owner = this.resolveSwarmOverviewForCwd(rec.summary.cwd, sessionId).sessionId;
         if (owner && owner !== sessionId) throw new Error("Swarm session changed.");
         await this.sidecar.request("swarm.updateMemberModels", { sessionId: remoteId, updates });
-        return this.resolveSwarmOverviewForCwd(rec.summary.cwd);
+        return this.resolveSwarmOverviewForCwd(rec.summary.cwd, sessionId);
       },
-      "swarm.getOverview": ({ cwd }) => this.resolveSwarmOverviewForCwd(cwd),
+      "swarm.resume": async ({ sessionId }) => {
+        const rec = this.getSessionOrThrow(sessionId);
+        const remoteId = rec.remoteSessionId;
+        if (!remoteId || rec.swarmDispatch?.remoteId !== remoteId || !rec.swarmDispatch.paused) {
+          throw new Error("No paused swarm in this session.");
+        }
+        await this.sidecar.request("swarm.resume", { sessionId: remoteId });
+        return this.resolveSwarmOverviewForCwd(rec.summary.cwd, sessionId);
+      },
+      "swarm.readBoard": ({ sessionId, ...request }) => {
+        const rec = this.getSessionOrThrow(sessionId);
+        const owner = this.resolveSwarmOverviewForCwd(rec.summary.cwd, sessionId).sessionId;
+        if (owner && owner !== sessionId) throw new Error("Swarm session changed.");
+        const dispatch = rec.swarmDispatch;
+        const scope = dispatch?.remoteId === rec.remoteSessionId ? dispatch?.scope : undefined;
+        return this.workspace.readSwarmBoard(rec.summary.cwd, request, scope);
+      },
+      "swarm.getOverview": ({ cwd, sessionId }) => this.resolveSwarmOverviewForCwd(cwd, sessionId),
 
       "tasks.list": () => [...this.backgroundTasks],
       "tasks.sendInput": async ({ taskId, input }) => {
@@ -6441,13 +6374,16 @@ export class DesktopMainRuntime {
         }
         return { ok: false, pluginId, config: patch };
       },
-      "plugins.readExtensionSource": ({ id, cwd }) => {
+      "plugins.readExtensionSource": ({ id, cwd, forMcpEdit }) => {
         const activeRec = this.activeSessionId
           ? (this.sessions.get(this.activeSessionId) ?? null)
           : null;
         const effectiveCwd =
           cwd ?? activeRec?.summary.cwd ?? this.workspace.listProjects()[0]?.path ?? process.cwd();
-        return this.workspace.readExtensionSource(id, effectiveCwd);
+        const snap = this.workspace.readExtensionSource(id, effectiveCwd);
+        if (snap.kind !== "mcp" || forMcpEdit === true) return snap;
+        // Passive source previews must not contain headers, arguments, URLs or environment values.
+        return { ...snap, sourceText: snap.mcpServerName ?? "MCP", mcpServerSpec: undefined };
       },
       "plugins.saveSkill": (input) => {
         const activeRec = this.activeSessionId
@@ -6463,6 +6399,7 @@ export class DesktopMainRuntime {
         return saved;
       },
       "mcp.saveServer": (input) => {
+        if (input.trusted !== true) throw new Error("Confirm trust in this MCP server before saving.");
         const activeRec = this.activeSessionId
           ? (this.sessions.get(this.activeSessionId) ?? null)
           : null;
@@ -6475,7 +6412,9 @@ export class DesktopMainRuntime {
         void this.reloadExtensionsAndBroadcast(effectiveCwd, true, true).catch(() => undefined);
         return saved;
       },
+      "mcp.cancelTest": ({ requestId }) => ({ ok: this.workspace.cancelMcpTest(requestId) }),
       "mcp.testServer": (input) => {
+        if (input.trusted !== true) throw new Error("Confirm trust in this MCP server before testing.");
         const activeRec = this.activeSessionId
           ? (this.sessions.get(this.activeSessionId) ?? null)
           : null;

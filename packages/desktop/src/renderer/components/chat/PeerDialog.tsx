@@ -32,7 +32,7 @@ export default function PeerDialog({ ownerLabel, target, mailbox, error, onRetry
   const contact = mailbox?.contacts.get(recipient);
   const contacts = mailbox ? [...mailbox.contacts.values()] : [];
   const original = replyTo && snapshot?.messages.find((message) =>
-    message.id === replyTo && message.to === sessionId && message.from === recipient
+    message.id === replyTo && message.kind !== "reply" && message.to === sessionId && message.from === recipient
     && ["processing", "delivered", "completed"].includes(message.status),
   );
   const trusted = snapshot?.trusted.includes(recipient);
@@ -106,7 +106,7 @@ export default function PeerDialog({ ownerLabel, target, mailbox, error, onRetry
         <div className="min-w-0 flex-1">
           <h2 className="text-sm font-semibold" id="peer-dialog-title">
             {page === "inbox" ? (isZh ? "会话协作" : "Session collaboration")
-              : page === "settings" ? (isZh ? "接收设置" : "Message settings")
+              : page === "settings" ? (isZh ? "协作设置" : "Collaboration settings")
               : replyTo ? (isZh ? "回复" : "Reply") : (isZh ? "发送消息" : "Send message")}
           </h2>
           <p className="truncate text-xs text-zenshi-muted" data-privacy="sensitive">{ownerLabel}</p>
@@ -130,7 +130,7 @@ export default function PeerDialog({ ownerLabel, target, mailbox, error, onRetry
               {snapshot.paused ? (isZh ? "恢复接收" : "Resume delivery") : (isZh ? "暂停接收" : "Pause delivery")}
             </button>
             <button type="button" className={peerButton} onClick={() => setPage("settings")}>
-              <Settings2 className="h-3.5 w-3.5" aria-hidden="true" />{isZh ? "接收设置" : "Settings"}
+              <Settings2 className="h-3.5 w-3.5" aria-hidden="true" />{isZh ? "协作设置" : "Settings"}
             </button>
             <button type="button" className={peerSubmit} disabled={!contacts.length} onClick={() => setPage("compose")}>
               <Send className="h-3.5 w-3.5" aria-hidden="true" />{isZh ? "发送消息" : "Send message"}
@@ -139,7 +139,9 @@ export default function PeerDialog({ ownerLabel, target, mailbox, error, onRetry
           {snapshot.paused && <p className="mb-2 text-xs text-zenshi-muted">{isZh ? "已暂停。接受的消息将在恢复后送达。" : "Delivery paused. Accepted messages will wait until you resume."}</p>}
           <div aria-label={isZh ? "收件箱" : "Inbox"} className="max-h-[45vh] divide-y divide-zenshi-border overflow-auto border-t border-zenshi-border">
             {!snapshot.messages.length && <p className="py-5 text-center text-xs text-zenshi-muted">{isZh ? "暂无消息" : "No messages yet"}</p>}
-            {snapshot.messages.slice().reverse().map((message) => (
+            {snapshot.messages.slice().reverse().sort((a, b) =>
+              Number(b.awaitingSender === true && b.status === "held") - Number(a.awaitingSender === true && a.status === "held"),
+            ).map((message) => (
               <div key={message.id} className="py-1.5">
                 <PeerActivity item={message} mailbox={mailbox} onJumpSession={onJumpSession} />
               </div>
@@ -153,14 +155,38 @@ export default function PeerDialog({ ownerLabel, target, mailbox, error, onRetry
             {isZh ? "接收消息" : "Incoming messages"}
             <select className={field} value={snapshot.policy} disabled={busy}
               onChange={(event) => void apply({ action: "policy", sessionId, policy: event.target.value as PeerPolicy })}>
-              <option value="ask">{isZh ? "每次询问" : "Ask every time"}</option>
+              <option value="ask">{isZh ? "仅询问未受信任的消息" : "Ask for untrusted messages"}</option>
               <option value="accept">{isZh ? "自动接受同项目消息" : "Accept from this project"}</option>
               <option value="refuse">{isZh ? "拒绝所有消息" : "Refuse all"}</option>
             </select>
           </label>
           <p className="text-xs leading-relaxed text-zenshi-muted">
-            {isZh ? "任务、跨项目、权限不同或离线时收到的消息仍需确认。拒绝或屏蔽会同时拒绝待处理消息。" : "Tasks, other projects, different permissions and offline delivery require approval. Refusing or blocking also declines pending messages."}
+            {snapshot.projectTrusted
+              ? isZh ? "此项目已受信任。同项目、权限相同的在线会话可直接接收只读消息。" : "This project is trusted. Online conversations with matching permissions can exchange read-only messages."
+              : isZh ? "跨项目发送需由发送方授权。离线消息仍需确认接收。" : "The sender must approve cross-project messages. Offline delivery still needs review."}
           </p>
+          <label className="flex items-center justify-between gap-3">
+            {isZh ? "自动接受已授权的任务" : "Auto-accept authorized tasks"}
+            <input type="checkbox" className="h-4 w-4 shrink-0 accent-zenshi-primary outline-none focus-visible:ring-2 focus-visible:ring-zenshi-primary"
+              checked={snapshot.autoAcceptTasks === true} disabled={busy || snapshot.policy === "refuse"}
+              onChange={(event) => void apply({ action: "autoAcceptTasks", sessionId, enabled: event.target.checked })} />
+          </label>
+          <p className="text-xs leading-relaxed text-zenshi-muted">
+            {isZh ? "任务按顺序排队并回传结果。命令和文件修改仍需逐次批准。屏蔽或拒收会同时拒绝待处理消息。" : "Tasks run in order and return a result. Each command or edit still needs approval. Blocking or refusing also declines pending messages."}
+          </p>
+          <div className="space-y-1 border-t border-zenshi-border pt-3">
+            <p>{isZh ? "跨项目发送授权" : "Cross-project send permissions"}</p>
+            {!snapshot.grants?.length && <p className="text-xs text-zenshi-muted">{isZh ? "暂无长期授权" : "No saved permissions"}</p>}
+            {snapshot.grants?.map((item) => (
+              <div className="flex min-w-0 items-center gap-2 text-xs" key={item.id}>
+                <span className="shrink-0 text-zenshi-muted">{item.scope === "session" ? (isZh ? "会话" : "Conversation") : (isZh ? "项目" : "Project")}</span>
+                <span className="min-w-0 flex-1 truncate" data-privacy="sensitive">{item.label} · {item.targetId.slice(-6)}</span>
+                <button type="button" className={peerButton} disabled={busy} onClick={() => void apply({ sessionId, action: "revoke", grantId: item.id })}>
+                  {isZh ? "撤销" : "Revoke"}
+                </button>
+              </div>
+            ))}
+          </div>
           {contacts.length > 0 && (
             <div className="space-y-2 border-t border-zenshi-border pt-3">
               <p>{isZh ? "会话例外" : "Conversation exceptions"}</p>
@@ -184,10 +210,10 @@ export default function PeerDialog({ ownerLabel, target, mailbox, error, onRetry
           {contactPicker}
           {replyTo && !original && <p role="alert" className="text-xs text-zenshi-danger">{isZh ? "原消息已无法回复。" : "This message can no longer be replied to."}</p>}
           {original && <p className="truncate border-l border-zenshi-border pl-2 text-xs text-zenshi-muted" data-privacy="sensitive">{original.text}</p>}
-          {contact && (!contact.online || !contact.sameProject) && (
+          {contact && (!contact.online || (contact.crossProject && !replyTo)) && (
             <p className="text-xs text-zenshi-muted">
               {!contact.online ? (isZh ? "会话离线，需在桌面端确认接收。" : "Offline. Delivery needs desktop approval.")
-                : (isZh ? "跨项目消息每次都需确认。" : "Messages across projects always require approval.")}
+                : (isZh ? "未授权的跨项目消息将在发送前请你确认。" : "You’ll be asked before sending to a new cross-project destination.")}
             </p>
           )}
           <textarea
@@ -202,6 +228,7 @@ export default function PeerDialog({ ownerLabel, target, mailbox, error, onRetry
               }
             }}
           />
+          {task && <p className="text-xs text-zenshi-muted">{isZh ? "对方开启自动接收后，任务直接排队。命令和文件修改仍需逐次批准。" : "Tasks queue automatically if the receiver opts in. Each command or edit still needs approval."}</p>}
           {invalid && <p role="alert" className="text-xs text-zenshi-danger">{isZh ? "消息不能以斜杠命令开头。" : "Messages can’t start with a slash command."}</p>}
           <div className="flex items-center justify-between gap-2">
             {replyTo ? <span className="text-xs text-zenshi-muted">{isZh ? "只读回复" : "Read-only reply"}</span> : (

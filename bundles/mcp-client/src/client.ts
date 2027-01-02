@@ -205,13 +205,17 @@ export function createMcpTransport(config: McpServerConfig): McpTransport {
       args: config.args,
       env: config.env,
       cwd: config.cwd,
-      requestTimeoutMs: config.timeoutMs,
+      timeoutMs: config.timeoutMs,
+      startupTimeoutMs: config.startupTimeoutMs,
+      toolTimeoutMs: config.toolTimeoutMs,
     });
   }
   return new StreamableHttpMcpTransport({
     url: config.url,
     headers: config.headers,
-    requestTimeoutMs: config.timeoutMs,
+    timeoutMs: config.timeoutMs,
+    startupTimeoutMs: config.startupTimeoutMs,
+    toolTimeoutMs: config.toolTimeoutMs,
   });
 }
 
@@ -287,7 +291,7 @@ export class McpClient {
     const serverInfoRaw = isRecord(raw["serverInfo"]) ? raw["serverInfo"] : {};
     const capabilitiesRaw = isRecord(raw["capabilities"]) ? raw["capabilities"] : {};
 
-    this.initResult = {
+    const result: McpInitializeResult = {
       protocolVersion: raw["protocolVersion"],
       capabilities: capabilitiesRaw as McpInitializeResult["capabilities"],
       serverInfo: {
@@ -303,8 +307,9 @@ export class McpClient {
         : {}),
     };
 
-    await this.transport.sendNotification("notifications/initialized");
-    return this.initResult;
+    await this.transport.sendNotification("notifications/initialized", undefined, signal);
+    this.initResult = result;
+    return result;
   }
 
   /**

@@ -1,5 +1,5 @@
 import type { SessionDetail, SessionSummary } from "./contracts.js";
-import { hasBlankContent } from "./blank-session.js";
+import { hasBlankContent, isPristineBlank } from "./blank-session.js";
 
 export interface ArchiveDeletion {
   readonly projectId: string;
@@ -11,6 +11,42 @@ export interface ArchiveDeletion {
 export interface ArchiveDeletionResult {
   readonly deleted: readonly string[];
   readonly persistenceFailed?: boolean;
+}
+
+export interface ConversationBatch extends ArchiveDeletion {
+  readonly action: "archive" | "delete";
+  readonly archived: boolean;
+  readonly scratchRoot?: string;
+  readonly selected: readonly SessionSummary[];
+}
+
+// New Scratch conversations have independent directories but share one management scope.
+// Explicit directories, legacy rows and projects remain scoped to their exact path.
+export function managedScratchRoot(s: SessionSummary): string | undefined {
+  return !s.projectId && s.scratch?.cwd === s.cwd && s.scratch.root ? s.scratch.root : undefined;
+}
+
+export interface ConversationBatchResult extends ArchiveDeletionResult {
+  readonly archived?: readonly string[];
+}
+
+/** Pin, archive and route changes need not bump updatedAt. Scratch metadata is cloned over IPC. */
+export function sameConversation(current: SessionSummary | undefined, expected: SessionSummary): boolean {
+  if (!current) return false;
+  const keys = new Set([...Object.keys(current), ...Object.keys(expected)] as (keyof SessionSummary)[]);
+  for (const key of keys) {
+    if (current[key] === expected[key]) continue;
+    if (key === "scratch" && current.scratch && expected.scratch &&
+        current.scratch.root === expected.scratch.root && current.scratch.cwd === expected.scratch.cwd) continue;
+    return false;
+  }
+  return true;
+}
+
+export function conversationSelectable(s: SessionSummary, archived: boolean, emptyOnly: boolean): boolean {
+  if (Boolean(s.archived) !== archived || s.pinned || s.status === "working" || s.status === "waiting") return false;
+  return !emptyOnly || (isPristineBlank(archived ? { ...s, archived: false } : s) &&
+    (s.cacheHitRatePct ?? 0) === 0 && (s.groupSource === "inherited" || !s.groupId?.startsWith("model/")));
 }
 
 export function archiveSelectable(session: SessionSummary, emptyOnly: boolean): boolean {
@@ -27,6 +63,15 @@ interface ArchiveRecord extends SessionDetail {
   readonly hasPeerHistory?: boolean;
 }
 
+function inUse(record: ArchiveRecord): boolean {
+  return Boolean(record.activeRunToken || record.activeAssistantMsgId || record.activeGoal ||
+    record.compacting || record.queuedTurns.length || record.summary.status === "working" || record.summary.status === "waiting");
+}
+
+export function canDeleteConfirmed(record: ArchiveRecord | undefined, expected: SessionSummary): boolean {
+  return !!record && !inUse(record) && sameConversation(record.summary, expected);
+}
+
 // Resolve each confirmed ID again immediately before removal. Never expand a selection at commit time.
 export function deleteArchived(
   request: ArchiveDeletion,
@@ -41,8 +86,7 @@ export function deleteArchived(
     if (seen.has(id) || protectedIds.has(id)) continue;
     seen.add(id);
     const record = sessions.get(id);
-    if (!record || record.activeRunToken || record.activeAssistantMsgId || record.activeGoal ||
-      record.compacting || record.queuedTurns.length) continue;
+    if (!record || inUse(record)) continue;
     const { summary } = record;
     if (!archiveSelectable(summary, request.emptyOnly) || summary.id !== id ||
       summary.projectId !== request.projectId || summary.cwd !== request.cwd ||
@@ -56,4 +100,42 @@ export function deleteArchived(
     }
   }
   return { deleted };
+}
+
+/** Both actions use an immutable workspace selection. Never convert an archive into a delete. */
+export function manageConversations(
+  request: ConversationBatch,
+  sessions: ReadonlyMap<string, ArchiveRecord>,
+  protectedIds: ReadonlySet<string>,
+  remove: (id: string) => boolean,
+  archive: (id: string) => boolean,
+): ConversationBatchResult {
+  const { action, archived, emptyOnly, selected, projectId, cwd } = request;
+  if ((action !== "delete" && action !== "archive") || (archived && action === "archive") ||
+      typeof archived !== "boolean" || typeof emptyOnly !== "boolean") return { deleted: [] };
+  const root = request.scratchRoot;
+  if (root !== undefined && (typeof root !== "string" || !root || projectId ||
+      !selected[0] || selected[0].cwd !== cwd || managedScratchRoot(selected[0]) !== root)) return { deleted: [] };
+  const confirmed = new Map(selected.map((s) => [s.id, s]));
+  const apply = (id: string) => {
+    const record = sessions.get(id);
+    const expected = confirmed.get(id);
+    if (!record || !expected || protectedIds.has(id) || !canDeleteConfirmed(record, expected)) return false;
+    const { summary } = record;
+    const inScope = root === undefined ? summary.cwd === cwd : managedScratchRoot(summary) === root;
+    if (summary.id !== id || summary.projectId !== projectId || !inScope ||
+        !conversationSelectable(summary, archived, emptyOnly)) return false;
+    if (emptyOnly && (record.hasPeerHistory || !hasBlankContent(record))) return false;
+    return action === "archive" ? archive(id) : remove(id);
+  };
+  if (archived && root === undefined) return deleteArchived(request, sessions, protectedIds, apply);
+  const changed: string[] = [];
+  for (const id of confirmed.keys()) {
+    try {
+      if (apply(id)) changed.push(id);
+    } catch {
+      // Keep failed rows available for retry.
+    }
+  }
+  return action === "archive" ? { archived: changed, deleted: [] } : { deleted: changed };
 }

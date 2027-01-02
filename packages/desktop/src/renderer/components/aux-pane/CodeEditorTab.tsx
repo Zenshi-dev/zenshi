@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import {
   ArrowDown,
   ArrowUp,
@@ -35,6 +35,8 @@ import { useI18n } from "../../lib/i18n.js";
 import { adaptShortcutCopy, formatShortcut } from "../../lib/shortcuts.js";
 import { inferLanguageFromPath, tokenizeCodeLine } from "../../lib/syntax-highlight.js";
 import { MarkdownBody } from "../common/MarkdownBody.js";
+import { canEdit, movedPath, needsSave, WorkspaceEditor, type OpenEditorBuffer } from "./workspace-editor.js";
+import { EditorConflict, editorNotice } from "./EditorConflict.js";
 
 export interface IndentEditResult {
   readonly replaceStart: number;
@@ -167,19 +169,10 @@ export interface CodeEditorTabProps {
   readonly onOpenInBrowser?: (filePath: string) => void;
 }
 
-interface OpenEditorBuffer {
-  readonly relPath: string;
-  readonly absPath: string;
-  readonly savedContent: string;
-  readonly draftContent: string;
-  readonly isBinary: boolean;
-  readonly truncated: boolean;
-  readonly sizeBytes: number;
-  readonly imageDataUrl?: string;
-  readonly mediaUrl?: string;
-  readonly mediaKind?: "image" | "video";
-  readonly mimeType?: string;
-  readonly selectedLine: number;
+interface ProjectEditorProps extends CodeEditorTabProps {
+  readonly editor: WorkspaceEditor;
+  readonly client: ZenshiDesktopClient;
+  readonly lastHandledNonceRef: React.RefObject<number>;
 }
 
 interface TreeContextMenuState {
@@ -190,10 +183,22 @@ interface TreeContextMenuState {
 }
 
 export function CodeEditorTab(props: CodeEditorTabProps) {
-  const { cwd = ".", client: providedClient, requestedFile, onOpenInBrowser } = props;
+  const { cwd = ".", client = getDesktopClient() } = props;
+  const projects = useMemo(() => new Map<string, WorkspaceEditor>(), [client]);
+  const nonce = useRef(-1);
+  let editor = projects.get(cwd);
+  if (!editor) {
+    editor = new WorkspaceEditor(cwd, client);
+    projects.set(cwd, editor);
+  }
+  // Remount transient tree/menu state only. Drafts and in-flight writes stay with their project.
+  return <ProjectEditor key={cwd} {...props} client={client} editor={editor} lastHandledNonceRef={nonce} />;
+}
+
+function ProjectEditor({ editor, client, requestedFile, onOpenInBrowser, lastHandledNonceRef }: ProjectEditorProps) {
+  const { cwd } = editor;
   const { t, locale } = useI18n();
   const isZh = locale.startsWith("zh");
-  const client = useMemo(() => providedClient ?? getDesktopClient(), [providedClient]);
 
   const [treeOpen, setTreeOpen] = useState(true);
   const [filterQuery, setFilterQuery] = useState("");
@@ -201,16 +206,15 @@ export function CodeEditorTab(props: CodeEditorTabProps) {
   const [expandedDirs, setExpandedDirs] = useState<ReadonlySet<string>>(() => new Set([""]));
   const [searchHits, setSearchHits] = useState<readonly { readonly relPath: string; readonly label: string }[]>([]);
 
-  const [buffers, setBuffers] = useState<readonly OpenEditorBuffer[]>([]);
-  const [activeRelPath, setActiveRelPath] = useState<string | null>(null);
-  const [editMode, setEditMode] = useState(false);
+  const { buffers, activeId, pendingCloseId, moving, error: loadError } = useSyncExternalStore(
+    editor.subscribe, editor.snapshot, editor.snapshot,
+  );
+  const [editing, setEditMode] = useState(false);
   const [markdownPreview, setMarkdownPreview] = useState(false);
   const [wordWrap, setWordWrap] = useState(false);
-  const [saving, setSaving] = useState(false);
-  const [justSaved, setJustSaved] = useState(false);
+  const [savedId, setSavedId] = useState<number | null>(null);
   const justSavedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const [loadError, setLoadError] = useState<string | null>(null);
-  const [pendingCloseRelPath, setPendingCloseRelPath] = useState<string | null>(null);
+  const setLoadError = (message: string | null) => editor.setError(message);
 
   useEffect(() => {
     return () => {
@@ -239,7 +243,6 @@ export function CodeEditorTab(props: CodeEditorTabProps) {
   const [preferredEditor, setPreferredEditor] = useState<ExternalEditorId>("system");
   const [editorMenuOpen, setEditorMenuOpen] = useState(false);
   const editorMenuRef = useRef<HTMLDivElement | null>(null);
-  const lastHandledNonceRef = useRef<number>(-1);
   const codeScrollRef = useRef<HTMLDivElement | null>(null);
   const editGutterRef = useRef<HTMLDivElement | null>(null);
   const editTextareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -247,11 +250,24 @@ export function CodeEditorTab(props: CodeEditorTabProps) {
   const [textareaWidth, setTextareaWidth] = useState(0);
   const [wrappedLineHeights, setWrappedLineHeights] = useState<readonly number[]>([]);
 
-  const activeBuffer = useMemo(
-    () => buffers.find((b) => b.relPath === activeRelPath) ?? null,
-    [buffers, activeRelPath],
-  );
-  const isDirty = Boolean(activeBuffer && activeBuffer.draftContent !== activeBuffer.savedContent);
+  const activeBuffer = buffers.find((b) => b.id === activeId) ?? null;
+  const activeRelPath = activeBuffer?.relPath;
+  const editable = Boolean(activeBuffer && canEdit(activeBuffer));
+  const editMode = editing && editable;
+  const isDirty = Boolean(activeBuffer && needsSave(activeBuffer));
+  const saving = activeBuffer?.saving || moving;
+  const justSaved = savedId === activeId && savedId !== null;
+  const refreshActive = useCallback(() => {
+    const id = editor.snapshot().activeId;
+    if (id !== null) void editor.refresh(id);
+  }, [editor]);
+
+  useEffect(() => {
+    refreshActive();
+    window.addEventListener("focus", refreshActive);
+    return () => window.removeEventListener("focus", refreshActive);
+  }, [refreshActive]);
+
   const isMarkdownFile = Boolean(
     activeBuffer && /\.(?:md|markdown)$/i.test(activeBuffer.relPath),
   );
@@ -269,9 +285,10 @@ export function CodeEditorTab(props: CodeEditorTabProps) {
   );
 
   const refreshLoadedDirectories = useCallback(async () => {
+    refreshActive();
     const dirs = Array.from(expandedDirs);
     await Promise.all(dirs.map((d) => loadDirectory(d)));
-  }, [expandedDirs, loadDirectory]);
+  }, [expandedDirs, loadDirectory, refreshActive]);
 
   useEffect(() => {
     setTreeByDir({});
@@ -344,71 +361,19 @@ export function CodeEditorTab(props: CodeEditorTabProps) {
   }, [client, cwd, filterQuery]);
 
   const openFile = useCallback(
-    async (relOrAbsPath: string, targetLine = 1) => {
-      const cleanPath = relOrAbsPath.replace(/^@/, "").trim();
-      if (!cleanPath) return;
-      setLoadError(null);
-      try {
-        const doc = await client.invoke("workspace.readFile", {
-          cwd,
-          filePath: cleanPath,
-          allowExternal: true,
-        });
-        if (doc.truncated) {
-          setEditMode(false);
-        }
-        setBuffers((prev) => {
-          const existing = prev.find((b) => b.relPath === doc.relPath);
-          if (existing) {
-            return prev.map((b) =>
-              b.relPath === doc.relPath
-                ? {
-                    ...b,
-                    selectedLine: targetLine > 0 ? targetLine : b.selectedLine,
-                    sizeBytes: doc.sizeBytes,
-                    truncated: doc.truncated,
-                    ...(doc.imageDataUrl ? { imageDataUrl: doc.imageDataUrl } : {}),
-                    ...(doc.mediaUrl ? { mediaUrl: doc.mediaUrl } : {}),
-                    ...(doc.mediaKind ? { mediaKind: doc.mediaKind } : {}),
-                    ...(doc.mimeType ? { mimeType: doc.mimeType } : {}),
-                    ...(b.draftContent === b.savedContent
-                      ? { savedContent: doc.content, draftContent: doc.content }
-                      : {}),
-                  }
-                : b,
-            );
-          }
-          return [
-            ...prev,
-            {
-              relPath: doc.relPath,
-              absPath: doc.absPath,
-              savedContent: doc.content,
-              draftContent: doc.content,
-              isBinary: doc.isBinary,
-              truncated: doc.truncated,
-              sizeBytes: doc.sizeBytes,
-              ...(doc.imageDataUrl ? { imageDataUrl: doc.imageDataUrl } : {}),
-              ...(doc.mediaUrl ? { mediaUrl: doc.mediaUrl } : {}),
-              ...(doc.mediaKind ? { mediaKind: doc.mediaKind } : {}),
-              ...(doc.mimeType ? { mimeType: doc.mimeType } : {}),
-              selectedLine: Math.max(1, targetLine),
-            },
-          ];
-        });
-        setActiveRelPath(doc.relPath);
-      } catch (err) {
-        setLoadError(err instanceof Error ? err.message : String(err));
-      }
+    (relOrAbsPath: string, targetLine = 1) => {
+      const cleanPath = /^(?:[A-Za-z]:[\\/]|[\\/])/.test(relOrAbsPath)
+        ? relOrAbsPath : relOrAbsPath.replace(/^@/, "").trim();
+      return editor.open(cleanPath, targetLine);
     },
-    [client, cwd],
+    [editor],
   );
 
   useEffect(() => {
     if (!requestedFile || requestedFile.nonce === lastHandledNonceRef.current) return;
     lastHandledNonceRef.current = requestedFile.nonce;
     void openFile(requestedFile.path, requestedFile.line ?? 1);
-  }, [requestedFile, openFile]);
+  }, [requestedFile, openFile, lastHandledNonceRef]);
 
   // Auto-scroll highlighted viewer or edit textarea to `selectedLine`
   useEffect(() => {
@@ -429,67 +394,22 @@ export function CodeEditorTab(props: CodeEditorTabProps) {
   }, [activeBuffer?.relPath, activeBuffer?.selectedLine, editMode, markdownPreview]);
 
   const saveBuffer = useCallback(
-    async (targetBuffer: OpenEditorBuffer): Promise<boolean> => {
-      if (targetBuffer.isBinary || targetBuffer.truncated || saving) return false;
-      if (targetBuffer.draftContent === targetBuffer.savedContent) return true;
-      setSaving(true);
-      setLoadError(null);
-      try {
-        await client.invoke("workspace.writeFile", {
-          cwd,
-          filePath: targetBuffer.relPath,
-          content: targetBuffer.draftContent,
-        });
-        setBuffers((prev) =>
-          prev.map((b) =>
-            b.relPath === targetBuffer.relPath ? { ...b, savedContent: b.draftContent } : b,
-          ),
-        );
-        if (justSavedTimerRef.current) clearTimeout(justSavedTimerRef.current);
-        setJustSaved(true);
-        justSavedTimerRef.current = setTimeout(() => {
-          justSavedTimerRef.current = null;
-          setJustSaved(false);
-        }, 1400);
-        return true;
-      } catch (err) {
-        setLoadError(err instanceof Error ? err.message : String(err));
-        return false;
-      } finally {
-        setSaving(false);
-      }
+    async (targetBuffer: OpenEditorBuffer, saveAs?: string) => {
+      if (!needsSave(targetBuffer) && !saveAs) return;
+      const saved = await editor.save(targetBuffer.id, false, saveAs);
+      if (saveAs) await refreshLoadedDirectories();
+      if (!saved) return;
+      if (justSavedTimerRef.current) clearTimeout(justSavedTimerRef.current);
+      setSavedId(targetBuffer.id);
+      justSavedTimerRef.current = setTimeout(() => setSavedId(null), 1400);
     },
-    [client, cwd, saving],
+    [editor, refreshLoadedDirectories],
   );
 
   const handleSave = useCallback(async () => {
     if (!activeBuffer) return;
     await saveBuffer(activeBuffer);
   }, [activeBuffer, saveBuffer]);
-
-  const forceCloseTab = useCallback(
-    (relPath: string): void => {
-      setPendingCloseRelPath(null);
-      setBuffers((prev) => {
-        const next = prev.filter((b) => b.relPath !== relPath);
-        if (activeRelPath === relPath) {
-          setActiveRelPath(next[next.length - 1]?.relPath ?? null);
-        }
-        return next;
-      });
-    },
-    [activeRelPath],
-  );
-
-  const handleCloseTab = (relPath: string): void => {
-    const target = buffers.find((b) => b.relPath === relPath);
-    if (target && target.draftContent !== target.savedContent) {
-      setActiveRelPath(relPath);
-      setPendingCloseRelPath(relPath);
-      return;
-    }
-    forceCloseTab(relPath);
-  };
 
   const handleOpenExternal = async (editorId?: ExternalEditorId): Promise<void> => {
     if (!activeBuffer) return;
@@ -545,18 +465,12 @@ export function CodeEditorTab(props: CodeEditorTabProps) {
     const newRelPath = parentDir ? `${parentDir}/${cleanName}` : cleanName;
     if (newRelPath === oldRelPath) return;
     try {
-      const res = await client.invoke("workspace.renameEntry", {
-        cwd,
-        oldRelPath,
-        newRelPath,
-      });
-      setBuffers((prev) =>
-        prev.map((b) => (b.relPath === oldRelPath ? { ...b, relPath: res.relPath } : b)),
-      );
-      if (activeRelPath === oldRelPath) {
-        setActiveRelPath(res.relPath);
-      }
-      await loadDirectory(parentDir);
+      const renamed = await editor.rename(oldRelPath, newRelPath);
+      if (!renamed) return;
+      const dirs = [...expandedDirs].map((dir) => movedPath(dir, oldRelPath, renamed));
+      setExpandedDirs(new Set(dirs));
+      setTreeByDir({});
+      await Promise.all(dirs.map(loadDirectory));
     } catch (err) {
       setLoadError(err instanceof Error ? err.message : String(err));
     }
@@ -564,16 +478,7 @@ export function CodeEditorTab(props: CodeEditorTabProps) {
 
   const handleDeleteEntry = async (entry: WorkspaceTreeEntry, parentDir: string): Promise<void> => {
     try {
-      await client.invoke("workspace.deleteEntry", { cwd, relPath: entry.relPath });
-      setBuffers((prev) =>
-        prev.filter((b) => b.relPath !== entry.relPath && !b.relPath.startsWith(`${entry.relPath}/`)),
-      );
-      if (
-        activeRelPath &&
-        (activeRelPath === entry.relPath || activeRelPath.startsWith(`${entry.relPath}/`))
-      ) {
-        setActiveRelPath(null);
-      }
+      await editor.remove(entry.relPath);
       await loadDirectory(parentDir);
     } catch (err) {
       setLoadError(err instanceof Error ? err.message : String(err));
@@ -663,13 +568,9 @@ export function CodeEditorTab(props: CodeEditorTabProps) {
         (findMatchCursor + delta + findMatchLines.length) % findMatchLines.length;
       setFindMatchCursor(nextCursor);
       const targetLine = findMatchLines[nextCursor] ?? 1;
-      setBuffers((prev) =>
-        prev.map((b) =>
-          b.relPath === activeBuffer.relPath ? { ...b, selectedLine: targetLine } : b,
-        ),
-      );
+      editor.selectLine(activeBuffer.id, targetLine);
     },
-    [activeBuffer, findMatchCursor, findMatchLines],
+    [activeBuffer, editor, findMatchCursor, findMatchLines],
   );
 
   const renderCreateInputRow = (parentDir: string, depth: number): React.ReactNode => {
@@ -821,9 +722,7 @@ export function CodeEditorTab(props: CodeEditorTabProps) {
         ? t("editor.openInVsCode")
         : t("editor.openExternal");
 
-  const pendingCloseBuffer = pendingCloseRelPath
-    ? buffers.find((b) => b.relPath === pendingCloseRelPath) ?? null
-    : null;
+  const pendingCloseBuffer = buffers.find((b) => b.id === pendingCloseId);
 
   return (
     <div
@@ -861,12 +760,12 @@ export function CodeEditorTab(props: CodeEditorTabProps) {
           </button>
 
           {buffers.map((buf) => {
-            const selected = buf.relPath === activeRelPath;
-            const bufDirty = buf.draftContent !== buf.savedContent;
+            const selected = buf.id === activeId;
+            const bufDirty = needsSave(buf);
             const fileName = buf.relPath.split("/").pop() ?? buf.relPath;
             return (
               <div
-                key={buf.relPath}
+                key={buf.id}
                 className={`inline-flex h-7 shrink-0 items-center rounded-md border text-xs transition-colors duration-150 motion-reduce:transition-none ${
                   selected
                     ? "border-zenshi-border-strong bg-[var(--zenshi-fill-subtle)] text-zenshi-fg"
@@ -875,8 +774,8 @@ export function CodeEditorTab(props: CodeEditorTabProps) {
               >
                 <button
                   type="button"
-                  onClick={() => setActiveRelPath(buf.relPath)}
-                  title={buf.relPath}
+                  onClick={() => editor.activate(buf.id)}
+                  title={buf.absPath}
                   className="inline-flex h-7 max-w-[148px] items-center gap-1.5 pl-2 pr-1 text-left focus-visible:ring-2 focus-visible:ring-[var(--zenshi-focus-ring)]"
                 >
                   <span className="truncate">{fileName}</span>
@@ -889,7 +788,7 @@ export function CodeEditorTab(props: CodeEditorTabProps) {
                 </button>
                 <button
                   type="button"
-                  onClick={() => handleCloseTab(buf.relPath)}
+                  onClick={() => editor.close(buf.id)}
                   aria-label={`${t("editor.closeTab")} ${fileName}`}
                   title={t("editor.closeTab")}
                   className="inline-flex h-7 w-7 items-center justify-center rounded text-zenshi-muted hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg focus-visible:ring-2 focus-visible:ring-[var(--zenshi-focus-ring)]"
@@ -920,19 +819,20 @@ export function CodeEditorTab(props: CodeEditorTabProps) {
                   </button>
                 ) : null}
 
-                {activeBuffer.truncated ? (
+                {!editable ? (
                   <span
-                    title={t("editor.largeFileTitle")}
+                    title={activeBuffer.truncated ? t("editor.largeFileTitle") : editorNotice(activeBuffer.readOnlyReason ?? "readOnly", isZh)}
                     className="inline-flex h-7 items-center rounded-md bg-[var(--zenshi-warning-soft)] px-2 text-[11px] font-medium text-zenshi-warning"
                   >
-                    {t("editor.largeFileBadge")}
+                    {activeBuffer.truncated ? t("editor.largeFileBadge") : (isZh ? "只读" : "Read-only")}
                   </span>
                 ) : (
                   <button
                     type="button"
                     onClick={() => {
                       setMarkdownPreview(false);
-                      setEditMode((v) => !v);
+                      if (!editMode) refreshActive();
+                      setEditMode(!editMode);
                     }}
                     data-testid="editor-mode-toggle"
                     className={`inline-flex h-7 items-center gap-1 rounded-md px-2 text-xs transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none ${
@@ -953,7 +853,7 @@ export function CodeEditorTab(props: CodeEditorTabProps) {
                 {isDirty || justSaved ? (
                   <button
                     type="button"
-                    disabled={!isDirty || saving}
+                    disabled={!isDirty || saving || !editable || activeBuffer.disk !== undefined}
                     onClick={() => {
                       void handleSave();
                     }}
@@ -1090,34 +990,32 @@ export function CodeEditorTab(props: CodeEditorTabProps) {
       {pendingCloseBuffer ? (
         <div
           role="alertdialog"
-          aria-label="Unsaved changes"
+          aria-label={isZh ? "未保存的更改" : "Unsaved changes"}
           className="flex items-center justify-between gap-2 border-b border-zenshi-border bg-[var(--zenshi-warning-soft)] px-3 py-1.5 text-xs"
         >
           <span className="truncate font-medium text-zenshi-fg">
-            {t("editor.unsavedChanges", { path: pendingCloseBuffer.relPath })}
+            {t("editor.unsavedChanges", { path: pendingCloseBuffer.absPath })}
           </span>
           <div className="flex shrink-0 items-center gap-1.5">
             <button
               type="button"
-              onClick={() => {
-                void saveBuffer(pendingCloseBuffer).then((ok) => {
-                  if (ok) forceCloseTab(pendingCloseBuffer.relPath);
-                });
-              }}
-              className="inline-flex h-7 items-center rounded-md bg-zenshi-primary px-2.5 font-medium text-zenshi-primary-fg"
+              disabled={pendingCloseBuffer.saving || moving || pendingCloseBuffer.disk !== undefined}
+              onClick={() => void editor.save(pendingCloseBuffer.id, true)}
+              className="inline-flex h-7 items-center rounded-md bg-zenshi-primary px-2.5 font-medium text-zenshi-primary-fg outline-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--zenshi-focus-ring)] disabled:opacity-50"
             >
               {t("editor.save")}
             </button>
             <button
               type="button"
-              onClick={() => forceCloseTab(pendingCloseBuffer.relPath)}
-              className="inline-flex h-7 items-center rounded-md border border-zenshi-border bg-zenshi-card px-2.5 text-zenshi-danger"
+              disabled={pendingCloseBuffer.saving}
+              onClick={() => editor.close(pendingCloseBuffer.id, true)}
+              className="inline-flex h-7 items-center rounded-md border border-zenshi-border bg-zenshi-card px-2.5 text-zenshi-danger outline-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--zenshi-focus-ring)] disabled:opacity-50"
             >
               {t("editor.discard")}
             </button>
             <button
               type="button"
-              onClick={() => setPendingCloseRelPath(null)}
+              onClick={() => editor.cancelClose()}
               className="inline-flex h-7 items-center rounded-md border border-zenshi-border bg-zenshi-card px-2 text-zenshi-muted"
             >
               {t("common.cancel")}
@@ -1304,7 +1202,7 @@ export function CodeEditorTab(props: CodeEditorTabProps) {
         <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
           {loadError ? (
             <div className="flex items-center justify-between border-b border-zenshi-border bg-[var(--zenshi-fill-subtle)] px-3 py-1.5 text-xs text-zenshi-danger">
-              <span className="truncate">{loadError}</span>
+              <span className="truncate" title={editorNotice(loadError, isZh)}>{editorNotice(loadError, isZh)}</span>
               <button
                 type="button"
                 onClick={() => setLoadError(null)}
@@ -1316,6 +1214,19 @@ export function CodeEditorTab(props: CodeEditorTabProps) {
             </div>
           ) : null}
 
+          {activeBuffer?.disk !== undefined ? (
+            <EditorConflict
+              key={activeBuffer.id}
+              buffer={activeBuffer}
+              onRefresh={(discard) => void editor.refresh(activeBuffer.id, discard)}
+              onSaveAs={(path) => void saveBuffer(activeBuffer, path)}
+            />
+          ) : null}
+          {activeBuffer?.readOnlyReason && !activeBuffer.isBinary && !activeBuffer.truncated ? (
+            <div role="status" className="border-b border-zenshi-border px-3 py-1.5 text-xs text-zenshi-muted">
+              {editorNotice(activeBuffer.readOnlyReason, isZh)}
+            </div>
+          ) : null}
           {!activeBuffer ? (
             <div className="flex flex-1 flex-col items-center justify-center gap-2 px-6 text-center">
               <FileText className="h-5 w-5 text-zenshi-muted" aria-hidden="true" />
@@ -1413,6 +1324,7 @@ export function CodeEditorTab(props: CodeEditorTabProps) {
                     ))}
                   </div>
                   <textarea
+                    key={activeBuffer.id}
                     ref={editTextareaRef}
                     value={activeBuffer.draftContent}
                     aria-label={activeBuffer.relPath}
@@ -1425,14 +1337,7 @@ export function CodeEditorTab(props: CodeEditorTabProps) {
                       }
                     }}
                     onChange={(ev) => {
-                      const nextText = ev.target.value;
-                      setBuffers((prev) =>
-                        prev.map((b) =>
-                          b.relPath === activeBuffer.relPath
-                            ? { ...b, draftContent: nextText }
-                            : b,
-                        ),
-                      );
+                      editor.edit(activeBuffer.id, ev.target.value);
                     }}
                     onKeyDown={(ev) => {
                       if (ev.key === "Tab") {
@@ -1447,14 +1352,7 @@ export function CodeEditorTab(props: CodeEditorTabProps) {
                         if (!edit) return;
                         const usedExecCommand = applyUndoSafeTextareaEdit(ta, edit);
                         if (!usedExecCommand) {
-                          const syncedText = ta.value;
-                          setBuffers((prev) =>
-                            prev.map((b) =>
-                              b.relPath === activeBuffer.relPath
-                                ? { ...b, draftContent: syncedText }
-                                : b,
-                            ),
-                          );
+                          editor.edit(activeBuffer.id, ta.value);
                         }
                       }
                     }}
@@ -1483,7 +1381,8 @@ export function CodeEditorTab(props: CodeEditorTabProps) {
                   ref={codeScrollRef}
                   data-testid="editor-highlighted-view"
                   onDoubleClick={() => {
-                    if (!activeBuffer.truncated) {
+                    if (editable) {
+                      refreshActive();
                       setEditMode(true);
                     }
                   }}
@@ -1501,15 +1400,7 @@ export function CodeEditorTab(props: CodeEditorTabProps) {
                       <div
                         key={lineNo}
                         data-line={lineNo}
-                        onClick={() =>
-                          setBuffers((prev) =>
-                            prev.map((b) =>
-                              b.relPath === activeBuffer.relPath
-                                ? { ...b, selectedLine: lineNo }
-                                : b,
-                            ),
-                          )
-                        }
+                        onClick={() => editor.selectLine(activeBuffer.id, lineNo)}
                         className={`flex min-w-fit px-2 ${
                           isActiveLine
                             ? "bg-[var(--zenshi-fill-muted)]"

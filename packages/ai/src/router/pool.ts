@@ -7,6 +7,7 @@
 
 import type { GenerationRequest } from "../ir.js";
 import { DispatchScheduler } from "./dispatch.js";
+import { keyAllowsModel, resolveWireModel } from "./key-model-access.js";
 import { StrategyPlanner } from "./strategies.js";
 import type { QuotaWindowTelemetry } from "./subscription-auth.js";
 import type {
@@ -20,6 +21,8 @@ import type {
   PoolHealthSnapshot,
   RoutingGroup,
 } from "./types.js";
+
+export { resolveWireModel } from "./key-model-access.js";
 
 const MAX_EXPLICIT_RETRY_AFTER_MS = 24 * 3_600_000; // 24 hours
 
@@ -64,6 +67,8 @@ export interface SuccessRecordMetrics {
 }
 
 export interface ResolveGroupContext {
+  /** Inspect configured members for diagnostics without ranking or advancing nested groups. */
+  readonly unranked?: boolean;
   readonly request?: GenerationRequest;
   readonly planner?: StrategyPlanner;
   readonly mutateState?: boolean;
@@ -105,22 +110,22 @@ interface MutableEndpointState {
 }
 
 /**
- * Return the deduplicated ordered API key list for an endpoint, merging `apiKey`
- * and `apiKeys` while filtering empty strings.
+ * Return eligible keys in account order. Legacy strings are only used without a structured pool.
  */
 export function getEndpointApiKeys(endpoint: ModelEndpoint): readonly string[] {
   const result: string[] = [];
   const seen = new Set<string>();
-  const addKey = (raw: string | undefined): void => {
+  const model = resolveWireModel(endpoint);
+  const addKey = (raw: string | undefined, entry?: ApiKeyEntry): void => {
     if (!raw) return;
     const trimmed = raw.trim();
     if (!trimmed || seen.has(trimmed)) return;
     seen.add(trimmed);
-    result.push(trimmed);
+    if (!entry || keyAllowsModel(entry, model)) result.push(trimmed);
   };
 
-  if (endpoint.apiKeyEntries?.length) {
-    for (const entry of endpoint.apiKeyEntries) addKey(entry.key);
+  if (endpoint.apiKeyEntries) {
+    for (const entry of endpoint.apiKeyEntries) addKey(entry.key, entry);
     return result;
   }
   addKey(endpoint.apiKey);
@@ -132,17 +137,9 @@ export function getEndpointApiKeys(endpoint: ModelEndpoint): readonly string[] {
   return result;
 }
 
-/**
- * Resolve the outbound wire model identifier sent to the upstream provider.
- * Supports exact overrides (`wireModel: "deepseek-chat"`) and `*` wildcard
- * templates (`wireModel: "accounts/fireworks/models/*"` -> replaces `*` with `endpoint.model`).
- */
-export function resolveWireModel(endpoint: ModelEndpoint): string {
-  const raw = endpoint.wireModel?.trim();
-  if (!raw) {
-    return endpoint.model;
-  }
-  return raw.includes("*") ? raw.replace(/\*/g, endpoint.model) : raw;
+/** Keyless transports are valid only when no account pool was configured. */
+export function hasModelAccess(endpoint: ModelEndpoint): boolean {
+  return !endpoint.apiKeyEntries || getEndpointApiKeys(endpoint).length > 0;
 }
 
 /**
@@ -380,6 +377,7 @@ export class AccountPool {
       }
       // resolveGroupEndpoints adds the child after checking its ancestors.
       const nextVisited = new Set(visited);
+      if (context?.unranked) return this.resolveGroupEndpoints(childGroup.id, nextVisited, context);
       const planner = context?.planner ?? this.internalPlanner;
       const now = context?.now ?? this.clock();
       const synthReq: GenerationRequest = context?.request ?? {
@@ -471,7 +469,7 @@ export class AccountPool {
     });
 
     for (const ep of resolved) {
-      if (ep.enabled === false) {
+      if (ep.enabled === false || !hasModelAccess(ep)) {
         continue;
       }
       if (this.isEndpointCoolingDown(ep, now)) {
@@ -493,7 +491,7 @@ export class AccountPool {
     if (!ep || ep.enabled === false) {
       return false;
     }
-    return !this.isEndpointCoolingDown(ep, now);
+    return hasModelAccess(ep) && !this.isEndpointCoolingDown(ep, now);
   }
 
   private keyCooldown(ep: ModelEndpoint, key: string, state: MutableEndpointState): number {
@@ -509,7 +507,7 @@ export class AccountPool {
     pinned?: string,
   ): Array<{ apiKey?: string; entry?: ApiKeyEntry; availableAt?: number }> {
     const keys = getEndpointApiKeys(ep);
-    if (!keys.length) return ep.apiKeyEntries?.length || pinned ? [] : [{}];
+    if (!keys.length) return ep.apiKeyEntries || pinned ? [] : [{}];
     const state = this.getOrCreateState(ep.id, now);
     const start = ep.keySelectionMode === "sticky-primary" ? 0 : state.nextKeySlot % keys.length;
     const accounts = new Map<string, ApiKeyEntry>();
@@ -951,7 +949,10 @@ export class AccountPool {
     state.errorStreak = 0;
     state.cooldownUntil = 0;
     state.quotaExhaustedUntil = 0;
-    for (const entry of this.endpoints.get(endpointId)?.apiKeyEntries ?? []) {
+    const endpoint = this.endpoints.get(endpointId);
+    const model = endpoint && resolveWireModel(endpoint);
+    for (const entry of endpoint?.apiKeyEntries ?? []) {
+      if (model === undefined || !keyAllowsModel(entry, model)) continue;
       this.scheduler.setKeyHealth(entry.id, this.clock(), 0);
       this.emitKeyActivity(endpointId, entry);
     }
@@ -1206,7 +1207,14 @@ export class AccountPool {
           const rawKey = persistedKs.keyId
             ? ep.apiKeyEntries?.find((entry) => entry.id === persistedKs.keyId)?.key.trim()
             : keys[idx];
-          if (!rawKey) continue;
+          if (!rawKey || !keys.includes(rawKey)) {
+            // A cooldown derived from a former account must not gate its replacement.
+            if (persistedKs.keyId && ep.apiKeyEntries && persistedKs.cooldownUntil === state.cooldownUntil) {
+              state.cooldownUntil = 0;
+              state.quotaExhaustedUntil = 0;
+            }
+            continue;
+          }
           const until = persistedKs.cooldownUntil > now ? persistedKs.cooldownUntil : 0;
           const qUntil =
             persistedKs.quotaExhaustedUntil && persistedKs.quotaExhaustedUntil > now
@@ -1248,7 +1256,7 @@ export class AccountPool {
 
     const effectiveCooldown = this.effectiveCooldownUntil(ep, now);
     let status: EndpointHealthStatus;
-    if (ep.enabled === false) {
+    if (ep.enabled === false || (ep.apiKeyEntries && !keys.length)) {
       status = "disabled";
     } else if (now < effectiveCooldown) {
       status = "cooldown";
@@ -1288,7 +1296,7 @@ export class AccountPool {
       ...(ep.dailyBudgetUsd !== undefined || ep.monthlyBudgetUsd !== undefined
         ? { budgetExhausted }
         : {}),
-      ...(keys.length > 0
+      ...(keys.length > 0 || ep.apiKeyEntries
         ? { healthyKeyCount: status === "cooldown" ? 0 : healthyKeyCount, totalKeyCount: keys.length }
         : {}),
       ...(state.lastErrorCode !== undefined ? { lastErrorCode: state.lastErrorCode } : {}),
@@ -1372,7 +1380,7 @@ export class AccountPool {
     pinned?: string,
   ): Promise<{ apiKey?: string; entry?: ApiKeyEntry; release: () => void } | null> {
     const ep = this.endpoints.get(endpointId);
-    if (!ep) return null;
+    if (!ep || !hasModelAccess(ep)) return null;
     const lease = await this.scheduler.acquire(
       ep,
       (now) => this.keyChoices(ep, now, excluded, pinned),

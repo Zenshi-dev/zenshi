@@ -1,4 +1,5 @@
 import type { ModelEndpointConfig, ProviderConnectionSettings } from "./contracts.js";
+export { keyAllowsModel, noEligibleKeyMessage, resolveWireModel } from "../../../ai/src/router/key-model-access.js";
 
 export type ProviderDefaults = ProviderConnectionSettings &
   Pick<ModelEndpointConfig, "authMode" | "keySelectionMode" | "providerMaxConcurrency">;

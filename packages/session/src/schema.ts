@@ -169,6 +169,8 @@ export interface MessageEntry extends SessionEntryBase {
   readonly kind: "message";
   readonly role: MessageRole;
   readonly content: readonly MessageContentPart[];
+  /** IDs consumed together by this user message, for idempotent queue replay. */
+  readonly queuedTurnIds?: readonly string[];
   readonly toolCalls?: readonly ToolCallRecord[];
   readonly toolCallId?: string;
   readonly toolName?: string;

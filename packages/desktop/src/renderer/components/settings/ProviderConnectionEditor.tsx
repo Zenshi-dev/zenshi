@@ -2,7 +2,7 @@ import React, { useState } from "react";
 import { ChevronDown, ChevronRight, Plus, X } from "lucide-react";
 import type { ModelEndpointConfig, ProviderKeyEntry } from "../../../shared/contracts.js";
 import { useI18n } from "../../lib/i18n.js";
-import { modelOverride, putHeader, type ConnectionPatch, type ProviderDefaults } from "./provider-connection.js";
+import { modelOverride, putHeader, toggleAllowedModel, type KeyConnectionPatch, type ProviderDefaults } from "./provider-connection.js";
 
 const fieldClass = "h-8 w-full min-w-0 rounded-md border border-zenshi-border-strong bg-zenshi-card px-2 font-mono text-xs tabular-nums text-zenshi-fg";
 const focusClass = "outline-none focus-visible:ring-1 focus-visible:ring-[var(--zenshi-focus-ring)]";
@@ -71,15 +71,66 @@ export function ModelConcurrencyInput({ endpoint, defaults, onCommit }: {
   );
 }
 
-export function ProviderConnectionEditor({ defaults, entry, dialect, onPatch }: {
+export function AllowedModelOptions({ models, allowed, onChange }: {
+  models: readonly string[];
+  allowed?: readonly string[];
+  onChange: (ids: readonly string[] | undefined) => void;
+}) {
+  const zh = useI18n().locale.startsWith("zh");
+  const [query, setQuery] = useState("");
+  const ids = [...new Set([...models, ...(allowed ?? [])])];
+  const selected = new Set(allowed ?? models);
+  const filter = ids.length > 8 ? query.trim().toLowerCase() : "";
+  const visible = ids.filter((id) => id.toLowerCase().includes(filter));
+  const checkClass = `h-3.5 w-3.5 shrink-0 accent-[var(--zenshi-primary)] ${focusClass}`;
+  return (
+    <fieldset className="w-full min-w-0 basis-full space-y-1.5 border-t border-zenshi-border pt-2 text-xs text-zenshi-fg-secondary">
+      <legend className="sr-only">{zh ? "允许的模型" : "Allowed models"}</legend>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <label className="flex min-h-6 cursor-pointer items-center gap-2 font-medium text-zenshi-fg">
+          <input type="checkbox" className={checkClass} checked={allowed === undefined}
+            onChange={(event) => onChange(event.currentTarget.checked ? undefined : [...models])} />
+          {zh ? "全部模型（含后续新增）" : "All models, including future models"}
+        </label>
+        <button type="button" disabled={allowed?.length === 0} onClick={() => onChange([])}
+          className={`h-6 rounded px-1 text-zenshi-muted hover:text-zenshi-fg disabled:opacity-45 ${focusClass}`}>
+          {zh ? "清空" : "Clear"}
+        </button>
+      </div>
+      {ids.length > 8 ? (
+        <input type="search" aria-label={zh ? "搜索模型" : "Search models"} placeholder={zh ? "搜索模型" : "Search models"}
+          value={query} onChange={(event) => setQuery(event.currentTarget.value)} className={`${fieldClass} ${focusClass}`} />
+      ) : null}
+      <div className="max-h-44 overflow-y-auto">
+        {visible.map((id) => (
+          <label key={id} className="flex min-h-7 cursor-pointer items-center gap-2 rounded px-1 hover:bg-[var(--zenshi-hover)]">
+            <input type="checkbox" className={checkClass} checked={selected.has(id)}
+              onChange={() => onChange(toggleAllowedModel(models, allowed, id))} />
+            <span className="truncate font-mono" title={id}>{id}</span>
+          </label>
+        ))}
+        {!visible.length && filter ? <span className="text-zenshi-muted">{zh ? "没有匹配的模型" : "No matching models"}</span> : null}
+      </div>
+    </fieldset>
+  );
+}
+
+export function ProviderConnectionEditor({ defaults, entry, models = [], dialect, onPatch }: {
   defaults: ProviderDefaults;
   entry?: ProviderKeyEntry;
+  models?: readonly string[];
   dialect: ModelEndpointConfig["dialect"];
-  onPatch: (patch: ConnectionPatch) => void;
+  onPatch: (patch: KeyConnectionPatch) => void;
 }) {
   const { t, locale } = useI18n();
   const zh = locale.startsWith("zh");
-  const [open, setOpen] = useState(false);
+  const [panel, setPanel] = useState<"connection" | "models">();
+  const open = panel === "connection";
+  const modelsOpen = panel === "models";
+  const ModelArrow = modelsOpen ? ChevronDown : ChevronRight;
+  const allowed = entry?.allowedModels;
+  const summary = allowed === undefined ? (zh ? "全部" : "All")
+    : allowed.length === 0 ? (zh ? "无" : "None") : (zh ? `已选 ${allowed.length}` : `${allowed.length} selected`);
   const [name, setName] = useState("");
   const [value, setValue] = useState("");
   const current = entry ?? defaults;
@@ -104,11 +155,19 @@ export function ProviderConnectionEditor({ defaults, entry, dialect, onPatch }: 
   const Arrow = open ? ChevronDown : ChevronRight;
   return (
     <>
+      {entry ? (
+        <button type="button" data-testid="key-allowed-models" aria-expanded={modelsOpen}
+          onClick={() => setPanel(modelsOpen ? undefined : "models")}
+          className={`inline-flex h-6 items-center gap-1 rounded text-[11px] font-medium text-zenshi-muted hover:text-zenshi-fg ${focusClass}`}>
+          <ModelArrow className="h-3.5 w-3.5" aria-hidden="true" />
+          <span className={allowed === undefined ? "" : "text-zenshi-fg"}>{zh ? "允许的模型" : "Allowed models"} · {summary}</span>
+        </button>
+      ) : null}
       <button
         type="button"
         data-testid={entry ? "key-advanced-conn" : "provider-advanced-conn"}
         aria-expanded={open}
-        onClick={() => setOpen(!open)}
+        onClick={() => setPanel(open ? undefined : "connection")}
         className={`inline-flex h-6 items-center gap-1 rounded text-[11px] font-medium text-zenshi-muted hover:text-zenshi-fg ${focusClass}`}
       >
         <Arrow className="h-3.5 w-3.5" aria-hidden="true" />
@@ -118,6 +177,9 @@ export function ProviderConnectionEditor({ defaults, entry, dialect, onPatch }: 
           </span>
         ) : t("settings.models.advancedConn")}
       </button>
+      {entry && modelsOpen ? (
+        <AllowedModelOptions models={models} allowed={allowed} onChange={(allowedModels) => onPatch({ allowedModels })} />
+      ) : null}
       {open ? (
         <div className="w-full basis-full space-y-2.5 border-t border-zenshi-border pt-2.5 text-[11px] text-zenshi-fg-secondary">
           <p className="text-zenshi-muted">

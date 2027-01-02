@@ -32,7 +32,9 @@ import {
   type ResponsesPersistentRejectKind,
 } from "../translators/openai-responses.js";
 import { isRecord, UPSTREAM_GRAMMAR_FAULT_RE } from "../translators/types.js";
+import { noEligibleKeyMessage } from "./key-model-access.js";
 import {
+  hasModelAccess,
   parseRetryAfterMs,
   resolveWireModel,
   type AccountPool,
@@ -681,7 +683,7 @@ export async function* executeWithFailover(
     groupId,
     strategy,
     selectionReason,
-    candidates,
+    candidates: planned,
     request,
     pool,
     telemetry,
@@ -717,10 +719,12 @@ export async function* executeWithFailover(
     return;
   }
 
-  const distinctAttempts = Math.min(
-    candidates.length,
-    Math.max(1, options.maxAttempts ?? candidates.length),
-  );
+  const candidates = planned.filter(hasModelAccess);
+  // Direct callers may supply a candidate list without a SmartRouter plan.
+  // Constrain the shared list used for admission, compaction and retry rounds.
+  const distinctAttempts = pool.findGroupByReference(groupId)?.enableFailover === false
+    ? 1
+    : Math.min(candidates.length, Math.max(1, options.maxAttempts ?? candidates.length));
   // Summaries can fall back locally. Only visit candidates authorized by the
   // planner, without replaying the chat retry policy or recursively compacting.
   const compacting = request.metadata?.["isCompaction"] === "true" || request.metadata?.["purpose"] === "compaction";
@@ -745,11 +749,15 @@ export async function* executeWithFailover(
       : undefined;
 
   if (candidates.length === 0) {
-    const message = `No available endpoints for route "${groupId}"`;
+    const members = planned.length ? planned : pool.resolveGroupEndpoints(groupId, new Set(), { request, unranked: true })
+      .filter((ep) => ep.enabled !== false);
+    const blocked = members.length > 0 && members.every((ep) => !hasModelAccess(ep));
+    const message = blocked ? noEligibleKeyMessage(resolveWireModel(members[0]!))
+      : `No available endpoints for route "${groupId}"`;
     telemetry.emit("route:error", { reqId, error: message, timestamp: pool.now() });
     yield {
       type: "error",
-      error: { code: "NO_ENDPOINTS", message, retryable: false },
+      error: { code: blocked ? "NO_ELIGIBLE_KEY" : "NO_ENDPOINTS", message, retryable: false },
     };
     return;
   }

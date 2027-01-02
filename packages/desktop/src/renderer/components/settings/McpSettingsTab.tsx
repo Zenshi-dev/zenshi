@@ -20,6 +20,7 @@ import type {
 } from "../../../shared/contracts.js";
 import type { ZenshiDesktopClient } from "../../lib/client.js";
 import { useI18n } from "../../lib/i18n.js";
+import { mcpTestSummary, useMcpTest } from "../../lib/mcp-test.js";
 
 export interface McpSettingsTabProps {
   readonly client?: ZenshiDesktopClient;
@@ -44,13 +45,16 @@ interface McpEditorState {
   readonly envText: string;
   readonly rawJson: string;
   readonly scope: "global" | "workspace";
+  readonly startupTimeoutMs: string;
+  readonly toolTimeoutMs: string;
+  readonly serverCwd?: string;
+  readonly editProjectConfig?: boolean;
 }
 
 function getServerScope(item: PluginCatalogItem): "global" | "project" {
   if (
     item.author === "workspace" ||
-    item.id.includes("workspace") ||
-    (item.path ? /[\\/]\.zenshi[\\/]mcp\.json$/i.test(item.path) : false)
+    (item.path ? /[\\/](?:\.zenshi[\\/]mcp|mcp_config)\.json$/i.test(item.path) : false)
   ) {
     return "project";
   }
@@ -61,7 +65,7 @@ function getServerTransport(
   item: PluginCatalogItem,
   spec?: Readonly<Record<string, unknown>>,
 ): "http" | "stdio" {
-  if (spec && typeof spec["url"] === "string" && spec["url"].trim()) {
+  if (spec && (spec["url"] || spec["serverUrl"])) {
     return "http";
   }
   if (/streamable\s*http|https?:\/\//i.test(item.description)) {
@@ -74,40 +78,34 @@ function getServerDisplayName(item: PluginCatalogItem): string {
   return item.name.replace(/^MCP:\s*/i, "").trim() || item.name;
 }
 
-function getServerEndpointPreview(
-  item: PluginCatalogItem,
-  spec?: Readonly<Record<string, unknown>>,
-): string {
-  if (spec) {
-    if (typeof spec["url"] === "string" && spec["url"].trim()) {
-      return spec["url"].trim();
-    }
-    if (typeof spec["command"] === "string" && spec["command"].trim()) {
-      const args = Array.isArray(spec["args"])
-        ? (spec["args"] as unknown[]).map((v) => String(v)).join(" ")
-        : "";
-      return args ? `${spec["command"].trim()} ${args}` : spec["command"].trim();
-    }
-  }
+function getServerEndpointPreview(item: PluginCatalogItem): string {
   const parenMatch = /\(([^)]+)\)/.exec(item.description);
-  if (parenMatch?.[1]) return parenMatch[1];
-  return item.description;
+  const preview = parenMatch?.[1] ?? item.description;
+  if (/^https?:/i.test(preview)) {
+    try {
+      const url = new URL(preview);
+      return `${url.origin}${url.pathname}`;
+    } catch { return "Streamable HTTP MCP"; }
+  }
+  return preview;
 }
 
 function parseKeyValueOrJsonMap(
   raw: string,
   separator: ":" | "=",
+  zh: boolean,
 ): Record<string, string> | undefined {
+  const invalid = () => new Error(zh ? "请填写有效的键值对" : "Enter valid string key-value pairs");
   const trimmed = raw.trim();
   if (!trimmed) return undefined;
   if (trimmed.startsWith("{")) {
-    const parsed = JSON.parse(trimmed) as unknown;
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      throw new Error("Expected a JSON object of string key-value pairs.");
-    }
+    let parsed: unknown;
+    try { parsed = JSON.parse(trimmed); } catch { throw invalid(); }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw invalid();
     const out: Record<string, string> = {};
     for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
-      if (k.trim()) out[k.trim()] = String(v ?? "");
+      if (!k.trim() || typeof v !== "string") throw invalid();
+      out[k.trim()] = v;
     }
     return Object.keys(out).length > 0 ? out : undefined;
   }
@@ -116,7 +114,7 @@ function parseKeyValueOrJsonMap(
     const clean = line.trim();
     if (!clean) continue;
     const idx = clean.indexOf(separator);
-    if (idx <= 0) continue;
+    if (idx <= 0) throw invalid();
     const key = clean.slice(0, idx).trim();
     const val = clean.slice(idx + 1).trim();
     if (key) out[key] = val;
@@ -145,9 +143,7 @@ export function McpSettingsTab({
   const [testResultsById, setTestResultsById] = useState<
     Readonly<Record<string, McpConnectionTestResult>>
   >({});
-  const [specsById, setSpecsById] = useState<
-    Readonly<Record<string, Readonly<Record<string, unknown>>>>
-  >({});
+  const cardProbe = useMcpTest(client, activeCwd);
   const [expandedToolsId, setExpandedToolsId] = useState<string | null>(null);
 
   const [editor, setEditor] = useState<McpEditorState>({
@@ -161,11 +157,14 @@ export function McpSettingsTab({
     argsText: "",
     envText: "",
     rawJson: "",
+    startupTimeoutMs: "",
+    toolTimeoutMs: "",
     scope: "global",
   });
   const [editorError, setEditorError] = useState<string | null>(null);
   const [editorSaving, setEditorSaving] = useState(false);
-  const [editorTesting, setEditorTesting] = useState(false);
+  const editorProbe = useMcpTest(client, editor.open ? activeCwd ?? "global" : undefined);
+  const [trusted, setTrusted] = useState(false);
   const [editorTestResult, setEditorTestResult] =
     useState<McpConnectionTestResult | null>(null);
 
@@ -173,16 +172,18 @@ export function McpSettingsTab({
     if (!client) return;
     setLoading(true);
     try {
-      const list = await client.invoke("plugins.list", {});
+      const list = await client.invoke("plugins.list", { cwd: activeCwd });
       setServers(list.filter((item) => item.category === "mcp"));
     } catch {
       // Keep existing list on offline preview failures
     } finally {
       setLoading(false);
     }
-  }, [client]);
+  }, [client, activeCwd]);
 
   useEffect(() => {
+    setTestResultsById({});
+    setTestingId(null);
     void refreshServers();
   }, [refreshServers]);
 
@@ -208,13 +209,12 @@ export function McpSettingsTab({
       const scope = getServerScope(srv);
       if (scopeFilter !== "all" && scope !== scopeFilter) return false;
       if (!q) return true;
-      const spec = specsById[srv.id];
-      const preview = getServerEndpointPreview(srv, spec);
+      const preview = getServerEndpointPreview(srv);
       return `${srv.name} ${srv.description} ${preview} ${scope}`
         .toLowerCase()
         .includes(q);
     });
-  }, [scopeFilter, search, servers, specsById]);
+  }, [scopeFilter, search, servers]);
 
   const handleOpenMcpJson = async () => {
     if (!client) {
@@ -256,6 +256,7 @@ export function McpSettingsTab({
       const updated = await client.invoke("plugins.toggle", {
         id: item.id,
         enabled: !item.enabled,
+        cwd: activeCwd,
       });
       setServers((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
       onNotify?.(
@@ -273,40 +274,16 @@ export function McpSettingsTab({
   };
 
   const handleTestServer = async (item: PluginCatalogItem) => {
-    if (!client || testingId === item.id) return;
+    if (!client) return;
+    if (testingId === item.id) {
+      cardProbe.cancel();
+      setTestingId(null);
+      return;
+    }
     setTestingId(item.id);
-    try {
-      const res = await client.invoke("mcp.testServer", {
-        pluginId: item.id,
-        ...(activeCwd ? { cwd: activeCwd } : {}),
-      });
-      setTestResultsById((prev) => ({ ...prev, [item.id]: res }));
-      if (res.ok) {
-        onNotify?.(
-          isZh
-            ? `${res.serverName} 连接成功（发现 ${res.tools.length} 个工具）`
-            : `${res.serverName} connected (${res.tools.length} tools)`,
-        );
-      } else {
-        onNotify?.(
-          isZh
-            ? `${getServerDisplayName(item)} 测试失败：${res.error ?? "未知错误"}`
-            : `${getServerDisplayName(item)} failed: ${res.error ?? "Unknown error"}`,
-        );
-      }
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      setTestResultsById((prev) => ({
-        ...prev,
-        [item.id]: {
-          ok: false,
-          serverName: getServerDisplayName(item),
-          latencyMs: 0,
-          tools: [],
-          error: msg,
-        },
-      }));
-    } finally {
+    const result = await cardProbe.run({ pluginId: item.id, cwd: activeCwd, trusted: true });
+    if (result) {
+      setTestResultsById((prev) => ({ ...prev, [item.id]: result }));
       setTestingId(null);
     }
   };
@@ -315,8 +292,9 @@ export function McpSettingsTab({
     if (!client) return;
     setBusyId(item.id);
     try {
-      await client.invoke("plugins.uninstall", { id: item.id });
-      setServers((prev) => prev.filter((s) => s.id !== item.id));
+      await client.invoke("plugins.uninstall", { id: item.id, cwd: activeCwd });
+      await refreshServers();
+      setTestResultsById((current) => Object.fromEntries(Object.entries(current).filter(([id]) => id !== item.id)));
       onNotify?.(
         isZh
           ? `已删除 MCP 服务器 ${getServerDisplayName(item)}`
@@ -327,7 +305,14 @@ export function McpSettingsTab({
     }
   };
 
+  const closeEditor = () => {
+    editorProbe.cancel();
+    setTrusted(false);
+    setEditor((prev) => ({ ...prev, open: false, rawJson: "", headersText: "", envText: "", argsText: "", url: "" }));
+  };
+
   const handleOpenCreate = () => {
+    setTrusted(false);
     setEditorError(null);
     setEditorTestResult(null);
     setEditor({
@@ -341,25 +326,26 @@ export function McpSettingsTab({
       argsText: "",
       envText: "",
       rawJson: "",
+      startupTimeoutMs: "",
+      toolTimeoutMs: "",
       scope: "global",
     });
   };
 
   const handleOpenEdit = async (item: PluginCatalogItem) => {
+    setTrusted(false);
     setEditorError(null);
     setEditorTestResult(null);
-    let spec: Readonly<Record<string, unknown>> | undefined = specsById[item.id];
+    let spec: Readonly<Record<string, unknown>> | undefined;
     let serverName = getServerDisplayName(item);
-    if (client && !spec) {
+    if (client) {
       try {
         const snap = await client.invoke("plugins.readExtensionSource", {
           id: item.id,
+          forMcpEdit: true,
           ...(activeCwd ? { cwd: activeCwd } : {}),
         });
-        if (snap.mcpServerSpec) {
-          spec = snap.mcpServerSpec;
-          setSpecsById((prev) => ({ ...prev, [item.id]: snap.mcpServerSpec! }));
-        }
+        if (snap.mcpServerSpec) spec = snap.mcpServerSpec;
         if (snap.mcpServerName) serverName = snap.mcpServerName;
       } catch {
         // Fallback to card metadata
@@ -375,24 +361,23 @@ export function McpSettingsTab({
       spec && typeof spec["env"] === "object" && spec["env"] !== null
         ? (spec["env"] as Record<string, unknown>)
         : undefined;
-    const argsList = Array.isArray(spec?.["args"])
-      ? (spec!["args"] as unknown[]).map((v) => String(v)).join(" ")
-      : "";
+    const argsList = Array.isArray(spec?.["args"]) ? JSON.stringify(spec["args"]) : "";
+    const url = spec?.["url"] || spec?.["serverUrl"];
 
     setEditor({
       open: true,
       mode: "edit",
+      editProjectConfig: Boolean(item.path && /[\\/]mcp_config\.json$/i.test(item.path)),
       inputMode: transport,
       name: serverName,
-      url: typeof spec?.["url"] === "string" ? spec["url"] : "",
+      url: typeof url === "string" ? url : "",
+      startupTimeoutMs: String(spec?.["startupTimeoutMs"] ?? spec?.["timeoutMs"] ?? ""),
+      toolTimeoutMs: String(spec?.["toolTimeoutMs"] ?? spec?.["timeoutMs"] ?? ""),
+      serverCwd: typeof spec?.["cwd"] === "string" ? spec["cwd"] : undefined,
       headersText: headersObj ? JSON.stringify(headersObj, null, 2) : "",
       command: typeof spec?.["command"] === "string" ? spec["command"] : "npx",
       argsText: argsList,
-      envText: envObj
-        ? Object.entries(envObj)
-            .map(([k, v]) => `${k}=${String(v ?? "")}`)
-            .join("\n")
-        : "",
+      envText: envObj ? JSON.stringify(envObj, null, 2) : "",
       rawJson: spec
         ? JSON.stringify({ mcpServers: { [serverName]: spec } }, null, 2)
         : "",
@@ -401,7 +386,8 @@ export function McpSettingsTab({
   };
 
   const buildSavePayload = () => {
-    const cwdParam = editor.scope === "workspace" && activeCwd ? { cwd: activeCwd } : {};
+    if (!trusted) throw new Error(isZh ? "请先确认信任此服务器" : "Confirm that you trust this server");
+    const cwdParam = { cwd: activeCwd, trusted, editProjectConfig: editor.editProjectConfig };
     if (editor.inputMode === "json") {
       if (!editor.rawJson.trim()) {
         throw new Error(
@@ -416,6 +402,13 @@ export function McpSettingsTab({
         ...cwdParam,
       };
     }
+    const timeouts = {
+      ...(editor.startupTimeoutMs ? { startupTimeoutMs: Number(editor.startupTimeoutMs) } : {}),
+      ...(editor.toolTimeoutMs ? { toolTimeoutMs: Number(editor.toolTimeoutMs) } : {}),
+    };
+    if (Object.values(timeouts).some((value) => !Number.isInteger(value) || value < 1 || value > 2_147_483_647)) {
+      throw new Error(isZh ? "超时时间须为正整数（毫秒）" : "Timeouts must be positive whole milliseconds");
+    }
     if (editor.inputMode === "http") {
       const cleanName = editor.name.trim();
       const cleanUrl = editor.url.trim();
@@ -425,11 +418,12 @@ export function McpSettingsTab({
       if (!cleanUrl) {
         throw new Error(isZh ? "请填写 Streamable HTTP URL" : "Streamable HTTP URL is required");
       }
-      const headers = parseKeyValueOrJsonMap(editor.headersText, ":");
+      const headers = parseKeyValueOrJsonMap(editor.headersText, ":", isZh);
       return {
         name: cleanName,
         transport: "http" as const,
         url: cleanUrl,
+        ...timeouts,
         ...(headers ? { headers } : {}),
         scope: editor.scope,
         ...cwdParam,
@@ -443,15 +437,22 @@ export function McpSettingsTab({
     if (!cleanCmd) {
       throw new Error(isZh ? "请填写启动命令" : "Command is required");
     }
-    const args = editor.argsText
-      .trim()
-      .split(/\s+/)
-      .filter(Boolean);
-    const env = parseKeyValueOrJsonMap(editor.envText, "=");
+    let args: string[];
+    try {
+      args = editor.argsText.trim().startsWith("[")
+        ? JSON.parse(editor.argsText) as string[]
+        : editor.argsText.trim().split(/\s+/).filter(Boolean);
+      if (!Array.isArray(args) || !args.every((value) => typeof value === "string")) throw new Error();
+    } catch {
+      throw new Error(isZh ? "参数须为字符串数组" : "Arguments must be an array of strings");
+    }
+    const env = parseKeyValueOrJsonMap(editor.envText, "=", isZh);
     return {
       name: cleanName,
       transport: "stdio" as const,
       command: cleanCmd,
+      serverCwd: editor.serverCwd,
+      ...timeouts,
       ...(args.length > 0 ? { args } : {}),
       ...(env ? { env } : {}),
       scope: editor.scope,
@@ -460,30 +461,24 @@ export function McpSettingsTab({
   };
 
   const handleTestEditor = async () => {
-    if (!client || editorTesting) return;
-    setEditorError(null);
-    setEditorTestResult(null);
-    let payload: ReturnType<typeof buildSavePayload>;
-    try {
-      payload = buildSavePayload();
-    } catch (err) {
-      setEditorError(err instanceof Error ? err.message : String(err));
+    if (!client) return;
+    if (editorProbe.testing) {
+      editorProbe.cancel();
       return;
     }
-    setEditorTesting(true);
+    setEditorError(null);
+    setEditorTestResult(null);
     try {
-      const res = await client.invoke("mcp.testServer", payload);
-      setEditorTestResult(res);
+      const result = await editorProbe.run(buildSavePayload());
+      if (result) setEditorTestResult(result);
     } catch (err) {
       setEditorError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setEditorTesting(false);
     }
   };
 
   const handleSaveEditor = async (ev: React.FormEvent) => {
     ev.preventDefault();
-    if (!client || editorSaving) return;
+    if (!client || editorSaving || editorProbe.testing) return;
     setEditorError(null);
     let payload: ReturnType<typeof buildSavePayload>;
     try {
@@ -495,7 +490,8 @@ export function McpSettingsTab({
     setEditorSaving(true);
     try {
       const saved = await client.invoke("mcp.saveServer", payload);
-      setEditor((prev) => ({ ...prev, open: false }));
+      closeEditor();
+      setTestResultsById((current) => Object.fromEntries(Object.entries(current).filter(([id]) => id !== saved.id)));
       onNotify?.(
         isZh
           ? `已保存 MCP 服务器 ${getServerDisplayName(saved)}`
@@ -646,9 +642,8 @@ export function McpSettingsTab({
         <div className="space-y-2.5">
           {filteredServers.map((srv) => {
             const scope = getServerScope(srv);
-            const spec = specsById[srv.id];
-            const transport = getServerTransport(srv, spec);
-            const preview = getServerEndpointPreview(srv, spec);
+            const transport = getServerTransport(srv);
+            const preview = getServerEndpointPreview(srv);
             const testRes = testResultsById[srv.id];
             const isTesting = testingId === srv.id;
             const isBusy = busyId === srv.id;
@@ -694,17 +689,13 @@ export function McpSettingsTab({
                           >
                             <CheckCircle2 className="h-3 w-3" aria-hidden="true" />
                             <span>
-                              {isZh
-                                ? `${testRes.tools.length} 个工具 · ${testRes.latencyMs}ms`
-                                : `${testRes.tools.length} tools · ${testRes.latencyMs}ms`}
+                              {mcpTestSummary(testRes, isZh)}
                             </span>
                           </button>
                         ) : (
                           <span className="inline-flex items-center gap-1 rounded-md bg-[var(--zenshi-fill-subtle)] px-1.5 py-0.5 text-[11px] text-zenshi-danger">
                             <XCircle className="h-3 w-3" aria-hidden="true" />
-                            <span className="max-w-[220px] truncate">
-                              {testRes.error ?? (isZh ? "连接失败" : "Failed")}
-                            </span>
+                            <span>{mcpTestSummary(testRes, isZh)}</span>
                           </span>
                         )
                       ) : null}
@@ -723,7 +714,7 @@ export function McpSettingsTab({
                   <div className="flex shrink-0 items-center gap-1.5">
                     <button
                       type="button"
-                      disabled={isTesting || !client}
+                      disabled={(!isTesting && cardProbe.testing) || !client}
                       onClick={() => void handleTestServer(srv)}
                       className="inline-flex h-7 items-center gap-1 rounded-md border border-zenshi-border bg-zenshi-bg px-2 text-xs text-zenshi-fg-secondary outline-none transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--zenshi-focus-ring)] disabled:opacity-45 motion-reduce:transition-none"
                     >
@@ -731,7 +722,8 @@ export function McpSettingsTab({
                         className={`h-3 w-3 ${isTesting ? "animate-spin" : ""}`}
                         aria-hidden="true"
                       />
-                      <span>{isZh ? "测试" : "Test"}</span>
+                      <span>{isTesting ? (isZh ? "取消" : "Cancel") : testRes?.ok
+                        ? (isZh ? "刷新工具" : "Refresh tools") : (isZh ? "信任并测试" : "Trust & test")}</span>
                     </button>
 
                     <button
@@ -804,13 +796,19 @@ export function McpSettingsTab({
           className="fixed inset-0 z-50 flex items-center justify-center bg-zenshi-fg/40 p-4"
           onMouseDown={(ev) => {
             if (ev.target === ev.currentTarget) {
-              setEditor((prev) => ({ ...prev, open: false }));
+              closeEditor();
             }
           }}
         >
           <form
             onSubmit={(ev) => void handleSaveEditor(ev)}
-            className="w-full max-w-lg space-y-4 rounded-xl border border-zenshi-border-strong bg-zenshi-card p-5 text-zenshi-fg shadow-lg"
+            onChange={(ev) => {
+              if (ev.target.getAttribute("type") === "checkbox") return;
+              editorProbe.cancel();
+              setEditorTestResult(null);
+              setTrusted(false);
+            }}
+            className="max-h-[90vh] w-full max-w-lg space-y-4 overflow-y-auto rounded-xl border border-zenshi-border-strong bg-zenshi-card p-5 text-zenshi-fg shadow-lg"
           >
             <div className="flex items-center justify-between gap-2">
               <h3 className="text-sm font-semibold text-zenshi-fg">
@@ -825,7 +823,7 @@ export function McpSettingsTab({
               <button
                 type="button"
                 aria-label={isZh ? "关闭" : "Close"}
-                onClick={() => setEditor((prev) => ({ ...prev, open: false }))}
+                onClick={closeEditor}
                 className="inline-flex h-7 w-7 items-center justify-center rounded-md text-zenshi-muted outline-none hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--zenshi-focus-ring)]"
               >
                 <X className="h-4 w-4" aria-hidden="true" />
@@ -846,9 +844,12 @@ export function McpSettingsTab({
                   <button
                     key={m.id}
                     type="button"
-                    onClick={() =>
-                      setEditor((prev) => ({ ...prev, inputMode: m.id }))
-                    }
+                    onClick={() => {
+                      editorProbe.cancel();
+                      setTrusted(false);
+                      setEditorTestResult(null);
+                      setEditor((prev) => ({ ...prev, inputMode: m.id }));
+                    }}
                     className={`rounded-md px-2.5 py-1 text-xs font-medium outline-none transition-colors duration-150 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none ${
                       active
                         ? "bg-[var(--zenshi-fill-muted)] text-zenshi-fg"
@@ -884,11 +885,12 @@ export function McpSettingsTab({
                   </span>
                   <input
                     type="text"
+                    data-privacy="sensitive"
                     value={editor.url}
                     onChange={(ev) =>
                       setEditor((prev) => ({ ...prev, url: ev.target.value }))
                     }
-                    placeholder="http://127.0.0.1:3425/mcp/hub"
+                    placeholder="https://mcp.example.org/assigned-route"
                     className="h-8 w-full rounded-md border border-zenshi-border bg-zenshi-bg px-2.5 font-mono text-xs text-zenshi-fg placeholder:text-[var(--zenshi-placeholder)] outline-none focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--zenshi-focus-ring)]"
                   />
                 </label>
@@ -901,6 +903,7 @@ export function McpSettingsTab({
                   </span>
                   <textarea
                     rows={3}
+                    data-privacy="sensitive"
                     value={editor.headersText}
                     onChange={(ev) =>
                       setEditor((prev) => ({
@@ -951,10 +954,11 @@ export function McpSettingsTab({
 
                   <label className="block space-y-1 sm:col-span-2">
                     <span className="text-xs font-medium text-zenshi-fg-secondary">
-                      {isZh ? "参数（空格分隔）" : "Args (space-separated)"}
+                      {isZh ? "参数（空格分隔或 JSON 数组）" : "Args (spaces or JSON array)"}
                     </span>
                     <input
                       type="text"
+                      data-privacy="sensitive"
                       value={editor.argsText}
                       onChange={(ev) =>
                         setEditor((prev) => ({
@@ -976,6 +980,7 @@ export function McpSettingsTab({
                   </span>
                   <textarea
                     rows={3}
+                    data-privacy="sensitive"
                     value={editor.envText}
                     onChange={(ev) =>
                       setEditor((prev) => ({ ...prev, envText: ev.target.value }))
@@ -994,15 +999,35 @@ export function McpSettingsTab({
                 </span>
                 <textarea
                   rows={7}
+                  data-privacy="sensitive"
                   value={editor.rawJson}
                   onChange={(ev) =>
                     setEditor((prev) => ({ ...prev, rawJson: ev.target.value }))
                   }
-                  placeholder={`{\n  "mcpServers": {\n    "local-hub": {\n      "url": "http://127.0.0.1:3425/mcp/hub"\n    }\n  }\n}`}
+                  placeholder={`{\n  "mcpServers": {\n    "local-hub": {\n      "url": "https://mcp.example.org/assigned-route"\n    }\n  }\n}`}
                   className="w-full rounded-md border border-zenshi-border bg-zenshi-bg p-2.5 font-mono text-xs text-zenshi-fg placeholder:text-[var(--zenshi-placeholder)] outline-none focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--zenshi-focus-ring)]"
                 />
               </label>
             )}
+
+            {editor.inputMode !== "json" ? (
+              <div className="grid grid-cols-2 gap-3">
+                {(["startupTimeoutMs", "toolTimeoutMs"] as const).map((key) => (
+                  <label key={key} className="block space-y-1 text-xs text-zenshi-fg-secondary">
+                    <span>{key === "startupTimeoutMs"
+                      ? (isZh ? "启动和列表超时（毫秒）" : "Startup and list timeout (ms)")
+                      : (isZh ? "工具执行超时（毫秒）" : "Tool timeout (ms)")}</span>
+                    <input
+                      type="number" min={1} max={2147483647} step={1}
+                      value={editor[key]}
+                      placeholder={key === "startupTimeoutMs" ? "60000" : "30000"}
+                      onChange={(ev) => setEditor((prev) => ({ ...prev, [key]: ev.target.value }))}
+                      className="h-8 w-full rounded-md border border-zenshi-border bg-zenshi-bg px-2.5 text-xs text-zenshi-fg outline-none focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--zenshi-focus-ring)]"
+                    />
+                  </label>
+                ))}
+              </div>
+            ) : null}
 
             {/* Scope Selector */}
             <div className="flex items-center justify-between gap-3">
@@ -1020,9 +1045,10 @@ export function McpSettingsTab({
                     key={sc.id}
                     type="button"
                     disabled={sc.id === "workspace" && !activeCwd}
-                    onClick={() =>
-                      setEditor((prev) => ({ ...prev, scope: sc.id }))
-                    }
+                    onClick={() => {
+                      setTrusted(false);
+                      setEditor((prev) => ({ ...prev, scope: sc.id }));
+                    }}
                     className={`rounded-md px-2.5 py-1 text-xs font-medium outline-none transition-colors duration-150 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--zenshi-focus-ring)] disabled:opacity-40 motion-reduce:transition-none ${
                       editor.scope === sc.id
                         ? "bg-[var(--zenshi-fill-muted)] text-zenshi-fg"
@@ -1034,6 +1060,11 @@ export function McpSettingsTab({
                 ))}
               </div>
             </div>
+
+            <label className="flex items-center gap-2 text-xs text-zenshi-fg-secondary">
+              <input type="checkbox" checked={trusted} onChange={(ev) => setTrusted(ev.target.checked)} />
+              {isZh ? "我信任此服务器并允许连接或启动本地命令" : "I trust this server and allow connecting or starting its local command"}
+            </label>
 
             {editorError ? (
               <div className="rounded-md border border-zenshi-danger/40 bg-zenshi-bg px-3 py-2 text-xs text-zenshi-danger">
@@ -1049,40 +1080,35 @@ export function McpSettingsTab({
                     : "border-zenshi-danger/40 bg-zenshi-bg text-zenshi-danger"
                 }`}
               >
-                {editorTestResult.ok
-                  ? isZh
-                    ? `连接成功：${editorTestResult.serverName}（${editorTestResult.tools.length} 个工具，${editorTestResult.latencyMs}ms）`
-                    : `Connected: ${editorTestResult.serverName} (${editorTestResult.tools.length} tools, ${editorTestResult.latencyMs}ms)`
-                  : editorTestResult.error ??
-                    (isZh ? "连接测试失败" : "Connection test failed")}
+                {mcpTestSummary(editorTestResult, isZh)}
               </div>
             ) : null}
 
             <div className="flex items-center justify-between gap-2 border-t border-zenshi-border pt-3">
               <button
                 type="button"
-                disabled={!client || editorTesting}
+                disabled={!client || (!trusted && !editorProbe.testing) || editorSaving}
                 onClick={() => void handleTestEditor()}
                 className="inline-flex h-8 items-center gap-1.5 rounded-md border border-zenshi-border bg-zenshi-bg px-3 text-xs font-medium text-zenshi-fg-secondary outline-none transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--zenshi-focus-ring)] disabled:opacity-45 motion-reduce:transition-none"
               >
                 <RefreshCw
-                  className={`h-3.5 w-3.5 ${editorTesting ? "animate-spin" : ""}`}
+                  className={`h-3.5 w-3.5 ${editorProbe.testing ? "animate-spin" : ""}`}
                   aria-hidden="true"
                 />
-                <span>{isZh ? "测试连接" : "Test Connection"}</span>
+                <span>{editorProbe.testing ? (isZh ? "停止测试" : "Stop test") : (isZh ? "测试连接" : "Test Connection")}</span>
               </button>
 
               <div className="flex items-center gap-2">
                 <button
                   type="button"
-                  onClick={() => setEditor((prev) => ({ ...prev, open: false }))}
+                  onClick={closeEditor}
                   className="inline-flex h-8 items-center rounded-md border border-zenshi-border bg-zenshi-bg px-3 text-xs font-medium text-zenshi-fg-secondary outline-none transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none"
                 >
                   {isZh ? "取消" : "Cancel"}
                 </button>
                 <button
                   type="submit"
-                  disabled={!client || editorSaving}
+                  disabled={!client || !trusted || editorSaving || editorProbe.testing}
                   className="inline-flex h-8 items-center rounded-md bg-zenshi-fg px-3.5 text-xs font-medium text-zenshi-bg outline-none transition-opacity duration-150 hover:opacity-90 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--zenshi-focus-ring)] disabled:opacity-45 motion-reduce:transition-none"
                 >
                   {editorSaving

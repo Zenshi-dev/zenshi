@@ -7,6 +7,7 @@ import type {
   RoutingRole,
   RoutingStrategy,
 } from "../../../shared/contracts.js";
+import { withoutRoutingMembers } from "../../../shared/routing-membership.js";
 import { eligibleGroups } from "../../lib/delegation.js";
 import { useI18n } from "../../lib/i18n.js";
 
@@ -29,6 +30,31 @@ const DEFAULT_NEW_STRATEGIES: readonly { readonly id: RoutingStrategy; readonly 
 ];
 
 const roles: readonly RoutingRole[] = ["main", "subagent", "coordinator", "worker"];
+
+export function GroupFailoverSwitch({ group, onChange }: {
+  readonly group: RoutingGroupConfig;
+  readonly onChange: (enabled: boolean) => void;
+}) {
+  const { t } = useI18n();
+  const enabled = group.enableFailover !== false;
+  const label = t("settings.models.enableFailover");
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={enabled}
+      aria-label={`${label} · ${group.label}`}
+      title={t(enabled ? "settings.models.fallbackDesc" : "settings.models.failoverOff")}
+      onClick={() => onChange(!enabled)}
+      className="inline-flex h-7 shrink-0 items-center gap-2 rounded-md px-1 text-xs text-zenshi-fg-secondary outline-none hover:text-zenshi-fg focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--zenshi-focus-ring)]"
+    >
+      {label}
+      <span aria-hidden="true" className={`inline-flex h-5 w-9 items-center rounded-full px-0.5 ${enabled ? "bg-zenshi-fg" : "bg-[var(--zenshi-switch-off-bg)]"}`}>
+        <span className={`h-4 w-4 rounded-full bg-zenshi-bg motion-safe:transition-transform ${enabled ? "translate-x-4" : "translate-x-0"}`} />
+      </span>
+    </button>
+  );
+}
 
 export function RoutingGroupsCard({
   routing,
@@ -55,6 +81,7 @@ export function RoutingGroupsCard({
       id: groupId,
       label,
       strategy: newStrategy,
+      enableFailover: true,
       endpointIds: endpoints.slice(0, 3).map((ep) => ep.id),
     };
     await onCommitRouting({
@@ -69,7 +96,11 @@ export function RoutingGroupsCard({
 
   const handleDeleteGroup = async (groupId: string) => {
     if (routing.groups.length <= 1) return;
-    const nextGroups = routing.groups.filter((g) => g.id !== groupId);
+    const removed = new Set([groupId]);
+    const alias = `group/${groupId}`;
+    if (!routing.groups.some((g) => g.id === alias)) removed.add(alias);
+    const nextGroups = routing.groups.filter((g) => g.id !== groupId)
+      .map((g) => withoutRoutingMembers(g, removed));
     const nextActive = routing.activeGroupId === groupId ? nextGroups[0]!.id : routing.activeGroupId;
     await onCommitRouting({
       ...routing,
@@ -81,18 +112,11 @@ export function RoutingGroupsCard({
 
   const toggleMember = async (group: RoutingGroupConfig, memberId: string) => {
     const exists = group.endpointIds.includes(memberId);
-    const nextIds = exists
-      ? group.endpointIds.filter((id) => id !== memberId)
-      : [...group.endpointIds, memberId];
-    const nextGroups = routing.groups.map((g) =>
-      g.id === group.id
-        ? {
-            ...g,
-            endpointIds: nextIds,
-            ...(g.pinnedEndpointId === memberId && exists ? { pinnedEndpointId: undefined } : {}),
-          }
-        : g,
-    );
+    const nextGroups = routing.groups.map((g) => {
+      if (g.id !== group.id) return g;
+      return exists ? withoutRoutingMembers(g, new Set([memberId]))
+        : { ...g, endpointIds: [...g.endpointIds, memberId] };
+    });
     await onCommitRouting({ ...routing, groups: nextGroups });
   };
 
@@ -242,7 +266,14 @@ export function RoutingGroupsCard({
                   </span>
                 </button>
 
-                <div className="flex items-center gap-1">
+                <div className="flex flex-wrap items-center gap-1">
+                  <GroupFailoverSwitch
+                    group={grp}
+                    onChange={(enableFailover) => void onCommitRouting({
+                      ...routing,
+                      groups: routing.groups.map((g) => g.id === grp.id ? { ...g, enableFailover } : g),
+                    })}
+                  />
                   <button
                     type="button"
                     onClick={() => setEditingGroupId(isEditing ? null : grp.id)}
@@ -276,8 +307,8 @@ export function RoutingGroupsCard({
                     >
                       <p className="max-w-[65ch] text-[11px] text-zenshi-muted">
                         {isZh
-                          ? "按回合角色自动分流：复杂与规划回合走 Planner，简单、压缩与子智能体回合走 Executor（另一方自动作为兜底）。"
-                          : "Role-based dispatch per turn: complex/planning turns route to Planner; simple, compaction, and subagent turns route to Executor (with automatic fallback)."}
+                          ? "复杂与规划回合走 Planner，简单、压缩与子智能体回合走 Executor。"
+                          : "Complex and planning turns use the planner. Simple turns, compaction and subagents use the executor."}
                       </p>
                       <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                       <label className="space-y-1 text-[11px] text-zenshi-muted">

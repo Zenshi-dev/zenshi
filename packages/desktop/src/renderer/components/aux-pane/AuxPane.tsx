@@ -46,6 +46,7 @@ import type {
 } from "../../../shared/contracts.js";
 import { getDesktopClient, type ZenshiDesktopClient } from "../../lib/client.js";
 import { useI18n, type TranslationKey } from "../../lib/i18n.js";
+import { mcpTestSummary, useMcpTest } from "../../lib/mcp-test.js";
 import { ArtifactsTab } from "./ArtifactsTab.js";
 import { BrowserTab, type BrowserAnnotationSubmission } from "./BrowserTab.js";
 import { CodeEditorTab } from "./CodeEditorTab.js";
@@ -104,6 +105,9 @@ export interface AuxPaneProps {
   readonly onSelectAuxPlugin?: (pluginId: string) => void;
   readonly onOpenPluginDetail?: (pluginId: string) => void;
   readonly onRefreshSwarm?: () => void;
+  readonly onPauseSwarm?: SwarmTabProps["onPauseSwarm"];
+  readonly onResumeSwarm?: SwarmTabProps["onResumeSwarm"];
+  readonly onDiscardSwarm?: SwarmTabProps["onDiscardSwarm"];
   readonly onUpdateMemberModels?: SwarmTabProps["onUpdateMemberModels"];
   readonly swarmMainModel?: string;
   readonly swarmDefaultModel?: string;
@@ -262,6 +266,9 @@ export function AuxPane(props: AuxPaneProps) {
     onSelectAuxPlugin,
     onOpenPluginDetail,
     onRefreshSwarm,
+    onPauseSwarm,
+    onResumeSwarm,
+    onDiscardSwarm,
     onUpdateMemberModels,
     swarmMainModel,
     swarmDefaultModel,
@@ -555,7 +562,7 @@ export function AuxPane(props: AuxPaneProps) {
 
   const [auxPluginSource, setAuxPluginSource] = useState<ExtensionSourceSnapshot | null>(null);
   const [auxMcpTest, setAuxMcpTest] = useState<McpConnectionTestResult | null>(null);
-  const [auxMcpTesting, setAuxMcpTesting] = useState(false);
+  const auxProbe = useMcpTest(client, `${open}:${activeTab}:${activeCwd}:${activeAuxPlugin?.id}`);
 
   useEffect(() => {
     setAuxMcpTest(null);
@@ -1256,24 +1263,16 @@ export function AuxPane(props: AuxPaneProps) {
                         <div className="space-y-2">
                           <button
                             type="button"
-                            disabled={auxMcpTesting}
                             onClick={() => {
-                              setAuxMcpTesting(true);
-                              void client
-                                .invoke("mcp.testServer", {
-                                  pluginId: activeAuxPlugin.id,
-                                  ...(activeCwd ? { cwd: activeCwd } : {}),
-                                })
-                                .then(setAuxMcpTest)
-                                .finally(() => setAuxMcpTesting(false));
+                              if (auxProbe.testing) return auxProbe.cancel();
+                              void auxProbe.run({ pluginId: activeAuxPlugin.id, cwd: activeCwd, trusted: true })
+                                .then((result) => { if (result) setAuxMcpTest(result); });
                             }}
                             className="inline-flex h-8 items-center gap-1.5 rounded-md border border-zenshi-border-strong bg-zenshi-bg px-3 text-xs font-medium text-zenshi-fg transition-colors duration-150 hover:bg-[var(--zenshi-hover)] disabled:opacity-45 motion-reduce:transition-none"
                           >
                             <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
                             <span>
-                              {auxMcpTesting
-                                ? t("settings.testing")
-                                : t("aux.testMcpConnection")}
+                              {auxProbe.testing ? (isZh ? "取消" : "Cancel") : (isZh ? "信任并测试" : "Trust & test")}
                             </span>
                           </button>
 
@@ -1286,9 +1285,7 @@ export function AuxPane(props: AuxPaneProps) {
                                     : "font-medium text-zenshi-danger"
                                 }
                               >
-                                {auxMcpTest.ok
-                                  ? `${auxMcpTest.serverName} · ${auxMcpTest.latencyMs}ms · ${auxMcpTest.tools.length} tools`
-                                  : (auxMcpTest.error ?? "Connection failed")}
+                                {mcpTestSummary(auxMcpTest, isZh)}
                               </div>
                               {auxMcpTest.tools.length > 0 ? (
                                 <div className="flex flex-wrap gap-1">
@@ -1384,6 +1381,13 @@ export function AuxPane(props: AuxPaneProps) {
                   onUpdateMaxParallelWorkers={onUpdateMaxParallelWorkers}
                   onOpenConcurrencySettings={onOpenConcurrencySettings}
                   onRefresh={onRefreshSwarm}
+                  swarmPaused={swarm.paused}
+                  onPauseSwarm={onPauseSwarm}
+                  onResumeSwarm={onResumeSwarm}
+                  onDiscardSwarm={onDiscardSwarm}
+                  onReadBoard={swarm.sessionId || activeSessionId ? (request) => client.invoke("swarm.readBoard", {
+                    ...request, sessionId: (swarm.sessionId ?? activeSessionId)!,
+                  }) : undefined}
                   onUpdateMemberModels={onUpdateMemberModels}
                   mainModel={swarmMainModel}
                   defaultModel={swarmDefaultModel}

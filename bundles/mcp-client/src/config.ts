@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import { McpClient } from "./client.js";
+import { mcpFailureDetail, parseMcpTimeouts } from "./timeouts.js";
 import type {
   McpConfigFile,
   McpImplementation,
@@ -44,16 +45,15 @@ export function parseMcpConfigJson(
   let parsed: unknown;
   try {
     parsed = JSON.parse(jsonText);
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    throw new Error(`Invalid mcp_config.json syntax: ${msg}`);
+  } catch {
+    throw new Error("Invalid mcp_config.json syntax.");
   }
 
   if (!isRecord(parsed) || !isRecord(parsed["mcpServers"])) {
     throw new Error('mcp_config.json must contain a top-level "mcpServers" object.');
   }
 
-  const servers: Record<string, McpServerConfig> = {};
+  const servers: Record<string, McpServerConfig> = Object.create(null);
 
   for (const [serverName, rawEntry] of Object.entries(parsed["mcpServers"])) {
     if (!serverName.trim()) {
@@ -64,13 +64,11 @@ export function parseMcpConfigJson(
     }
 
     const disabled = rawEntry["disabled"] === true;
-    const timeoutRaw = rawEntry["timeoutMs"];
-    let timeoutMs: number | undefined;
-    if (timeoutRaw !== undefined) {
-      if (typeof timeoutRaw !== "number" || !Number.isFinite(timeoutRaw) || timeoutRaw <= 0) {
-        throw new Error(`mcpServers["${serverName}"].timeoutMs must be a positive number.`);
+    const timeouts = parseMcpTimeouts(rawEntry);
+    for (const key of ["headers", "env"]) {
+      if (rawEntry[key] !== undefined && !isRecord(rawEntry[key])) {
+        throw new Error(`mcpServers["${serverName}"].${key} must be an object.`);
       }
-      timeoutMs = timeoutRaw;
     }
 
     const rawType = rawEntry["type"];
@@ -131,19 +129,18 @@ export function parseMcpConfigJson(
         ...(entryEnv ? { env: entryEnv } : {}),
         ...(cwd ? { cwd } : {}),
         ...(disabled ? { disabled: true } : {}),
-        ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+        ...timeouts,
       };
     } else {
       const url = interpolateEnv(rawUrl as string, env);
       // Validate URL
       try {
         const parsedUrl = new URL(url);
-        if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") {
-          throw new Error(`Unsupported protocol "${parsedUrl.protocol}"`);
+        if ((parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") || parsedUrl.username || parsedUrl.password) {
+          throw new Error();
         }
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        throw new Error(`mcpServers["${serverName}"].url is invalid: ${msg}`);
+      } catch {
+        throw new Error(`mcpServers["${serverName}"].url must be HTTP(S) without embedded credentials.`);
       }
 
       const headers = isRecord(rawEntry["headers"])
@@ -155,7 +152,7 @@ export function parseMcpConfigJson(
         url,
         ...(headers ? { headers } : {}),
         ...(disabled ? { disabled: true } : {}),
-        ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+        ...timeouts,
       };
     }
   }
@@ -182,6 +179,42 @@ export class McpClientManager {
   private readonly clients = new Map<string, McpClient>();
   private readonly serverErrors = new Map<string, string>();
   private readonly clientInfo?: McpImplementation;
+  private readonly catalog = new Map<string, readonly NamespacedMcpTool[]>();
+  private readonly changed = new Set<string>();
+  private changeTimer?: NodeJS.Timeout;
+  private onChanges?: (names: readonly string[]) => void;
+
+  private register(name: string, client: McpClient): void {
+    this.clients.set(name, client);
+    this.serverErrors.delete(name);
+    client.onNotification(({ method }) => {
+      if (method !== "notifications/tools/list_changed" || this.clients.get(name) !== client) return;
+      this.changed.add(name);
+      this.scheduleChanges();
+    });
+  }
+
+  private scheduleChanges(): void {
+    if (!this.onChanges || !this.changed.size || this.changeTimer) return;
+    this.changeTimer = setTimeout(() => {
+      this.changeTimer = undefined;
+      const names = [...this.changed];
+      this.changed.clear();
+      this.onChanges?.(names);
+    }, 250);
+    this.changeTimer.unref?.();
+  }
+
+  /** Listen only on initialized sessions. Notifications invalidate discovery, never execute tools. */
+  public watchToolChanges(listener: (names: readonly string[]) => void): void {
+    this.onChanges = listener;
+    this.scheduleChanges();
+    for (const client of this.clients.values()) {
+      if (client.serverInfo?.capabilities.tools?.["listChanged"] === true) {
+        client.transport.startNotifications?.();
+      }
+    }
+  }
 
   constructor(clientInfo?: McpImplementation) {
     this.clientInfo = clientInfo;
@@ -199,11 +232,9 @@ export class McpClientManager {
       const client = McpClient.fromConfig(name, cfg, this.clientInfo);
       try {
         await client.initialize(signal);
-        this.clients.set(name, client);
-        this.serverErrors.delete(name);
+        this.register(name, client);
       } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        this.serverErrors.set(name, msg);
+        this.serverErrors.set(name, `initialize: ${mcpFailureDetail(err)}`);
         await client.dispose().catch(() => undefined);
         throw err;
       }
@@ -225,15 +256,15 @@ export class McpClientManager {
     await Promise.all(
       entries.map(async ([name, cfg]) => {
         if (this.clients.has(name)) return;
-        const client = McpClient.fromConfig(name, cfg, this.clientInfo);
+        let client: McpClient | undefined;
         try {
+          signal?.throwIfAborted();
+          client = McpClient.fromConfig(name, cfg, this.clientInfo);
           await client.initialize(signal);
-          this.clients.set(name, client);
-          this.serverErrors.delete(name);
+          this.register(name, client);
         } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          this.serverErrors.set(name, msg);
-          await client.dispose().catch(() => undefined);
+          this.serverErrors.set(name, `initialize: ${mcpFailureDetail(err)}`);
+          await client?.dispose().catch(() => undefined);
         }
       }),
     );
@@ -253,6 +284,35 @@ export class McpClientManager {
 
   public listServerNames(): readonly string[] {
     return [...this.clients.keys()];
+  }
+
+  /** Discover independently so an unavailable tools/list cannot hide healthy siblings.
+   * On refresh keep the previous snapshot until the affected server answers successfully. */
+  public async discoverTools(names = this.listServerNames(), signal?: AbortSignal): Promise<readonly NamespacedMcpTool[]> {
+    await Promise.all(names.map(async (name) => {
+      const client = this.clients.get(name);
+      if (!client) return;
+      try {
+        const tools = await client.toCoreTools(signal);
+        if (this.clients.get(name) !== client) return;
+        this.catalog.set(name, tools);
+        this.serverErrors.delete(name);
+      } catch (err) {
+        if (this.clients.get(name) === client) this.serverErrors.set(name, `tools/list: ${mcpFailureDetail(err)}`);
+      }
+    }));
+    signal?.throwIfAborted();
+    const out = new Map<string, NamespacedMcpTool>();
+    for (const name of this.clients.keys()) {
+      for (const tool of this.catalog.get(name) ?? []) {
+        if (out.has(tool.schema.name)) {
+          this.serverErrors.set(name, `tools/list: Duplicate tool name ${tool.schema.name}`);
+          continue;
+        }
+        out.set(tool.schema.name, tool);
+      }
+    }
+    return [...out.values()];
   }
 
   /**
@@ -282,6 +342,11 @@ export class McpClientManager {
   public async dispose(): Promise<void> {
     const ordered = [...this.clients.values()].reverse();
     this.clients.clear();
+    this.catalog.clear();
+    this.changed.clear();
+    this.onChanges = undefined;
+    clearTimeout(this.changeTimer);
+    this.changeTimer = undefined;
     await Promise.allSettled(ordered.map((c) => c.dispose()));
   }
 }

@@ -27,13 +27,25 @@ export function withConcurrency(
 }
 
 export type ConnectionPatch = ProviderConnectionSettings & Pick<ModelEndpointConfig, "authMode">;
+export type KeyConnectionPatch = ConnectionPatch & Pick<ProviderKeyEntry, "allowedModels">;
+
+/** Editing a single checkbox always creates a fixed list, even when every current ID is checked. */
+export function toggleAllowedModel(
+  models: readonly string[],
+  allowed: readonly string[] | undefined,
+  id: string,
+): string[] {
+  const selected = new Set(allowed ?? models);
+  if (!selected.delete(id)) selected.add(id);
+  return [...selected];
+}
 
 export function patchConnection<T extends ProviderKeyEntry | ModelEndpointConfig>(
   target: T,
-  patch: ConnectionPatch,
+  patch: KeyConnectionPatch,
 ): T {
   const next = { ...target, ...patch };
-  for (const field of Object.keys(patch) as (keyof ConnectionPatch)[]) {
+  for (const field of Object.keys(patch) as (keyof KeyConnectionPatch)[]) {
     if (patch[field] === undefined || (field === "headers" && !Object.keys(patch.headers ?? {}).length)) {
       Reflect.deleteProperty(next, field);
     }

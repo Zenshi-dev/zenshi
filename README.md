@@ -65,7 +65,7 @@ Text entry uses the focused control or the platform’s Unicode input APIs. It l
 
 Browse **Plugins** in the app or [submit a plugin to the registry](https://github.com/Zenshi-dev/zenshi-plugins). You can pin an action next to the composer and right-click it to open its settings or hide its duplicate in the `+` menu. Review the source and permissions before installing third-party code.
 
-For project-specific tools, put a TypeScript extension in `.zenshi/extensions/` and run `/reload`. The [plugin guide](./docs/PLUGIN-DEVELOPMENT.md) covers draft actions, settings, session metadata, and request hooks. Zenshi also supports skills and MCP servers.
+For project-specific tools, put a TypeScript extension in `.zenshi/extensions/` and run `/reload`. The [plugin guide](./docs/PLUGIN-DEVELOPMENT.md) covers draft actions, settings, session metadata, and request hooks. Zenshi also supports skills and [MCP servers](./docs/MCP.md).
 
 ## Build from source
 

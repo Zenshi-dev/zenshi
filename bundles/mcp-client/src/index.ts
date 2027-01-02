@@ -31,6 +31,7 @@ export {
   type McpServerConfig,
   type McpStdioServerConfig,
   type McpTextContent,
+  type McpTimeouts,
   type McpToolCallResult,
   type McpToolDescriptor,
   type McpToolInputSchema,
@@ -59,6 +60,7 @@ export {
   formatNamespacedToolName,
   type McpClientOptions,
 } from "./client.js";
+export { McpTimeoutError, mcpFailureDetail, mcpRequestTimeout, parseMcpTimeouts } from "./timeouts.js";
 export {
   McpClientManager,
   loadMcpConfigFile,

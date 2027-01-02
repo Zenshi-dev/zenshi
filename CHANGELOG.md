@@ -3,6 +3,34 @@
 All notable changes to Zenshi are documented in this file.
 Full release downloads and platform installers are published on [GitHub Releases](https://github.com/Zenshi-dev/zenshi/releases).
 
+## [0.1.47] - 2027-01-02
+
+### Added
+- Drag models into failover order (#156). Each routing group can turn off failover and keep its selection strategy (#164).
+- Choose which models each API key can use. Keys keep their individual concurrency limits (#165).
+- Conversations in the same trusted project can exchange messages. You can authorize other projects and separately choose whether to accept tasks automatically (#158).
+- The agent can check its own context usage and remaining window on demand (#160).
+- Stop can pause the current conversation’s swarm and keep queued assignments for later (#162).
+
+### Changed
+- Manage Conversations shows active and archived chats. Select several to archive or delete, or filter for empty conversations (#157). Deleting one chat opens a separate confirmation dialog (#163).
+- Each new chat outside a project gets its own Scratch folder. Existing chats keep their paths (#161).
+- MCP settings accept JSON and separate timeouts for discovery and tool calls. Testing a connection shows where it failed (#159).
+
+### Fixed
+- Conversations past the first 80 survive a restart. The desktop also checks local journals for chats missing from older indexes (#181).
+- Quick Entry stays in the displayed project when the current chat is busy (#184). Removing a project switches an empty chat to the matching workspace without moving its draft or files (#185).
+- Open files stay tied to their original workspace when you switch chats (#166). Renaming a folder updates the paths of open tabs (#176).
+- Saving checks for changes on disk (#169). Edits made while a save is in progress stay marked as unsaved (#170).
+- The editor preserves supported encodings and line endings. Files that look like GBK or GB18030 open read-only to avoid corrupting the original (#168).
+- Git actions target the selected files when a project starts in a subfolder of a repository (#167).
+- Screenshots sent during a reply reach the model (#173). Removing a queued message with pasted text cancels that exact message (#174).
+- Shift-click Send switches delivery mode for one message (#178). Retrying a reply keeps the next draft and its attachments (#175).
+- Markdown exports include pasted text even when it is the entire prompt (#177). Escaped pipes stay in their table cells (#172).
+- The swarm board shows new reports as the log grows and lets you browse older ones (#171). Workers show as busy when they take another assignment (#179).
+- Adding a model preserves nested and manually selected routing groups (#180).
+- RPC and ACP reject malformed parameter lists and keep notifications silent (#98).
+
 ## [0.1.46] - 2027-01-02
 
 ### Added

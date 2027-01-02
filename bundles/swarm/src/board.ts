@@ -262,6 +262,7 @@ export class SwarmBoard {
   private readonly emitter = new EventEmitter();
   private readonly activeWatchers = new Set<fs.FSWatcher>();
   private readonly activeTimers = new Set<NodeJS.Timeout>();
+  private tip?: { readonly stat: fs.Stats; readonly head: number; readonly separator: string };
   private disposed = false;
 
   public constructor(pathOrOptions: string | SwarmBoardOptions) {
@@ -308,10 +309,33 @@ export class SwarmBoard {
     return messages;
   }
 
+  /** Reuse the sequence watermark only while the file still matches our last write. */
+  private async readTip() {
+    const stat = await fsp.stat(this.filePath).catch((err: NodeJS.ErrnoException) => {
+      if (err.code !== "ENOENT") throw err;
+      return undefined;
+    });
+    if (!stat) {
+      this.tip = undefined;
+      return { head: 0, size: 0, separator: "" };
+    }
+    const cached = this.tip;
+    if (cached && cached.stat.dev === stat.dev && cached.stat.ino === stat.ino &&
+        cached.stat.size === stat.size && cached.stat.mtimeMs === stat.mtimeMs && cached.stat.ctimeMs === stat.ctimeMs) {
+      return { head: cached.head, size: stat.size, separator: cached.separator };
+    }
+    // Other writers or a replaced log invalidate the watermark. Recompute the
+    // highest valid sequence even if the final line was only partially written.
+    const raw = stat.size ? await fsp.readFile(this.filePath, "utf8") : "";
+    let head = 0;
+    for (const line of raw.split("\n")) head = Math.max(head, parseBoardLine(line)?.seq ?? 0);
+    const separator = raw && !raw.endsWith("\n") ? "\n" : "";
+    this.tip = { stat, head, separator };
+    return { head, size: stat.size, separator };
+  }
+
   public async getHead(): Promise<number> {
-    const messages = await this.loadAllMessages();
-    const last = messages[messages.length - 1];
-    return last ? last.seq : 0;
+    return (await this.readTip()).head;
   }
 
   public async append(input: AppendBoardMessageInput): Promise<BoardMessage> {
@@ -332,9 +356,8 @@ export class SwarmBoard {
 
     const message = await withPathQueue(this.filePath, async () => {
       await fsp.mkdir(path.dirname(this.filePath), { recursive: true });
-      const existing = await this.loadAllMessages();
-      const prevHead = existing[existing.length - 1]?.seq ?? 0;
-      const seq = prevHead + 1;
+      const { head, size, separator } = await this.readTip();
+      const seq = head + 1;
       const channel = normalizeChannel(input.channel);
       const timestamp = input.timestamp ?? new Date().toISOString();
       const mentions = parseMentions(text);
@@ -355,8 +378,11 @@ export class SwarmBoard {
         mentions,
       };
 
-      const serialized = `${JSON.stringify(record)}\n`;
+      const serialized = `${separator}${JSON.stringify(record)}\n`;
       await fsp.appendFile(this.filePath, serialized, "utf8");
+      const stat = await fsp.stat(this.filePath).catch(() => undefined);
+      this.tip = stat && stat.size === size + Buffer.byteLength(serialized)
+        ? { stat, head: seq, separator: "" } : undefined;
       return record;
     });
 
@@ -468,6 +494,7 @@ export class SwarmBoard {
 
     const checkExisting = async (): Promise<readonly BoardMessage[] | undefined> => {
       const idleAtStart = options.isIdle?.();
+      if (since >= await this.getHead()) return idleAtStart && options.isIdle?.() ? [] : undefined;
       const all = await this.loadAllMessages();
       const after = all.filter((msg) => msg.seq > since);
       if (after.some(shouldWakeFor) || (idleAtStart && options.isIdle?.())) {

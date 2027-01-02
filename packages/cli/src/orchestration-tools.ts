@@ -7,6 +7,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import type { ReasoningEffort } from "@zenshi/ai";
 import {
   composeToolGuards,
+  contextStatusTool,
   createLocalTrustGuard,
   ZenshiAgent,
   terminateProcessTree,
@@ -16,10 +17,20 @@ import {
   type ToolGuard,
   type ToolResult,
   type ToolSchema,
+  type ZenshiAgentOptions,
 } from "@zenshi/core";
 import { SessionStore } from "@zenshi/session";
 
 const currentDir = path.dirname(fileURLToPath(import.meta.url));
+
+// The first live chat keeps the traditional project board. Concurrent chats
+// must never update each other's roster, even when their cwd is identical.
+const liveSwarmRoots = new Set<string>();
+export interface SwarmDispatchState {
+  readonly paused: boolean;
+  readonly pendingCount: number;
+  readonly scope?: string;
+}
 
 // ---------------------------------------------------------------------------
 // Shared Telemetry & Bidirectional Callback Types
@@ -233,11 +244,12 @@ export interface OrchestrationToolsetOptions {
   readonly maxConcurrentWorkers?: number;
   readonly streamFn: StreamGeneratorFn;
   readonly searchTools: readonly CoreTool[];
+  readonly resolveStatusWindow?: ZenshiAgentOptions["resolveStatusWindow"];
   readonly baseGuard?: ToolGuard;
   readonly onSubagentUpdate?: (snapshot: SubagentTelemetrySnapshot) => void;
   readonly onQuestionRequest?: QuestionInteractionCallback;
   readonly onBackgroundTaskUpdate?: (task: BackgroundTaskSnapshot) => void;
-  readonly onSwarmUpdate?: (cwd: string) => void;
+  readonly onSwarmUpdate?: (cwd: string, dispatch?: SwarmDispatchState) => void;
   readonly onBrowserRequest?: BrowserInteractionCallback;
   readonly onComputerRequest?: ComputerInteractionCallback;
 }
@@ -268,6 +280,8 @@ export interface OrchestrationToolsetHandle {
   coordinatorRoute(): Promise<{ model: string; reasoningEffort?: ReasoningEffort } | undefined>;
   endCoordinatorTurn(): void;
   setCoordinatorState(state: "working" | "waiting" | "stopped", workDir?: string): Promise<void>;
+  pauseSwarmWorkers(): Promise<void>;
+  resumeSwarmWorkers(): Promise<void>;
   cancelSwarmWorkers(): void;
   dispose(): Promise<void>;
 }
@@ -382,6 +396,10 @@ interface LazySwarmModule {
     updateMemberModels(updates: readonly SwarmMemberModelUpdate[]): Promise<unknown>;
     getCoordinatorModel(): Promise<{ model: string; reasoningEffort?: ReasoningEffort } | undefined>;
     cancelWorkers?(): void;
+    pauseAll(): Promise<unknown>;
+    resumeAll(): Promise<unknown>;
+    isPaused(): boolean;
+    getPendingCount(): number;
     setCoordinatorState?(state: "working" | "waiting" | "stopped"): Promise<void>;
     dispose(): Promise<void>;
   };
@@ -661,7 +679,8 @@ export function createOrchestrationToolset(
         ...(requestedEffort !== undefined ? { reasoningEffort: requestedEffort } : {}),
         session: childSession,
         streamFn: (req, opts) => options.streamFn({ ...req, routingRole: "subagent" }, opts),
-        extraTools: options.searchTools,
+        extraTools: [contextStatusTool, ...options.searchTools],
+        resolveStatusWindow: options.resolveStatusWindow,
         toolGuard: effectiveGuard,
         staticInstructions: profile.systemPrompt,
         maxTurns: profile.readOnly ? 10 : 18,
@@ -1073,6 +1092,8 @@ export function createOrchestrationToolset(
   // 5. Lazy Swarm Tools (`swarm`, `post_message`, `read_board`, `swarm_wait`)
   type InitializedSwarmEntry = {
     readonly runtime: InstanceType<LazySwarmModule["SwarmRuntime"]>;
+    readonly notify: () => void;
+    readonly releaseRoot: () => void;
     readonly byName: ReadonlyMap<
       string,
       {
@@ -1093,7 +1114,15 @@ export function createOrchestrationToolset(
       existing = (async () => {
         const mod = await loadSwarmBundle();
         if (!mod) return null;
-        const stateDir = path.join(resolvedDir, ".zenshi", "swarm");
+        const rootKey = process.platform === "win32" ? resolvedDir.toLowerCase() : resolvedDir;
+        const scope = liveSwarmRoots.has(rootKey)
+          ? crypto.createHash("sha256").update(options.parentSessionId).digest("hex") : undefined;
+        if (!scope) liveSwarmRoots.add(rootKey);
+        const releaseRoot = () => { if (!scope) liveSwarmRoots.delete(rootKey); };
+        const stateDir = path.join(resolvedDir, ".zenshi", "swarm", ...(scope ? ["sessions", scope] : []));
+        const notify = (): void => options.onSwarmUpdate?.(resolvedDir, {
+          paused: runtime.isPaused(), pendingCount: runtime.getPendingCount(), ...(scope ? { scope } : {}),
+        });
         const workerSessions = new Map<string, SessionStore>();
         const enqueuedWorkers = new Map<
           string,
@@ -1182,9 +1211,9 @@ export function createOrchestrationToolset(
                 : [],
             });
           },
-          onStateChange: () => options.onSwarmUpdate?.(resolvedDir),
+          onStateChange: notify,
           workerExecutor: async (wctx) => {
-            options.onSwarmUpdate?.(resolvedDir);
+            notify();
             const enqueued = enqueuedWorkers.get(wctx.name);
             const workerSubId = enqueued?.id ?? `swarm_${wctx.name}_${Date.now().toString(36)}`;
             const startedAt = enqueued?.startedAt ?? Date.now();
@@ -1239,7 +1268,8 @@ export function createOrchestrationToolset(
               streamFn: (req, opts) => options.streamFn({
                 ...req, routingRole: "worker", metadata: { ...req.metadata, workerId: workerSubId },
               }, opts),
-              extraTools: options.searchTools,
+              extraTools: [contextStatusTool, ...options.searchTools],
+              resolveStatusWindow: options.resolveStatusWindow,
               toolGuard: options.baseGuard ?? createLocalTrustGuard(),
               staticInstructions: `You are Swarm worker "@${wctx.name}" operating inside workspace "${wctx.workspacePath}". Complete your assigned brief cleanly and verify your changes.`,
               maxTurns: 24,
@@ -1297,12 +1327,12 @@ export function createOrchestrationToolset(
                   `${ev.name}: ${ev.result.content.replace(/\s+/g, " ").trim().slice(0, 140)}`,
                   readWorkerUsage(),
                 );
-                options.onSwarmUpdate?.(resolvedDir);
+                notify();
                 return;
               }
               if (ev.type === "turn_end") {
                 activeAstIdx = -1;
-                options.onSwarmUpdate?.(resolvedDir);
+                notify();
               }
             });
             try {
@@ -1323,14 +1353,19 @@ export function createOrchestrationToolset(
             } finally {
               enqueuedWorkers.delete(wctx.name);
               unsubWorker();
-              options.onSwarmUpdate?.(resolvedDir);
+              notify();
             }
           },
         });
-        await runtime.init();
-        const createdTools = mod.createSwarmTools(runtime, { defaultAgent: "coordinator" });
-        const byName = new Map(createdTools.map((t) => [t.schema.name, t]));
-        return { runtime, byName };
+        try {
+          await runtime.init();
+          const createdTools = mod.createSwarmTools(runtime, { defaultAgent: "coordinator" });
+          const byName = new Map(createdTools.map((t) => [t.schema.name, t]));
+          return { runtime, byName, notify, releaseRoot };
+        } catch (err) {
+          releaseRoot();
+          throw err;
+        }
       })();
       swarmByDir.set(resolvedDir, existing);
     }
@@ -1355,6 +1390,9 @@ export function createOrchestrationToolset(
         return { content: `Swarm tool "${schema.name}" not found.`, isError: true };
       }
       if (ctx.signal?.aborted) return { isError: true, content: "Swarm action cancelled." };
+      if (schema.name !== "swarm" || args["action"] !== "models") {
+        await initialized.runtime.setCoordinatorState?.("working");
+      }
       const res = await impl.execute(args, {
         cwd: ctx.cwd,
         ...(ctx.signal ? { signal: ctx.signal } : {}),
@@ -1362,7 +1400,7 @@ export function createOrchestrationToolset(
       if (!res.isError && (schema.name !== "swarm" || args["action"] !== "models")) {
         coordinatorRuntime = initialized.runtime;
       }
-      options.onSwarmUpdate?.(ctx.cwd);
+      initialized.notify();
       return { content: res.content, isError: res.isError };
     },
   });
@@ -1827,11 +1865,12 @@ export function createOrchestrationToolset(
       }
       const swarmImpl = initialized.byName.get("swarm");
       coordinatorRuntime = initialized.runtime;
+      await initialized.runtime.setCoordinatorState?.("working");
       const cleanTitle = goal.trim().slice(0, 120) || "Swarm Session";
       if (swarmImpl) {
         await swarmImpl.execute({ action: "title", title: cleanTitle }, { cwd: workDir });
       }
-      options.onSwarmUpdate?.(workDir);
+      initialized.notify();
       const statusRes = swarmImpl
         ? await swarmImpl.execute({ action: "status" }, { cwd: workDir })
         : { content: `Initialized Swarm for: ${cleanTitle}` };
@@ -1852,6 +1891,17 @@ export function createOrchestrationToolset(
       }
       const res = await swarmImpl.execute({ action: "status" }, { cwd: workDir });
       return res.content;
+    },
+    pauseSwarmWorkers: async () => {
+      await Promise.all([...swarmByDir.values()].map(async (pending) => {
+        const sw = await pending;
+        if (sw) await sw.runtime.pauseAll();
+      }));
+    },
+    resumeSwarmWorkers: async () => {
+      const sw = await swarmByDir.get(path.resolve(options.cwd));
+      if (!sw?.runtime.isPaused()) throw new Error("No paused swarm in this session.");
+      await sw.runtime.resumeAll();
     },
     cancelSwarmWorkers: () => {
       for (const pending of swarmByDir.values()) {
@@ -1876,7 +1926,9 @@ export function createOrchestrationToolset(
       );
       for (const swPromise of swarmByDir.values()) {
         const sw = await swPromise.catch(() => null);
-        if (sw) await sw.runtime.dispose();
+        if (sw) {
+          try { await sw.runtime.dispose(); } finally { sw.releaseRoot(); }
+        }
       }
       swarmByDir.clear();
     },

@@ -47,6 +47,8 @@ export {
   type ToolSchema,
 } from "./tools/index.js";
 
+export { computeContextBreakdown, contextStatusTool, resolveContextStatusWindow } from "./tools/context-status.js";
+
 export {
   composeToolGuards,
   createLocalTrustGuard,
@@ -79,6 +81,8 @@ export {
   type AgentLoopConfig,
   type AgentRunSummary,
   type PromptImageInput,
+  type QueuedTurn,
+  type QueuedTurnOptions,
   type StopGateContext,
   type StopGateDecision,
   type StreamGeneratorFn,

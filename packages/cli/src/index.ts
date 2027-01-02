@@ -58,6 +58,7 @@ export {
   type PromptImageInput,
   type QuestionInteractionCallback,
   type QuestionInteractionRequest,
+  type QueuedTurnOptions,
   type QueuedTurnsSnapshot,
   type RollbackResult,
   type SessionMcpResourceContent,

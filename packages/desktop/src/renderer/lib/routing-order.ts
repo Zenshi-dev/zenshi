@@ -13,6 +13,30 @@ export function providerModelRows(endpoints: readonly ModelEndpointConfig[]) {
   return Array.from(rows.values());
 }
 
+// The routing pipeline may display a subset. Keep the hidden models in their
+// existing priority slots and merge the move into the latest endpoint data.
+export function reorderEndpointPriority(
+  routing: RoutingPoolConfig,
+  displayed: readonly ModelEndpointConfig[],
+  from: number,
+  to: number,
+): RoutingPoolConfig | undefined {
+  if (from === to || !displayed[from] || !displayed[to]) return;
+  const ordered = [...routing.endpoints].sort((a, b) => a.priority - b.priority);
+  const ids = displayed.map((ep) => ep.id);
+  const visible = new Set(ids);
+  const current = ordered.filter((ep) => visible.has(ep.id));
+  if (current.length !== ids.length || current.some((ep, i) => ep.id !== ids[i])) return;
+  const byId = new Map(current.map((ep) => [ep.id, ep]));
+  const moved = reorderIds(ids, from, to);
+  let slot = 0;
+  const endpoints = ordered.map((ep, i) => {
+    const next = visible.has(ep.id) ? byId.get(moved[slot++]!)! : ep;
+    return next.priority === i + 1 ? next : { ...next, priority: i + 1 };
+  });
+  return { ...routing, endpoints };
+}
+
 export function reorderRoutingRows(
   routing: RoutingPoolConfig,
   providerKey: string | null,

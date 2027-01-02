@@ -39,6 +39,8 @@ export interface ToolSchema {
  * Runtime execution context passed to every tool invocation.
  */
 export interface ToolExecutionContext {
+  /** Read-only occupancy supplied on demand to the calling agent's context_status tool. */
+  readonly contextStatus?: { readonly totalTokens: number; readonly windowTokens: number | undefined };
   /** Workspace working directory for resolving relative paths and shell cwd. */
   readonly cwd: string;
   /** Optional abort signal triggered on user cancellation or steering interruption. */

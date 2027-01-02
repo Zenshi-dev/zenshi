@@ -23,6 +23,15 @@ function resolveTurnErrorCopy(
   notice: TurnErrorNotice,
   isZh: boolean,
 ): ResolvedTurnErrorCopy {
+  if (notice.code === "NO_ELIGIBLE_KEY") {
+    return {
+      headline: isZh ? "没有密钥可用于此模型" : "No key can use this model",
+      hint: isZh
+        ? "在「设置 → 模型 → 供应商」中为已启用的密钥勾选此模型，或切换模型。"
+        : "Check Allowed models for an enabled key in Settings → Models → Providers, or switch models.",
+      iconKind: "warning",
+    };
+  }
   if (notice.code === "MCP_REPEATED_FAILURE") {
     return {
       headline: isZh ? "MCP 工具连续返回相同错误，已暂停" : "Paused after repeated MCP tool errors",

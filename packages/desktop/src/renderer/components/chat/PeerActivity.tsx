@@ -22,6 +22,7 @@ const receipts: Record<PeerStatus, [string, string]> = {
 const reasonLabels: Record<string, string> = {
   "Interrupted by restart": "应用重启，处理已中断。",
   "Review after restart": "应用重启后需重新确认。",
+  "Send permission changed": "发送权限已变更。",
   "Review after a change of project or permissions": "项目或权限已更改，需重新确认。",
   "Conversation or engine unavailable": "会话或引擎不可用。",
   "Unable to start the recipient's turn": "接收会话未能开始处理。",
@@ -38,11 +39,12 @@ export function PeerError({ error }: { readonly error: string }) {
     <p role="alert" className="text-xs text-zenshi-danger">
       {code === "PEER_UNAVAILABLE" || error.includes("unavailable or archived")
         ? isZh ? "会话不可用" : "Conversation unavailable"
+        : code === "PEER_SCOPE_CHANGED" ? (isZh ? "项目或权限已变更，请取消后重新发送。" : "Project or permissions changed. Cancel and send again.")
         : error.includes("Recipient declined") ? (isZh ? "对方拒绝接收此会话的消息。" : "The recipient declined messages from this conversation.")
         : error.includes("already sent") ? (isZh ? "消息已发送，请查看回执。" : "Already sent. Check the receipt.")
         : error.includes("Too many") ? (isZh ? "待处理消息过多，请稍后重试。" : "Too many pending messages. Try again later.")
         : isZh ? "操作失败，请重试" : "Couldn’t update messages. Try again."}
-      {code && code !== "PEER_UNAVAILABLE" ? ` (${code})` : null}
+      {code && code !== "PEER_UNAVAILABLE" && code !== "PEER_SCOPE_CHANGED" ? ` (${code})` : null}
     </p>
   );
 }
@@ -74,7 +76,7 @@ export const PeerActivity = memo(function PeerActivity({ item, mailbox, onJumpSe
   readonly onJumpSession?: (id: string) => void;
 }) {
   const { isZh, locale } = useI18n();
-  const [expanded, setExpanded] = useState(false);
+  const [expanded, setExpanded] = useState(() => !inline && !("role" in item) && item.awaitingSender === true && item.status === "held");
   const { apply, busy, error } = usePeerAction(mailbox);
   const sessionId = mailbox?.snapshot.sessionId;
   const message = "role" in item ? undefined : item;
@@ -85,11 +87,14 @@ export const PeerActivity = memo(function PeerActivity({ item, mailbox, onJumpSe
   const text = "role" in item ? item.content : item.text;
   const held = message?.status === "held";
   const task = message?.kind === "task";
+  const needsAuthorization = !incoming && held && message.awaitingSender;
   const waiting = incoming && mailbox?.snapshot.paused && (held || message?.status === "queued");
-  const receipt = task && message.status === "delivered" ? (isZh ? "待回复" : "Awaiting reply")
+  const receipt = needsAuthorization ? (isZh ? "待授权发送" : "Send approval needed")
+    : task && message.status === "delivered" ? (isZh ? "待回复" : "Awaiting reply")
     : message ? receipts[message.status][isZh ? 1 : 0] : null;
   const canReply = message && ["delivered", "processing", "completed"].includes(message.status);
-  const label = incoming ? (isZh ? `来自 ${name} 的消息` : `Message from ${name}`)
+  const label = needsAuthorization ? (isZh ? `发送给 ${name}` : `Send to ${name}`)
+    : incoming ? (isZh ? `来自 ${name} 的消息` : `Message from ${name}`)
     : (isZh ? `发给 ${name}` : `Messaged ${name}`);
   const Icon = incoming ? ArrowDownLeft : ArrowUpRight;
   const act = (action: "read" | "accept" | "decline" | "cancel") => {
@@ -111,7 +116,7 @@ export const PeerActivity = memo(function PeerActivity({ item, mailbox, onJumpSe
           <span className="truncate text-zenshi-fg-secondary" data-privacy="sensitive">{label}</span>
           {task && <span className="shrink-0 font-medium text-zenshi-warning">{isZh ? "任务" : "Task"}</span>}
           {message && (
-            <span className={`shrink-0 ${held && incoming ? "text-zenshi-primary" : ""}`}>
+            <span className={`shrink-0 ${held && (incoming || needsAuthorization) ? "text-zenshi-primary" : ""}`}>
               {receipt}
               {waiting && message.status === "queued" ? (isZh ? " · 已暂停" : " · Paused") : null}
               {message.readAt ? (isZh ? " · 已读" : " · Read") : null}
@@ -137,7 +142,29 @@ export const PeerActivity = memo(function PeerActivity({ item, mailbox, onJumpSe
           {message?.reason && <p data-privacy="sensitive">{isZh ? reasonLabels[message.reason] ?? message.reason : message.reason}</p>}
           {inline && waiting && held && <p>{isZh ? "已暂停。接受后将在恢复时送达。" : "Delivery paused. If accepted, this will wait until you resume."}</p>}
           {incoming && held && !task && <p>{isZh ? "仅以只读方式接收。" : "Read-only message."}</p>}
-          {incoming && held && task && <p>{isZh ? "接受后允许此会话执行任务。回复后任务才会完成。" : "Accepting allows this session to work on the task. Reply to complete it."}</p>}
+          {incoming && held && task && <p>{isZh ? "任务结果将回传给发送会话。命令和文件修改仍需逐次批准。" : "The sender will receive a task result. Each command or edit still needs approval."}</p>}
+          {needsAuthorization && sessionId && (
+            <div className="space-y-1.5" data-testid="peer-send-authorization">
+              <p className="text-zenshi-fg">{isZh ? "允许此会话跨项目发送消息和任务？" : "Allow this conversation to send messages and tasks across projects?"}</p>
+              <div className="flex flex-wrap items-center gap-1">
+                <button type="button" className={peerSubmit} disabled={busy || !contact}
+                  onClick={() => void apply({ sessionId, action: "authorize", id: message.id, scope: "once" })}>
+                  {isZh ? "仅允许本次" : "Allow once"}
+                </button>
+                <button type="button" className={peerButton} disabled={busy || !contact}
+                  onClick={() => void apply({ sessionId, action: "authorize", id: message.id, scope: "session" })}>
+                  {isZh ? "始终允许此会话" : "Always allow this conversation"}
+                </button>
+                {contact && contact.projectId && (
+                  <button type="button" className={`${peerButton} max-w-full`} disabled={busy}
+                    onClick={() => void apply({ sessionId, action: "authorize", id: message.id, scope: "project" })}>
+                    <span className="truncate" data-privacy="sensitive">{isZh ? `始终允许项目「${contact.projectLabel}」` : `Always allow project “${contact.projectLabel}”`}</span>
+                  </button>
+                )}
+                <button type="button" className={peerButton} disabled={busy} onClick={() => act("cancel")}>{isZh ? "拒绝" : "Deny"}</button>
+              </div>
+            </div>
+          )}
           <div className="flex flex-wrap items-center gap-1">
             <time className="mr-auto tabular-nums">{new Date(item.createdAt).toLocaleString(locale, { dateStyle: "short", timeStyle: "short" })}</time>
             {incoming && (held || message?.status === "queued") && (
@@ -153,10 +180,11 @@ export const PeerActivity = memo(function PeerActivity({ item, mailbox, onJumpSe
                 {task ? (isZh ? "接受任务" : "Accept task") : (isZh ? "接受" : "Accept")}
               </button>
             )}
-            {!incoming && (held || message?.status === "queued") && (
+            {!incoming && !needsAuthorization && (held || message?.status === "queued") && (
               <button type="button" className={peerButton} disabled={busy} onClick={() => act("cancel")}>{isZh ? "取消发送" : "Cancel send"}</button>
             )}
-            {incoming && canReply && contact && mailbox && sessionId && (
+            {incoming && canReply && message.kind !== "reply" && contact && mailbox && sessionId &&
+              !mailbox.snapshot.messages.some((m) => m.replyTo === message.id && !["cancelled", "declined", "failed", "expired"].includes(m.status)) && (
               <button type="button" className={peerButton} onClick={() => mailbox.open({ sessionId, to: contact.id, replyTo: message.id })}>
                 {isZh ? "回复" : "Reply"}
               </button>

@@ -201,6 +201,7 @@ export {
   clampMaxTokensToContextWindow,
   inferModelCapabilities,
   isProviderContextOverflowError,
+  lookupCatalogContextWindow,
   resolveGemini25ThinkingBudget,
   toGeminiThinkingLevel,
   type GeminiThinkingWireMode,

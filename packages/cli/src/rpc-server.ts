@@ -423,10 +423,16 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
     }
   };
 
-  const extractEffectiveTextWithAttachments = (params: Record<string, unknown>): {
-    readonly rawText: string;
-    readonly effectiveText: string;
-  } => {
+  const queuedTurnId = (params: Record<string, unknown>): string | undefined => {
+    const id = params["turnId"];
+    if (id === undefined) return undefined;
+    if (typeof id !== "string" || !id.trim()) {
+      throw Object.assign(new Error("Invalid queued turn ID."), { rpcCode: ERR_INVALID_PARAMS });
+    }
+    return id;
+  };
+
+  const queuedInput = (params: Record<string, unknown>) => {
     const rawText = (
       typeof params["instruction"] === "string"
         ? params["instruction"]
@@ -436,6 +442,18 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
             ? params["prompt"]
             : ""
     ).trim();
+    const images: PromptImageInput[] = [];
+    const appendImage = (mimeType: unknown, base64: unknown) => {
+      if (typeof mimeType !== "string" || !/^image\/[\w.+-]+$/i.test(mimeType) ||
+          typeof base64 !== "string" || !base64.trim()) {
+        throw Object.assign(new Error("Invalid queued image."), { rpcCode: ERR_INVALID_PARAMS });
+      }
+      images.push({ mimeType, base64: base64.trim() });
+    };
+    if (Array.isArray(params["images"])) {
+      for (const image of params["images"]) appendImage(image?.mimeType, image?.base64);
+    }
+    // Older callers send the original desktop attachment alongside already hydrated text.
     const attachmentParts: string[] = [];
     if (Array.isArray(params["attachments"])) {
       for (const item of params["attachments"]) {
@@ -443,18 +461,23 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
           attachmentParts.push(item.trim());
         } else if (item && typeof item === "object") {
           const rec = item as Record<string, unknown>;
-          const content =
-            typeof rec["text"] === "string" && rec["text"].trim().length > 0
-              ? rec["text"].trim()
-              : typeof rec["content"] === "string" && rec["content"].trim().length > 0
-                ? rec["content"].trim()
-                : "";
+          const preview = typeof rec["previewDataUrl"] === "string"
+            ? /^data:(image\/[\w.+-]+);base64,(.+)$/s.exec(rec["previewDataUrl"]) : null;
+          if (preview || rec["kind"] === "image" || rec["base64"] !== undefined) {
+            if (!Array.isArray(params["images"]) || !params["images"].length) {
+              appendImage(preview?.[1] ?? rec["mimeType"], preview?.[2] ?? rec["base64"]);
+            }
+            continue;
+          }
+          const content = [rec["textContent"], rec["text"], rec["content"]]
+            .find((value): value is string => typeof value === "string" && !!value.trim())?.trim();
           const label =
             typeof rec["name"] === "string" && rec["name"].trim().length > 0
               ? rec["name"].trim()
               : typeof rec["path"] === "string" && rec["path"].trim().length > 0
                 ? rec["path"].trim()
                 : "";
+          if (label && (rawText.includes(`[Attached File: ${label}`) || rawText.includes(`[Attached Folder: ${label}`))) continue;
           if (content && label) {
             attachmentParts.push(`[Attachment: ${label}]\n${content}`);
           } else if (content) {
@@ -466,7 +489,7 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
       }
     }
     const effectiveText = [rawText, ...attachmentParts].filter(Boolean).join("\n\n").trim();
-    return { rawText, effectiveText };
+    return { effectiveText, images };
   };
 
   const dispatchMethod = async (
@@ -577,9 +600,10 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
           onBackgroundTaskUpdate: (task) => {
             sendNotification("task.updated", task);
           },
-          onSwarmUpdate: (swarmCwd) => {
+          onSwarmUpdate: (swarmCwd, dispatch) => {
             sendNotification("swarm.updated", {
               cwd: swarmCwd,
+              ...dispatch,
               ...(sessionBinding.id ? { sessionId: sessionBinding.id } : {}),
             });
           },
@@ -1083,78 +1107,73 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
         }
       }
 
-      case "session.steer": {
-        const { effectiveText } = extractEffectiveTextWithAttachments(params);
-        if (!effectiveText) {
-          throw Object.assign(new Error("session.steer requires 'instruction', 'text', or attachments."), {
-            rpcCode: ERR_INVALID_PARAMS,
-          });
-        }
-        const handle = resolveUserInputSession(params);
-        handle.steer(effectiveText, {
-          ...(params["interrupt"] === true ? { interrupt: true } : {}),
-          ...(params["wakeIfIdle"] === true ? { wakeIfIdle: true } : {}),
-        });
-        return {
-          ok: true,
-          sessionId: handle.sessionId,
-          pendingSteeringCount: handle.agent.pendingSteeringCount,
-        };
-      }
-
+      case "session.steer":
       case "session.followUp": {
-        const { effectiveText } = extractEffectiveTextWithAttachments(params);
-        if (!effectiveText) {
-          throw Object.assign(new Error("session.followUp requires 'instruction', 'text', or attachments."), {
+        const handle = resolveUserInputSession(params);
+        const turnId = queuedTurnId(params);
+        const { effectiveText, images } = queuedInput(params);
+        if (!effectiveText && !images.length) {
+          throw Object.assign(new Error(`${method} requires 'instruction', 'text', or attachments.`), {
             rpcCode: ERR_INVALID_PARAMS,
           });
         }
-        const handle = resolveUserInputSession(params);
-        handle.followUp(effectiveText);
+        const input = { ...(turnId ? { turnId } : {}), ...(images.length ? { images } : {}) };
+        if (method === "session.steer") {
+          handle.steer(effectiveText, {
+            ...input,
+            ...(params["interrupt"] === true ? { interrupt: true } : {}),
+            ...(params["wakeIfIdle"] === true ? { wakeIfIdle: true } : {}),
+          });
+        } else {
+          handle.followUp(effectiveText, input);
+        }
         return {
           ok: true,
           sessionId: handle.sessionId,
-          pendingFollowUpCount: handle.agent.pendingFollowUpCount,
+          ...(turnId ? { turnId, state: handle.agent.queuedTurnState(turnId) } : {}),
+          ...(method === "session.steer" ? { pendingSteeringCount: handle.agent.pendingSteeringCount }
+            : { pendingFollowUpCount: handle.agent.pendingFollowUpCount }),
         };
       }
 
       case "session.promoteQueued": {
-        const { rawText, effectiveText } = extractEffectiveTextWithAttachments(params);
-        if (!effectiveText) {
-          throw Object.assign(
-            new Error("session.promoteQueued requires a non-empty 'text', 'instruction', or attachments."),
-            { rpcCode: ERR_INVALID_PARAMS },
-          );
-        }
         const handle = resolveUserInputSession(params);
-        if (rawText) {
-          handle.cancelQueuedTurn({ mode: "queue", text: rawText });
+        const turnId = queuedTurnId(params);
+        const { effectiveText, images } = queuedInput(params);
+        if (!turnId && !effectiveText && !images.length) {
+          throw Object.assign(new Error("session.promoteQueued requires a queued turn."), { rpcCode: ERR_INVALID_PARAMS });
         }
-        if (effectiveText !== rawText) {
-          handle.cancelQueuedTurn({ mode: "queue", text: effectiveText });
+        // Claim one live entry. A stale ID must never fall through to a new prompt.
+        const mode = await handle.agent.promoteQueuedTurn(
+          { turnId, text: effectiveText }, params["interrupt"] !== false,
+          async (turn, signal) => {
+            // SDK preparation and submit hooks can reject before the first agent event.
+            let started!: () => void;
+            const ready = new Promise<void>((resolve) => { started = resolve; });
+            const unsubscribe = handle.subscribe((event) => {
+              if (event.type === "agent_start" && event.queuedTurnIds?.includes(turn.turnId)) started();
+            });
+            try {
+              const finished = handle.prompt(turn.text, { images: turn.images, queuedTurnIds: [turn.turnId], signal });
+              await Promise.race([ready, finished]);
+              signal.throwIfAborted();
+            } finally {
+              unsubscribe();
+            }
+          },
+        );
+        if (mode) return { ok: true, sessionId: handle.sessionId, mode, ...(turnId ? { turnId } : {}) };
+        // Legacy clients also use this call to submit an unqueued message while idle.
+        if (!turnId && !handle.agent.isRunning) {
+          void handle.prompt(effectiveText, images.length ? { images } : undefined).catch(() => undefined);
+          return { ok: true, sessionId: handle.sessionId, mode: "prompted" as const };
         }
-        if (!handle.agent.isRunning) {
-          void handle.prompt(effectiveText).catch(() => undefined);
-          return {
-            ok: true,
-            sessionId: handle.sessionId,
-            mode: "prompted" as const,
-          };
-        }
-        handle.steer(effectiveText, {
-          interrupt: params["interrupt"] !== false,
-          wakeIfIdle: true,
-        });
-        return {
-          ok: true,
-          sessionId: handle.sessionId,
-          mode: "steered" as const,
-        };
+        return { ok: false, sessionId: handle.sessionId, error: "Queued turn is no longer pending." };
       }
 
       case "session.abort": {
         const handle = resolveSession(params);
-        handle.abort();
+        handle.abort(params["swarm"] === "pause" ? "pause" : "discard");
         const idle = (await handle.waitForIdle?.(1500)) ?? true;
         return { ok: true, sessionId: handle.sessionId, idle };
       }
@@ -1216,15 +1235,19 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
         const mode =
           params["mode"] === "steer" || params["mode"] === "queue" ? params["mode"] : undefined;
         const index = typeof params["index"] === "number" ? params["index"] : undefined;
-        const text = typeof params["text"] === "string" ? params["text"] : undefined;
+        const turnId = queuedTurnId(params);
+        const text = !turnId && Array.isArray(params["attachments"])
+          ? queuedInput(params).effectiveText : typeof params["text"] === "string" ? params["text"] : undefined;
         const removed = handle.cancelQueuedTurn({
+          ...(turnId ? { turnId } : {}),
           ...(mode !== undefined ? { mode } : {}),
           ...(index !== undefined ? { index } : {}),
           ...(text !== undefined ? { text } : {}),
         });
         return {
-          ok: true,
+          ok: removed,
           sessionId: handle.sessionId,
+          ...(turnId ? { turnId } : {}),
           removed,
           ...handle.listQueuedTurns(),
         };
@@ -1232,6 +1255,14 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
 
       case "session.reorderQueued": {
         const handle = resolveUserInputSession(params);
+        const items = params["items"];
+        const itemIds = Array.isArray(items) ? items.map((item) => item?.turnId ?? item?.id) : [];
+        if ("orderedIds" in params || itemIds.some((id) => id !== undefined)) {
+          const ids = "orderedIds" in params ? params["orderedIds"] : itemIds;
+          const reordered = Array.isArray(ids) && ids.every((id) => typeof id === "string" && id.trim()) &&
+            handle.agent.reorderQueuedTurns(ids);
+          return { ok: reordered, reordered, sessionId: handle.sessionId, ...handle.listQueuedTurns() };
+        }
         if (Array.isArray(params["steering"]) || Array.isArray(params["followUp"])) {
           const next = handle.replaceQueuedTurns({
             ...(Array.isArray(params["steering"])
@@ -1268,19 +1299,9 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
           return { ok: true, sessionId: handle.sessionId, ...next };
         }
         if (typeof params["fromIndex"] === "number" && typeof params["toIndex"] === "number") {
-          const current = handle.listQueuedTurns();
           const targetMode = params["mode"] === "steer" ? "steer" : "queue";
-          const arr = targetMode === "steer" ? [...current.steering] : [...current.followUp];
-          const from = params["fromIndex"];
-          const to = params["toIndex"];
-          if (from >= 0 && from < arr.length && to >= 0 && to < arr.length && from !== to) {
-            const [moved] = arr.splice(from, 1);
-            if (moved !== undefined) arr.splice(to, 0, moved);
-          }
-          const next = handle.replaceQueuedTurns(
-            targetMode === "steer" ? { steering: arr } : { followUp: arr },
-          );
-          return { ok: true, sessionId: handle.sessionId, ...next };
+          const ok = handle.agent.moveQueuedTurn(targetMode, params["fromIndex"], params["toIndex"]);
+          return { ok, sessionId: handle.sessionId, ...handle.listQueuedTurns() };
         }
         return {
           ok: true,
@@ -1435,6 +1456,15 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
           reasoningEffort: handle.agent.reasoningEffort,
           persistentReasoning: handle.agent.persistentReasoning,
         };
+      }
+
+      case "swarm.resume": {
+        if (typeof params["sessionId"] !== "string" || !params["sessionId"].trim()) {
+          throw Object.assign(new Error("Swarm resume requires a sessionId."), { rpcCode: ERR_INVALID_PARAMS });
+        }
+        const handle = resolveSession(params);
+        await handle.resumeSwarm();
+        return { ok: true, sessionId: handle.sessionId };
       }
 
       case "swarm.updateMemberModels": {

@@ -23,9 +23,12 @@ import {
   atomicWriteUtf8,
   buildCompactUnifiedDiff,
   composeToolGuards,
+  computeContextBreakdown as computeBranchContextBreakdown,
+  contextStatusTool,
   createLlmCompactionSummarizer,
   createLocalTrustGuard,
   getNativeEngineStatus,
+  resolveContextStatusWindow,
   nativeSymbols,
   resolveNativeEngineBinaryPath,
   withFileMutationQueue,
@@ -38,6 +41,7 @@ import {
   type CoreTool,
   type OutputBudgetOptions,
   type PromptImageInput,
+  type QueuedTurnOptions,
   type QueuedTurnsSnapshot,
   type SteerOptions,
   type StopGateContext,
@@ -46,7 +50,6 @@ import {
   type ToolGuard,
 } from "@zenshi/core";
 import {
-  buildSessionContext,
   estimateTextTokens,
   SessionStore,
   type BranchInfo,
@@ -120,6 +123,7 @@ import {
   type BrowserInteractionCallback,
   type ComputerInteractionCallback,
   type OrchestrationToolsetHandle,
+  type SwarmDispatchState,
   type SwarmMemberModelUpdate,
   type QuestionInteractionCallback,
   type SubagentTelemetrySnapshot,
@@ -198,7 +202,7 @@ export type {
   SubagentTranscriptItem,
   SubagentUsageSnapshot,
 } from "./orchestration-tools.js";
-export type { CancelQueuedTurnTarget, QueuedTurnsSnapshot, SteerOptions } from "@zenshi/core";
+export type { CancelQueuedTurnTarget, QueuedTurnOptions, QueuedTurnsSnapshot, SteerOptions } from "@zenshi/core";
 
 export const CLI_VERSION = "0.1.0";
 
@@ -748,6 +752,8 @@ interface LoadedMcpResourceItem {
 
 interface LoadedMcpBundleHandle {
   readonly tools: readonly CoreTool[];
+  watchToolChanges?(listener: (names: readonly string[]) => void): void;
+  rediscover?(names?: readonly string[], signal?: AbortSignal): Promise<void>;
   readonly serverNames: readonly string[];
   readonly errors: Readonly<Record<string, string>>;
   listResources(serverName?: string, signal?: AbortSignal): Promise<readonly LoadedMcpResourceItem[]>;
@@ -813,6 +819,9 @@ async function loadOptionalWorkspaceMcpTools(
                 }
               | undefined;
             toCoreTools(): Promise<readonly CoreTool[]>;
+            discoverTools?(names?: readonly string[], signal?: AbortSignal): Promise<readonly CoreTool[]>;
+            getServerErrors?(): Readonly<Record<string, string>>;
+            watchToolChanges?(listener: (names: readonly string[]) => void): void;
             dispose(): Promise<void>;
           };
         };
@@ -820,14 +829,16 @@ async function loadOptionalWorkspaceMcpTools(
           typeof mod.loadMcpConfigFile === "function" &&
           typeof mod.McpClientManager === "function"
         ) {
-          const mergedServers: Record<string, Record<string, unknown>> = {};
+          const mergedServers: Record<string, Record<string, unknown>> = Object.create(null);
           const parseErrors: Record<string, string> = {};
           for (const cfgPath of configCandidates) {
             try {
               const parsed = mod.loadMcpConfigFile(cfgPath);
               for (const [srvName, srvSpec] of Object.entries(parsed?.mcpServers ?? {})) {
                 if (disabledSet?.has(`local.mcp.${srvName}`)) continue;
-                mergedServers[srvName] = srvSpec;
+                mergedServers[srvName] = srvSpec["transport"] === "stdio"
+                  ? { ...srvSpec, cwd: path.resolve(cwd, typeof srvSpec["cwd"] === "string" ? srvSpec["cwd"] : ".") }
+                  : srvSpec;
               }
             } catch (err) {
               parseErrors[path.basename(cfgPath)] =
@@ -854,11 +865,23 @@ async function loadOptionalWorkspaceMcpTools(
               }
             }
           }
-          const tools = await manager.toCoreTools().catch(() => [] as readonly CoreTool[]);
+          let tools: readonly CoreTool[] = [];
+          const rediscover = async (names?: readonly string[], signal?: AbortSignal) => {
+            try {
+              tools = await (manager.discoverTools?.(names, signal) ?? manager.toCoreTools());
+              if (manager.getServerErrors) connectErrors = { ...parseErrors, ...manager.getServerErrors() };
+            } catch {
+              signal?.throwIfAborted();
+              connectErrors = { ...connectErrors, mcp: "tools/list failed" };
+            }
+          };
+          await rediscover();
           return {
-            tools,
+            get tools() { return tools; },
+            get errors() { return connectErrors; },
             serverNames: manager.listServerNames(),
-            errors: connectErrors,
+            watchToolChanges: (listener) => manager.watchToolChanges?.(listener),
+            rediscover,
             listResources: async (serverName?: string, signal?: AbortSignal) => {
               const targets = serverName ? [serverName] : manager.listServerNames();
               const out: LoadedMcpResourceItem[] = [];
@@ -1717,7 +1740,7 @@ export interface CreateAgentSessionOptions {
   /** Live background daemon task callback. */
   readonly onBackgroundTaskUpdate?: (task: BackgroundTaskSnapshot) => void;
   /** Live swarm directory mutation callback. */
-  readonly onSwarmUpdate?: (cwd: string) => void;
+  readonly onSwarmUpdate?: (cwd: string, dispatch?: SwarmDispatchState) => void;
   /** Bidirectional built-in browser interaction callback. */
   readonly onBrowserRequest?: BrowserInteractionCallback;
   /** Opt in to managed desktop actions. The host enforces live settings and approvals. */
@@ -1802,7 +1825,7 @@ export interface AgentSessionHandle {
   readonly cwd: string;
   prompt(
     text: string,
-    options?: { readonly signal?: AbortSignal; readonly images?: readonly PromptImageInput[]; readonly goalContext?: string },
+    options?: { readonly signal?: AbortSignal; readonly images?: readonly PromptImageInput[]; readonly goalContext?: string; readonly queuedTurnIds?: readonly string[] },
   ): Promise<AgentRunSummary>;
   promptStream(
     text: string,
@@ -1810,18 +1833,19 @@ export interface AgentSessionHandle {
   ): AsyncGenerator<AgentEvent, AgentRunSummary, void>;
   readonly isPeerTurnActive?: boolean;
   /** Trusted peer delivery bypasses all interactive prompt expansion. */
-  promptPeer?(text: string, peer: PeerMessage): Promise<AgentRunSummary>;
+  promptPeer?(text: string, peer: PeerMessage): Promise<AgentRunSummary & { readonly peerResult?: string }>;
   /** Ask an ephemeral side-question (`/btw`) without mutating session history or interrupting an active turn. */
   askSideQuestion(question: string, options?: { readonly signal?: AbortSignal }): Promise<string>;
   steer(instruction: string, options?: SteerOptions): void;
-  followUp(instruction: string): void;
+  followUp(instruction: string, options?: QueuedTurnOptions): void;
   listQueuedTurns(): QueuedTurnsSnapshot;
   cancelQueuedTurn(target: CancelQueuedTurnTarget): boolean;
   replaceQueuedTurns(next: {
     readonly steering?: readonly string[];
     readonly followUp?: readonly string[];
   }): QueuedTurnsSnapshot;
-  abort(): void;
+  abort(swarm?: "pause" | "discard"): void;
+  resumeSwarm(): Promise<void>;
   waitForIdle(timeoutMs?: number): Promise<boolean>;
   resetTransientCooldowns(): void;
   runGoalCommand(command: string): Promise<{
@@ -3717,6 +3741,9 @@ export async function createAgentSession(
   }
 
   const swarmToolNames = new Set(["swarm", "post_message", "read_board", "swarm_wait"]);
+  // Share the live catalog only. Each caller supplies its own route, branch and prefix.
+  const resolveStatusWindow = (model: string, endpointId?: string) =>
+    resolveContextStatusWindow(activeRouter, model, endpointId);
   const workerTools = [...loadedSearchTools, ...loadedWebTools];
   const activeSubagentIds = new Set<string>();
   let orchestrationHandle: OrchestrationToolsetHandle | null = null;
@@ -3761,6 +3788,7 @@ export async function createAgentSession(
         : {}),
       streamFn: dynamicStreamFn,
       searchTools: workerTools,
+      resolveStatusWindow,
       baseGuard: effectiveGuard,
       onSubagentUpdate: (snap) => {
         subagentSnapshots.set(snap.id, snap);
@@ -3985,8 +4013,15 @@ export async function createAgentSession(
     explicitCallerToolNames.has(name) ||
     localPluginToolNames.has(name);
 
+  const hasToolDiscovery = combinedExtraTools.length >= 4 &&
+    !combinedExtraTools.some((t) => t.schema.name === "tool_search");
+  if (!combinedExtraTools.some((t) => t.schema.name === contextStatusTool.schema.name)) {
+    combinedExtraTools.push(contextStatusTool);
+    if (!hasToolDiscovery) ALWAYS_ACTIVE_NAMES.add(contextStatusTool.schema.name);
+  }
+
   // Register lightweight `tool_search` schema discovery & on-demand activation tool
-  if (combinedExtraTools.length >= 4 && !combinedExtraTools.some((t) => t.schema.name === "tool_search")) {
+  if (hasToolDiscovery) {
     const deferredPreviewNames = combinedExtraTools
       .map((t) => t.schema.name)
       .filter((n) => !isCoreActiveExtra(n));
@@ -4600,6 +4635,7 @@ export async function createAgentSession(
     ...(options.reasoningEffort !== undefined ? { reasoningEffort: options.reasoningEffort } : {}),
     ...(options.persistentReasoning ? { persistentReasoning: true } : {}),
     contextWindow: resolveActiveContextWindow(activeModel),
+    resolveStatusWindow: (model, endpointId) => options.contextWindow ?? resolveStatusWindow(model, endpointId),
     ...(options.reserveTokens !== undefined ? { reserveTokens: options.reserveTokens } : {}),
     ...(options.keepRecentTokens !== undefined
       ? { keepRecentTokens: options.keepRecentTokens }
@@ -4865,6 +4901,7 @@ export async function createAgentSession(
     if (mcpEnabled()) {
       mcpBundleHandle = await loadOptionalWorkspaceMcpTools(cwd, options.extensionsDir, disabledSet);
       replaceBundleTools([], [...(mcpBundleHandle?.tools ?? []), ...mcpHelpers]);
+      watchMcpChanges(mcpBundleHandle);
     }
     return (mcpBundleHandle?.tools ?? []).map((tool) => tool.schema.name);
   };
@@ -4881,6 +4918,40 @@ export async function createAgentSession(
 
   let extensionQueue = Promise.resolve();
   let closing = false;
+  const mcpDiscovery = new AbortController();
+  const rediscoverMcp = (handle: LoadedMcpBundleHandle, names?: readonly string[], signal?: AbortSignal) => {
+    const request = extensionQueue.then(async () => {
+      if (closing || !mcpEnabled() || mcpBundleHandle !== handle || !handle.rediscover) return;
+      const previous = handle.tools;
+      const abort = signal ? AbortSignal.any([signal, mcpDiscovery.signal]) : mcpDiscovery.signal;
+      abort.throwIfAborted();
+      await handle.rediscover(names, abort);
+      if (!closing && mcpBundleHandle === handle) replaceBundleTools(previous, handle.tools);
+    });
+    extensionQueue = request.then(() => undefined, () => undefined);
+    return request;
+  };
+  function watchMcpChanges(handle: LoadedMcpBundleHandle | null) {
+    if (!handle) return;
+    const pending = new Set<string>();
+    let active = false;
+    handle.watchToolChanges?.(async (names) => {
+      if (closing || mcpBundleHandle !== handle) return;
+      for (const name of names) pending.add(name);
+      if (active) return;
+      active = true;
+      try {
+        while (pending.size && !closing && mcpBundleHandle === handle) {
+          const batch = [...pending];
+          pending.clear();
+          await rediscoverMcp(handle, batch).catch(() => undefined);
+        }
+      } finally {
+        active = false;
+      }
+    });
+  }
+  watchMcpChanges(mcpBundleHandle);
   const reloadSkills: AgentSessionHandle["reloadSkills"] = (update = {}) => {
     const request = extensionQueue.then(async () => {
       if (closing) return [];
@@ -5082,6 +5153,7 @@ export async function createAgentSession(
         options.extensionsDir,
         disabledSet,
       );
+      watchMcpChanges(mcpBundleHandle);
     }
     return mcpBundleHandle;
   };
@@ -5166,7 +5238,6 @@ export async function createAgentSession(
   });
 
   const computeContextBreakdown = (): SessionContextBreakdown => {
-    const branchCtx = buildSessionContext(session);
     const memoryTokens = mergedStaticInstructions ? estimateTextTokens(mergedStaticInstructions) : 0;
     const activeSchemas = agent.getActiveToolSchemas();
     const deferredSchemas = agent.getDeferredToolSchemas();
@@ -5177,22 +5248,15 @@ export async function createAgentSession(
       agent.stablePrefix.estimatedTokens - memoryTokens - Math.min(toolTokens, agent.stablePrefix.estimatedTokens - 120),
     );
     const activatedExtraSchemas = activeSchemas.slice(4 + coreActiveExtraTools.length);
-    const activatedExtraTokens =
-      activatedExtraSchemas.length > 0
-        ? estimateTextTokens(JSON.stringify(activatedExtraSchemas))
-        : 0;
-    const totalTokens = agent.getEstimatedContextTokens() + activatedExtraTokens;
     return {
       sessionId,
       systemTokens,
       toolTokens,
       memoryTokens,
-      messageTokens: branchCtx.estimatedTokens,
-      totalTokens,
+      ...computeBranchContextBreakdown(session, agent.stablePrefix, activatedExtraSchemas),
       windowTokens: resolveActiveContextWindow(),
       toolCount: activeSchemas.length,
       deferredToolCount: deferredSchemas.length,
-      messageCount: branchCtx.messages.length,
       prefixHash: agent.stablePrefix.prefixHash,
     };
   };
@@ -5295,6 +5359,9 @@ export async function createAgentSession(
     }
 
     if (cmd === "/mcp") {
+      if (rest.toLowerCase() === "refresh" && mcpBundleHandle) {
+        await rediscoverMcp(mcpBundleHandle, undefined, signal);
+      }
       const st = getMcpStatus();
       const errEntries = Object.entries(st.errors);
       const mcpTools = combinedExtraTools
@@ -5591,6 +5658,7 @@ export async function createAgentSession(
 
   const localListeners = new Set<AgentEventListener>();
   let abortedSinceLastPrompt = false;
+  let swarmStopRevision = 0;
   const emitLocalEvent = async (ev: AgentEvent): Promise<void> => {
     for (const listener of [...localListeners]) {
       await listener(ev);
@@ -5636,11 +5704,13 @@ export async function createAgentSession(
     if (peerMessaging?.blocksInput) throw new Error(PEER_BUSY);
     resetMemoryConsolidationFailures?.();
     const prepared = await prepareSlashOrPrompt(text, opts?.signal, opts?.goalContext);
+    const queuedOrigin = opts?.queuedTurnIds?.length ? { queuedTurnIds: opts.queuedTurnIds } : {};
     if (prepared.mode === "local") {
+      if (opts?.queuedTurnIds?.length) opts.signal?.throwIfAborted();
       const summary = makeLocalSummary(prepared.output);
-      const startEv: AgentEvent = { type: "agent_start", sessionId, model: agent.model };
+      const startEv: AgentEvent = { type: "agent_start", sessionId, model: agent.model, ...queuedOrigin };
       const deltaEv: AgentEvent = { type: "text_delta", text: prepared.output };
-      const endEv: AgentEvent = { type: "agent_end", summary };
+      const endEv: AgentEvent = { type: "agent_end", summary, ...queuedOrigin };
       await emitLocalEvent(startEv);
       yield startEv;
       await emitLocalEvent(deltaEv);
@@ -5667,6 +5737,7 @@ export async function createAgentSession(
         .catch(() => null);
       if (submitHook && !submitHook.allowed) {
         const denyMsg = submitHook.reason ?? "Prompt submission blocked by UserPromptSubmit hook.";
+        if (opts?.queuedTurnIds?.length) throw new Error(denyMsg);
         const summary = makeLocalSummary(denyMsg);
         const startEv: AgentEvent = { type: "agent_start", sessionId, model: agent.model };
         const deltaEv: AgentEvent = { type: "text_delta", text: denyMsg };
@@ -5720,8 +5791,14 @@ export async function createAgentSession(
     checkpoints.beginTurn(text, session.getLeafId());
     let turnCompletedCleanly = false;
     try {
+      const stopRevision = swarmStopRevision;
+      if (opts?.queuedTurnIds?.length) opts.signal?.throwIfAborted();
       const result = yield* agent.promptStream(effectiveAgentPrompt, opts);
-      if (result.stopReason === "cancelled") orchestrationHandle?.cancelSwarmWorkers();
+      // An explicit stop has already applied its queue policy. Independent
+      // cancellations (safety limits, external signals) remain hard stops.
+      if (result.stopReason === "cancelled" && stopRevision === swarmStopRevision) {
+        orchestrationHandle?.cancelSwarmWorkers();
+      }
       turnCompletedCleanly = result.stopReason !== "cancelled" && result.stopReason !== "error";
       return result;
     } finally {
@@ -5732,7 +5809,7 @@ export async function createAgentSession(
       }
       orchestrationHandle?.endCoordinatorTurn();
       // Reset Swarm coordinator back to waiting once the main turn finishes.
-      if (orchestrationHandle && activeSubagentIds.size === 0) {
+      if (orchestrationHandle) {
         void orchestrationHandle.setCoordinatorState("waiting", cwd).catch(() => undefined);
       }
       // Detached post-turn background memory review (never mutates user prompt or blocks replies).
@@ -5904,7 +5981,9 @@ export async function createAgentSession(
         return peerMessaging.run(peer, text, async (frame) => {
           checkpoints.beginTurn(`Peer ${peer.id}`, session.getLeafId());
           try {
-            return await agent.prompt(frame);
+            const summary = await agent.prompt(frame);
+            const peerResult = peerMessaging.taskResult(summary);
+            return peerResult ? { ...summary, peerResult } : summary;
           } finally {
             if (checkpoints.commitTurn()) options.onCheckpointUpdate?.(checkpoints.listCheckpoints());
           }
@@ -5921,14 +6000,19 @@ export async function createAgentSession(
         ...(opts?.signal ? { signal: opts.signal } : {}),
       }),
     steer: (instruction, steerOpts) => interactiveAgent().steer(instruction, steerOpts),
-    followUp: (instruction) => interactiveAgent().followUp(instruction),
+    followUp: (instruction, opts) => interactiveAgent().followUp(instruction, opts),
     listQueuedTurns: () => agent.listQueuedTurns(),
     cancelQueuedTurn: (target) => agent.cancelQueuedTurn(target),
     replaceQueuedTurns: (next) => interactiveAgent().replaceQueuedTurns(next),
-    abort: () => {
+    abort: (swarm = "discard") => {
+      swarmStopRevision++;
+      if (swarm === "pause") {
+        void orchestrationHandle?.pauseSwarmWorkers().catch(() => undefined);
+      } else {
+        orchestrationHandle?.cancelSwarmWorkers();
+      }
       desktopGoalAbort?.abort();
       abortedSinceLastPrompt = true;
-      orchestrationHandle?.cancelSwarmWorkers();
       agent.abort();
       activeRouter?.pool.resetTransientCooldowns();
     },
@@ -6105,6 +6189,12 @@ export async function createAgentSession(
     setSubagentModel: (model) => {
       currentSubagentModel = model?.trim() || undefined;
     },
+    resumeSwarm: async () => {
+      if (!orchestrationHandle || disabledSet.has("zenshi.bundle.swarm")) {
+        throw new Error("Swarm unavailable.");
+      }
+      await orchestrationHandle.resumeSwarmWorkers();
+    },
     updateSwarmMemberModels: async (updates) => {
       if (!orchestrationHandle || disabledSet.has("zenshi.bundle.swarm")) {
         throw new Error("Swarm unavailable.");
@@ -6134,6 +6224,7 @@ export async function createAgentSession(
     getStats: () => agent.getStats(),
     close: async () => {
       closing = true;
+      mcpDiscovery.abort();
       await extensionQueue;
       proactiveLoop.stop();
       if (orchestrationHandle) {

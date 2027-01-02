@@ -5,12 +5,12 @@ import type {
   JsonRpcResponse,
   JsonRpcSuccessResponse,
   McpNotificationHandler,
+  McpTimeouts,
   McpTransport,
 } from "./types.js";
+import { McpTimeoutError, mcpRequestTimeout } from "./timeouts.js";
 
-const DEFAULT_TIMEOUT_MS = 30_000;
-
-export interface HttpTransportOptions {
+export interface HttpTransportOptions extends McpTimeouts {
   readonly url: string;
   readonly headers?: Readonly<Record<string, string>>;
   readonly requestTimeoutMs?: number;
@@ -34,7 +34,9 @@ export class StreamableHttpMcpTransport implements McpTransport {
 
   private readonly url: string;
   private readonly customHeaders: Readonly<Record<string, string>>;
-  private readonly requestTimeoutMs: number;
+  private readonly timeouts: McpTimeouts & { requestTimeoutMs?: number };
+  private protocolVersion?: string;
+  private listening = false;
   private readonly notificationHandlers = new Set<McpNotificationHandler>();
   private readonly inFlightControllers = new Set<AbortController>();
   private nextId = 1;
@@ -48,8 +50,10 @@ export class StreamableHttpMcpTransport implements McpTransport {
       throw new Error(`Unsupported MCP HTTP transport protocol: ${parsedUrl.protocol}`);
     }
     this.url = parsedUrl.toString();
-    this.customHeaders = { ...(options.headers ?? {}) };
-    this.requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_TIMEOUT_MS;
+    this.customHeaders = Object.fromEntries(Object.entries(options.headers ?? {}).filter(
+      ([key]) => !/^(?:accept|content-type|mcp-session-id|mcp-protocol-version)$/i.test(key.trim()),
+    ));
+    this.timeouts = options;
   }
 
   /**
@@ -91,11 +95,8 @@ export class StreamableHttpMcpTransport implements McpTransport {
     const controller = new AbortController();
     this.inFlightControllers.add(controller);
 
-    const timer = setTimeout(() => {
-      controller.abort(
-        new Error(`MCP HTTP request "${method}" timed out after ${this.requestTimeoutMs}ms.`),
-      );
-    }, this.requestTimeoutMs);
+    const timeoutMs = mcpRequestTimeout(method, this.timeouts);
+    const timer = setTimeout(() => controller.abort(new McpTimeoutError(method, timeoutMs)), timeoutMs);
     timer.unref?.();
 
     const onExternalAbort = (): void => {
@@ -107,35 +108,32 @@ export class StreamableHttpMcpTransport implements McpTransport {
       const headers = this.buildHeaders();
       const response = await fetch(this.url, {
         method: "POST",
+        redirect: "error",
         headers,
         body: JSON.stringify(payload),
         signal: controller.signal,
       });
 
       const returnedSession = response.headers.get("mcp-session-id");
-      if (returnedSession) {
+      if (response.ok && returnedSession) {
         this.sessionId = returnedSession;
       }
 
       if (!response.ok) {
-        const bodyPreview = (await response.text().catch(() => "")).slice(0, 300);
-        throw new Error(
-          `MCP HTTP request "${method}" failed with status ${response.status}: ${bodyPreview}`,
-        );
+        await response.body?.cancel().catch(() => undefined);
+        throw new Error(`MCP HTTP request "${method}" failed with status ${response.status}.`);
       }
 
       const contentType = (response.headers.get("content-type") ?? "").toLowerCase();
-      if (contentType.includes("text/event-stream")) {
-        return await this.consumeSseResponse(response, id, method);
+      const result = contentType.includes("text/event-stream")
+        ? await this.consumeSseResponse(response, id, method)
+        : this.unwrapRpcResponse(await response.json(), id, method);
+      if (method === "initialize" && isRecord(result) && typeof result["protocolVersion"] === "string") {
+        this.protocolVersion = result["protocolVersion"];
       }
-
-      const bodyText = await response.text();
-      if (!bodyText.trim()) {
-        throw new Error(`MCP HTTP server returned empty body for request "${method}".`);
-      }
-
-      const parsed: unknown = JSON.parse(bodyText);
-      return this.unwrapRpcResponse(parsed, id, method);
+      return result;
+    } catch (err) {
+      throw controller.signal.aborted ? controller.signal.reason : err;
     } finally {
       clearTimeout(timer);
       this.inFlightControllers.delete(controller);
@@ -146,7 +144,9 @@ export class StreamableHttpMcpTransport implements McpTransport {
   public async sendNotification(
     method: string,
     params?: Record<string, unknown>,
+    signal?: AbortSignal,
   ): Promise<void> {
+    signal?.throwIfAborted();
     if (this.disposed) {
       throw new Error("MCP HTTP transport has been disposed.");
     }
@@ -159,34 +159,60 @@ export class StreamableHttpMcpTransport implements McpTransport {
 
     const controller = new AbortController();
     this.inFlightControllers.add(controller);
-    const timer = setTimeout(() => controller.abort(), this.requestTimeoutMs);
+    const timeoutMs = mcpRequestTimeout(method, this.timeouts);
+    const abort = () => controller.abort(new Error("MCP notification aborted."));
+    signal?.addEventListener("abort", abort, { once: true });
+    const timer = setTimeout(() => controller.abort(new McpTimeoutError(method, timeoutMs)), timeoutMs);
     timer.unref?.();
 
     try {
       const response = await fetch(this.url, {
         method: "POST",
+        redirect: "error",
         headers: this.buildHeaders(),
         body: JSON.stringify(payload),
         signal: controller.signal,
       });
 
       const returnedSession = response.headers.get("mcp-session-id");
-      if (returnedSession) {
+      if (response.ok && returnedSession) {
         this.sessionId = returnedSession;
       }
 
-      if (!response.ok && response.status !== 202 && response.status !== 204) {
-        const bodyPreview = (await response.text().catch(() => "")).slice(0, 300);
-        throw new Error(
-          `MCP HTTP notification "${method}" failed with status ${response.status}: ${bodyPreview}`,
-        );
+      await response.body?.cancel().catch(() => undefined);
+      if (!response.ok) {
+        throw new Error(`MCP HTTP notification "${method}" failed with status ${response.status}.`);
       }
-      // Drain body cleanly if present
-      await response.arrayBuffer().catch(() => undefined);
+    } catch (err) {
+      throw controller.signal.aborted ? controller.signal.reason : err;
     } finally {
       clearTimeout(timer);
+      signal?.removeEventListener("abort", abort);
       this.inFlightControllers.delete(controller);
     }
+  }
+
+  /** Optional receive-only stream for servers advertising tool list changes. A 405 is normal. */
+  public startNotifications(): void {
+    if (this.disposed || this.listening) return;
+    this.listening = true;
+    const controller = new AbortController();
+    this.inFlightControllers.add(controller);
+    void fetch(this.url, {
+      method: "GET",
+      redirect: "error",
+      headers: { ...this.buildHeaders(), Accept: "text/event-stream" },
+      signal: controller.signal,
+    }).then(async (response) => {
+      if (response.ok && response.headers.get("content-type")?.toLowerCase().includes("text/event-stream")) {
+        await this.consumeSseResponse(response, undefined, "notifications");
+      } else {
+        await response.body?.cancel();
+      }
+    }).catch(() => undefined).finally(() => {
+      this.listening = false;
+      this.inFlightControllers.delete(controller);
+    });
   }
 
   public async dispose(): Promise<void> {
@@ -197,6 +223,7 @@ export class StreamableHttpMcpTransport implements McpTransport {
       controller.abort(new Error("MCP HTTP transport disposed."));
     }
     this.inFlightControllers.clear();
+    this.notificationHandlers.clear();
 
     // Best-effort MCP Streamable HTTP session termination (DELETE with Mcp-Session-Id)
     if (this.sessionId) {
@@ -208,14 +235,16 @@ export class StreamableHttpMcpTransport implements McpTransport {
         timer.unref?.();
         try {
           const headers: Record<string, string> = {
-            ...this.customHeaders,
+            ...this.buildHeaders(),
             "Mcp-Session-Id": sid,
           };
-          await fetch(this.url, {
+          const response = await fetch(this.url, {
             method: "DELETE",
+            redirect: "error",
             headers,
             signal: deleteCtrl.signal,
           });
+          await response.body?.cancel();
         } finally {
           clearTimeout(timer);
         }
@@ -231,6 +260,7 @@ export class StreamableHttpMcpTransport implements McpTransport {
       "Content-Type": "application/json",
       Accept: "application/json, text/event-stream",
     };
+    if (this.protocolVersion) headers["MCP-Protocol-Version"] = this.protocolVersion;
     if (this.sessionId) {
       headers["Mcp-Session-Id"] = this.sessionId;
     }
@@ -248,7 +278,7 @@ export class StreamableHttpMcpTransport implements McpTransport {
       return this.unwrapRpcResponse(found, expectedId, method);
     }
 
-    if (!isRecord(parsed) || (!("result" in parsed) && !("error" in parsed))) {
+    if (!isRecord(parsed) || Number(parsed["id"]) !== expectedId || (!("result" in parsed) && !("error" in parsed))) {
       throw new Error(`Invalid JSON-RPC response payload for MCP method "${method}".`);
     }
 
@@ -261,7 +291,7 @@ export class StreamableHttpMcpTransport implements McpTransport {
 
   private async consumeSseResponse(
     response: Response,
-    expectedId: number,
+    expectedId: number | undefined,
     method: string,
   ): Promise<unknown> {
     const body = response.body;
@@ -305,7 +335,7 @@ export class StreamableHttpMcpTransport implements McpTransport {
         return { matched: false };
       }
 
-      if ("id" in parsed && Number(parsed["id"]) === expectedId) {
+      if (expectedId !== undefined && "id" in parsed && Number(parsed["id"]) === expectedId) {
         return { matched: true, value: this.unwrapRpcResponse(parsed, expectedId, method) };
       }
 
@@ -326,7 +356,6 @@ export class StreamableHttpMcpTransport implements McpTransport {
           if (line === "") {
             const eventOutcome = processEvent();
             if (eventOutcome.matched) {
-              await reader.cancel().catch(() => undefined);
               return eventOutcome.value;
             }
           } else if (line.startsWith("data:")) {
@@ -344,8 +373,10 @@ export class StreamableHttpMcpTransport implements McpTransport {
         return trailing.value;
       }
 
+      if (expectedId === undefined) return;
       throw new Error(`MCP SSE stream for "${method}" closed before returning response id=${expectedId}.`);
     } finally {
+      void reader.cancel().catch(() => undefined);
       reader.releaseLock();
     }
   }

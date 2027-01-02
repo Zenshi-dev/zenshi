@@ -1,6 +1,7 @@
 import React, { useEffect, useReducer, useState } from "react";
 import { ChevronDown, ChevronRight } from "lucide-react";
 import type { ModelEndpointConfig } from "../../../shared/contracts.js";
+import { keyAllowsModel, resolveWireModel } from "../../../shared/provider-defaults.js";
 import type { ZenshiDesktopClient } from "../../lib/client.js";
 import { useI18n } from "../../lib/i18n.js";
 
@@ -27,12 +28,14 @@ export const RouteKeyRows = React.memo(function RouteKeyRows({ endpoint, client 
   }, [client, entries]);
 
   const now = Date.now();
+  const model = resolveWireModel(endpoint);
   const rows = entries?.map((entry) => {
-    const activity = client?.getRouteKeyActivity(entry.id, endpoint.id);
-    const disabled = entry.enabled === false || !endpoint.enabled || endpoint.health === "disabled";
+    const excluded = !keyAllowsModel(entry, model);
+    const disabled = excluded || entry.enabled === false || !endpoint.enabled || endpoint.health === "disabled";
+    const activity = disabled ? undefined : client?.getRouteKeyActivity(entry.id, endpoint.id);
     const seconds = disabled ? 0 : Math.max(0, Math.ceil(((activity?.cooldownUntil ?? 0) - now) / 1000));
     const inflight = disabled ? 0 : activity?.endpointInflight ?? 0;
-    return { entry, activity, disabled, seconds, inflight };
+    return { entry, activity, disabled, excluded, seconds, inflight };
   });
   const countdown = !collapsed && rows?.some((row) => row.seconds > 0);
   useEffect(() => {
@@ -41,7 +44,7 @@ export const RouteKeyRows = React.memo(function RouteKeyRows({ endpoint, client 
     return () => window.clearInterval(timer);
   }, [countdown]);
 
-  const count = entries?.filter((entry) => entry.enabled !== false).length ?? endpoint.apiKeys?.length ?? 0;
+  const count = rows?.filter(({ entry, excluded }) => entry.enabled !== false && !excluded).length ?? endpoint.apiKeys?.length ?? 0;
   const mode = endpoint.keySelectionMode === "sticky-primary" ? (isZh ? "首选优先" : "primary") : (isZh ? "轮询" : "RR");
   const summary = `${count} ${count === 1 ? "Key" : "Keys"}${count > 1 ? ` · ${mode}` : ""}`;
   if (!rows?.length) {
@@ -61,11 +64,11 @@ export const RouteKeyRows = React.memo(function RouteKeyRows({ endpoint, client 
       </button>
       {!collapsed ? (
         <ul className="space-y-0.5">
-          {rows.map(({ entry, activity, disabled, seconds, inflight }, index) => {
+          {rows.map(({ entry, activity, disabled, excluded, seconds, inflight }, index) => {
             const cooling = seconds > 0;
             const active = inflight > 0;
             const failed = !disabled && (activity?.lastErrorCode !== undefined || activity?.status === "error");
-            const state = disabled ? "disabled" : cooling ? "cooldown" : active ? "active" : failed ? "error" : "idle";
+            const state = excluded ? "excluded" : disabled ? "disabled" : cooling ? "cooldown" : active ? "active" : failed ? "error" : "idle";
             return (
               <li key={entry.id} data-testid="route-key-row" data-state={state}
                 title={!disabled && activity ? `${isZh ? "此密钥所有模型并发" : "Across all models"}: ${activity.inflight}${entry.maxConcurrency ? ` / ${entry.maxConcurrency}` : ""}` : undefined}
@@ -78,9 +81,9 @@ export const RouteKeyRows = React.memo(function RouteKeyRows({ endpoint, client 
                   <span className="h-1.5 w-1.5 rounded-full bg-current" aria-hidden="true" />
                   {`Key ${index + 1}`}
                 </span>
-                {entry.isPrimary && count > 1 ? <span>{isZh ? "首选" : "Primary"}</span> : null}
+                {!excluded && entry.isPrimary && count > 1 ? <span>{isZh ? "首选" : "Primary"}</span> : null}
                 <span className="ml-auto flex flex-wrap items-center justify-end gap-x-1.5">
-                  {disabled ? (isZh ? "已禁用" : "Disabled") : null}
+                  {excluded ? (isZh ? "未允许此模型" : "Model excluded") : disabled ? (isZh ? "已禁用" : "Disabled") : null}
                   {active ? <span>{isZh ? "使用中" : "Active"} ×{inflight}</span> : null}
                   {failed ? <span className="font-mono text-zenshi-danger">{activity?.lastErrorCode ?? (isZh ? "错误" : "Error")}</span> : null}
                   {cooling ? <span>{isZh ? "冷却" : "Cooldown"} {seconds}s</span> : null}

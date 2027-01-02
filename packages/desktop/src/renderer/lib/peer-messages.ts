@@ -13,6 +13,9 @@ export interface PeerRecipient {
   readonly id: string;
   readonly label: string;
   readonly sameProject: boolean;
+  readonly projectId: string;
+  readonly projectLabel: string;
+  readonly crossProject: boolean;
   readonly online: boolean;
 }
 
@@ -44,6 +47,9 @@ export function peerDirectory(
       id: session.id,
       label: peerSessionLabel(session, projects),
       sameProject: Boolean(owner?.projectId && owner.projectId === session.projectId),
+      projectId: session.projectId,
+      projectLabel: contact.project,
+      crossProject: owner?.projectId !== session.projectId,
       online: contact.online,
     });
   }
@@ -98,6 +104,7 @@ export function usePeerMailbox(
   const sessionId = owner?.id ?? active?.id ?? sessions.find((s) => !s.archived)?.id;
   const isOpen = target !== null;
   const sequence = useRef(0);
+  const prompted = useRef(new Set<string>());
   const run = useCallback(async (command: PeerCommand) => {
     const request = ++sequence.current;
     const result = await client.invoke("peer.manage", command);
@@ -116,6 +123,15 @@ export function usePeerMailbox(
   }, [run, sessionId]);
 
   useEffect(() => {
+    // A background agent must never open a prompt over an unrelated conversation.
+    if (!latest || latest.sessionId !== activeId) return;
+    const drafts = latest.messages.filter((m) => m.from === activeId && m.awaitingSender && m.status === "held");
+    if (drafts.some((m) => !prompted.current.has(m.id))) {
+      if (!isOpen) setTarget({ sessionId: latest.sessionId });
+      for (const m of drafts) prompted.current.add(m.id);
+    }
+  }, [latest, activeId, isOpen]);
+  useEffect(() => {
     if (target && !owner) setTarget(null);
   }, [target, owner]);
   useEffect(() => {
@@ -126,10 +142,12 @@ export function usePeerMailbox(
     setLoadError(undefined);
     // The snapshot also owns sidebar counts for sessions outside the open chat.
     const unsubscribe = client.on("peer:changed", refresh);
+    const unsubscribeSettings = client.on("settings:updated", refresh);
     refresh();
     return () => {
       ++sequence.current;
       unsubscribe();
+      unsubscribeSettings();
     };
   }, [client, sessionId, refresh, isOpen]);
 

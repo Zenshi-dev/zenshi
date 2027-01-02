@@ -3,7 +3,7 @@ import fs from "node:fs";
 
 // SessionStore opens the first non-empty UTF-8 record as the session header.
 // Keep the remainder byte-for-byte, including branch IDs and incomplete tail data.
-export function duplicateSessionTranscript(source: string, destination: string): void {
+export function duplicateSessionTranscript(source: string, destination: string, cwd?: string): void {
   const data = fs.readFileSync(source);
   let offset = 0;
   while (offset < data.length) {
@@ -18,7 +18,7 @@ export function duplicateSessionTranscript(source: string, destination: string):
         typeof header.cwd !== "string" || typeof header.createdAt !== "string" || !header.createdAt.trim()) {
       throw new Error("Cannot duplicate a transcript with an invalid session header.");
     }
-    const fork = { ...header, sessionId: `ses_${randomUUID()}` };
+    const fork = { ...header, sessionId: `ses_${randomUUID()}`, cwd: cwd ?? header.cwd };
     const file = fs.openSync(destination, "wx", 0o600);
     try {
       fs.writeFileSync(file, `${JSON.stringify(fork)}\n`);

@@ -8,14 +8,15 @@ import type {
   JsonRpcResponse,
   JsonRpcSuccessResponse,
   McpNotificationHandler,
+  McpTimeouts,
   McpTransport,
 } from "./types.js";
+import { McpTimeoutError, mcpRequestTimeout } from "./timeouts.js";
 
-const DEFAULT_TIMEOUT_MS = 30_000;
 const MAX_STDERR_BYTES = 16 * 1024;
 const GRACEFUL_EXIT_WAIT_MS = 400;
 
-export interface StdioTransportOptions {
+export interface StdioTransportOptions extends McpTimeouts {
   readonly command: string;
   readonly args?: readonly string[];
   readonly env?: Readonly<Record<string, string>>;
@@ -181,7 +182,7 @@ export class StdioMcpTransport implements McpTransport {
   public readonly kind = "stdio" as const;
 
   private readonly child: ChildProcess;
-  private readonly requestTimeoutMs: number;
+  private readonly timeouts: McpTimeouts & { requestTimeoutMs?: number };
   private readonly pending = new Map<number, PendingCall>();
   private readonly notificationHandlers = new Set<McpNotificationHandler>();
   private nextId = 1;
@@ -191,7 +192,7 @@ export class StdioMcpTransport implements McpTransport {
   private closedError: Error | null = null;
 
   constructor(options: StdioTransportOptions) {
-    this.requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_TIMEOUT_MS;
+    this.timeouts = options;
 
     const mergedEnv: NodeJS.ProcessEnv = {
       ...process.env,
@@ -228,17 +229,17 @@ export class StdioMcpTransport implements McpTransport {
       }
     });
 
+    this.child.stdin?.on("error", () => {
+      this.failAllPending(new Error("MCP stdio input stream closed."));
+    });
     this.child.on("error", (err) => {
       this.failAllPending(new Error(`MCP stdio process error: ${err.message}`));
     });
 
     this.child.on("exit", (code, signal) => {
-      const detail = this.stderrText.trim()
-        ? ` stderr=${this.stderrText.trim().slice(-400)}`
-        : "";
       this.failAllPending(
         new Error(
-          `MCP stdio process exited unexpectedly (code=${String(code)}, signal=${String(signal)}).${detail}`,
+          `MCP stdio process exited unexpectedly (code=${String(code)}, signal=${String(signal)}).`,
         ),
       );
     });
@@ -291,10 +292,11 @@ export class StdioMcpTransport implements McpTransport {
     };
 
     return new Promise<unknown>((resolve, reject) => {
+      const timeoutMs = mcpRequestTimeout(method, this.timeouts);
       const timer = setTimeout(() => {
         this.cleanupPending(id);
-        reject(new Error(`MCP stdio request "${method}" timed out after ${this.requestTimeoutMs}ms.`));
-      }, this.requestTimeoutMs);
+        reject(new McpTimeoutError(method, timeoutMs));
+      }, timeoutMs);
       timer.unref?.();
 
       const onAbort = signal
@@ -328,7 +330,9 @@ export class StdioMcpTransport implements McpTransport {
   public async sendNotification(
     method: string,
     params?: Record<string, unknown>,
+    signal?: AbortSignal,
   ): Promise<void> {
+    signal?.throwIfAborted();
     if (this.disposed) {
       throw new Error("MCP stdio transport has been disposed.");
     }
@@ -346,16 +350,25 @@ export class StdioMcpTransport implements McpTransport {
         reject(new Error("MCP stdio stdin stream is not writable."));
         return;
       }
-      this.child.stdin.write(`${JSON.stringify(payload)}\n`, "utf8", (err) => {
-        if (err) reject(new Error(`Failed writing MCP notification "${method}": ${err.message}`));
+      const timeoutMs = mcpRequestTimeout(method, this.timeouts);
+      const done = (err?: Error | null) => {
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", abort);
+        if (err) reject(err);
         else resolve();
-      });
+      };
+      const abort = () => done(new Error("MCP notification aborted."));
+      const timer = setTimeout(() => done(new McpTimeoutError(method, timeoutMs)), timeoutMs);
+      timer.unref?.();
+      signal?.addEventListener("abort", abort, { once: true });
+      this.child.stdin.write(`${JSON.stringify(payload)}\n`, "utf8", done);
     });
   }
 
   public async dispose(): Promise<void> {
     if (this.disposed) return;
     this.disposed = true;
+    this.notificationHandlers.clear();
     this.failAllPending(new Error("MCP stdio transport disposed."));
 
     try {
@@ -483,11 +496,10 @@ export class StdioMcpTransport implements McpTransport {
       if (!pending) return;
 
       if (isErrorResponse(response)) {
-        pending.reject(
-          new Error(
-            `MCP JSON-RPC error (${response.error.code}): ${response.error.message}`,
-          ),
-        );
+        const error = response.error;
+        pending.reject(new Error(error && typeof error.code === "number"
+          ? `MCP JSON-RPC error (${error.code}): ${error.message}`
+          : "Invalid MCP JSON-RPC error response."));
       } else {
         const ok = response as JsonRpcSuccessResponse;
         pending.resolve(ok.result);

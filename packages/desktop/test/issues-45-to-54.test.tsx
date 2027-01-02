@@ -493,7 +493,12 @@ describe("Issues #45–#54 desktop regressions", () => {
     const memo = sidebarSrc.slice(sidebarSrc.indexOf("const visibleSessions = useMemo"));
     const dependencies = memo.match(/\},\s*\[([^\]]+)\]\);/)?.[1]?.split(",").map((name) => name.trim());
     expect(dependencies).toEqual(expect.arrayContaining([
-      "sessions", "viewPrefs", "activeProjectId", "threadDraftIds", "splitSessionId", "manualOrder",
+      "sessions", "viewPrefs", "activeProjectId", "activeSessionId", "protectedIds", "splitSessionId", "manualOrder",
+    ]));
+    const protectedMemo = sidebarSrc.slice(sidebarSrc.indexOf("const protectedIds = useMemo"));
+    const protectedDependencies = protectedMemo.match(/\},\s*\[([^\]]+)\]\);/)?.[1]?.split(",").map((name) => name.trim());
+    expect(protectedDependencies).toEqual(expect.arrayContaining([
+      "threadDraftIds", "protectedSessionIds", "pendingApprovalBySession", "peerPending", "compactionStatusBySession",
     ]));
     expect(sidebarSrc).toContain('updateViewPrefs({ sortBy: "manual" })');
   });

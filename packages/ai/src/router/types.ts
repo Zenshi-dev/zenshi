@@ -94,6 +94,8 @@ export interface RoutingConditionRule {
 export interface ApiKeyEntry {
   readonly id: string;
   readonly key: string;
+  /** Exact upstream model IDs. Omitted allows all current and future models, [] allows none. */
+  readonly allowedModels?: readonly string[];
   readonly headers?: Readonly<Record<string, string>>;
   readonly proxyUrl?: string;
   readonly maxConcurrency?: number;
@@ -130,7 +132,7 @@ export interface ModelEndpoint {
   readonly apiKey?: string;
   /** Optional multi-key rotation pool with independent per-key cooldown tracking. */
   readonly apiKeys?: readonly string[];
-  /** Ordered enabled accounts. Key limits apply in addition to model-wide limits. */
+  /** Authoritative ordered accounts when present, including an empty eligible pool. */
   readonly apiKeyEntries?: readonly ApiKeyEntry[];
   /** Key selection policy when `apiKeys` contains multiple keys. Default: `"round-robin"`. */
   readonly keySelectionMode?: "round-robin" | "sticky-primary";
@@ -193,6 +195,8 @@ export interface RoutingGroup {
   readonly orchestratorEndpointId?: string;
   /** Fast worker/executor endpoint id used by the `orchestrator` strategy. */
   readonly executorEndpointId?: string;
+  /** When false, keep each request on its initially selected endpoint. Defaults to true. */
+  readonly enableFailover?: boolean;
   /** Optional cap on failover attempts within this group. Defaults to candidate count. */
   readonly maxFailoverAttempts?: number;
   /** Optional declarative condition routing rules evaluated before strategy ranking. */

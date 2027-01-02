@@ -99,6 +99,7 @@ import {
 import { APP_ICON_CATALOG } from "../../lib/app-icons.js";
 import type { ZenshiDesktopClient } from "../../lib/client.js";
 import { ModelConcurrencyInput, ProviderConnectionEditor } from "./ProviderConnectionEditor.js";
+import { keyAllowsModel, resolveWireModel } from "../../../shared/provider-defaults.js";
 import {
   maskApiKey,
   patchConnection,
@@ -127,7 +128,8 @@ import { ModelBrandIcon } from "../common/ModelBrandIcon.js";
 import { StudioSelect } from "../common/StudioSelect.js";
 import { RouteGraphCanvas } from "../route-graph/RouteGraphCanvas.js";
 import { routeGraphGroup } from "../route-graph/route-sources.js";
-import { RoutingGroupsCard } from "./RoutingGroupsCard.js";
+import { GroupFailoverSwitch, RoutingGroupsCard } from "./RoutingGroupsCard.js";
+import { withRoutingEndpoints } from "../../../shared/routing-membership.js";
 import { delegationDefault, delegationOptions, eligibleGroups } from "../../lib/delegation.js";
 import { SkillsSettingsTab } from "./SkillsSettingsTab.js";
 import { McpSettingsTab } from "./McpSettingsTab.js";
@@ -140,7 +142,7 @@ import type {
 } from "../../../shared/computer-types.js";
 import { parseCurlProviderSnippet } from "../../lib/curl-import.js";
 import { buildOrderedProviderGroups } from "../../lib/model-grouping.js";
-import { providerModelRows, reorderRoutingRows } from "../../lib/routing-order.js";
+import { providerModelRows, reorderEndpointPriority, reorderRoutingRows } from "../../lib/routing-order.js";
 import { RoutingOrderHandle, RoutingOrderRow } from "./RoutingOrderHandle.js";
 
 export interface SettingsViewProps {
@@ -336,6 +338,7 @@ interface ProviderGroupView {
   readonly endpoints: readonly ModelEndpointConfig[];
   readonly defaults: ProviderDefaults;
   readonly keyEntries: readonly ProviderKeyEntry[];
+  readonly upstreamModels: readonly string[];
   readonly keySelectionMode: "round-robin" | "sticky-primary";
   readonly hasApiKey: boolean;
   readonly apiKeyMasked?: string;
@@ -424,6 +427,7 @@ function buildProviderGroups(
       endpoints: dedupedEndpoints,
       defaults,
       keyEntries,
+      upstreamModels: [...new Set(entry.list.map(resolveWireModel))],
       keySelectionMode: defaults.keySelectionMode ?? "round-robin",
       hasApiKey,
       ...(masked ? { apiKeyMasked: masked } : {}),
@@ -1616,15 +1620,6 @@ export function SettingsView({
     }
 
     const nextEndpoints = [...updatedExisting, ...createdList];
-    const allIds = nextEndpoints.map((e) => e.id);
-    const addedIds = createdList.map((e) => e.id);
-    const nextGroups = settings.routing.groups.map((g) => ({
-      ...g,
-      endpointIds: Array.from(new Set([...g.endpointIds, ...addedIds])).filter((eid) =>
-        allIds.includes(eid),
-      ),
-    }));
-
     if (createdList[0]) {
       setSelectedEndpointId(createdList[0].id);
     }
@@ -1645,11 +1640,7 @@ export function SettingsView({
       apiKey: "",
       contextWindow: "",
     }));
-    void commitRouting({
-      ...settings.routing,
-      endpoints: nextEndpoints,
-      groups: nextGroups,
-    });
+    void commitRouting(withRoutingEndpoints(settings.routing, nextEndpoints));
   }, [commitRouting, draftEndpoint, draftProbeNotice, selectedDiscoveredModels, settings.routing]);
 
   const handleCreateEndpoint = (ev: React.FormEvent) => {
@@ -1754,13 +1745,6 @@ export function SettingsView({
       ];
     }
 
-    const allIds = nextEndpoints.map((e) => e.id);
-    const nextGroups = settings.routing.groups.map((g) => ({
-      ...g,
-      endpointIds: Array.from(new Set([...g.endpointIds, focusId])).filter((eid) =>
-        allIds.includes(eid),
-      ),
-    }));
     setSelectedEndpointId(focusId);
     setExpandedProviderKeys((prev) => {
       const next = new Set(prev);
@@ -1777,27 +1761,15 @@ export function SettingsView({
       apiKey: "",
       contextWindow: "",
     }));
-    void commitRouting({
-      ...settings.routing,
-      endpoints: nextEndpoints,
-      groups: nextGroups,
-    });
+    void commitRouting(withRoutingEndpoints(settings.routing, nextEndpoints));
   };
 
   const handleDeleteEndpoint = (epId: string) => {
     const nextEndpoints = settings.routing.endpoints.filter((e) => e.id !== epId);
-    const nextGroups = settings.routing.groups.map((g) => ({
-      ...g,
-      endpointIds: g.endpointIds.filter((id) => id !== epId),
-    }));
     if (selectedEndpointId === epId) {
       setSelectedEndpointId(nextEndpoints[0]?.id ?? null);
     }
-    void commitRouting({
-      ...settings.routing,
-      endpoints: nextEndpoints,
-      groups: nextGroups,
-    });
+    void commitRouting(withRoutingEndpoints(settings.routing, nextEndpoints));
   };
 
   const usageStats = useMemo(() => {
@@ -2870,19 +2842,19 @@ export function SettingsView({
                     <div className="min-w-0 flex-1">
                       <div className="text-[13px] font-medium text-zenshi-fg">
                         {locale.startsWith("zh")
-                          ? "非项目聊天默认文件夹"
-                          : "Default non-project chat folder"}
+                          ? "非项目聊天根文件夹"
+                          : "Non-project chat root folder"}
                       </div>
                       <div
                         data-testid="settings-default-scratch-dir-value"
                         className="mt-0.5 truncate font-mono text-[11px] text-zenshi-muted"
                         title={
                           settings.appearance.defaultScratchDir?.trim() ||
-                          "~/.zenshi/scratch"
+                          (locale.startsWith("zh") ? "文档/Zenshi/Scratch" : "Documents/Zenshi/Scratch")
                         }
                       >
                         {settings.appearance.defaultScratchDir?.trim() ||
-                          "~/.zenshi/scratch"}
+                          (locale.startsWith("zh") ? "文档/Zenshi/Scratch" : "Documents/Zenshi/Scratch")}
                       </div>
                     </div>
                     <div className="flex shrink-0 items-center gap-1.5">
@@ -4016,16 +3988,14 @@ export function SettingsView({
                   setProviderDiscovery(null);
                   setProviderDiscoveredFilter("");
                   try {
-                    const firstEp = grp.endpoints[0]!;
-                    const apiKeyToTest =
-                      cleanKey ||
-                      grp.endpoints.find(
-                        (e) => e.apiKey && !e.apiKey.includes("••••"),
-                      )?.apiKey;
+                    const eligible = grp.endpoints.find((ep) => grp.keyEntries.some((entry) =>
+                      entry.enabled !== false && keyAllowsModel(entry, resolveWireModel(ep))));
+                    const firstEp = eligible ?? grp.endpoints[0]!;
+                    const apiKeyToTest = cleanKey || (firstEp.apiKey?.includes("••••") ? undefined : firstEp.apiKey);
                     const res = await client.invoke("router.testEndpoint", {
                       dialect: grp.dialect,
                       baseUrl: effectiveUrl,
-                      model: firstEp.model || "",
+                      model: eligible || cleanKey || !grp.keyEntries.length ? firstEp.model : "",
                       ...(grp.defaults.authMode ? { authMode: grp.defaults.authMode } : {}),
                       ...(grp.defaults.headers ? { headers: grp.defaults.headers } : {}),
                       billing: firstEp.billing,
@@ -4097,21 +4067,9 @@ export function SettingsView({
                   }
                   if (created.length === 0) return;
                   const nextEndpoints = [...latestSettingsRef.current.routing.endpoints, ...created];
-                  const allIds = nextEndpoints.map((e) => e.id);
-                  const addedIds = created.map((e) => e.id);
-                  const nextGroups = latestSettingsRef.current.routing.groups.map((g) => ({
-                    ...g,
-                    endpointIds: Array.from(new Set([...g.endpointIds, ...addedIds])).filter(
-                      (eid) => allIds.includes(eid),
-                    ),
-                  }));
                   setProviderDiscovery(null);
                   setProviderDiscoveredSelected([]);
-                  void commitRouting({
-                    ...latestSettingsRef.current.routing,
-                    endpoints: nextEndpoints,
-                    groups: nextGroups,
-                  });
+                  void commitRouting(withRoutingEndpoints(latestSettingsRef.current.routing, nextEndpoints));
                 };
 
                 const addManualModelToProvider = (grp: ProviderGroupView) => {
@@ -4146,35 +4104,17 @@ export function SettingsView({
                     quotaUsedPct: 0,
                   };
                   const nextEndpoints = [...latestSettingsRef.current.routing.endpoints, created];
-                  const allIds = nextEndpoints.map((e) => e.id);
-                  const nextGroups = latestSettingsRef.current.routing.groups.map((g) => ({
-                    ...g,
-                    endpointIds: Array.from(new Set([...g.endpointIds, created.id])).filter(
-                      (eid) => allIds.includes(eid),
-                    ),
-                  }));
                   setProviderAddModelDrafts((p) => ({ ...p, [grp.key]: "" }));
-                  void commitRouting({
-                    ...latestSettingsRef.current.routing,
-                    endpoints: nextEndpoints,
-                    groups: nextGroups,
-                  });
+                  void commitRouting(withRoutingEndpoints(latestSettingsRef.current.routing, nextEndpoints));
                 };
 
-                const moveEndpointPriority = (epId: string, delta: -1 | 1) => {
-                  const ordered = [...sortedEndpoints];
-                  const idx = ordered.findIndex((e) => e.id === epId);
-                  const target = idx + delta;
-                  if (idx < 0 || target < 0 || target >= ordered.length) return;
-                  const [picked] = ordered.splice(idx, 1);
-                  if (!picked) return;
-                  ordered.splice(target, 0, picked);
-                  const renumbered = ordered.map((ep, i) => ({
-                    ...ep,
-                    priority: i + 1,
-                  }));
-                  void commitRouting({ ...settings.routing, endpoints: renumbered });
+                const moveEndpointPriority = (
+                  rows: readonly ModelEndpointConfig[], from: number, to: number,
+                ) => {
+                  const next = reorderEndpointPriority(latestSettingsRef.current.routing, rows, from, to);
+                  if (next) void commitRouting(next);
                 };
+                const selectedGroup = settings.routing.groups.find((g) => g.id === settings.routing.activeGroupId);
 
                 return (
                   <>
@@ -4776,18 +4716,9 @@ export function SettingsView({
                                             latestSettingsRef.current.routing.endpoints.filter(
                                               (e) => !removeIds.has(e.id),
                                             );
-                                          const nextGroups =
-                                            latestSettingsRef.current.routing.groups.map((g) => ({
-                                              ...g,
-                                              endpointIds: g.endpointIds.filter(
-                                                (id) => !removeIds.has(id),
-                                              ),
-                                            }));
-                                          void commitRouting({
-                                            ...latestSettingsRef.current.routing,
-                                            endpoints: nextEndpoints,
-                                            groups: nextGroups,
-                                          });
+                                          void commitRouting(withRoutingEndpoints(
+                                            latestSettingsRef.current.routing, nextEndpoints,
+                                          ));
                                         }}
                                         className="inline-flex h-7 items-center rounded-md px-2 text-xs font-medium text-zenshi-danger hover:bg-[var(--zenshi-danger-soft)]"
                                       >
@@ -5188,13 +5119,16 @@ export function SettingsView({
                                                     dialect={grp.dialect}
                                                     defaults={grp.defaults}
                                                     entry={entry}
+                                                    models={grp.upstreamModels}
                                                     onPatch={(patch) => {
                                                       const routing = latestSettingsRef.current.routing;
                                                       const endpoints = routing.endpoints.map((ep) => {
                                                         const key = `${ep.dialect}::${normalizeProviderUrl(ep.baseUrl)}`;
                                                         if (key !== grp.key) return ep;
                                                         const pool = ep.apiKeyEntries?.length ? ep.apiKeyEntries : grp.keyEntries;
-                                                        const apiKeyEntries = pool.map((item) =>
+                                                        const entries = "allowedModels" in patch && !pool.some((item) => item.id === entry.id)
+                                                          ? [...pool, entry] : pool;
+                                                        const apiKeyEntries = entries.map((item) =>
                                                           item.id === entry.id ? patchConnection(item, patch) : item,
                                                         );
                                                         return { ...ep, apiKeyEntries };
@@ -5592,6 +5526,12 @@ export function SettingsView({
                                                   >
                                                     {ep.model}
                                                   </span>
+                                                  {ep.apiKeyEntries?.length && !ep.apiKeyEntries.some((key) =>
+                                                    key.enabled !== false && keyAllowsModel(key, resolveWireModel(ep))) ? (
+                                                    <span className="text-[11px] text-zenshi-muted">
+                                                      {locale.startsWith("zh") ? "无可用密钥" : "No eligible key"}
+                                                    </span>
+                                                  ) : null}
 
                                                   <button
                                                     type="button"
@@ -6447,13 +6387,27 @@ export function SettingsView({
 
                         {/* Reorderable Failover Priority Chain */}
                         <div className="space-y-2.5">
-                          <div>
-                            <h3 className="text-sm font-medium text-zenshi-fg">
-                              {t("settings.models.fallbackTitle")}
-                            </h3>
-                            <p className="mt-0.5 max-w-[65ch] text-xs text-zenshi-muted">
-                              {t("settings.models.fallbackDesc")}
-                            </p>
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="min-w-0">
+                              <h3 className="text-sm font-medium text-zenshi-fg">
+                                {t("settings.models.fallbackTitle")}
+                              </h3>
+                              <p className="mt-0.5 max-w-[65ch] text-xs text-zenshi-muted">
+                                {t(selectedGroup?.enableFailover === false ? "settings.models.failoverOff" : "settings.models.fallbackDesc")}
+                              </p>
+                            </div>
+                            {selectedGroup ? (
+                              <GroupFailoverSwitch
+                                group={selectedGroup}
+                                onChange={(enableFailover) => {
+                                  const routing = latestSettingsRef.current.routing;
+                                  void commitRouting({
+                                    ...routing,
+                                    groups: routing.groups.map((g) => g.id === selectedGroup.id ? { ...g, enableFailover } : g),
+                                  });
+                                }}
+                              />
+                            ) : null}
                           </div>
 
                           {sortedEndpoints.length === 0 ? (
@@ -6463,56 +6417,61 @@ export function SettingsView({
                           ) : (
                             <div className="divide-y divide-zenshi-border rounded-xl border border-zenshi-border bg-zenshi-card">
                               {sortedEndpoints.map((ep, idx) => (
-                                <div
-                                  key={ep.id}
-                                  className="flex items-center justify-between gap-3 px-4 py-3"
-                                >
-                                  <div className="flex min-w-0 items-center gap-2.5">
-                                    <span className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-[var(--zenshi-fill-subtle)] font-mono text-xs tabular-nums text-zenshi-muted">
-                                      {idx + 1}
-                                    </span>
-                                    <ModelBrandIcon
-                                      model={ep.model}
-                                      label={ep.label}
-                                      baseUrl={ep.baseUrl}
-                                      className="h-4 w-4"
-                                    />
-                                    <div className="min-w-0">
-                                      <div className="truncate font-mono text-xs font-medium text-zenshi-fg">
-                                        {ep.model}
-                                      </div>
-                                      <div className="truncate font-mono text-[11px] text-zenshi-muted">
-                                        {ep.baseUrl}
+                                <RoutingOrderRow key={ep.id}>
+                                  <RoutingOrderHandle
+                                    kind="failover"
+                                    name={ep.model || ep.label}
+                                    index={idx}
+                                    enabled={sortedEndpoints.length > 1}
+                                    onMove={(to) => moveEndpointPriority(sortedEndpoints, idx, to)}
+                                  >
+                                    <div className="flex min-w-0 flex-1 items-center gap-2.5">
+                                      <span className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-[var(--zenshi-fill-subtle)] font-mono text-xs tabular-nums text-zenshi-muted">
+                                        {idx + 1}
+                                      </span>
+                                      <ModelBrandIcon
+                                        model={ep.model}
+                                        label={ep.label}
+                                        baseUrl={ep.baseUrl}
+                                        className="h-4 w-4"
+                                      />
+                                      <div className="min-w-0">
+                                        <div className="truncate font-mono text-xs font-medium text-zenshi-fg">
+                                          {ep.model}
+                                        </div>
+                                        <div className="truncate font-mono text-[11px] text-zenshi-muted">
+                                          {ep.baseUrl}
+                                        </div>
                                       </div>
                                     </div>
-                                  </div>
 
-                                  <div className="flex shrink-0 items-center gap-1">
-                                    <button
-                                      type="button"
-                                      disabled={idx === 0}
-                                      aria-label={t("settings.models.moveUp")}
-                                      title={t("settings.models.moveUp")}
-                                      onClick={() => moveEndpointPriority(ep.id, -1)}
-                                      className="inline-flex h-7 w-7 items-center justify-center rounded-md text-zenshi-muted hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg disabled:opacity-35"
-                                    >
-                                      <ArrowUp className="h-3.5 w-3.5" aria-hidden="true" />
-                                    </button>
-                                    <button
-                                      type="button"
-                                      disabled={idx === sortedEndpoints.length - 1}
-                                      aria-label={t("settings.models.moveDown")}
-                                      title={t("settings.models.moveDown")}
-                                      onClick={() => moveEndpointPriority(ep.id, 1)}
-                                      className="inline-flex h-7 w-7 items-center justify-center rounded-md text-zenshi-muted hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg disabled:opacity-35"
-                                    >
-                                      <ArrowDown
-                                        className="h-3.5 w-3.5"
-                                        aria-hidden="true"
-                                      />
-                                    </button>
-                                  </div>
-                                </div>
+                                    <div className="flex shrink-0 items-center gap-1">
+                                      <button
+                                        type="button"
+                                        disabled={idx === 0}
+                                        aria-label={t("settings.models.moveUp")}
+                                        title={t("settings.models.moveUp")}
+                                        onClick={() => moveEndpointPriority(sortedEndpoints, idx, idx - 1)}
+                                        className="inline-flex h-7 w-7 items-center justify-center rounded-md text-zenshi-muted hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg disabled:opacity-35"
+                                      >
+                                        <ArrowUp className="h-3.5 w-3.5" aria-hidden="true" />
+                                      </button>
+                                      <button
+                                        type="button"
+                                        disabled={idx === sortedEndpoints.length - 1}
+                                        aria-label={t("settings.models.moveDown")}
+                                        title={t("settings.models.moveDown")}
+                                        onClick={() => moveEndpointPriority(sortedEndpoints, idx, idx + 1)}
+                                        className="inline-flex h-7 w-7 items-center justify-center rounded-md text-zenshi-muted hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg disabled:opacity-35"
+                                      >
+                                        <ArrowDown
+                                          className="h-3.5 w-3.5"
+                                          aria-hidden="true"
+                                        />
+                                      </button>
+                                    </div>
+                                  </RoutingOrderHandle>
+                                </RoutingOrderRow>
                               ))}
                             </div>
                           )}
@@ -6983,9 +6942,9 @@ export function SettingsView({
                                     {isZh ? "节点编排与容灾顺序" : "Endpoint Pipeline & Failover Order"}
                                   </div>
                                   <p className="mt-0.5 max-w-[65ch] text-xs text-zenshi-muted">
-                                    {isZh
-                                      ? "自由调整节点容灾先后、分配加权流量比例或一键启停；发生限流或 5xx 时按顺序自动接管。"
-                                      : "Reorder failover priority, adjust weight splits, or toggle endpoints; rate limits or 5xx errors fail over down the chain."}
+                                    {activeGroup.enableFailover === false ? t("settings.models.failoverOff") : isZh
+                                      ? "调整节点优先级、流量权重和启用状态。"
+                                      : "Adjust endpoint priority, traffic weights and availability."}
                                   </p>
                                 </div>
                                 <span className="inline-flex h-6 shrink-0 items-center rounded-md bg-[var(--zenshi-fill-subtle)] px-2 font-mono text-[11px] text-zenshi-muted">
@@ -7009,54 +6968,110 @@ export function SettingsView({
                                             ? "bg-zenshi-danger"
                                             : "bg-zenshi-success";
                                     return (
-                                      <div
-                                        key={ep.id}
-                                        className="flex flex-wrap items-center justify-between gap-2 px-3 py-2.5"
-                                      >
-                                        <div className="flex min-w-0 flex-1 items-center gap-2">
-                                          <span className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-[var(--zenshi-fill-subtle)] font-mono text-[11px] tabular-nums text-zenshi-muted">
-                                            {idx + 1}
-                                          </span>
-                                          <span
-                                            className={`h-2 w-2 shrink-0 rounded-full ${healthColor}`}
-                                            aria-hidden="true"
-                                          />
-                                          <ModelBrandIcon
-                                            model={ep.model}
-                                            label={ep.label}
-                                            baseUrl={ep.baseUrl}
-                                            className="h-4 w-4 shrink-0"
-                                          />
-                                          <div className="min-w-0">
-                                            <div className="truncate text-xs font-medium text-zenshi-fg">
-                                              {ep.label || ep.model}
-                                            </div>
-                                            <div className="truncate font-mono text-[11px] text-zenshi-muted">
-                                              {ep.model} · {ep.dialect}
+                                      <RoutingOrderRow key={ep.id} className="px-3 py-2.5">
+                                        <RoutingOrderHandle
+                                          kind="pipeline"
+                                          name={ep.model || ep.label}
+                                          index={idx}
+                                          enabled={pipelineEndpoints.length > 1}
+                                          onMove={(to) => moveEndpointPriority(pipelineEndpoints, idx, to)}
+                                        >
+                                          <div className="flex min-w-0 flex-1 items-center gap-2">
+                                            <span className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-[var(--zenshi-fill-subtle)] font-mono text-[11px] tabular-nums text-zenshi-muted">
+                                              {idx + 1}
+                                            </span>
+                                            <span
+                                              className={`h-2 w-2 shrink-0 rounded-full ${healthColor}`}
+                                              aria-hidden="true"
+                                            />
+                                            <ModelBrandIcon
+                                              model={ep.model}
+                                              label={ep.label}
+                                              baseUrl={ep.baseUrl}
+                                              className="h-4 w-4 shrink-0"
+                                            />
+                                            <div className="min-w-0">
+                                              <div className="truncate text-xs font-medium text-zenshi-fg">
+                                                {ep.label || ep.model}
+                                              </div>
+                                              <div className="truncate font-mono text-[11px] text-zenshi-muted">
+                                                {ep.model} · {ep.dialect}
+                                              </div>
                                             </div>
                                           </div>
-                                        </div>
 
-                                        <div className="flex shrink-0 items-center gap-2">
-                                          <label className="inline-flex items-center gap-1 text-[11px] text-zenshi-muted">
-                                            <span className="font-mono">W</span>
-                                            <input
-                                              type="number"
-                                              min={1}
-                                              max={1000}
-                                              aria-label={`${ep.label || ep.model} weight`}
-                                              defaultValue={ep.weight}
-                                              key={`${ep.id}-w-${ep.weight}`}
-                                              onBlur={(e) => {
-                                                const parsed = Number(e.target.value);
-                                                if (!Number.isFinite(parsed) || parsed < 1) return;
-                                                const nextWeight = Math.min(1000, Math.round(parsed));
-                                                if (nextWeight === ep.weight) return;
+                                          <div className="flex shrink-0 items-center gap-2">
+                                            <label className="inline-flex items-center gap-1 text-[11px] text-zenshi-muted">
+                                              <span className="font-mono">W</span>
+                                              <input
+                                                type="number"
+                                                min={1}
+                                                max={1000}
+                                                aria-label={`${ep.label || ep.model} weight`}
+                                                defaultValue={ep.weight}
+                                                key={`${ep.id}-w-${ep.weight}`}
+                                                onBlur={(e) => {
+                                                  const parsed = Number(e.target.value);
+                                                  if (!Number.isFinite(parsed) || parsed < 1) return;
+                                                  const nextWeight = Math.min(1000, Math.round(parsed));
+                                                  if (nextWeight === ep.weight) return;
+                                                  const nextEndpoints =
+                                                    latestSettingsRef.current.routing.endpoints.map(
+                                                      (item) =>
+                                                        item.id === ep.id
+                                                          ? { ...item, weight: nextWeight }
+                                                          : item,
+                                                    );
+                                                  void commitRouting({
+                                                    ...latestSettingsRef.current.routing,
+                                                    endpoints: nextEndpoints,
+                                                  });
+                                                }}
+                                                className="h-6 w-14 rounded-md border border-zenshi-border bg-zenshi-card px-1.5 text-right font-mono text-[11px] tabular-nums text-zenshi-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--zenshi-focus-ring)]"
+                                              />
+                                            </label>
+
+                                            <div className="flex items-center gap-0.5">
+                                              <button
+                                                type="button"
+                                                disabled={idx === 0}
+                                                aria-label={t("settings.models.moveUp")}
+                                                title={t("settings.models.moveUp")}
+                                                onClick={() => moveEndpointPriority(pipelineEndpoints, idx, idx - 1)}
+                                                className="inline-flex h-6 w-6 items-center justify-center rounded-md text-zenshi-muted hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg disabled:opacity-35"
+                                              >
+                                                <ArrowUp className="h-3 w-3" aria-hidden="true" />
+                                              </button>
+                                              <button
+                                                type="button"
+                                                disabled={idx === pipelineEndpoints.length - 1}
+                                                aria-label={t("settings.models.moveDown")}
+                                                title={t("settings.models.moveDown")}
+                                                onClick={() => moveEndpointPriority(pipelineEndpoints, idx, idx + 1)}
+                                                className="inline-flex h-6 w-6 items-center justify-center rounded-md text-zenshi-muted hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg disabled:opacity-35"
+                                              >
+                                                <ArrowDown className="h-3 w-3" aria-hidden="true" />
+                                              </button>
+                                            </div>
+
+                                            <button
+                                              type="button"
+                                              role="switch"
+                                              aria-checked={ep.enabled}
+                                              aria-label={`${isZh ? "启用节点" : "Enable endpoint"} ${ep.label || ep.model}`}
+                                              onClick={() => {
+                                                const nextEnabled = !ep.enabled;
                                                 const nextEndpoints =
                                                   latestSettingsRef.current.routing.endpoints.map(
                                                     (item) =>
                                                       item.id === ep.id
-                                                        ? { ...item, weight: nextWeight }
+                                                        ? {
+                                                            ...item,
+                                                            enabled: nextEnabled,
+                                                            health: nextEnabled
+                                                              ? ("healthy" as const)
+                                                              : ("disabled" as const),
+                                                          }
                                                         : item,
                                                   );
                                                 void commitRouting({
@@ -7064,72 +7079,21 @@ export function SettingsView({
                                                   endpoints: nextEndpoints,
                                                 });
                                               }}
-                                              className="h-6 w-14 rounded-md border border-zenshi-border bg-zenshi-card px-1.5 text-right font-mono text-[11px] tabular-nums text-zenshi-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--zenshi-focus-ring)]"
-                                            />
-                                          </label>
-
-                                          <div className="flex items-center gap-0.5">
-                                            <button
-                                              type="button"
-                                              disabled={idx === 0}
-                                              aria-label={t("settings.models.moveUp")}
-                                              title={t("settings.models.moveUp")}
-                                              onClick={() => moveEndpointPriority(ep.id, -1)}
-                                              className="inline-flex h-6 w-6 items-center justify-center rounded-md text-zenshi-muted hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg disabled:opacity-35"
+                                              className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full px-0.5 transition-colors duration-150 motion-reduce:transition-none ${
+                                                ep.enabled
+                                                  ? "bg-zenshi-fg"
+                                                  : "bg-[var(--zenshi-switch-off-bg)]"
+                                              }`}
                                             >
-                                              <ArrowUp className="h-3 w-3" aria-hidden="true" />
-                                            </button>
-                                            <button
-                                              type="button"
-                                              disabled={idx === pipelineEndpoints.length - 1}
-                                              aria-label={t("settings.models.moveDown")}
-                                              title={t("settings.models.moveDown")}
-                                              onClick={() => moveEndpointPriority(ep.id, 1)}
-                                              className="inline-flex h-6 w-6 items-center justify-center rounded-md text-zenshi-muted hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg disabled:opacity-35"
-                                            >
-                                              <ArrowDown className="h-3 w-3" aria-hidden="true" />
+                                              <span
+                                                className={`inline-block h-4 w-4 rounded-full bg-zenshi-bg transition-transform duration-150 motion-reduce:transition-none ${
+                                                  ep.enabled ? "translate-x-4" : "translate-x-0"
+                                                }`}
+                                              />
                                             </button>
                                           </div>
-
-                                          <button
-                                            type="button"
-                                            role="switch"
-                                            aria-checked={ep.enabled}
-                                            aria-label={`${isZh ? "启用节点" : "Enable endpoint"} ${ep.label || ep.model}`}
-                                            onClick={() => {
-                                              const nextEnabled = !ep.enabled;
-                                              const nextEndpoints =
-                                                latestSettingsRef.current.routing.endpoints.map(
-                                                  (item) =>
-                                                    item.id === ep.id
-                                                      ? {
-                                                          ...item,
-                                                          enabled: nextEnabled,
-                                                          health: nextEnabled
-                                                            ? ("healthy" as const)
-                                                            : ("disabled" as const),
-                                                        }
-                                                      : item,
-                                                );
-                                              void commitRouting({
-                                                ...latestSettingsRef.current.routing,
-                                                endpoints: nextEndpoints,
-                                              });
-                                            }}
-                                            className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full px-0.5 transition-colors duration-150 motion-reduce:transition-none ${
-                                              ep.enabled
-                                                ? "bg-zenshi-fg"
-                                                : "bg-[var(--zenshi-switch-off-bg)]"
-                                            }`}
-                                          >
-                                            <span
-                                              className={`inline-block h-4 w-4 rounded-full bg-zenshi-bg transition-transform duration-150 motion-reduce:transition-none ${
-                                                ep.enabled ? "translate-x-4" : "translate-x-0"
-                                              }`}
-                                            />
-                                          </button>
-                                        </div>
-                                      </div>
+                                        </RoutingOrderHandle>
+                                      </RoutingOrderRow>
                                     );
                                   })}
                                 </div>

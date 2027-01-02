@@ -136,27 +136,32 @@ export interface McpTransport {
     params?: Record<string, unknown>,
     signal?: AbortSignal,
   ): Promise<unknown>;
-  sendNotification(method: string, params?: Record<string, unknown>): Promise<void>;
+  sendNotification(method: string, params?: Record<string, unknown>, signal?: AbortSignal): Promise<void>;
+  startNotifications?(): void;
   onNotification(handler: McpNotificationHandler): () => void;
   dispose(): Promise<void>;
 }
 
-export interface McpStdioServerConfig {
+export interface McpTimeouts {
+  readonly timeoutMs?: number;
+  readonly startupTimeoutMs?: number;
+  readonly toolTimeoutMs?: number;
+}
+
+export interface McpStdioServerConfig extends McpTimeouts {
   readonly transport: "stdio";
   readonly command: string;
   readonly args?: readonly string[];
   readonly env?: Readonly<Record<string, string>>;
   readonly cwd?: string;
   readonly disabled?: boolean;
-  readonly timeoutMs?: number;
 }
 
-export interface McpHttpServerConfig {
+export interface McpHttpServerConfig extends McpTimeouts {
   readonly transport: "http";
   readonly url: string;
   readonly headers?: Readonly<Record<string, string>>;
   readonly disabled?: boolean;
-  readonly timeoutMs?: number;
 }
 
 export type McpServerConfig = McpStdioServerConfig | McpHttpServerConfig;

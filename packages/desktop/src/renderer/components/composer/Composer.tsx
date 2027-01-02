@@ -68,6 +68,7 @@ import {
 } from "../../../shared/contracts.js";
 import { goalBusyMessage, goalCommandKind } from "../../../shared/goal-command.js";
 import { useI18n } from "../../lib/i18n.js";
+import { swarmLabels } from "../../lib/swarm-labels.js";
 import { formatEndpointWithProvider } from "../../lib/model-grouping.js";
 import type { PeerTarget } from "../../lib/peer-messages.js";
 import { ModelBrandIcon } from "../common/ModelBrandIcon.js";
@@ -961,8 +962,13 @@ export interface ComposerProps {
   readonly onAttachmentsChange: (attachments: readonly ConversationAttachment[]) => void;
   readonly onMidTurnModeChange: (mode: MidTurnMode) => void;
   readonly onQueryMentions: (query: string) => void;
-  readonly onSubmit: (text: string, attachments: readonly ConversationAttachment[], shiftKey?: boolean) => void;
+  readonly onSubmit: (
+    text: string,
+    attachments: readonly ConversationAttachment[],
+    midTurnOverride?: MidTurnMode,
+  ) => void;
   readonly onAbort: () => void;
+  readonly stopPausesSwarm?: boolean;
   readonly onChangeGroup: (groupId: string) => void;
   readonly onChangeReasoningEffort: (effort: ReasoningEffort) => void;
   readonly onChangePersistentReasoning?: (enabled: boolean) => void;
@@ -1262,6 +1268,7 @@ export function Composer({
   onQueryMentions,
   onSubmit,
   onAbort,
+  stopPausesSwarm = false,
   onChangeGroup,
   onChangeReasoningEffort,
   onChangePersistentReasoning,
@@ -2309,7 +2316,8 @@ export function Composer({
     publishDraftSnapshot("", 0, 0, nextVersion);
     setPreviewAttachmentId(null);
     setPreviewEditDraft("");
-    onSubmit(payloadText, attachments, shiftKey);
+    if (shiftKey && action !== "prompt") onSubmit(payloadText, attachments, action);
+    else onSubmit(payloadText, attachments);
   };
 
   const handleKeyDown = (event: React.KeyboardEvent<HTMLTextAreaElement>) => {
@@ -2499,6 +2507,7 @@ export function Composer({
   };
 
   const isZhLocale = locale.startsWith("zh");
+  const stopLabel = stopPausesSwarm ? swarmLabels(locale).stopPause : t("composer.stop");
 
   const normalizedPermMode: "plan" | "review" | "accept-edits" | "auto" | "turbo" =
     executionPolicy === "plan"
@@ -4135,12 +4144,13 @@ export function Composer({
                   <VoiceMicGlyph className="h-4 w-4" />
                 </button>
 
-                {canStop ? (
+                {canStop || stopPausesSwarm ? (
                   <div className="ml-0.5 flex items-center gap-1.5">
                     {canSubmit && !holdReason ? (
                       <button
                         type="button"
                         onClick={(event) => triggerSubmit(event.shiftKey)}
+                        data-testid="composer-mid-turn-send-button"
                         aria-label={
                           isZhLocale
                             ? midTurnMode === "steer"
@@ -4152,8 +4162,12 @@ export function Composer({
                         }
                         title={
                           isZhLocale
-                            ? "Shift+点击可切换立即发送 / 结束后发送"
-                            : "Send follow-up while running"
+                            ? midTurnMode === "steer"
+                              ? "Shift+点击可将本条消息加入队列"
+                              : "Shift+点击可立即发送本条消息"
+                            : midTurnMode === "steer"
+                              ? "Shift-click to queue this message"
+                              : "Shift-click to send this message now"
                         }
                         className="inline-flex h-7 items-center gap-1 rounded-full bg-[var(--zenshi-fill-muted)] px-2.5 text-xs font-medium text-zenshi-fg transition-colors duration-150 ease-out hover:bg-[var(--zenshi-press)] motion-reduce:transition-none"
                       >
@@ -4165,8 +4179,8 @@ export function Composer({
                       type="button"
                       onClick={onAbort}
                       data-testid="composer-stop-button"
-                      aria-label={t("composer.stop")}
-                      title={t("composer.stop")}
+                      aria-label={stopLabel}
+                      title={stopLabel}
                       className="inline-flex h-8 w-8 items-center justify-center rounded-full bg-zenshi-fg text-zenshi-card transition-opacity duration-150 ease-out hover:opacity-90 motion-reduce:transition-none"
                     >
                       <Square className="h-3 w-3 fill-current" aria-hidden="true" />
@@ -4212,13 +4226,16 @@ export function Composer({
                 <button
                   type="button"
                   data-testid="composer-project-pill"
+                  title={session?.cwd}
                   onClick={() => setOpenMenu((m) => (m === "project" ? null : "project"))}
                   aria-expanded={openMenu === "project"}
                   className="inline-flex h-7 min-w-0 items-center gap-1.5 rounded-full px-2.5 text-xs text-zenshi-fg-secondary transition-colors duration-150 ease-out hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg motion-reduce:transition-none"
                 >
                   <Folder className="h-3.5 w-3.5 shrink-0 text-zenshi-muted" aria-hidden="true" />
                   <span className="max-w-44 truncate">
-                    {activeProject ? activeProject.name : t("composer.noProject")}
+                    {activeProject?.name ?? (session?.projectId
+                      ? `${session.cwd.split(/[\\/]/).filter(Boolean).at(-1) ?? session.cwd} · ${isZhLocale ? "已移除" : "Removed"}`
+                      : t("composer.noProject"))}
                   </span>
                   <ChevronDown className="h-3 w-3 shrink-0 opacity-65" aria-hidden="true" />
                 </button>
@@ -4248,7 +4265,7 @@ export function Composer({
                       className="flex h-8 w-full items-center justify-between px-3 text-left text-zenshi-fg-secondary transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg motion-reduce:transition-none"
                     >
                       <span>{t("composer.noProject")}</span>
-                      {!activeProject ? (
+                      {!activeProject && !session?.projectId ? (
                         <Check className="h-3.5 w-3.5 text-zenshi-primary" aria-hidden="true" />
                       ) : null}
                     </button>

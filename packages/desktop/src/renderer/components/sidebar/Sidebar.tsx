@@ -39,11 +39,13 @@ import type {
   SettingsTabId,
   SidebarSectionId,
 } from "../../../shared/contracts.js";
-import { isPristineBlank } from "../../../shared/blank-session.js";
+import { isSidebarBlank } from "../../../shared/blank-session.js";
+import { sameConversation } from "../../../shared/archive-deletion.js";
 import { useI18n } from "../../lib/i18n.js";
 import { useReleaseHint } from "../../lib/release-hint.js";
 import { SidebarPluginSlots, type SidebarPluginProps } from "./SidebarPluginSlots.js";
-import { ArchiveManager, type DeleteArchived } from "./ArchiveManager.js";
+import { ArchiveManager, type ManageConversations } from "./ArchiveManager.js";
+import { clickOrigin, ConversationConfirmation, type ClickOrigin } from "./ConversationConfirmation.js";
 import { formatShortcut } from "../../lib/shortcuts.js";
 import type { PeerTarget } from "../../lib/peer-messages.js";
 import { AgentPulseMatrix } from "../chrome/TitleBar.js";
@@ -106,8 +108,11 @@ export interface SidebarProps extends SidebarPluginProps {
   readonly onCopySessionMeta?: (label: string, value: string) => void;
   readonly onStopSession?: (sessionId: string) => void;
   readonly onExportSession?: (sessionId: string) => void;
-  readonly onDeleteSession?: (sessionId: string) => void;
-  readonly onDeleteArchived?: DeleteArchived;
+  readonly onDeleteSession?: (sessionId: string, expected: SessionSummary) => void | Promise<void>;
+  readonly onManageConversations?: ManageConversations;
+  readonly managementSessions?: readonly SessionSummary[];
+  readonly protectedSessionIds?: ReadonlySet<string>;
+  readonly inheritedGroupId?: (projectId: string) => string | undefined;
   readonly onRevealPath?: (targetPath: string) => void;
   readonly onArchiveProjectSessions?: (projectId: string) => void;
   readonly onRemoveProject?: (projectId: string) => void;
@@ -217,7 +222,7 @@ export const Sidebar = memo(function Sidebar({
   activeSessionId,
   splitSessionId = null,
   activeSection,
-  threadDraftIds,
+  threadDraftIds = new Set<string>(),
   compactionStatusBySession,
   pendingApprovals = [],
   onRespondApproval,
@@ -236,7 +241,10 @@ export const Sidebar = memo(function Sidebar({
   onStopSession,
   onExportSession,
   onDeleteSession,
-  onDeleteArchived,
+  onManageConversations,
+  managementSessions = sessionSummaries,
+  protectedSessionIds,
+  inheritedGroupId,
   onRevealPath,
   onArchiveProjectSessions,
   onRemoveProject,
@@ -288,7 +296,7 @@ export const Sidebar = memo(function Sidebar({
       return next;
     });
   };
-  const [confirmDeleteSessionId, setConfirmDeleteSessionId] = useState<string | null>(null);
+  const [deletion, setDeletion] = useState<{ session: SessionSummary; origin?: ClickOrigin } | null>(null);
   const [editingSessionId, setEditingSessionId] = useState<string | null>(null);
   const [editingTitle, setEditingTitle] = useState<string>("");
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
@@ -315,6 +323,13 @@ export const Sidebar = memo(function Sidebar({
     }
     return map;
   }, [pendingApprovals]);
+
+  useEffect(() => {
+    if (!open) {
+      setContextMenu(null);
+      setDeletion(null);
+    }
+  }, [open]);
 
   useEffect(() => {
     if (!contextMenu) {
@@ -438,12 +453,21 @@ export const Sidebar = memo(function Sidebar({
     });
   }, [sessionSummaries, peerPending]);
 
+  const protectedIds = useMemo(() => {
+    const ids = new Set(protectedSessionIds);
+    for (const id of threadDraftIds) ids.add(id);
+    for (const id of pendingApprovalBySession.keys()) ids.add(id);
+    for (const [id, count] of Object.entries(peerPending ?? {})) if (count) ids.add(id);
+    for (const [id, status] of Object.entries(compactionStatusBySession ?? {})) if (status.phase === "running") ids.add(id);
+    return ids;
+  }, [protectedSessionIds, threadDraftIds, pendingApprovalBySession, peerPending, compactionStatusBySession]);
+
   const visibleSessions = useMemo(() => {
     const filtered = sessions.filter((s) => {
       if (viewPrefs.archivedOnly) {
         if (!s.archived) return false;
-      } else if (!viewPrefs.showEmpty && isPristineBlank(s) && !s.pendingPeers &&
-          !threadDraftIds?.has(s.id) && s.id !== splitSessionId) {
+      } else if (!viewPrefs.showEmpty && s.id !== activeSessionId && s.id !== splitSessionId &&
+          !protectedIds.has(s.id) && isSidebarBlank(s, inheritedGroupId?.(s.projectId))) {
         return false;
       }
       if (viewPrefs.filterMode === "project" && activeProjectId && s.projectId !== activeProjectId) {
@@ -455,7 +479,7 @@ export const Sidebar = memo(function Sidebar({
       return true;
     });
     return sortSessions(filtered, viewPrefs.sortBy);
-  }, [sessions, viewPrefs, activeProjectId, threadDraftIds, splitSessionId, manualOrder]);
+  }, [sessions, viewPrefs, activeProjectId, activeSessionId, protectedIds, inheritedGroupId, splitSessionId, manualOrder]);
 
   const { needsInputList, pinnedList, workingList, idleList, archivedList, projectGroups } =
     useMemo(() => {
@@ -513,11 +537,13 @@ export const Sidebar = memo(function Sidebar({
       };
     }, [visibleSessions, projects, isZh, viewPrefs.pinnedSortBy, manualOrder]);
 
-  const archiveManager = open && onDeleteArchived && archivedList.length > 0 ? (
-    <ArchiveManager sessions={archivedList} projects={projects} activeProjectId={activeProjectId}
+  const renderManager = (initialArchived: boolean) => open && onManageConversations ? (
+    <ArchiveManager sessions={managementSessions} projects={projects} activeProjectId={activeProjectId}
       activeSessionId={activeSessionId} splitSessionId={splitSessionId} draftIds={threadDraftIds}
-      compaction={compactionStatusBySession} onDelete={onDeleteArchived} isZh={isZh} />
+      protectedIds={protectedIds} initialArchived={initialArchived} compaction={compactionStatusBySession}
+      onDelete={onManageConversations} isZh={isZh} />
   ) : null;
+  const archiveManager = archivedList.length ? renderManager(true) : null;
 
   const reorderManualSession = (
     sourceId: string,
@@ -588,6 +614,20 @@ export const Sidebar = memo(function Sidebar({
     ? sessions.find((s) => s.id === contextMenu.sessionId) ?? null
     : null;
 
+  const deleteItem = contextTarget && onDeleteSession ? (
+    <button type="button" role="menuitem" data-testid="conversation-delete-menu-item" aria-haspopup="dialog"
+      onMouseEnter={() => setOpenSubmenu(null)}
+      onClick={(event) => {
+        const session = managementSessions.find((s) => s.id === contextTarget.id);
+        setContextMenu(null);
+        setOpenSubmenu(null);
+        if (session) setDeletion({ session: structuredClone(session), origin: clickOrigin(event) });
+      }}
+      className="flex h-8 w-full items-center gap-2.5 rounded-md px-2.5 text-left text-zenshi-fg-secondary outline-none transition-colors duration-150 hover:bg-[var(--zenshi-danger-soft)] hover:text-zenshi-danger focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zenshi-primary/40 motion-reduce:transition-none">
+      <Trash2 className="h-4 w-4 shrink-0 text-zenshi-muted" aria-hidden="true" />
+      <span>{contextTarget.archived ? (isZh ? "永久删除" : "Delete Permanently") : t("common.delete")}</span>
+    </button>
+  ) : null;
   const matchingProject = projectMenu && projectMenu.project.id === pluginProjectId;
   const projectSlots = matchingProject ? pluginSlots : globalPluginSlots;
   const needsGlobalMenu = open && Boolean((projectMenu && !matchingProject) || (contextTarget && contextTarget.id !== activeSessionId));
@@ -726,7 +766,6 @@ export const Sidebar = memo(function Sidebar({
           e.preventDefault();
           const menuX = Math.max(12, Math.min(e.clientX, window.innerWidth - 220));
           const menuY = Math.max(12, Math.min(e.clientY, window.innerHeight - 390));
-          setConfirmDeleteSessionId(null);
           setOpenSubmenu(null);
           setContextMenu({ sessionId: session.id, x: menuX, y: menuY });
         }}
@@ -869,7 +908,6 @@ export const Sidebar = memo(function Sidebar({
             onClick={(e) => {
               e.stopPropagation();
               const rect = e.currentTarget.getBoundingClientRect();
-              setConfirmDeleteSessionId(null);
               setOpenSubmenu(null);
               setContextMenu({
                 sessionId: session.id,
@@ -1354,6 +1392,7 @@ export const Sidebar = memo(function Sidebar({
               {formatShortcut("Mod+Shift+X")}
             </kbd>
           </button>
+          {renderManager(false)}
           {open && pluginSlots?.length && onPluginSlot ? (
             <SidebarPluginSlots slots={pluginSlots} target={{ slot: "sidebar.navigation" }} onInvoke={onPluginSlot} />
           ) : null}
@@ -1694,6 +1733,15 @@ export const Sidebar = memo(function Sidebar({
         )}
       </div>
 
+      {open && deletion && onDeleteSession && <ConversationConfirmation isZh={isZh} sessions={[deletion.session]}
+        origin={deletion.origin} onCancel={() => setDeletion(null)}
+        blocked={protectedIds.has(deletion.session.id) || deletion.session.status === "working" || deletion.session.status === "waiting" ||
+          !sameConversation(managementSessions.find((s) => s.id === deletion.session.id), deletion.session)}
+        onConfirm={async () => {
+          await onDeleteSession(deletion.session.id, deletion.session);
+          setDeletion(null);
+        }} />}
+
       {/* Non-Clipped Floating Conversation Context Menu (`side="bottom" align="start"`) */}
       {contextMenu && contextTarget ? (
         <div
@@ -1731,43 +1779,7 @@ export const Sidebar = memo(function Sidebar({
                 </button>
               ) : null}
 
-              {onDeleteSession ? (
-                <button
-                  type="button"
-                  role="menuitem"
-                  data-testid="conversation-delete-menu-item"
-                  onClick={() => {
-                    if (confirmDeleteSessionId === contextTarget.id) {
-                      onDeleteSession(contextTarget.id);
-                      setConfirmDeleteSessionId(null);
-                      setContextMenu(null);
-                    } else {
-                      setConfirmDeleteSessionId(contextTarget.id);
-                    }
-                  }}
-                  className={`flex h-8 w-full items-center gap-2.5 rounded-md px-2.5 text-left transition-colors duration-150 motion-reduce:transition-none ${
-                    confirmDeleteSessionId === contextTarget.id
-                      ? "bg-[var(--zenshi-danger-soft)] font-medium text-zenshi-danger"
-                      : "text-zenshi-fg-secondary hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg"
-                  }`}
-                >
-                  <Trash2
-                    className={`h-4 w-4 shrink-0 ${
-                      confirmDeleteSessionId === contextTarget.id
-                        ? "text-zenshi-danger"
-                        : "text-zenshi-muted"
-                    }`}
-                    aria-hidden="true"
-                  />
-                  <span>
-                    {confirmDeleteSessionId === contextTarget.id
-                      ? t("common.confirm")
-                      : isZh
-                        ? "永久删除"
-                        : "Delete Permanently"}
-                  </span>
-                </button>
-              ) : null}
+              {deleteItem}
             </>
           ) : (
             <>
@@ -2164,42 +2176,7 @@ export const Sidebar = memo(function Sidebar({
                 </button>
               ) : null}
 
-              {onDeleteSession ? (
-                <button
-                  type="button"
-                  role="menuitem"
-                  data-testid="conversation-delete-menu-item"
-                  onMouseEnter={() => setOpenSubmenu(null)}
-                  onClick={() => {
-                    if (confirmDeleteSessionId === contextTarget.id) {
-                      onDeleteSession(contextTarget.id);
-                      setConfirmDeleteSessionId(null);
-                      setContextMenu(null);
-                    } else {
-                      setConfirmDeleteSessionId(contextTarget.id);
-                    }
-                  }}
-                  className={`flex h-8 w-full items-center gap-2.5 rounded-md px-2.5 text-left transition-colors duration-150 motion-reduce:transition-none ${
-                    confirmDeleteSessionId === contextTarget.id
-                      ? "bg-[var(--zenshi-danger-soft)] font-medium text-zenshi-danger"
-                      : "text-zenshi-fg-secondary hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg"
-                  }`}
-                >
-                  <Trash2
-                    className={`h-4 w-4 shrink-0 ${
-                      confirmDeleteSessionId === contextTarget.id
-                        ? "text-zenshi-danger"
-                        : "text-zenshi-muted"
-                    }`}
-                    aria-hidden="true"
-                  />
-                  <span>
-                    {confirmDeleteSessionId === contextTarget.id
-                      ? t("common.confirm")
-                      : t("common.delete")}
-                  </span>
-                </button>
-              ) : null}
+              {deleteItem}
             </>
           )}
         </div>

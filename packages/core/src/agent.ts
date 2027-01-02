@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import type {
   PersistentReasoningMode,
   ReasoningEffort,
@@ -25,6 +26,8 @@ import {
   type AgentLoopConfig,
   type AgentRunSummary,
   type PromptImageInput,
+  type QueuedTurn,
+  type QueuedTurnOptions,
   type StopGateContext,
   type StopGateDecision,
   type StreamGeneratorFn,
@@ -32,6 +35,7 @@ import {
 import type { OutputBudgetOptions } from "./output-budget.js";
 import { createLocalTrustGuard, type ToolGuard } from "./policy.js";
 import { buildStablePromptPrefix, type StablePromptPrefix } from "./prompt.js";
+import { resolveContextStatusWindow } from "./tools/context-status.js";
 import {
   createToolRegistry,
   type CoreTool,
@@ -55,7 +59,7 @@ export interface QueuedTurnsSnapshot {
 /**
  * Optional behavior flags when queueing a mid-turn steering instruction.
  */
-export interface SteerOptions {
+export interface SteerOptions extends QueuedTurnOptions {
   /** Abort only the currently streaming LLM call or in-flight tool batch so steering takes effect immediately. */
   readonly interrupt?: boolean;
   /** If the agent is idle (or finishes settling just before the steering message is consumed), automatically start a prompt run. */
@@ -66,6 +70,7 @@ export interface SteerOptions {
  * Selector for cancelling a pending steering or follow-up turn.
  */
 export interface CancelQueuedTurnTarget {
+  readonly turnId?: string;
   readonly mode?: "steer" | "queue";
   readonly index?: number;
   readonly text?: string;
@@ -118,6 +123,7 @@ export interface ZenshiAgentOptions {
   readonly persistentReasoningMode?: PersistentReasoningMode;
   readonly persistentReasoningDeadline?: string;
   readonly contextWindow?: number;
+  readonly resolveStatusWindow?: AgentLoopConfig["resolveStatusWindow"];
   readonly reserveTokens?: number;
   readonly keepRecentTokens?: number;
   readonly autoCompact?: boolean;
@@ -184,6 +190,7 @@ export class ZenshiAgent {
   #persistentReasoningMode?: PersistentReasoningMode;
   #persistentReasoningDeadline?: string;
   #contextWindow?: number;
+  readonly #resolveStatusWindow?: AgentLoopConfig["resolveStatusWindow"];
   readonly #reserveTokens?: number;
   readonly #keepRecentTokens?: number;
   readonly #autoCompact: boolean;
@@ -200,11 +207,14 @@ export class ZenshiAgent {
 
   #stablePrefix: StablePromptPrefix;
   readonly #listeners = new Set<AgentEventListener>();
-  readonly #steeringQueue: string[] = [];
-  readonly #followUpQueue: string[] = [];
+  readonly #steeringQueue: QueuedTurn[] = [];
+  readonly #followUpQueue: QueuedTurn[] = [];
+  // Keep only identities once dequeued. Replaying a stale desktop snapshot must not resubmit it.
+  readonly #seenTurns = new Set<string>();
   #activeAbort: AbortController | null = null;
   #stepAbort: AbortController | null = null;
-  #wakeIfIdlePending = false;
+  #idlePromotion?: AbortController;
+  readonly #wakeTurns = new WeakSet<QueuedTurn>();
   #runningPromise: Promise<void> | null = null;
 
   #totalTurns = 0;
@@ -219,6 +229,11 @@ export class ZenshiAgent {
 
     this.cwd = options.cwd;
     this.session = options.session ?? SessionStore.inMemory({ cwd: options.cwd });
+    for (const entry of this.session.getEntries()) {
+      if (entry.kind === "message" && entry.role === "user" && Array.isArray(entry.queuedTurnIds)) {
+        for (const id of entry.queuedTurnIds) if (typeof id === "string") this.#seenTurns.add(id);
+      }
+    }
     if (options.router) {
       this.router = options.router;
       this.telemetry = options.router.telemetry;
@@ -243,6 +258,8 @@ export class ZenshiAgent {
     this.#persistentReasoningMode = options.persistentReasoningMode;
     this.#persistentReasoningDeadline = options.persistentReasoningDeadline;
     this.#contextWindow = options.contextWindow;
+    this.#resolveStatusWindow = options.resolveStatusWindow ?? ((model, endpointId) =>
+      this.#contextWindow ?? resolveContextStatusWindow(this.router, model, endpointId));
     this.#reserveTokens = options.reserveTokens;
     this.#keepRecentTokens = options.keepRecentTokens;
     this.#autoCompact = options.autoCompact ?? true;
@@ -468,16 +485,34 @@ export class ZenshiAgent {
    * immediately on the next turn.
    */
   steer(instruction: string, options?: SteerOptions): void {
-    const trimmed = instruction.trim();
-    if (trimmed.length === 0) return;
+    const turn = this.#createTurn(instruction, options);
+    if (!turn) return;
     if (options?.wakeIfIdle && !this.isRunning) {
-      void this.prompt(trimmed).catch(() => undefined);
+      this.#wakeWith([turn]);
       return;
     }
-    this.#steeringQueue.push(trimmed);
-    if (options?.wakeIfIdle) {
-      this.#wakeIfIdlePending = true;
-    }
+    this.#steer(turn, options);
+  }
+
+  #createTurn(instruction: string, options?: QueuedTurnOptions): QueuedTurn | undefined {
+    const text = instruction.trim();
+    const images = options?.images?.filter((img) => img.mimeType && img.base64);
+    const turnId = options?.turnId ?? randomUUID();
+    if ((!text && !images?.length) || !turnId.trim() || this.#seenTurns.has(turnId)) return undefined;
+    this.#seenTurns.add(turnId);
+    return { turnId, text, ...(images?.length ? { images } : {}) };
+  }
+
+  #wakeWith(turns: readonly QueuedTurn[]): void {
+    void this.prompt(turns.map((turn) => turn.text).filter(Boolean).join("\n\n"), {
+      images: turns.flatMap((turn) => turn.images ?? []),
+      queuedTurnIds: turns.map((turn) => turn.turnId),
+    }).catch(() => undefined);
+  }
+
+  #steer(turn: QueuedTurn, options?: SteerOptions): void {
+    this.#steeringQueue.push(turn);
+    if (options?.wakeIfIdle) this.#wakeTurns.add(turn);
     if (options?.interrupt && this.#stepAbort && !this.#stepAbort.signal.aborted) {
       this.#stepAbort.abort(new Error("Steer interrupt"));
     }
@@ -487,10 +522,43 @@ export class ZenshiAgent {
    * Queue a follow-up instruction to execute automatically once the current
    * run settles with no remaining tool calls.
    */
-  followUp(instruction: string): void {
-    const trimmed = instruction.trim();
-    if (trimmed.length === 0) return;
-    this.#followUpQueue.push(trimmed);
+  followUp(instruction: string, options?: QueuedTurnOptions): void {
+    const turn = this.#createTurn(instruction, options);
+    if (turn) this.#followUpQueue.push(turn);
+  }
+
+  queuedTurnState(turnId: string): "steer" | "queue" | "consumed" | undefined {
+    if (!this.#seenTurns.has(turnId)) return undefined;
+    if (this.#steeringQueue.some((turn) => turn.turnId === turnId)) return "steer";
+    if (this.#followUpQueue.some((turn) => turn.turnId === turnId)) return "queue";
+    return "consumed";
+  }
+
+  /** Claim one pending item synchronously. Restore it if starting an idle prompt fails. */
+  async promoteQueuedTurn(
+    target: Pick<CancelQueuedTurnTarget, "turnId" | "text">,
+    interrupt: boolean,
+    promptIdle: (turn: QueuedTurn, signal: AbortSignal) => Promise<void>,
+  ): Promise<"steered" | "prompted" | undefined> {
+    if (this.#idlePromotion) throw new Error("A queued prompt is already starting.");
+    const index = this.#followUpQueue.findIndex((item) => target.turnId !== undefined
+      ? item.turnId === target.turnId : item.text === target.text?.trim());
+    if (index < 0) return undefined;
+    const [turn] = this.#followUpQueue.splice(index, 1);
+    if (this.isRunning) {
+      this.#steer(turn!, { interrupt, wakeIfIdle: true });
+      return "steered";
+    }
+    const controller = this.#idlePromotion = new AbortController();
+    try {
+      await promptIdle(turn!, controller.signal);
+      return "prompted";
+    } catch (err) {
+      if (!controller.signal.aborted) this.#followUpQueue.splice(index, 0, turn!);
+      throw err;
+    } finally {
+      this.#idlePromotion = undefined;
+    }
   }
 
   /**
@@ -498,8 +566,8 @@ export class ZenshiAgent {
    */
   listQueuedTurns(): QueuedTurnsSnapshot {
     return {
-      steering: [...this.#steeringQueue],
-      followUp: [...this.#followUpQueue],
+      steering: this.#steeringQueue.map((turn) => turn.text),
+      followUp: this.#followUpQueue.map((turn) => turn.text),
     };
   }
 
@@ -507,48 +575,46 @@ export class ZenshiAgent {
    * Cancel a pending steering or follow-up item before it is dequeued by the agent loop.
    */
   cancelQueuedTurn(target: CancelQueuedTurnTarget): boolean {
-    const removeFrom = (arr: string[], idx?: number, txt?: string): boolean => {
-      if (typeof idx === "number" && idx >= 0 && idx < arr.length) {
-        if (txt === undefined || arr[idx] === txt.trim()) {
-          arr.splice(idx, 1);
-          return true;
-        }
-      }
-      if (typeof txt === "string" && txt.trim().length > 0) {
-        const needle = txt.trim();
-        const found = arr.indexOf(needle);
-        if (found !== -1) {
-          arr.splice(found, 1);
-          return true;
-        }
-      }
-      return false;
-    };
-
-    if (target.mode === "steer") {
-      return removeFrom(this.#steeringQueue, target.index, target.text);
-    }
-    if (target.mode === "queue") {
-      return removeFrom(this.#followUpQueue, target.index, target.text);
-    }
-
-    if (typeof target.index === "number" && target.text === undefined) {
-      if (target.index >= 0 && target.index < this.#steeringQueue.length) {
-        this.#steeringQueue.splice(target.index, 1);
+    const queues = target.mode === "steer" ? [this.#steeringQueue]
+      : target.mode === "queue" ? [this.#followUpQueue] : [this.#steeringQueue, this.#followUpQueue];
+    let idx = target.index;
+    const text = target.text?.trim();
+    for (const queue of queues) {
+      // ID selectors are authoritative, even when a legacy text/index hint is also present.
+      const position = target.turnId !== undefined ? queue.findIndex((turn) => turn.turnId === target.turnId)
+        : idx !== undefined ? idx : text ? queue.findIndex((turn) => turn.text === text) : -1;
+      if (Number.isInteger(position) && position >= 0 && position < queue.length) {
+        if (target.turnId === undefined && text !== undefined && queue[position]!.text !== text) return false;
+        queue.splice(position, 1);
         return true;
       }
-      const followIdx = target.index - this.#steeringQueue.length;
-      if (followIdx >= 0 && followIdx < this.#followUpQueue.length) {
-        this.#followUpQueue.splice(followIdx, 1);
-        return true;
-      }
-      return false;
+      if (idx !== undefined) idx -= queue.length;
     }
+    return false;
+  }
 
-    return (
-      removeFrom(this.#steeringQueue, undefined, target.text) ||
-      removeFrom(this.#followUpQueue, undefined, target.text)
-    );
+  /** Reorder only live IDs, keeping other producers' turns in their original slots. */
+  reorderQueuedTurns(orderedIds: readonly string[]): boolean {
+    const order = new Map(orderedIds.map((id, index) => [id, index]));
+    if (order.size !== orderedIds.length) return false;
+    const queues = [this.#steeringQueue, this.#followUpQueue];
+    const selected = queues.map((queue) => queue.filter((turn) => order.has(turn.turnId)));
+    if (selected[0]!.length + selected[1]!.length !== order.size) return false;
+    queues.forEach((queue, i) => {
+      const next = selected[i]!.sort((a, b) => order.get(a.turnId)! - order.get(b.turnId)!);
+      let index = 0;
+      queue.forEach((turn, slot) => {
+        if (order.has(turn.turnId)) queue[slot] = next[index++]!;
+      });
+    });
+    return true;
+  }
+
+  moveQueuedTurn(mode: "steer" | "queue", from: number, to: number): boolean {
+    const queue = mode === "steer" ? this.#steeringQueue : this.#followUpQueue;
+    if (!Number.isInteger(from) || !Number.isInteger(to) || !queue[from] || !queue[to]) return false;
+    queue.splice(to, 0, queue.splice(from, 1)[0]!);
+    return true;
   }
 
   /**
@@ -558,14 +624,19 @@ export class ZenshiAgent {
     readonly steering?: readonly string[];
     readonly followUp?: readonly string[];
   }): QueuedTurnsSnapshot {
-    if (next.steering !== undefined) {
-      const clean = next.steering.map((s) => s.trim()).filter((s) => s.length > 0);
-      this.#steeringQueue.splice(0, this.#steeringQueue.length, ...clean);
-    }
-    if (next.followUp !== undefined) {
-      const clean = next.followUp.map((s) => s.trim()).filter((s) => s.length > 0);
-      this.#followUpQueue.splice(0, this.#followUpQueue.length, ...clean);
-    }
+    const replace = (queue: QueuedTurn[], texts: readonly string[]) => {
+      const remaining = [...queue];
+      const turns: QueuedTurn[] = [];
+      for (const raw of texts) {
+        const text = raw.trim();
+        const match = remaining.findIndex((turn) => turn.text === text);
+        const turn = match >= 0 ? remaining.splice(match, 1)[0] : this.#createTurn(text);
+        if (turn) turns.push(turn);
+      }
+      queue.splice(0, queue.length, ...turns);
+    };
+    if (next.steering !== undefined) replace(this.#steeringQueue, next.steering);
+    if (next.followUp !== undefined) replace(this.#followUpQueue, next.followUp);
     return this.listQueuedTurns();
   }
 
@@ -573,7 +644,7 @@ export class ZenshiAgent {
   abort(): void {
     this.#steeringQueue.length = 0;
     this.#followUpQueue.length = 0;
-    this.#wakeIfIdlePending = false;
+    this.#idlePromotion?.abort();
     try {
       this.#stepAbort?.abort();
     } finally {
@@ -616,7 +687,7 @@ export class ZenshiAgent {
    */
   async *promptStream(
     prompt: string,
-    options?: { readonly signal?: AbortSignal; readonly images?: readonly PromptImageInput[] },
+    options?: { readonly signal?: AbortSignal; readonly images?: readonly PromptImageInput[]; readonly queuedTurnIds?: readonly string[] },
   ): AsyncGenerator<AgentEvent, AgentRunSummary, void> {
     if (this.#runningPromise) {
       throw new Error("ZenshiAgent is already running; use steer() or followUp() while active.");
@@ -644,6 +715,7 @@ export class ZenshiAgent {
         model: this.#model,
         streamFn: this.#streamFn,
         prompt,
+        ...(options?.queuedTurnIds?.length ? { queuedTurnIds: options.queuedTurnIds } : {}),
         ...(options?.images !== undefined && options.images.length > 0
           ? { promptImages: options.images }
           : {}),
@@ -669,6 +741,7 @@ export class ZenshiAgent {
           ? { persistentReasoningDeadline: this.#persistentReasoningDeadline }
           : {}),
         ...(this.#contextWindow !== undefined ? { contextWindow: this.#contextWindow } : {}),
+        ...(this.#resolveStatusWindow ? { resolveStatusWindow: this.#resolveStatusWindow } : {}),
         ...(this.#reserveTokens !== undefined ? { reserveTokens: this.#reserveTokens } : {}),
         ...(this.#keepRecentTokens !== undefined ? { keepRecentTokens: this.#keepRecentTokens } : {}),
         autoCompact: this.#autoCompact,
@@ -699,14 +772,9 @@ export class ZenshiAgent {
           ? { toolContextProvider: this.#toolContextProvider }
           : {}),
         signal: abortController.signal,
-        onStepInterruptController: (ctrl) => {
-          this.#stepAbort = ctrl;
-          if (ctrl && this.#steeringQueue.length > 0 && this.#wakeIfIdlePending) {
-            // Leave normal queue consumption to the loop; interrupt only fires on explicit steer({ interrupt: true })
-          }
-        },
+        onStepInterruptController: (ctrl) => { this.#stepAbort = ctrl; },
         hasSteering: () => this.#steeringQueue.length > 0,
-        drainSteering: () => this.#steeringQueue.splice(0, this.#steeringQueue.length),
+        drainSteering: () => this.#steeringQueue.splice(0),
         dequeueFollowUp: () => this.#followUpQueue.shift(),
         onToolOutputDelta: (deltaEvent) => {
           for (const listener of [...this.#listeners]) {
@@ -745,22 +813,16 @@ export class ZenshiAgent {
       if (externalSignal) {
         externalSignal.removeEventListener("abort", onExternalAbort);
       }
-      const shouldWakeStranded =
-        this.#wakeIfIdlePending &&
-        this.#steeringQueue.length > 0 &&
-        !abortController.signal.aborted;
-      const strandedSteering = shouldWakeStranded
-        ? this.#steeringQueue.splice(0, this.#steeringQueue.length).join("\n\n")
-        : undefined;
-      this.#wakeIfIdlePending = false;
+      const shouldWakeStranded = !abortController.signal.aborted &&
+        this.#steeringQueue.some((turn) => this.#wakeTurns.has(turn));
       this.#stepAbort = null;
       this.#activeAbort = null;
       this.#runningPromise = null;
       resolveIdle();
-      if (strandedSteering) {
+      if (shouldWakeStranded) {
         queueMicrotask(() => {
-          if (!this.isRunning) {
-            void this.prompt(strandedSteering).catch(() => undefined);
+          if (!this.isRunning && this.#steeringQueue.some((turn) => this.#wakeTurns.has(turn))) {
+            this.#wakeWith(this.#steeringQueue.splice(0));
           }
         });
       }
@@ -770,7 +832,7 @@ export class ZenshiAgent {
   /** Execute a prompt to completion and return its final {@link AgentRunSummary}. */
   async prompt(
     prompt: string,
-    options?: { readonly signal?: AbortSignal; readonly images?: readonly PromptImageInput[] },
+    options?: { readonly signal?: AbortSignal; readonly images?: readonly PromptImageInput[]; readonly queuedTurnIds?: readonly string[] },
   ): Promise<AgentRunSummary> {
     const gen = this.promptStream(prompt, options);
     while (true) {

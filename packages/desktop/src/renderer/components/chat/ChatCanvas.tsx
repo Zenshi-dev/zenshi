@@ -53,6 +53,7 @@ import { TurnErrorNoticeCard } from "./TurnErrorNoticeCard.js";
 import { PeerActivity } from "./PeerActivity.js";
 import { peerTimeline, type PeerMailbox } from "../../lib/peer-messages.js";
 import { copyTextToClipboard } from "../../lib/clipboard.js";
+import { parseMarkdownTable, parseTableHeader } from "../../lib/markdown-table.js";
 import { formatLocalizedRelativeTime, useI18n } from "../../lib/i18n.js";
 import { formatShortcut } from "../../lib/shortcuts.js";
 import {
@@ -827,38 +828,6 @@ export type MarkdownBlock =
   | { readonly kind: "hr" }
   | { readonly kind: "paragraph"; readonly text: string };
 
-function splitTableRow(raw: string): string[] {
-  let trimmed = raw.trim();
-  if (trimmed.startsWith("|")) trimmed = trimmed.slice(1);
-  if (trimmed.endsWith("|") && !trimmed.endsWith("\\|")) trimmed = trimmed.slice(0, -1);
-
-  const cells: string[] = [];
-  let current = "";
-  for (let i = 0; i < trimmed.length; i += 1) {
-    const ch = trimmed[i]!;
-    if (ch === "\\" && i + 1 < trimmed.length && trimmed[i + 1] === "|") {
-      current += "|";
-      i += 1;
-      continue;
-    }
-    if (ch === "|") {
-      cells.push(current.trim());
-      current = "";
-      continue;
-    }
-    current += ch;
-  }
-  cells.push(current.trim());
-  return cells;
-}
-
-function isTableSeparatorLine(raw: string): boolean {
-  const trimmed = raw.trim();
-  if (!trimmed.includes("|") && !trimmed.includes("-")) return false;
-  const cells = splitTableRow(trimmed);
-  return cells.length > 0 && cells.every((c) => /^:?-{2,}:?$/.test(c));
-}
-
 export function parseMarkdownBlocks(markdown: string): readonly MarkdownBlock[] {
   const blocks: MarkdownBlock[] = [];
   const lines = markdown.split(/\r?\n/);
@@ -991,17 +960,10 @@ export function parseMarkdownBlocks(markdown: string): readonly MarkdownBlock[] 
     }
 
     // GFM Table (`| A | B |` followed by `| --- | --- |`)
-    if (trimmed.includes("|") && i + 1 < lines.length && isTableSeparatorLine(lines[i + 1] ?? "")) {
-      const headers = splitTableRow(trimmed);
-      i += 2;
-      const rows: string[][] = [];
-      while (i < lines.length) {
-        const rowLine = (lines[i] ?? "").trim();
-        if (!rowLine || !rowLine.includes("|")) break;
-        rows.push(splitTableRow(rowLine));
-        i += 1;
-      }
-      blocks.push({ kind: "table", headers, rows });
+    const table = parseMarkdownTable(lines, i);
+    if (table) {
+      blocks.push({ kind: "table", headers: table.headers, rows: table.rows });
+      i = table.next;
       continue;
     }
 
@@ -1066,7 +1028,7 @@ export function parseMarkdownBlocks(markdown: string): readonly MarkdownBlock[] 
         cur.startsWith(">") ||
         /^[-*]\s+/.test(cur) ||
         /^\d+\.\s+/.test(cur) ||
-        (cur.includes("|") && i + 1 < lines.length && isTableSeparatorLine(lines[i + 1] ?? ""))
+        parseTableHeader(cur, lines[i + 1])
       ) {
         break;
       }
@@ -1160,7 +1122,7 @@ export function healStreamingMarkdown(markdown: string, isStreaming: boolean): s
       prev.includes("|") &&
       tail.startsWith("|") &&
       /^[\s|:-]+$/.test(tail) &&
-      !isTableSeparatorLine(tail)
+      !parseTableHeader(prev, tail)
     ) {
       lines.pop();
     }

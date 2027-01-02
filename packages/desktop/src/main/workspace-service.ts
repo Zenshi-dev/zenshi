@@ -5,10 +5,17 @@ import { createLocalAwareFetch, resolveEndpointFetch } from "../../../ai/src/rou
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
+import { parseMcpConfigJson, parseMcpTimeouts } from "@zenshi/bundle-mcp-client";
+import { mcpDescription, probeMcpServer } from "./mcp-probe.js";
+import { withRoutingEndpoints } from "../shared/routing-membership.js";
+import { gitHunkPatches } from "../shared/git-hunks.js";
+import { decodeWorkspaceText, encodeWorkspaceText, fileRevision, INLINE_IMAGE_LIMIT, TEXT_LIMIT } from "./workspace-file-text.js";
+import { SwarmBoardReader } from "./swarm-board-reader.js";
 import { findPluginBundleEntries, findPluginManifest, readPluginDirectory, type PluginDirectory } from "@zenshi/plugin-host";
 import { discoverSkillsAndRules } from "../../../skills/src/discovery.js";
+import { keyAllowsModel, noEligibleKeyMessage, resolveWireModel } from "../shared/provider-defaults.js";
 import {
-  connectionOverrides,
+  keyOverrides,
   mapConnectionValues,
   normalizeProviderModels,
   portableConnection,
@@ -40,7 +47,7 @@ import {
   LocalAuthStatus,
   LocalUserProfile,
   McpConnectionTestResult,
-  McpToolPreviewItem,
+  type DesktopRpcMap,
   MemoryRuleFileEntry,
   MemoryRuleTargetId,
   ModelEndpointConfig,
@@ -57,13 +64,15 @@ import {
   SlashCommandItem,
   SubscriptionAccountStatus,
   SubscriptionVendorId,
-  SwarmBoardMessageItem,
+  SwarmBoardPageRequest,
   SwarmMemberItem,
   SwarmOverviewSnapshot,
   SwarmPlanThreadItem,
   SwarmScreenshotItem,
   VoiceTranscriptionResult,
   WorkspaceFileDocument,
+  type WorkspaceFileWriteOptions,
+  type WorkspaceFileWriteResult,
   WorkspaceGitStatus,
   WorkspaceTreeEntry,
 } from "../shared/contracts.js";
@@ -223,6 +232,7 @@ export function createDefaultRoutingConfig(): RoutingPoolConfig {
         label: "Orchestrator",
         description: "Pairs a flagship planner model with a fast executor model across planning and execution turns.",
         strategy: "orchestrator",
+        enableFailover: true,
         endpointIds,
       },
       {
@@ -230,6 +240,7 @@ export function createDefaultRoutingConfig(): RoutingPoolConfig {
         label: "Smart Auto-Router",
         description: "Routes prompts across configured endpoints with automatic 429 failover.",
         strategy: "smart",
+        enableFailover: true,
         endpointIds,
       },
       {
@@ -237,6 +248,7 @@ export function createDefaultRoutingConfig(): RoutingPoolConfig {
         label: "Free & Local First",
         description: "Prioritizes zero-cost and local models before metered endpoints.",
         strategy: "free-first",
+        enableFailover: true,
         endpointIds,
       },
       {
@@ -244,6 +256,7 @@ export function createDefaultRoutingConfig(): RoutingPoolConfig {
         label: "Weighted Parallel Pool",
         description: "Distributes multi-agent swarm requests across endpoints by configured weight.",
         strategy: "weighted",
+        enableFailover: true,
         endpointIds,
       },
     ],
@@ -372,30 +385,73 @@ function parseGitPorcelainStatusCode(code: string): FileChangeStatus {
   return "modified";
 }
 
+// --patch-with-raw -z lists the exact names in patch order, followed by a
+// double NUL and the patches. Textual diff headers are not path delimiters.
 function splitUnifiedDiffByFile(fullDiff: string): ReadonlyMap<string, string> {
   const byFile = new Map<string, string>();
-  if (!fullDiff.trim()) return byFile;
-
-  const chunks = fullDiff.split(/^diff --git /m);
-  for (const chunk of chunks) {
-    if (!chunk.trim()) continue;
-    const nl = chunk.indexOf("\n");
-    const header = nl === -1 ? chunk : chunk.slice(0, nl);
-    // Match `a/<path> b/<path>`
-    const m = /^a\/(.+?)\s+b\/(.+)$/.exec(header.trim());
-    const targetPath = m?.[2]?.trim();
-    if (targetPath) {
-      byFile.set(targetPath, `diff --git ${chunk.trimEnd()}`);
-    }
+  const end = fullDiff.indexOf("\0\0");
+  if (end < 0) return byFile;
+  const raw = fullDiff.slice(0, end).split("\0");
+  const patches = fullDiff.slice(end + 2).split(/(?=^diff --(?:git|cc|combined) )/m);
+  let i = 0;
+  for (const patch of patches) {
+    const info = raw[i++];
+    if (!info?.startsWith(":")) return new Map();
+    if (/ [RC]\d+$/.test(info)) i++; // raw diff emits source before destination
+    const target = raw[i++];
+    if (!target) return new Map();
+    byFile.set(target, patch);
   }
-  return byFile;
+  return i === raw.length ? byFile : new Map();
+}
+
+// undefined = unsupported or outside the project, null = an absent file.
+// A deleted path may still have a symlink or junction in place of a parent.
+function gitFileTarget(root: string, prefix: string, name: string): string | null | undefined {
+  if (!name.startsWith(prefix) || name.includes("\\") || name.includes("\uFFFD")) return undefined;
+  const parts = name.slice(prefix.length).split("/");
+  if (parts.some((part) => !part || part === "." || part === ".." || part.toLowerCase() === ".git" ||
+    (process.platform === "win32" && /:|[. ]$/.test(part)))) return undefined;
+  let current = root;
+  try {
+    for (let i = 0; i < parts.length; i++) {
+      current = path.join(current, parts[i]!);
+      const stat = fs.lstatSync(current, { throwIfNoEntry: false });
+      if (!stat) return null;
+      if (i === parts.length - 1) return stat.isFile() ? current : undefined;
+      if (!stat.isDirectory()) return undefined;
+    }
+  } catch {
+    // Do not enable file operations when a component cannot be verified.
+  }
+  return undefined;
+}
+
+function selectedGitFiles(status: WorkspaceGitStatus, paths: readonly string[]) {
+  if (!status.repositoryRoot || !Array.isArray(paths) || !paths.length) {
+    throw new Error("Missing Git repository or selection.");
+  }
+  const byPath = new Map(status.files.map((file) => [file.path, file]));
+  const files = [...new Set(paths)].map((name) => {
+    const file = byPath.get(name);
+    if (!file || file.readOnly) throw new Error("Git selection is unavailable in this project.");
+    return file;
+  });
+  return { root: status.repositoryRoot, files };
+}
+
+function gitRestorePaths(files: readonly GitChangedFile[]): string[] {
+  return files.flatMap((file) => file.status === "renamed" && file.oldPath
+    ? [file.oldPath, file.path] : [file.path]);
 }
 
 function countDiffLines(diff: string): { readonly additions: number; readonly deletions: number } {
   let additions = 0;
   let deletions = 0;
+  let inHunk = false;
   for (const line of diff.split(/\r?\n/)) {
-    if (line.startsWith("+++") || line.startsWith("---")) continue;
+    if (line.startsWith("@@ ")) inHunk = true;
+    if (!inHunk) continue;
     if (line.startsWith("+")) additions += 1;
     else if (line.startsWith("-")) deletions += 1;
   }
@@ -472,7 +528,7 @@ function extractRealKeyEntries(ep: ModelEndpointConfig): ProviderKeyEntry[] {
     if (seenSecrets.has(clean)) return;
     seenSecrets.add(clean);
     result.push({
-      ...(meta ? connectionOverrides(meta) : {}),
+      ...(meta ? keyOverrides(meta) : {}),
       id: meta?.id?.trim() || makeStableKeyEntryId(clean),
       key: clean,
       keyMasked: maskApiKeyValue(clean),
@@ -482,10 +538,11 @@ function extractRealKeyEntries(ep: ModelEndpointConfig): ProviderKeyEntry[] {
     });
   };
 
-  if (Array.isArray(ep.apiKeyEntries)) {
+  if (ep.apiKeyEntries?.length) {
     for (const entry of ep.apiKeyEntries) {
       pushSecret(entry.key, entry);
     }
+    return result;
   }
   pushSecret(ep.apiKey, { isPrimary: result.every((e) => !e.isPrimary) });
   if (Array.isArray(ep.apiKeys)) {
@@ -514,7 +571,7 @@ function syncEndpointKeyFields(
       explicitPrimaryIdx = normalizedEntries.length;
     }
     normalizedEntries.push({
-      ...connectionOverrides(entry),
+      ...keyOverrides(entry),
       id: entry.id?.trim() || makeStableKeyEntryId(cleanKey),
       key: cleanKey,
       keyMasked: maskApiKeyValue(cleanKey),
@@ -538,20 +595,16 @@ function syncEndpointKeyFields(
     isPrimary: idx === primaryIdx,
   }));
 
-  const enabledKeys = finalizedEntries
-    .filter((e) => e.enabled !== false && e.key)
-    .map((e) => e.key!);
-  const primaryEnabledKey =
-    primaryIdx !== -1 && finalizedEntries[primaryIdx]?.enabled !== false
-      ? finalizedEntries[primaryIdx]?.key
-      : enabledKeys[0];
+  // Keep provider metadata intact. Only the compatibility credentials are model-specific.
+  const model = resolveWireModel(ep);
+  const eligible = finalizedEntries.filter((e) => e.enabled && keyAllowsModel(e, model));
+  const primary = eligible.find((e) => e.isPrimary) ?? eligible[0];
+  const primaryEnabledKey = primary?.key;
   const orderedEnabledKeys = primaryEnabledKey
-    ? [primaryEnabledKey, ...enabledKeys.filter((k) => k !== primaryEnabledKey)]
-    : enabledKeys;
-  const displayMasked =
-    (primaryIdx !== -1 ? finalizedEntries[primaryIdx]?.keyMasked : undefined) ||
-    finalizedEntries[0]?.keyMasked;
-  const hasApiKey = Boolean(primaryEnabledKey || orderedEnabledKeys.length > 0);
+    ? [primaryEnabledKey, ...eligible.filter((e) => e !== primary).map((e) => e.key!)]
+    : [];
+  const displayMasked = primary?.keyMasked;
+  const hasApiKey = Boolean(primaryEnabledKey);
 
   const {
     apiKey: _omitKey,
@@ -652,7 +705,11 @@ function consolidateRoutingDuplicates(routing: RoutingPoolConfig): {
     return { routing: { ...routing, endpoints }, changed: false };
   }
 
-  const remapId = (id: string): string => idRemap.get(id) ?? id;
+  const remapId = (id: string): string => {
+    if (!id.startsWith("model/")) return idRemap.get(id) ?? id;
+    const endpoint = idRemap.get(id.slice("model/".length));
+    return endpoint ? `model/${endpoint}` : id;
+  };
   const groups = routing.groups.map((g) => ({
     ...g,
     endpointIds: Array.from(new Set(g.endpointIds.map(remapId))),
@@ -666,8 +723,7 @@ function consolidateRoutingDuplicates(routing: RoutingPoolConfig): {
     ...(g.executorEndpointId ? { executorEndpointId: remapId(g.executorEndpointId) } : {}),
   }));
   const activeGroupId = routing.activeGroupId.startsWith("model/")
-    ? `model/${remapId(routing.activeGroupId.slice("model/".length))}`
-    : routing.activeGroupId;
+    ? remapId(routing.activeGroupId) : routing.activeGroupId;
 
   return {
     routing: {
@@ -1557,7 +1613,7 @@ export class WorkspaceService {
           const realEntries = extractRealKeyEntries(ep);
           const synced = syncEndpointKeyFields(ep, realEntries);
           const publicEntries = synced.apiKeyEntries?.map((entry) => ({
-            ...connectionOverrides(entry),
+            ...keyOverrides(entry),
             ...publicConnection(entry),
             id: entry.id,
             key: entry.keyMasked || maskApiKeyValue(entry.key ?? ""),
@@ -1604,7 +1660,7 @@ export class WorkspaceService {
           const dec = this.decryptStoredApiKey(rawKey);
           if (isRealSecretValue(dec)) {
             decryptedEntries.push({
-              ...connectionOverrides({
+              ...keyOverrides({
                 ...entry,
                 ...mapConnectionValues(entry, (value) => {
                   if (value && !value.startsWith("enc:")) migratedPlaintext = true;
@@ -1622,7 +1678,7 @@ export class WorkspaceService {
         }
       }
 
-      if (ep.apiKey) {
+      if (!ep.apiKeyEntries?.length && ep.apiKey) {
         if (!ep.apiKey.startsWith("enc:") && !ep.apiKey.includes("••••")) {
           migratedPlaintext = true;
         }
@@ -1638,7 +1694,7 @@ export class WorkspaceService {
         }
       }
 
-      if (Array.isArray(ep.apiKeys) && ep.apiKeys.length > 0) {
+      if (!ep.apiKeyEntries?.length && Array.isArray(ep.apiKeys) && ep.apiKeys.length > 0) {
         for (const rawKey of ep.apiKeys) {
           const trimmed = rawKey.trim();
           if (!trimmed) continue;
@@ -1673,19 +1729,14 @@ export class WorkspaceService {
       }
       return synced;
     });
-    const cleanedIds = new Set(cleanedEndpoints.map((e) => e.id));
-    const rawGroups = loaded.routing?.groups ?? defaults.routing.groups;
-    const cleanedGroups = rawGroups.map((g) => ({
-      ...g,
-      endpointIds: g.endpointIds.filter((id) => cleanedIds.has(id) || id.startsWith("auto/") ||
-        rawGroups.some((child) => child.id === id || `group/${child.id}` === id)),
-    }));
-    const consolidated = consolidateRoutingDuplicates({
+    // Remove only legacy placeholders actually stripped above. Other references
+    // may be nested groups or virtual pools with no currently enabled endpoint.
+    const consolidated = consolidateRoutingDuplicates(withRoutingEndpoints({
       ...defaults.routing,
       ...(loaded.routing ?? {}),
-      endpoints: cleanedEndpoints,
-      groups: cleanedGroups,
-    });
+      endpoints: Array.isArray(rawEndpoints) ? rawEndpoints : defaults.routing.endpoints,
+      groups: loaded.routing?.groups ?? defaults.routing.groups,
+    }, cleanedEndpoints));
     if (consolidated.changed) {
       migratedPlaintext = true;
     }
@@ -1780,6 +1831,7 @@ export class WorkspaceService {
             description:
               "Pairs a flagship planner model with a fast executor model across planning and execution turns.",
             strategy: "orchestrator" as const,
+            enableFailover: true,
             endpointIds: finalEndpoints.filter((e) => e.enabled).map((e) => e.id),
           },
           ...finalGroups,
@@ -2082,7 +2134,7 @@ export class WorkspaceService {
         const clean = rawStr;
         const existingMatch = candidates.find((c) => c.key === clean);
         return {
-          ...(existingMatch ? connectionOverrides(existingMatch) : {}),
+          ...(existingMatch ? keyOverrides(existingMatch) : {}),
           id: existingMatch?.id || entryId || makeStableKeyEntryId(clean),
           key: clean,
           keyMasked: maskApiKeyValue(clean),
@@ -2127,7 +2179,7 @@ export class WorkspaceService {
           const match = resolveMaskedSecret(incoming.key ?? incoming.keyMasked, id, idx, candidates);
           if (!match || !isRealSecretValue(match.key)) return;
           resolvedEntries.push({
-            ...connectionOverrides(prev ? incoming : { ...match, ...incoming }, match),
+            ...keyOverrides(prev ? incoming : { ...match, ...incoming }, match),
             id: match.id,
             key: match.key.trim(),
             keyMasked: maskApiKeyValue(match.key.trim()),
@@ -2157,7 +2209,7 @@ export class WorkspaceService {
         const existingMatch = candidates.find((e) => e.key === clean);
         resolvedEntries = [
           {
-            ...(existingMatch ? connectionOverrides(existingMatch) : {}),
+            ...(existingMatch ? keyOverrides(existingMatch) : {}),
             id: existingMatch?.id || makeStableKeyEntryId(clean),
             key: clean,
             keyMasked: maskApiKeyValue(clean),
@@ -2186,7 +2238,9 @@ export class WorkspaceService {
       );
     });
 
-    return consolidateRoutingDuplicates({ ...routing, endpoints: mergedEndpoints }).routing;
+    return consolidateRoutingDuplicates(withRoutingEndpoints(
+      { ...routing, endpoints: this.settings.routing.endpoints }, mergedEndpoints,
+    )).routing;
   }
 
   getEndpointKeysForCopy(params: {
@@ -2305,37 +2359,36 @@ export class WorkspaceService {
     if (!fs.existsSync(resolved)) return fallback;
 
     try {
+      const { stdout } = await execFileAsync("git", ["rev-parse", "--show-toplevel"], {
+        cwd: resolved, windowsHide: true,
+      });
+      const repositoryRoot = fs.realpathSync(stdout.replace(/\r?\n$/, ""));
+      const project = fs.realpathSync(resolved);
+      const relative = path.relative(repositoryRoot, project);
+      if (path.isAbsolute(relative) || relative === ".." || relative.startsWith(`..${path.sep}`)) return fallback;
+      const prefix = relative ? `${relative.split(path.sep).join("/")}/` : "";
+      const gitOptions = { cwd: repositoryRoot, windowsHide: true, maxBuffer: 8 * 1024 * 1024 };
+      const diffArgs = [
+        "diff", "--patch-with-raw", "-z", "--no-color", "--no-relative", "--no-ext-diff",
+        "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/", "--submodule=short", "--find-renames",
+      ];
       const [statusOut, workingDiffOut, stagedDiffOut] = await Promise.all([
-        execFileAsync("git", ["status", "--porcelain=v1", "-b"], {
-          cwd: resolved,
-          windowsHide: true,
-          maxBuffer: 4 * 1024 * 1024,
-        }).then((r) => r.stdout),
-        execFileAsync("git", ["diff", "--no-color"], {
-          cwd: resolved,
-          windowsHide: true,
-          maxBuffer: 8 * 1024 * 1024,
-        })
-          .then((r) => r.stdout)
-          .catch(() => ""),
-        execFileAsync("git", ["diff", "--cached", "--no-color"], {
-          cwd: resolved,
-          windowsHide: true,
-          maxBuffer: 8 * 1024 * 1024,
-        })
-          .then((r) => r.stdout)
-          .catch(() => ""),
+        execFileAsync("git", ["--no-optional-locks", "status", "--porcelain=v1", "-z", "-b",
+          "--untracked-files=all", "--renames"], gitOptions).then((r) => r.stdout),
+        execFileAsync("git", diffArgs, gitOptions).then((r) => r.stdout).catch(() => ""),
+        execFileAsync("git", [...diffArgs, "--cached"], gitOptions).then((r) => r.stdout).catch(() => ""),
       ]);
 
       const workingByFile = splitUnifiedDiffByFile(workingDiffOut);
       const stagedByFile = splitUnifiedDiffByFile(stagedDiffOut);
-      const lines = statusOut.split(/\r?\n/).filter((l) => l.length > 0);
+      const lines = statusOut.split("\0");
       let branch = "main";
       let ahead = 0;
       let behind = 0;
-      const files: GitChangedFile[] = [];
+      const files = new Map<string, GitChangedFile>();
 
-      for (const line of lines) {
+      for (let i = 0; i < lines.length; i++) {
+        const line = lines[i]!;
         if (line.startsWith("## ")) {
           const header = line.slice(3);
           const branchPart = header.split("...")[0] ?? "main";
@@ -2348,32 +2401,29 @@ export class WorkspaceService {
         }
 
         const xy = line.slice(0, 2);
-        const rawPath = line.slice(3).trim();
-        if (!rawPath) continue;
-
-        let filePath = rawPath;
-        let oldPath: string | undefined;
-        if (rawPath.includes(" -> ")) {
-          const parts = rawPath.split(" -> ");
-          oldPath = parts[0];
-          filePath = parts[1] ?? rawPath;
+        const filePath = line.slice(3);
+        if (!filePath) continue;
+        // In porcelain -z a rename has destination first and a separate source record.
+        const oldPath = /[RC]/.test(xy) ? lines[++i] : undefined;
+        // A staged deletion and an untracked replacement can share the same name.
+        const previous = files.get(filePath);
+        if (previous) {
+          files.set(filePath, { ...previous, readOnly: true, openPath: null });
+          continue;
         }
-
-        const normalizedKey = filePath.replace(/^"|"$/g, "").replace(/\\/g, "/");
         const status = parseGitPorcelainStatusCode(xy);
         const staged = xy[0] !== " " && xy[0] !== "?";
-        let diff =
-          status === "untracked"
-            ? ""
-            : (workingByFile.get(normalizedKey) ?? stagedByFile.get(normalizedKey) ?? "");
+        const target = gitFileTarget(project, prefix, filePath);
+        const readOnly = target === undefined || (target === null) !== xy.includes("D") ||
+          (status === "renamed" && (!oldPath || gitFileTarget(project, prefix, oldPath) !== null));
+        let diff = status === "untracked" ? "" : (workingByFile.get(filePath) ?? stagedByFile.get(filePath) ?? "");
 
-        if (status === "untracked") {
+        if (status === "untracked" && target) {
           try {
-            const absUntracked = path.resolve(resolved, normalizedKey);
-            if (fs.existsSync(absUntracked) && fs.statSync(absUntracked).isFile()) {
-              const st = fs.statSync(absUntracked);
+            const st = fs.lstatSync(target);
+            if (st.isFile()) {
               if (st.size <= 128 * 1024) {
-                const rawBuf = fs.readFileSync(absUntracked);
+                const rawBuf = fs.readFileSync(target);
                 if (!rawBuf.includes(0)) {
                   const rawLines = rawBuf.toString("utf8").replace(/\r\n/g, "\n").split("\n");
                   const preview = rawLines.slice(0, 160).map((l) => `+${l}`);
@@ -2381,10 +2431,10 @@ export class WorkspaceService {
                     preview.push(`+... (${rawLines.length - 160} more lines)`);
                   }
                   diff = [
-                    `diff --git a/${normalizedKey} b/${normalizedKey}`,
+                    `diff --git a/${filePath} b/${filePath}`,
                     "new file mode 100644",
                     "--- /dev/null",
-                    `+++ b/${normalizedKey}`,
+                    `+++ b/${filePath}`,
                     `@@ -0,0 +1,${rawLines.length} @@`,
                     ...preview,
                   ].join("\n");
@@ -2397,9 +2447,11 @@ export class WorkspaceService {
         }
 
         const counts = countDiffLines(diff);
-        files.push({
-          path: normalizedKey,
+        files.set(filePath, {
+          path: filePath,
           ...(oldPath !== undefined ? { oldPath } : {}),
+          readOnly,
+          openPath: readOnly ? null : target,
           status,
           additions: counts.additions,
           deletions: counts.deletions,
@@ -2408,12 +2460,24 @@ export class WorkspaceService {
         });
       }
 
+      // Even literal Git pathspecs include descendants. A file/directory swap
+      // cannot be resolved by acting on just one of its rows.
+      for (const [name, file] of files) {
+        for (let end = name.indexOf("/"); end > 0; end = name.indexOf("/", end + 1)) {
+          const parent = files.get(name.slice(0, end));
+          if (!parent) continue;
+          files.set(parent.path, { ...parent, readOnly: true, openPath: null });
+          files.set(name, { ...file, readOnly: true, openPath: null });
+        }
+      }
+
       return {
         cwd: resolved,
+        repositoryRoot,
         branch,
         ahead,
         behind,
-        files,
+        files: [...files.values()],
         updatedAt: Date.now(),
       };
     } catch {
@@ -2427,23 +2491,18 @@ export class WorkspaceService {
     stage: boolean,
   ): Promise<WorkspaceGitStatus> {
     const resolved = path.resolve(cwd);
-    const cleanPaths = paths.map((p) => p.trim()).filter(Boolean);
-    if (cleanPaths.length === 0) return this.getGitStatus(resolved);
+    const status = await this.getGitStatus(resolved);
+    if (paths.length === 0) return status;
+    const { root, files } = selectedGitFiles(status, paths);
+    const opts = { cwd: root, windowsHide: true, timeout: 6000 };
     if (stage) {
-      await execFileAsync("git", ["add", "--", ...cleanPaths], {
-        cwd: resolved,
-        timeout: 6000,
-      });
+      const targets = files.filter((file) => !(file.staged && file.status === "deleted"));
+      if (!targets.length) return status;
+      await execFileAsync("git", ["--literal-pathspecs", "add", "--", ...targets.map((f) => f.path)], opts);
     } else {
-      await execFileAsync("git", ["restore", "--staged", "--", ...cleanPaths], {
-        cwd: resolved,
-        timeout: 6000,
-      }).catch(async () => {
-        await execFileAsync("git", ["reset", "HEAD", "--", ...cleanPaths], {
-          cwd: resolved,
-          timeout: 6000,
-        });
-      });
+      const names = gitRestorePaths(files);
+      await execFileAsync("git", ["--literal-pathspecs", "restore", "--staged", "--", ...names], opts)
+        .catch(() => execFileAsync("git", ["--literal-pathspecs", "reset", "--", ...names], opts));
     }
     return this.getGitStatus(resolved);
   }
@@ -2457,67 +2516,39 @@ export class WorkspaceService {
     },
   ): Promise<WorkspaceGitStatus> {
     const resolved = path.resolve(cwd);
-    if (options.patch && options.patch.trim().length > 0) {
-      const tmpPatch = path.join(
-        os.tmpdir(),
-        `zenshi-hunk-${process.pid}-${Date.now()}.patch`,
-      );
-      const normalizedPatch = options.patch.endsWith("\n")
-        ? options.patch
-        : `${options.patch}\n`;
-      fs.writeFileSync(tmpPatch, normalizedPatch, "utf8");
+    const status = await this.getGitStatus(resolved);
+    // A hunk request missing its patch must never become a file discard.
+    const isHunk = options.patch !== undefined || options.reverse !== undefined;
+    if (!options.paths?.length && !isHunk) return status;
+    const { root, files } = selectedGitFiles(status, options.paths ?? []);
+    const opts = { cwd: root, windowsHide: true, timeout: 6000 };
+    if (isHunk) {
+      const [file] = files;
+      const patch = files.length === 1 && file?.status === "modified"
+        ? gitHunkPatches(file.diff).find((hunk) => hunk === options.patch) : undefined;
+      if (!patch || options.reverse === false) throw new Error("Git hunk no longer matches the selection.");
+      const tmpPatch = path.join(os.tmpdir(), `zenshi-hunk-${crypto.randomUUID()}.patch`);
+      fs.writeFileSync(tmpPatch, patch, { flag: "wx" });
       try {
-        const applyArgs = [
-          "apply",
-          "--recount",
-          "--whitespace=nowarn",
-          ...(options.reverse !== false ? ["-R"] : []),
-          tmpPatch,
-        ];
-        await execFileAsync("git", applyArgs, { cwd: resolved, timeout: 6000 });
+        await execFileAsync("git", ["apply", "--whitespace=nowarn", "-R", tmpPatch], opts);
       } finally {
-        try {
-          fs.unlinkSync(tmpPatch);
-        } catch {
-          // Ignore temp cleanup
-        }
+        fs.rmSync(tmpPatch, { force: true });
       }
       return this.getGitStatus(resolved);
     }
 
-    const cleanPaths = (options.paths ?? []).map((p) => p.trim()).filter(Boolean);
-    if (cleanPaths.length === 0) return this.getGitStatus(resolved);
-
-    const statusSnap = await this.getGitStatus(resolved);
-    const untrackedSet = new Set(
-      statusSnap.files.filter((f) => f.status === "untracked").map((f) => f.path),
-    );
-    const trackedToRestore: string[] = [];
-
-    for (const rel of cleanPaths) {
-      const norm = rel.replace(/\\/g, "/");
-      if (untrackedSet.has(norm)) {
-        const abs = path.resolve(resolved, norm);
-        const relCheck = path.relative(resolved, abs);
-        if (relCheck && !relCheck.startsWith("..") && !path.isAbsolute(relCheck) && fs.existsSync(abs)) {
-          fs.rmSync(abs, { recursive: true, force: true });
-        }
-      } else {
-        trackedToRestore.push(rel);
-      }
+    const tracked = gitRestorePaths(files.filter((file) => file.status !== "untracked"));
+    if (tracked.length > 0) {
+      await execFileAsync("git", ["--literal-pathspecs", "restore", "--staged", "--worktree", "--", ...tracked], opts)
+        .catch(() => execFileAsync("git", ["--literal-pathspecs", "checkout", "HEAD", "--", ...tracked], opts));
     }
-
-    if (trackedToRestore.length > 0) {
-      await execFileAsync(
-        "git",
-        ["restore", "--staged", "--worktree", "--", ...trackedToRestore],
-        { cwd: resolved, timeout: 6000 },
-      ).catch(async () => {
-        await execFileAsync("git", ["checkout", "HEAD", "--", ...trackedToRestore], {
-          cwd: resolved,
-          timeout: 6000,
-        });
-      });
+    for (const file of files) {
+      if (file.status !== "untracked") continue;
+      // Never recurse into a directory or follow a replaced ancestor after Git ran.
+      if (!file.openPath || gitFileTarget(root, "", file.path) !== file.openPath) {
+        throw new Error("Untracked file is no longer available.");
+      }
+      fs.unlinkSync(file.openPath);
     }
 
     return this.getGitStatus(resolved);
@@ -2579,13 +2610,23 @@ export class WorkspaceService {
 
     const providerModels = this.settings.routing.endpoints.filter(
       (ep) => ep.dialect === params.dialect &&
-        ep.baseUrl.trim().replace(/\/+$/, "").toLowerCase() === cleanBase.toLowerCase() && ep.hasApiKey,
+        ep.baseUrl.trim().replace(/\/+$/, "").toLowerCase() === cleanBase.toLowerCase() &&
+        (ep.hasApiKey || ep.apiKeyEntries?.length),
     );
-    const storedMatch = providerModels.find((ep) => ep.model === params.model) ?? providerModels[0];
-    const active = storedMatch ? extractRealKeyEntries(storedMatch).filter((e) => e.enabled !== false) : [];
-    const selected = isRealSecretValue(params.apiKey)
-      ? active.find((entry) => entry.key === params.apiKey!.trim())
+    const exact = providerModels.find((ep) => ep.model === params.model);
+    const storedMatch = exact ?? providerModels[0];
+    const cleanModel = exact ? resolveWireModel(exact) : params.model?.trim() ?? "";
+    const entries = storedMatch ? extractRealKeyEntries(storedMatch) : [];
+    const active = entries.filter((e) => e.enabled !== false && (!cleanModel || keyAllowsModel(e, cleanModel)));
+    const explicit = isRealSecretValue(params.apiKey) ? params.apiKey.trim() : undefined;
+    const selected = explicit ? active.find((entry) => entry.key === explicit)
       : active.find((entry) => entry.isPrimary) ?? active[0];
+    if (!selected && entries.length && (!explicit || entries.some((entry) => entry.key === explicit))) {
+      const message = this.settings.appearance.locale?.startsWith("zh")
+        ? `没有已启用的密钥允许使用模型「${cleanModel}」。请检查供应商的「允许的模型」设置。`
+        : noEligibleKeyMessage(cleanModel);
+      return { ok: false, status: 0, latencyMs: 0, message };
+    }
     const storedKey = selected?.key;
     const key =
       params.apiKey && params.apiKey.trim() && !params.apiKey.includes("••••")
@@ -2783,7 +2824,6 @@ export class WorkspaceService {
 
       // Relay fallback: many OpenAI/Anthropic/Responses relays omit or restrict GET /models (400/403/404/405/501).
       // Probe actual inference endpoint with a 1-token ping when a real model ID is supplied.
-      const cleanModel = params.model?.trim() ?? "";
       if (
         (probeRes.status === 400 ||
           probeRes.status === 403 ||
@@ -3115,8 +3155,8 @@ export class WorkspaceService {
       throw new Error(`Not a file: ${rel || filePath}`);
     }
 
-    const maxBytes = 1536 * 1024; // 1.5 MiB text viewer cap
     const ext = path.extname(abs).toLowerCase();
+    const maxBytes = ext === ".svg" ? INLINE_IMAGE_LIMIT : TEXT_LIMIT;
     const imageMimeMap: Readonly<Record<string, string>> = {
       ".png": "image/png",
       ".apng": "image/apng",
@@ -3136,15 +3176,14 @@ export class WorkspaceService {
       ".m4v": "video/mp4",
     };
     const imageMime = imageMimeMap[ext];
-    if (imageMime) {
-      const isSvg = ext === ".svg";
-      if (st.size <= 4 * 1024 * 1024) {
+    if (imageMime && (ext !== ".svg" || st.size > INLINE_IMAGE_LIMIT)) {
+      if (st.size <= INLINE_IMAGE_LIMIT) {
         const imgBuf = await fs.promises.readFile(abs);
         return {
           relPath: rel || path.basename(abs),
           absPath: abs,
-          content: isSvg ? imgBuf.toString("utf8") : "",
-          isBinary: !isSvg,
+          content: "",
+          isBinary: true,
           truncated: false,
           sizeBytes: st.size,
           mtimeMs: st.mtimeMs,
@@ -3184,56 +3223,125 @@ export class WorkspaceService {
       };
     }
 
-    const readLen = Math.min(st.size, maxBytes);
     const fh = await fs.promises.open(abs, "r");
-    let buf: Buffer;
     try {
-      buf = Buffer.alloc(readLen);
-      if (readLen > 0) {
-        await fh.read(buf, 0, readLen, 0);
+      const before = await fh.stat();
+      const buf = Buffer.alloc(Math.min(before.size, maxBytes));
+      for (let offset = 0; offset < buf.length;) {
+        const { bytesRead } = await fh.read(buf, offset, buf.length - offset, offset);
+        if (!bytesRead) throw new Error(`File changed while reading: ${rel}`);
+        offset += bytesRead;
       }
+      const after = await fh.stat();
+      if (before.size !== after.size || before.mtimeMs !== after.mtimeMs) {
+        throw new Error(`File changed while reading: ${rel}`);
+      }
+      const truncated = after.size > maxBytes;
+      const text = decodeWorkspaceText(buf, truncated);
+      return {
+        relPath: rel || path.basename(abs),
+        absPath: abs,
+        ...text,
+        truncated,
+        sizeBytes: after.size,
+        mtimeMs: after.mtimeMs,
+        ...(!truncated && text.format ? { revision: fileRevision(after, buf) } : {}),
+        ...(path.isAbsolute(rel) ? { readOnlyReason: "external" as const } : {}),
+        ...(imageMime ? {
+          imageDataUrl: `data:${imageMime};base64,${buf.toString("base64")}`,
+          mediaKind: "image" as const,
+          mimeType: imageMime,
+        } : {}),
+      };
     } finally {
       await fh.close();
     }
-
-    const probeLen = Math.min(buf.length, 8192);
-    let isBinary = false;
-    for (let i = 0; i < probeLen; i += 1) {
-      if (buf[i] === 0) {
-        isBinary = true;
-        break;
-      }
-    }
-
-    return {
-      relPath: rel || path.basename(abs),
-      absPath: abs,
-      content: isBinary ? "" : buf.toString("utf8"),
-      isBinary,
-      truncated: st.size > maxBytes,
-      sizeBytes: st.size,
-      mtimeMs: st.mtimeMs,
-    };
   }
+
+  private readonly pendingEditorWrites = new Set<string>();
 
   async writeWorkspaceFile(
     cwd: string,
     filePath: string,
     content: string,
-  ): Promise<{ readonly ok: boolean; readonly bytesWritten: number; readonly mtimeMs: number }> {
-    const { abs, rel } = this.resolveInsideWorkspace(cwd, filePath);
-    if (rel.startsWith(".git/hooks")) {
+    options?: WorkspaceFileWriteOptions,
+  ): Promise<WorkspaceFileWriteResult> {
+    const { abs, rel, root } = this.resolveInsideWorkspace(cwd, filePath);
+    if (rel.toLowerCase().startsWith(".git/hooks")) {
       throw new Error("Modifying .git/hooks is blocked.");
     }
-    await fs.promises.mkdir(path.dirname(abs), { recursive: true });
-    await fs.promises.writeFile(abs, content, "utf8");
-    this.contextWalkCache.delete(path.resolve(cwd));
-    const st = await fs.promises.stat(abs);
-    return {
-      ok: true,
-      bytesWritten: Buffer.byteLength(content, "utf8"),
-      mtimeMs: st.mtimeMs,
-    };
+    // The legacy three-argument service call is only for creating a new file.
+    // An editor save must never recreate a missing file or parent directory.
+    if (!options) await fs.promises.mkdir(path.dirname(abs), { recursive: true });
+    const create = !options || options.createOnly === true;
+    const conflict = { ok: false, reason: "conflict" } as const;
+    if (!create && !options.expectedRevision) return conflict;
+    const key = process.platform === "win32" ? abs.toLowerCase() : abs;
+    if (this.pendingEditorWrites.has(key)) return conflict;
+    this.pendingEditorWrites.add(key);
+    try {
+      const realRoot = await fs.promises.realpath(root);
+      const realParent = await fs.promises.realpath(path.dirname(abs));
+      const realTarget = this.resolveInsideWorkspace(realRoot, path.join(realParent, path.basename(abs)));
+      if (realTarget.rel.toLowerCase().startsWith(".git/hooks")) {
+        throw new Error("Modifying .git/hooks is blocked.");
+      }
+      let format = options?.createOnly ? options.format : undefined;
+      let mode: number | undefined;
+      if (!create) {
+        const st = await fs.promises.lstat(abs);
+        if (!st.isFile() || st.nlink > 1) return { ok: false, reason: "readOnly" };
+        await fs.promises.access(abs, fs.constants.W_OK);
+        const current = await this.readWorkspaceFile(root, abs);
+        if (current.revision !== options.expectedRevision) return conflict;
+        if (current.isBinary || current.truncated || current.readOnlyReason || !current.format) {
+          return { ok: false, reason: "readOnly" };
+        }
+        mode = st.mode;
+        format = current.format;
+      }
+      format ??= { encoding: "utf8", eol: content.includes("\r\n") ? "\r\n" : "\n" };
+      const bytes = encodeWorkspaceText(content, format);
+      if (!bytes) return { ok: false, reason: "invalidText" };
+      const limit = path.extname(abs).toLowerCase() === ".svg" ? INLINE_IMAGE_LIMIT : TEXT_LIMIT;
+      if (bytes.length > limit) return { ok: false, reason: "tooLarge" };
+
+      let written: fs.Stats;
+      if (create) {
+        await fs.promises.writeFile(abs, bytes, { flag: "wx" });
+        written = await fs.promises.stat(abs);
+      } else {
+        // Stage beside the target. A failed write leaves the original intact.
+        const temp = path.join(realParent, `.zenshi-${crypto.randomUUID()}.tmp`);
+        const handle = await fs.promises.open(temp, "wx", mode);
+        try {
+          try {
+            await handle.writeFile(bytes);
+            await handle.sync();
+          } finally {
+            await handle.close();
+          }
+          written = await fs.promises.stat(temp);
+          const latest = await this.readWorkspaceFile(root, abs);
+          if (latest.revision !== options.expectedRevision) return conflict;
+          await fs.promises.rename(temp, abs);
+        } finally {
+          await fs.promises.unlink(temp).catch(() => undefined);
+        }
+      }
+      this.contextWalkCache.delete(root);
+      return {
+        ok: true, relPath: rel, absPath: abs, bytesWritten: bytes.length,
+        mtimeMs: written.mtimeMs, revision: fileRevision(written, bytes), format,
+      };
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === "EEXIST") return { ok: false, reason: "exists" };
+      if (!create && (code === "ENOENT" || code === "ENOTDIR")) return conflict;
+      throw err;
+    } finally {
+      this.pendingEditorWrites.delete(key);
+    }
   }
 
   async createWorkspaceEntry(
@@ -3434,9 +3542,20 @@ export class WorkspaceService {
   // Swarm Overview Reader (plan.json / members.json / board.jsonl)
   // -------------------------------------------------------------------------
 
-  getSwarmOverview(cwd?: string): SwarmOverviewSnapshot {
+  private readonly swarmBoard = new SwarmBoardReader();
+
+  private swarmDirectory(root: string, scope?: string): string {
+    const base = path.join(root, ".zenshi", "swarm");
+    return scope && /^[a-f0-9]{64}$/.test(scope) ? path.join(base, "sessions", scope) : base;
+  }
+
+  readSwarmBoard(cwd: string, request: SwarmBoardPageRequest, scope?: string) {
+    return this.swarmBoard.read(path.join(this.swarmDirectory(cwd, scope), "board.jsonl"), request);
+  }
+
+  getSwarmOverview(cwd?: string, scope?: string): SwarmOverviewSnapshot {
     const root = path.resolve(cwd ?? this.projects[0]?.path ?? process.cwd());
-    const swarmDir = path.join(root, ".zenshi", "swarm");
+    const swarmDir = this.swarmDirectory(root, scope);
 
     const planPath = path.join(swarmDir, "plan.json");
     const membersPath = path.join(swarmDir, "members.json");
@@ -3454,61 +3573,11 @@ export class WorkspaceService {
 
     const planRawText = readTextCapped(planPath);
     const membersRawText = readTextCapped(membersPath);
-    const boardRawText = readTextCapped(boardPath);
+    const page = this.swarmBoard.read(boardPath);
+    const { messages } = page;
 
     const planRaw = readJsonSafe<Record<string, unknown>>(planPath);
     const membersRaw = readJsonSafe<Record<string, unknown>>(membersPath);
-
-    const messages: SwarmBoardMessageItem[] = [];
-    if (boardRawText) {
-      try {
-        const lines = boardRawText.split(/\r?\n/);
-        for (const rawLine of lines) {
-          const line = rawLine.trim();
-          if (!line || line.startsWith("…")) continue;
-          const parsed = JSON.parse(line) as Record<string, unknown>;
-          const text =
-            typeof parsed["text"] === "string"
-              ? parsed["text"]
-              : typeof parsed["body"] === "string"
-                ? parsed["body"]
-                : "";
-          const mentions = [
-            ...text.matchAll(/(?:^|[^a-zA-Z0-9._%+-])@(#?[a-zA-Z0-9][a-zA-Z0-9_-]{0,31})\b/g),
-          ].map((m) => m[1]!);
-          const agentName =
-            typeof parsed["agent"] === "string"
-              ? parsed["agent"]
-              : typeof parsed["author"] === "string"
-                ? parsed["author"]
-                : "worker";
-          const kindRaw = parsed["kind"];
-          const kind =
-            kindRaw === "message" ||
-            kindRaw === "brief" ||
-            kindRaw === "done" ||
-            kindRaw === "stall" ||
-            kindRaw === "system"
-              ? kindRaw
-              : undefined;
-          messages.push({
-            seq: typeof parsed["seq"] === "number" ? parsed["seq"] : messages.length + 1,
-            agent: agentName,
-            ...(typeof parsed["channel"] === "string" ? { channel: parsed["channel"] } : {}),
-            ...(typeof parsed["replyTo"] === "number" ? { replyTo: parsed["replyTo"] } : {}),
-            text,
-            ...(kind ? { kind } : {}),
-            mentions,
-            timestamp:
-              typeof parsed["timestamp"] === "string"
-                ? parsed["timestamp"]
-                : new Date().toISOString(),
-          });
-        }
-      } catch {
-        // Ignore malformed lines gracefully.
-      }
-    }
 
     const members: SwarmMemberItem[] = [];
     const rawMembersContainer = membersRaw ? membersRaw["members"] : undefined;
@@ -3557,18 +3626,8 @@ export class WorkspaceService {
         ? (m["channels"] as unknown[]).filter((c): c is string => typeof c === "string")
         : undefined;
       const rawName = typeof m["name"] === "string" ? m["name"] : "worker";
-      // Reconcile stale persisted "working" states when board already holds a completion/stall report.
-      const hasDoneOrStall =
-        rawName !== "coordinator" &&
-        messages.some(
-          (msg) =>
-            msg.agent === rawName &&
-            (msg.kind === "done" ||
-              msg.kind === "stall" ||
-              /\[(?:done|stall)\]/i.test(msg.text)),
-        );
-      const effectiveState: SwarmMemberItem["state"] =
-        state === "working" && hasDoneOrStall ? "waiting" : state;
+      // Reports belong to assignments, not to the lifetime of a worker. The runtime
+      // reconciles orphans at initialization and owns all roster state transitions.
       members.push({
         name: rawName,
         role: typeof m["role"] === "string" ? m["role"] : "agent",
@@ -3579,7 +3638,7 @@ export class WorkspaceService {
         ...(m["reasoningEffort"] === "none" || m["reasoningEffort"] === "low" || m["reasoningEffort"] === "medium" ||
             m["reasoningEffort"] === "high" || m["reasoningEffort"] === "xhigh" || m["reasoningEffort"] === "max"
           ? { reasoningEffort: m["reasoningEffort"] } : {}),
-        state: effectiveState,
+        state,
         workspaceMode,
         ...(branchVal ? { branch: branchVal } : {}),
         ...(typeof m["group"] === "string" ? { group: m["group"] } : {}),
@@ -3591,22 +3650,18 @@ export class WorkspaceService {
       });
     }
 
-    // Reconcile coordinator when all worker members have finished and no worker is active.
-    const workersList = members.filter((mb) => mb.name.toLowerCase() !== "coordinator");
-    const anyWorkerActive = workersList.some((mb) => mb.state === "working");
-    const staleByAge = (ts: number): boolean => Date.now() - ts > 15 * 60_000;
-    const reconciledMembers: SwarmMemberItem[] = members.map((mb) => {
-      if (
-        mb.name.toLowerCase() === "coordinator" &&
-        mb.state === "working" &&
-        !anyWorkerActive &&
-        (workersList.length > 0 || staleByAge(mb.lastSeenAt))
-      ) {
-        return { ...mb, state: "waiting" as const };
+    // Older, unversioned boards could leave the lead running indefinitely. Only
+    // reconcile a legacy lead when a later report closed the last worker's task.
+    if (!membersRaw?.["schemaVersion"] && !membersRaw?.["sessionId"] && !planRaw?.["sessionId"]) {
+      const lead = members.findIndex((m) => m.name === "coordinator" && m.state === "working");
+      const last = messages.at(-1);
+      if (lead >= 0 && last && last.agent !== "coordinator" &&
+          (last.kind === "done" || last.kind === "stall" || /\[(?:done|stall)\]/i.test(last.text)) &&
+          Date.parse(last.timestamp) > members[lead]!.lastSeenAt &&
+          !members.some((m) => m.name !== "coordinator" && m.state === "working")) {
+        members[lead] = { ...members[lead]!, state: "waiting" };
       }
-      return mb;
-    });
-    members.splice(0, members.length, ...reconciledMembers);
+    }
 
     const threads: SwarmPlanThreadItem[] = [];
     const screenshots: SwarmScreenshotItem[] = [];
@@ -3705,11 +3760,14 @@ export class WorkspaceService {
       threads,
       members,
       messages,
+      boardTotal: page.total,
+      ...(page.before !== undefined ? { boardBefore: page.before } : {}),
+      ...(page.channels ? { boardChannels: page.channels } : {}),
       screenshots,
       ...(channels.length > 0 ? { channels } : {}),
       rawFiles: {
         membersJson: membersRawText,
-        boardJsonl: boardRawText,
+        boardJsonl: page.raw,
         planJson: planRawText,
       },
     };
@@ -4242,7 +4300,10 @@ export class WorkspaceService {
         });
       }
     }
-    for (const item of [...this.customLocalPlugins, ...discoveredOnDisk]) {
+    // The runtime resolves a workspace entry before a global entry of the same name.
+    // Read MCP metadata from the current file, never an older cached endpoint.
+    const localItems = this.customLocalPlugins.filter((item) => !item.id.startsWith("local.mcp."));
+    for (const item of [...localItems, ...discoveredOnDisk]) {
       if (!seenIds.has(item.id)) {
         seenIds.add(item.id);
         merged.push({
@@ -4472,23 +4533,20 @@ export class WorkspaceService {
 
     // 3. Managed & Workspace MCP servers (<extensionsDir>/mcp.json, .zenshi/mcp.json, mcp_config.json)
     for (const mcpPath of [
-      path.join(this.extensionsDir, "mcp.json"),
-      path.join(activeRoot, ".zenshi", "mcp.json"),
       path.join(activeRoot, "mcp_config.json"),
+      path.join(activeRoot, ".zenshi", "mcp.json"),
+      path.join(this.extensionsDir, "mcp.json"),
     ]) {
       if (!fs.existsSync(mcpPath)) continue;
       const cfg = readJsonSafe<{ mcpServers?: Record<string, Record<string, unknown>> }>(mcpPath);
       if (cfg?.mcpServers) {
         for (const [serverName, spec] of Object.entries(cfg.mcpServers)) {
-          if (serverName.startsWith("registry_")) continue;
+          if (serverName.startsWith("registry_") || !spec || typeof spec !== "object") continue;
           out.push({
             id: `local.mcp.${serverName}`,
             name: `MCP: ${serverName}`,
             version: "1.0.0",
-            description:
-              typeof spec["url"] === "string"
-                ? `Streamable HTTP MCP (${spec["url"]})`
-                : `Stdio MCP (${String(spec["command"] ?? "command")})`,
+            description: mcpDescription(spec),
             category: "mcp",
             hasAuxPanel: true,
             author: mcpPath.startsWith(this.extensionsDir) ? "local" : "workspace",
@@ -4747,14 +4805,15 @@ export class WorkspaceService {
     }
     delete this.pluginEnabledMap[id];
     writeJsonAtomic(this.pluginsStateFile, this.pluginEnabledMap);
-    if (id.startsWith("local.mcp.")) {
+    if (id.startsWith("local.mcp.") && existing.category === "mcp" && existing.path) {
       const serverName = id.slice("local.mcp.".length);
-      const mcpFile = path.join(this.extensionsDir, "mcp.json");
+      const mcpFile = existing.path;
+      if (path.relative(path.resolve(mcpFile), fs.realpathSync(mcpFile))) throw new Error("Linked MCP files are read-only.");
       const cfg = readJsonSafe<{ mcpServers?: Record<string, Record<string, unknown>> }>(mcpFile);
       if (cfg?.mcpServers && Object.prototype.hasOwnProperty.call(cfg.mcpServers, serverName)) {
         const nextServers = { ...cfg.mcpServers };
         delete nextServers[serverName];
-        writeJsonAtomic(mcpFile, { mcpServers: nextServers });
+        writeJsonAtomic(mcpFile, { ...cfg, mcpServers: nextServers });
       }
     }
     if (existing.category === "skill" && existing.path) {
@@ -4867,7 +4926,7 @@ export class WorkspaceService {
       const serversObj =
         parsed["mcpServers"] && typeof parsed["mcpServers"] === "object"
           ? (parsed["mcpServers"] as Record<string, Record<string, unknown>>)
-          : typeof parsed["command"] === "string" || typeof parsed["url"] === "string"
+          : typeof parsed["command"] === "string" || typeof parsed["url"] === "string" || typeof parsed["serverUrl"] === "string"
             ? {
                 [path.basename(resolved, path.extname(resolved)) || "custom-mcp"]:
                   parsed as Record<string, unknown>,
@@ -4889,10 +4948,7 @@ export class WorkspaceService {
         id,
         name: `MCP: ${firstName}`,
         version: "1.0.0",
-        description:
-          typeof firstSpec["url"] === "string"
-            ? `Streamable HTTP MCP (${firstSpec["url"]})`
-            : `Stdio MCP (${String(firstSpec["command"] ?? "server")})`,
+        description: mcpDescription(firstSpec),
         category: "mcp",
         author: "local",
         installed: true,
@@ -5578,19 +5634,7 @@ export class WorkspaceService {
       newEp,
       ...this.settings.routing.endpoints.filter((e) => e.id !== epId),
     ];
-    const allIds = nextEndpoints.map((e) => e.id);
-    const nextGroups = this.settings.routing.groups.map((g) => ({
-      ...g,
-      endpointIds: Array.from(new Set([epId, ...g.endpointIds])).filter((id) =>
-        allIds.includes(id),
-      ),
-    }));
-
-    this.updateRoutingConfig({
-      ...this.settings.routing,
-      endpoints: nextEndpoints,
-      groups: nextGroups,
-    });
+    this.updateRoutingConfig({ ...this.settings.routing, endpoints: nextEndpoints });
 
     const publicEp =
       this.getPublicSettings().routing.endpoints.find((e) => e.id === epId) ?? newEp;
@@ -5734,7 +5778,7 @@ export class WorkspaceService {
       const imported = cand.connection?.apiKeyEntries ?? [];
       // Re-importing a known key must preserve its enabled state and the provider's primary.
       const pool = [...existing, ...imported.filter((entry) => !existing.some((e) => e.key === entry.key?.trim()))];
-      const key = cand.apiKey?.trim();
+      const key = imported.length ? undefined : cand.apiKey?.trim();
       if (isRealSecretValue(key) && !pool.some((entry) => entry.key === key)) {
         pool.push({ id: makeStableKeyEntryId(key), key, enabled: true });
       }
@@ -5833,11 +5877,6 @@ export class WorkspaceService {
     this.updateRoutingConfig({
       ...this.settings.routing,
       endpoints: [...this.settings.routing.endpoints, ...added],
-      groups: this.settings.routing.groups.map((g, idx) =>
-        idx === 0
-          ? { ...g, endpointIds: [...g.endpointIds, ...added.map((e) => e.id)] }
-          : g,
-      ),
     });
 
     return {
@@ -5862,9 +5901,9 @@ export class WorkspaceService {
       const serverName = pluginId.slice("local.mcp.".length);
       for (const candidate of [
         found.path,
-        path.join(this.extensionsDir, "mcp.json"),
-        path.join(activeRoot, ".zenshi", "mcp.json"),
         path.join(activeRoot, "mcp_config.json"),
+        path.join(activeRoot, ".zenshi", "mcp.json"),
+        path.join(this.extensionsDir, "mcp.json"),
       ]) {
         if (!candidate || !fs.existsSync(candidate)) continue;
         const cfg = readJsonSafe<{ mcpServers?: Record<string, Record<string, unknown>> }>(
@@ -6039,24 +6078,13 @@ export class WorkspaceService {
     return item;
   }
 
-  private parseMcpSpecFromInput(input: {
-    readonly name?: string;
-    readonly transport?: "stdio" | "http";
-    readonly command?: string;
-    readonly args?: readonly string[];
-    readonly env?: Readonly<Record<string, string>>;
-    readonly url?: string;
-    readonly headers?: Readonly<Record<string, string>>;
-    readonly rawJson?: string;
-  }): { readonly serverName: string; readonly spec: Record<string, unknown> } {
+  private parseMcpSpecFromInput(input: DesktopRpcMap["mcp.testServer"]["params"]): { readonly serverName: string; readonly spec: Record<string, unknown> } {
     if (input.rawJson && input.rawJson.trim()) {
       let parsed: unknown;
       try {
         parsed = JSON.parse(input.rawJson);
-      } catch (err) {
-        throw new Error(
-          `Invalid MCP JSON: ${err instanceof Error ? err.message : String(err)}`,
-        );
+      } catch {
+        throw new Error("Invalid MCP JSON.");
       }
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
         throw new Error("MCP JSON must be an object.");
@@ -6070,7 +6098,7 @@ export class WorkspaceService {
         }
         return { serverName: firstKey, spec: map[firstKey]! };
       }
-      if (typeof obj["command"] === "string" || typeof obj["url"] === "string") {
+      if (typeof obj["command"] === "string" || typeof obj["url"] === "string" || typeof obj["serverUrl"] === "string") {
         const fallbackName = (input.name?.trim() || "custom-mcp").replace(/[^A-Za-z0-9_-]/g, "-");
         return { serverName: fallbackName, spec: obj };
       }
@@ -6100,7 +6128,7 @@ export class WorkspaceService {
     if (input.transport === "http") {
       const cleanUrl = (input.url ?? "").trim();
       if (!cleanUrl) throw new Error("MCP HTTP endpoint URL is required.");
-      const spec: Record<string, unknown> = { url: cleanUrl };
+      const spec: Record<string, unknown> = { url: cleanUrl, ...parseMcpTimeouts(input) };
       if (input.headers && Object.keys(input.headers).length > 0) {
         spec["headers"] = input.headers;
       }
@@ -6111,55 +6139,51 @@ export class WorkspaceService {
     if (!cleanCmd) throw new Error("MCP Stdio command is required.");
     const spec: Record<string, unknown> = {
       command: cleanCmd,
+      ...parseMcpTimeouts(input),
+      ...(input.serverCwd ? { cwd: input.serverCwd } : {}),
       ...(input.args && input.args.length > 0 ? { args: [...input.args] } : {}),
       ...(input.env && Object.keys(input.env).length > 0 ? { env: { ...input.env } } : {}),
     };
     return { serverName: cleanName, spec };
   }
 
-  saveMcpServer(input: {
-    readonly name: string;
-    readonly transport: "stdio" | "http";
-    readonly command?: string;
-    readonly args?: readonly string[];
-    readonly env?: Readonly<Record<string, string>>;
-    readonly url?: string;
-    readonly headers?: Readonly<Record<string, string>>;
-    readonly rawJson?: string;
-    readonly scope?: "global" | "workspace";
-    readonly cwd?: string;
-  }): PluginCatalogItem {
+  saveMcpServer(input: DesktopRpcMap["mcp.saveServer"]["params"]): PluginCatalogItem {
     const { serverName, spec } = this.parseMcpSpecFromInput(input);
+    // Validate with runtime rules, but persist only the unexpanded input.
+    parseMcpConfigJson(JSON.stringify({ mcpServers: { [serverName]: spec } }));
     const activeRoot = path.resolve(
       input.cwd && input.cwd !== "." ? input.cwd : (this.projects[0]?.path ?? process.cwd()),
     );
     const isWorkspace = input.scope === "workspace";
-    const mcpFile = isWorkspace
+    const rootConfig = path.join(activeRoot, "mcp_config.json");
+    const editRoot = isWorkspace && input.editProjectConfig === true;
+    const mcpFile = editRoot ? rootConfig : isWorkspace
       ? path.join(activeRoot, ".zenshi", "mcp.json")
       : path.join(this.extensionsDir, "mcp.json");
-
-    const current =
-      readJsonSafe<{ mcpServers?: Record<string, Record<string, unknown>> }>(mcpFile) ?? {};
+    if ([path.dirname(mcpFile), mcpFile].some((entry) => fs.lstatSync(entry, { throwIfNoEntry: false })?.isSymbolicLink())) {
+      throw new Error("Linked MCP files are read-only.");
+    }
+    const current = readJsonSafe<{ mcpServers?: Record<string, Record<string, unknown>> }>(mcpFile);
+    if ((!current && fs.existsSync(mcpFile)) || (editRoot && !current?.mcpServers)) {
+      throw new Error("Cannot edit an invalid MCP configuration.");
+    }
     const mergedServers = {
-      ...(current.mcpServers ?? {}),
+      ...(current?.mcpServers ?? {}),
       [serverName]: spec,
     };
-    writeJsonAtomic(mcpFile, { mcpServers: mergedServers });
+    writeJsonAtomic(mcpFile, { ...current, mcpServers: mergedServers });
 
     const id = `local.mcp.${serverName}`;
     const item: PluginCatalogItem = {
       id,
       name: `MCP: ${serverName}`,
       version: "1.0.0",
-      description:
-        typeof spec["url"] === "string"
-          ? `Streamable HTTP MCP (${spec["url"]})`
-          : `Stdio MCP (${String(spec["command"] ?? "server")})`,
+      description: mcpDescription(spec),
       category: "mcp",
       hasAuxPanel: true,
       author: isWorkspace ? "workspace" : "local",
       installed: true,
-      enabled: true,
+      enabled: spec["disabled"] !== true && (this.pluginEnabledMap[id] ?? true),
       verifiedSignature: false,
       source: "local",
       path: mcpFile,
@@ -6169,422 +6193,44 @@ export class WorkspaceService {
       this.customLocalPlugins = [item, ...this.customLocalPlugins.filter((p) => p.id !== id)];
       writeJsonAtomic(this.customPluginsFile, this.customLocalPlugins);
     }
-    this.pluginEnabledMap[id] = true;
+    this.pluginEnabledMap[id] = item.enabled;
     writeJsonAtomic(this.pluginsStateFile, this.pluginEnabledMap);
     return item;
   }
 
-  async testMcpServer(input: {
-    readonly pluginId?: string;
-    readonly name?: string;
-    readonly transport?: "stdio" | "http";
-    readonly command?: string;
-    readonly args?: readonly string[];
-    readonly env?: Readonly<Record<string, string>>;
-    readonly url?: string;
-    readonly headers?: Readonly<Record<string, string>>;
-    readonly rawJson?: string;
-    readonly cwd?: string;
-  }): Promise<McpConnectionTestResult> {
-    const startedAt = Date.now();
-    let serverName = input.name?.trim() || "mcp";
-    let spec: Record<string, unknown> | undefined;
+  private readonly mcpTests = new Map<string, AbortController>();
 
+  cancelMcpTest(requestId: string): boolean {
+    const active = this.mcpTests.get(requestId);
+    active?.abort();
+    return Boolean(active);
+  }
+
+  async testMcpServer(input: DesktopRpcMap["mcp.testServer"]["params"]): Promise<McpConnectionTestResult> {
+    const requestId = input.requestId ?? crypto.randomUUID();
+    const controller = new AbortController();
+    this.cancelMcpTest(requestId);
+    this.mcpTests.set(requestId, controller);
+    let name = input.name?.trim() || "mcp";
     try {
+      const cwd = path.resolve(input.cwd && input.cwd !== "." ? input.cwd : (this.projects[0]?.path ?? process.cwd()));
+      let spec: Readonly<Record<string, unknown>>;
       if (input.pluginId) {
-        const snap = this.readExtensionSource(input.pluginId, input.cwd);
-        if (snap.mcpServerSpec) {
-          serverName = snap.mcpServerName ?? serverName;
-          spec = { ...snap.mcpServerSpec };
-        }
-      }
-      if (!spec) {
+        const snap = this.readExtensionSource(input.pluginId, cwd);
+        if (!snap.mcpServerSpec) throw new Error("No MCP server configuration.");
+        name = snap.mcpServerName ?? name;
+        spec = snap.mcpServerSpec;
+      } else {
         const parsed = this.parseMcpSpecFromInput(input);
-        serverName = parsed.serverName;
+        name = parsed.serverName;
         spec = parsed.spec;
       }
-    } catch (err) {
-      return {
-        ok: false,
-        serverName,
-        latencyMs: Date.now() - startedAt,
-        tools: [],
-        error: err instanceof Error ? err.message : String(err),
-      };
+      return await probeMcpServer(name, spec, cwd, controller.signal);
+    } catch {
+      return { ok: false, phase: "config", serverName: name, latencyMs: 0, tools: [], error: "Invalid MCP configuration" };
+    } finally {
+      if (this.mcpTests.get(requestId) === controller) this.mcpTests.delete(requestId);
     }
-
-    const activeRoot = path.resolve(
-      input.cwd && input.cwd !== "." ? input.cwd : (this.projects[0]?.path ?? process.cwd()),
-    );
-
-    if (typeof spec["url"] === "string" && spec["url"].trim()) {
-      const targetUrl = spec["url"].trim();
-      const extraHeaders =
-        spec["headers"] && typeof spec["headers"] === "object"
-          ? (spec["headers"] as Record<string, string>)
-          : {};
-      try {
-        const parseRpcBody = (rawBody: string): Record<string, unknown> => {
-          const trimmed = rawBody.trim();
-          if (trimmed.startsWith("{")) {
-            return JSON.parse(trimmed) as Record<string, unknown>;
-          }
-          // Parse multi-line SSE event blocks (RFC 8895 / Streamable HTTP)
-          const blocks = trimmed.split(/\r?\n\r?\n/);
-          let fallbackObj: Record<string, unknown> | null = null;
-          for (const block of blocks) {
-            const dataLines: string[] = [];
-            for (const line of block.split(/\r?\n/)) {
-              if (line.startsWith("data:")) {
-                const rawVal = line.slice(5);
-                dataLines.push(rawVal.startsWith(" ") ? rawVal.slice(1) : rawVal);
-              }
-            }
-            if (dataLines.length === 0) continue;
-            const joined = dataLines.join("\n").trim();
-            if (!joined.startsWith("{")) continue;
-            try {
-              const parsed = JSON.parse(joined) as Record<string, unknown>;
-              if ("result" in parsed || "error" in parsed) {
-                return parsed;
-              }
-              fallbackObj = parsed;
-            } catch {
-              // Continue scanning remaining SSE blocks or lines
-            }
-          }
-          if (fallbackObj) return fallbackObj;
-          for (const line of trimmed.split(/\r?\n/)) {
-            if (line.startsWith("data:")) {
-              const payload = line.slice(5).trim();
-              if (payload.startsWith("{")) {
-                return JSON.parse(payload) as Record<string, unknown>;
-              }
-            }
-          }
-          throw new Error("Non-JSON MCP HTTP response.");
-        };
-
-        const baseHeaders: Record<string, string> = {
-          "Content-Type": "application/json",
-          Accept: "application/json, text/event-stream",
-          ...extraHeaders,
-        };
-
-        const initResp = await fetch(targetUrl, {
-          method: "POST",
-          headers: baseHeaders,
-          body: JSON.stringify({
-            jsonrpc: "2.0",
-            id: 1,
-            method: "initialize",
-            params: {
-              protocolVersion: "2025-03-26",
-              capabilities: {},
-              clientInfo: { name: "zenshi", version: "0.1.0" },
-            },
-          }),
-          signal: AbortSignal.timeout(8000),
-        });
-
-        if (!initResp.ok) {
-          return {
-            ok: false,
-            serverName,
-            latencyMs: Date.now() - startedAt,
-            tools: [],
-            error: `HTTP ${initResp.status} from ${targetUrl}`,
-          };
-        }
-
-        const sessionId = initResp.headers.get("mcp-session-id");
-        if (sessionId) {
-          baseHeaders["Mcp-Session-Id"] = sessionId;
-        }
-        const initFrame = parseRpcBody(await initResp.text());
-        const initResult = (initFrame["result"] ?? {}) as Record<string, unknown>;
-        const srvInfo = (initResult["serverInfo"] ?? {}) as Record<string, unknown>;
-
-        await fetch(targetUrl, {
-          method: "POST",
-          headers: baseHeaders,
-          body: JSON.stringify({
-            jsonrpc: "2.0",
-            method: "notifications/initialized",
-          }),
-          signal: AbortSignal.timeout(4000),
-        }).catch(() => undefined);
-
-        const toolsResp = await fetch(targetUrl, {
-          method: "POST",
-          headers: baseHeaders,
-          body: JSON.stringify({
-            jsonrpc: "2.0",
-            id: 2,
-            method: "tools/list",
-            params: {},
-          }),
-          signal: AbortSignal.timeout(8000),
-        });
-
-        const tools: McpToolPreviewItem[] = [];
-        if (toolsResp.ok) {
-          const toolsFrame = parseRpcBody(await toolsResp.text());
-          const rawTools = (toolsFrame["result"] as Record<string, unknown> | undefined)?.["tools"];
-          if (Array.isArray(rawTools)) {
-            for (const t of rawTools) {
-              if (t && typeof t === "object" && typeof (t as Record<string, unknown>)["name"] === "string") {
-                const rec = t as Record<string, unknown>;
-                tools.push({
-                  name: rec["name"] as string,
-                  ...(typeof rec["description"] === "string"
-                    ? { description: rec["description"] }
-                    : {}),
-                });
-              }
-            }
-          }
-        }
-
-        return {
-          ok: true,
-          serverName: typeof srvInfo["name"] === "string" ? srvInfo["name"] : serverName,
-          ...(typeof srvInfo["version"] === "string" ? { serverVersion: srvInfo["version"] } : {}),
-          latencyMs: Date.now() - startedAt,
-          tools,
-        };
-      } catch (err) {
-        return {
-          ok: false,
-          serverName,
-          latencyMs: Date.now() - startedAt,
-          tools: [],
-          error: err instanceof Error ? err.message : "MCP HTTP probe failed",
-        };
-      }
-    }
-
-    const command = typeof spec["command"] === "string" ? spec["command"].trim() : "";
-    const args = Array.isArray(spec["args"])
-      ? (spec["args"] as unknown[]).map((a) => String(a))
-      : [];
-    const envPatch =
-      spec["env"] && typeof spec["env"] === "object"
-        ? (spec["env"] as Record<string, string>)
-        : {};
-
-    if (!command) {
-      return {
-        ok: false,
-        serverName,
-        latencyMs: Date.now() - startedAt,
-        tools: [],
-        error: "Missing command or url in MCP specification.",
-      };
-    }
-
-    return await new Promise<McpConnectionTestResult>((resolve) => {
-      let settled = false;
-      let stdoutBuf = "";
-      let stderrBuf = "";
-      let srvName = serverName;
-      let srvVer: string | undefined;
-
-      let spawnFile = command;
-      let spawnArgs = args;
-      let verbatimWin = false;
-      if (process.platform === "win32") {
-        const mergedEnv = { ...process.env, ...envPatch };
-        const ext = path.extname(command).toLowerCase();
-        const rawPath = mergedEnv["PATH"] ?? mergedEnv["Path"] ?? "";
-        const searchDirs = [
-          activeRoot,
-          ...rawPath.split(";").map((d) => d.trim().replace(/^"|"$/g, "")).filter(Boolean),
-        ];
-        const findBin = (base: string, exts: readonly string[]): string | null => {
-          for (const d of searchDirs) {
-            for (const e of exts) {
-              const cand = path.join(d, `${base}${e}`);
-              try {
-                if (fs.existsSync(cand) && fs.statSync(cand).isFile()) return cand;
-              } catch {
-                // Ignore
-              }
-            }
-          }
-          return null;
-        };
-        let resolvedCmd = command;
-        if (!ext && !command.includes("\\") && !command.includes("/")) {
-          resolvedCmd = findBin(command, [".exe", ".com"]) ?? findBin(command, [".cmd", ".bat"]) ?? command;
-        } else if ((ext === ".cmd" || ext === ".bat" || ext === ".exe") && !command.includes("\\") && !command.includes("/")) {
-          resolvedCmd = findBin(command.slice(0, -ext.length), [ext]) ?? command;
-        }
-        if (/\.(?:cmd|bat)$/i.test(resolvedCmd)) {
-          const quoteTok = (tok: string, isExe = false): string => {
-            if (tok.length > 0 && /^[A-Za-z0-9_./:\\=-]+$/.test(tok) && !tok.includes(" ")) {
-              return isExe && tok.includes(":") ? `"${tok}"` : tok;
-            }
-            const esc = tok
-              .replace(/%/g, "%%")
-              .replace(/(\\*)"/g, '$1$1\\"')
-              .replace(/(\\+)$/g, "$1$1");
-            return `"${esc}"`;
-          };
-          spawnFile = mergedEnv["ComSpec"] ?? mergedEnv["COMSPEC"] ?? "cmd.exe";
-          const inner = [quoteTok(resolvedCmd, true), ...args.map((a) => quoteTok(a))].join(" ");
-          spawnArgs = ["/d", "/s", "/c", `"${inner}"`];
-          verbatimWin = true;
-        } else {
-          spawnFile = resolvedCmd;
-        }
-      }
-
-      const child = spawn(spawnFile, spawnArgs, {
-        cwd: activeRoot,
-        env: { ...process.env, ...envPatch },
-        stdio: ["pipe", "pipe", "pipe"],
-        windowsHide: true,
-        ...(verbatimWin ? { windowsVerbatimArguments: true } : {}),
-      });
-
-      const finish = (res: McpConnectionTestResult) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        try {
-          child.kill();
-        } catch {
-          // Ignore kill race
-        }
-        resolve(res);
-      };
-
-      const timer = setTimeout(() => {
-        finish({
-          ok: false,
-          serverName: srvName,
-          latencyMs: Date.now() - startedAt,
-          tools: [],
-          error: stderrBuf.trim() || "MCP Stdio handshake timed out after 8s.",
-        });
-      }, 8000);
-
-      child.on("error", (err) => {
-        finish({
-          ok: false,
-          serverName: srvName,
-          latencyMs: Date.now() - startedAt,
-          tools: [],
-          error: err.message,
-        });
-      });
-
-      child.stderr.on("data", (chunk: Buffer) => {
-        stderrBuf = `${stderrBuf}${chunk.toString("utf8")}`.slice(-2000);
-      });
-
-      child.stdout.on("data", (chunk: Buffer) => {
-        stdoutBuf += chunk.toString("utf8");
-        let nlIdx = stdoutBuf.indexOf("\n");
-        while (nlIdx !== -1) {
-          const line = stdoutBuf.slice(0, nlIdx).trim();
-          stdoutBuf = stdoutBuf.slice(nlIdx + 1);
-          nlIdx = stdoutBuf.indexOf("\n");
-          if (!line.startsWith("{")) continue;
-          try {
-            const frame = JSON.parse(line) as Record<string, unknown>;
-            if (frame["id"] === 1) {
-              if (frame["error"]) {
-                finish({
-                  ok: false,
-                  serverName: srvName,
-                  latencyMs: Date.now() - startedAt,
-                  tools: [],
-                  error: JSON.stringify(frame["error"]),
-                });
-                return;
-              }
-              const resObj = (frame["result"] ?? {}) as Record<string, unknown>;
-              const info = (resObj["serverInfo"] ?? {}) as Record<string, unknown>;
-              if (typeof info["name"] === "string") srvName = info["name"];
-              if (typeof info["version"] === "string") srvVer = info["version"];
-              child.stdin.write(
-                `${JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" })}\n`,
-              );
-              child.stdin.write(
-                `${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} })}\n`,
-              );
-            } else if (frame["id"] === 2) {
-              const tools: McpToolPreviewItem[] = [];
-              const rawTools = (frame["result"] as Record<string, unknown> | undefined)?.["tools"];
-              if (Array.isArray(rawTools)) {
-                for (const t of rawTools) {
-                  if (
-                    t &&
-                    typeof t === "object" &&
-                    typeof (t as Record<string, unknown>)["name"] === "string"
-                  ) {
-                    const rec = t as Record<string, unknown>;
-                    tools.push({
-                      name: rec["name"] as string,
-                      ...(typeof rec["description"] === "string"
-                        ? { description: rec["description"] }
-                        : {}),
-                    });
-                  }
-                }
-              }
-              finish({
-                ok: true,
-                serverName: srvName,
-                ...(srvVer ? { serverVersion: srvVer } : {}),
-                latencyMs: Date.now() - startedAt,
-                tools,
-              });
-              return;
-            }
-          } catch {
-            // Skip non-JSON banner lines
-          }
-        }
-      });
-
-      child.on("close", (code) => {
-        if (!settled) {
-          finish({
-            ok: false,
-            serverName: srvName,
-            latencyMs: Date.now() - startedAt,
-            tools: [],
-            error: stderrBuf.trim() || `Process exited prematurely (code ${String(code)})`,
-          });
-        }
-      });
-
-      try {
-        child.stdin.write(
-          `${JSON.stringify({
-            jsonrpc: "2.0",
-            id: 1,
-            method: "initialize",
-            params: {
-              protocolVersion: "2024-11-05",
-              capabilities: {},
-              clientInfo: { name: "zenshi", version: "0.1.0" },
-            },
-          })}\n`,
-        );
-      } catch (err) {
-        finish({
-          ok: false,
-          serverName: srvName,
-          latencyMs: Date.now() - startedAt,
-          tools: [],
-          error: err instanceof Error ? err.message : "Failed to write to MCP stdin",
-        });
-      }
-    });
   }
 
   // -------------------------------------------------------------------------
@@ -6614,7 +6260,7 @@ export class WorkspaceService {
     const primary = enabledEndpoints[0]?.id ?? "ep-flagship-primary";
     const backup =
       enabledEndpoints[1]?.id ?? (options.triggerFailover ? "ep-reasoning-backup" : primary);
-    const triggerFailover = options.triggerFailover === true && backup !== primary;
+    const triggerFailover = group?.enableFailover !== false && options.triggerFailover === true && backup !== primary;
     const statusCode = options.statusCode ?? 429;
 
     const emit = (event: DesktopEvent): void => {

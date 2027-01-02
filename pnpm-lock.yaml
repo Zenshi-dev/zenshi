@@ -85,6 +85,9 @@ importers:
       '@vitejs/plugin-react':
         specifier: ^5.0.0
         version: 5.2.0(vite@7.3.8(@types/node@24.19.5)(jiti@2.7.0)(lightningcss@1.33.0)(tsx@4.23.16))
+      '@zenshi/bundle-mcp-client':
+        specifier: workspace:*
+        version: link:../../bundles/mcp-client
       '@zenshi/plugin-host':
         specifier: workspace:*
         version: link:../plugin-host

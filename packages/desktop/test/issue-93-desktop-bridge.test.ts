@@ -76,6 +76,41 @@ async function send() {
   return { ...ctx, to, id: response.messages[0]!.id };
 }
 
+describe("#177 and #181 desktop catalog migration", () => {
+  it("restores the 83rd chat and exports a paste-only prompt after two restarts", async () => {
+    const catalog = path.join(fixture.dir, "zenshi-state", "sessions-index.json");
+    const paste = Array.from({ length: 25 }, (_, i) => `  sample line ${i + 1}`).join("\r\n");
+    const sessions = Array.from({ length: 83 }, (_, i) => ({
+      summary: { id: `sess-${i}`, title: `Thread ${i}`, cwd: fixture.dir, projectId: "", model: "mock", groupId: "group/demo",
+        pinned: i === 82, archived: i === 1, status: "idle", unreadCount: 0, updatedAt: i, messageCount: 1,
+        leafId: "user", branchCount: 1, contextUsedTokens: 0, estimatedCostUsd: 0 },
+      messages: [{ id: "user", parentId: null, role: "user", createdAt: i, content: i === 82 ? "" : `message ${i}`,
+        ...(i === 82 ? { attachments: [{ id: "paste", name: "clip", kind: "context", chipKind: "paste", textContent: paste }] } : {}) }],
+      queuedTurns: [], branches: [],
+    }));
+    fs.writeFileSync(catalog, JSON.stringify({ schemaVersion: 1, activeSessionId: "sess-82", sessions }));
+    const first = launch();
+    expect(await first.call("session.list", {})).toHaveLength(83);
+    first.runtime.shutdownSyncCleanup();
+    runtimes.pop();
+    const restored = launch();
+    expect(JSON.parse(fs.readFileSync(catalog, "utf8")).activeSessionId).toBe("sess-82");
+    expect(await restored.call("session.get", { sessionId: "sess-82" })).toMatchObject({ summary: { pinned: true },
+      messages: [{ attachments: [{ textContent: paste }] }] });
+    expect(await restored.call("session.get", { sessionId: "sess-1" })).toMatchObject({ summary: { archived: true } });
+    expect(await restored.call("session.delete", { sessionId: "sess-3" })).toMatchObject({ ok: true });
+    restored.runtime.shutdownSyncCleanup();
+    runtimes.pop();
+    const { call } = launch();
+    expect(await call("session.list", {})).toHaveLength(82);
+    expect(await call("session.search", { query: "sample line 25" })).toMatchObject([{ sessionId: "sess-82" }]);
+    const targetPath = path.join(fixture.dir, "export.md");
+    expect(await call("session.exportMarkdown", { sessionId: "sess-82", targetPath })).toMatchObject({ ok: true });
+    expect(fs.readFileSync(targetPath, "utf8")).toContain(paste);
+    expect(await call("session.duplicate", { sessionId: "sess-82" })).toMatchObject({ messages: [{ attachments: [{ textContent: paste }] }] });
+  });
+});
+
 describe("#154 desktop blank conversations", () => {
   it("reuses startup and workspace blanks atomically without changing explicit creation", async () => {
     const { call } = launch();
@@ -111,6 +146,17 @@ describe("#154 desktop blank conversations", () => {
     expect(await restored.call("session.list", { projectId: project.id })).toHaveLength(2);
     expect(await restored.call("session.get", { sessionId: "sess-main" }))
       .toMatchObject({ summary: { title: "Research" } });
+  });
+
+  it("lets the user remove an offline queue entry after restart, before engine replay", async () => {
+    const first = launch();
+    const pending = await first.call("session.followUp", { sessionId: "sess-main", instruction: "offline draft" }) as { queuedTurns: { id: string }[] };
+    first.runtime.shutdownSyncCleanup();
+    runtimes.pop();
+    const second = launch();
+    expect(await second.call("session.cancelQueued", { sessionId: "sess-main", turnId: pending.queuedTurns[0]!.id }))
+      .toEqual({ ok: true, queuedTurns: [] });
+    expect(fixture.request).not.toHaveBeenCalledWith("session.cancelQueued", expect.anything());
   });
 
   it("preserves pending peer conversations and queues before the first message", async () => {

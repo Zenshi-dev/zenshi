@@ -9,6 +9,7 @@ import {
   ShieldAlert,
 } from "lucide-react";
 import { copyTextToClipboard } from "../../lib/clipboard.js";
+import { parseMarkdownTable, parseTableHeader, type TableAlign } from "../../lib/markdown-table.js";
 import { tokenizeCodeLine } from "../../lib/syntax-highlight.js";
 
 export interface MarkdownBodyProps {
@@ -19,7 +20,6 @@ export interface MarkdownBodyProps {
 }
 
 type AlertKind = "NOTE" | "TIP" | "IMPORTANT" | "WARNING" | "CAUTION";
-type TableAlign = "left" | "center" | "right";
 
 interface ListItemNode {
   readonly content: string;
@@ -53,52 +53,10 @@ export type MarkdownBlock =
 const HEADING_RE = /^(#{1,6})\s+(.*?)\s*#*\s*$/;
 const FENCE_OPEN_RE = /^ {0,3}(`{3,}|~{3,})\s*([^\s`~]*).*$/;
 const HR_RE = /^ {0,3}(?:(?:- *){3,}|(?:\* *){3,}|(?:_ *){3,})$/;
-const TABLE_SEP_RE = /^\s*\|?\s*:?-{1,}:?\s*(?:\|\s*:?-{1,}:?\s*)*\|?\s*$/;
 const ALERT_HEADER_RE = /^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*$/i;
 const UL_ITEM_RE = /^(\s*)([-*+])\s+(.*)$/;
 const OL_ITEM_RE = /^(\s*)(\d+)[.)]\s+(.*)$/;
 const TASK_PREFIX_RE = /^\[([ xX])\]\s+(.*)$/;
-
-function splitTableRow(line: string): string[] {
-  let trimmed = line.trim();
-  if (trimmed.startsWith("|")) trimmed = trimmed.slice(1);
-  if (trimmed.endsWith("|") && !trimmed.endsWith("\\|")) trimmed = trimmed.slice(0, -1);
-
-  const cells: string[] = [];
-  let current = "";
-  for (let i = 0; i < trimmed.length; i += 1) {
-    const ch = trimmed[i]!;
-    if (ch === "\\" && i + 1 < trimmed.length && trimmed[i + 1] === "|") {
-      current += "|";
-      i += 1;
-      continue;
-    }
-    if (ch === "|") {
-      cells.push(current.trim());
-      current = "";
-      continue;
-    }
-    current += ch;
-  }
-  cells.push(current.trim());
-  return cells;
-}
-
-function parseTableAlignments(separatorLine: string, expectedCount: number): TableAlign[] {
-  const raw = splitTableRow(separatorLine);
-  const result: TableAlign[] = [];
-  for (let i = 0; i < expectedCount; i += 1) {
-    const token = (raw[i] ?? "").trim();
-    if (token.startsWith(":") && token.endsWith(":")) {
-      result.push("center");
-    } else if (token.endsWith(":")) {
-      result.push("right");
-    } else {
-      result.push("left");
-    }
-  }
-  return result;
-}
 
 function isListLine(line: string): { indent: number; ordered: boolean; start: number; text: string } | null {
   const ul = UL_ITEM_RE.exec(line);
@@ -189,14 +147,7 @@ function isBlockStart(lines: readonly string[], idx: number): boolean {
   if (HR_RE.test(line)) return true;
   if (/^\s*>\s?/.test(line)) return true;
   if (isListLine(line) !== null) return true;
-  if (
-    line.includes("|") &&
-    idx + 1 < lines.length &&
-    TABLE_SEP_RE.test(lines[idx + 1] ?? "")
-  ) {
-    return true;
-  }
-  return false;
+  return parseTableHeader(line, lines[idx + 1]) !== null;
 }
 
 export function parseMarkdownBlocks(content: string): MarkdownBlock[] {
@@ -249,24 +200,11 @@ export function parseMarkdownBlocks(content: string): MarkdownBlock[] {
     }
 
     // Table
-    if (
-      line.includes("|") &&
-      i + 1 < lines.length &&
-      TABLE_SEP_RE.test(lines[i + 1] ?? "")
-    ) {
-      const headers = splitTableRow(line);
-      const alignments = parseTableAlignments(lines[i + 1] ?? "", headers.length);
-      const rows: string[][] = [];
-      i += 2;
-      while (i < lines.length) {
-        const rowLine = lines[i] ?? "";
-        if (!rowLine.trim() || !rowLine.includes("|")) break;
-        const cells = splitTableRow(rowLine);
-        while (cells.length < headers.length) cells.push("");
-        rows.push(cells.slice(0, headers.length));
-        i += 1;
-      }
+    const table = parseMarkdownTable(lines, i);
+    if (table) {
+      const { headers, alignments, rows, next } = table;
       blocks.push({ type: "table", headers, alignments, rows });
+      i = next;
       continue;
     }
 

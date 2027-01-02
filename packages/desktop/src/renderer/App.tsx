@@ -58,6 +58,7 @@ import type {
   ComputerUseSettings,
 } from "../shared/computer-types.js";
 import { getDesktopClient, type ZenshiDesktopClient } from "./lib/client.js";
+import { retryHistoryMessage, sendSessionTurn } from "./lib/chat-submission.js";
 import { routeGraphGroup } from "./components/route-graph/route-sources.js";
 import { ordinaryReasoningNotice } from "./lib/reasoning-notice.js";
 import {
@@ -65,6 +66,7 @@ import {
   mergeSwarmSnapshotBySession,
   resolveVisibleSwarm,
 } from "./lib/swarm-state.js";
+import { swarmLabels } from "./lib/swarm-labels.js";
 import { resolveVisibleSubagents } from "./lib/subagent-scope.js";
 import {
   getLocaleDescriptor,
@@ -83,9 +85,10 @@ import {
 } from "./lib/liquid-fx.js";
 import { playApprovalNeededCue, playCompletionCue } from "./lib/sound-cues.js";
 import { applyStudioThemeToRoot } from "../shared/theme-presets.js";
-import type { ArchiveDeletion } from "../shared/archive-deletion.js";
+import type { ConversationBatch } from "../shared/archive-deletion.js";
 import { enabledPluginUi, pluginDisabled } from "../shared/plugin-lifecycle.js";
 import { collapseBlankSessions, hasBlankContent } from "../shared/blank-session.js";
+import { conversationProject } from "../shared/session-directory.js";
 import { goalBusyMessage, goalCommandKind } from "../shared/goal-command.js";
 import { ChatCanvas } from "./components/chat/ChatCanvas.js";
 import {
@@ -497,14 +500,24 @@ export function App({ client: injectedClient }: AppProps = {}) {
   const peers = usePeerMailbox(client, activeSessionId, sessions, projects);
   const peerTurnActive = hasActivePeerTurn(peers.mailbox?.snapshot, activeSessionId);
 
-  const activeProject = useMemo(() => {
-    const sessProjectId =
-      activeSession && activeSession.messages.length > 0 && activeSession.summary.projectId
-        ? activeSession.summary.projectId
-        : null;
-    const resolvedId = sessProjectId ?? activeProjectId;
-    return resolvedId ? (projects.find((p) => p.id === resolvedId) ?? null) : null;
-  }, [projects, activeProjectId, activeSession]);
+  const activeProject = useMemo(() => conversationProject(projects, activeSession?.summary, activeProjectId),
+    [projects, activeProjectId, activeSession?.summary]);
+
+  const [quickTarget, setQuickTarget] = useState<DesktopRpcMap["quickEntry.target"]["result"]>(null);
+  const [quickChanged, setQuickChanged] = useState(false);
+  const quickRequest = useRef(0);
+  const refreshQuickTarget = useCallback(async () => {
+    const request = ++quickRequest.current;
+    const target = await client.invoke("quickEntry.target", {}).catch(() => null);
+    if (request === quickRequest.current) setQuickTarget(target);
+  }, [client]);
+  useEffect(() => {
+    if (!isQuickEntryWindow) return;
+    const refresh = () => { setQuickTarget(null); void refreshQuickTarget(); };
+    refresh();
+    window.addEventListener("focus", refresh);
+    return () => { ++quickRequest.current; window.removeEventListener("focus", refresh); };
+  }, [isQuickEntryWindow, refreshQuickTarget]);
 
   useEffect(() => {
     if (activeSection !== "plugins" || settingsModalOpen) return;
@@ -1666,7 +1679,8 @@ export function App({ client: injectedClient }: AppProps = {}) {
       setViewportWidth(w);
       const nowCompact = w < 960;
       if (nowCompact && !wasCompact) {
-        setSidebarOpen(false);
+        // Keep the owner mounted while a conversation selection or confirmation is open.
+        if (!document.querySelector("dialog[open][data-conversation-dialog]")) setSidebarOpen(false);
       } else if (!nowCompact && wasCompact) {
         setSidebarOpen(true);
       }
@@ -1959,18 +1973,26 @@ export function App({ client: injectedClient }: AppProps = {}) {
 
   const threadDraftIds = useMemo(() => getDraftSessionIds(threadDrafts), [threadDrafts]);
   const activeWithContent = activeSession && !hasBlankContent(activeSession) ? activeSession.summary.id : null;
-  const protectedBlankIds = useMemo(() => {
+  const protectedSessionIds = useMemo(() => {
     const ids = new Set(threadDraftIds);
     if (splitPane) ids.add(splitPane.sessionId);
-    if (activeWithContent) ids.add(activeWithContent);
     for (const request of computerApprovals) if (request.sessionId) ids.add(request.sessionId);
     for (const request of [...pendingApprovals, ...pendingQuestions]) ids.add(request.sessionId);
     for (const id of Object.keys(peers.pending ?? {})) if (peers.pending?.[id]) ids.add(id);
-    for (const goal of Object.values(goalBySession)) if (goal.status !== "idle") ids.add(goal.sessionId);
+    for (const goal of Object.values(goalBySession)) if (goal.status !== "idle" && goal.status !== "done") ids.add(goal.sessionId);
+    for (const [id, status] of Object.entries(compactionStatusBySession)) if (status.phase === "running") ids.add(id);
+    return ids;
+  }, [threadDraftIds, splitPane, computerApprovals, pendingApprovals, pendingQuestions, peers.pending,
+    goalBySession, compactionStatusBySession]);
+  const protectedBlankIds = useMemo(() => {
+    const ids = new Set(protectedSessionIds);
+    if (activeWithContent) ids.add(activeWithContent);
+    for (const goal of Object.values(goalBySession)) if (goal.status === "done") ids.add(goal.sessionId);
     for (const [id, status] of Object.entries(compactionStatusBySession)) if (status.phase !== "idle") ids.add(id);
     return ids;
-  }, [activeWithContent, threadDraftIds, splitPane, computerApprovals, pendingApprovals, pendingQuestions, peers.pending,
-    goalBySession, compactionStatusBySession]);
+  }, [activeWithContent, protectedSessionIds, goalBySession, compactionStatusBySession]);
+  const inheritedGroupId = useCallback((id: string) => settings?.projectOverrides[id]?.activeRoutingGroupId ||
+    settings?.routing.activeGroupId, [settings]);
   const sidebarSessions = useMemo(() => collapseBlankSessions(sessions, activeSessionId, protectedBlankIds),
     [sessions, activeSessionId, protectedBlankIds]);
 
@@ -2132,7 +2154,7 @@ export function App({ client: injectedClient }: AppProps = {}) {
             const reqSeq = ++swarmRefreshSeqRef.current;
             const targetSessionId = detail.summary.id;
             void client
-              .invoke("swarm.getOverview", { cwd: detail.summary.cwd })
+              .invoke("swarm.getOverview", { cwd: detail.summary.cwd, sessionId: targetSessionId })
               .then((snapshot) => {
                 if (reqSeq !== swarmRefreshSeqRef.current) return;
                 setSwarm((prev) => mergeGlobalSwarmSnapshot(prev, snapshot));
@@ -2537,7 +2559,7 @@ export function App({ client: injectedClient }: AppProps = {}) {
     const reqSessionId = activeSessionIdRef.current;
     const reqSeq = ++swarmRefreshSeqRef.current;
     void client
-      .invoke("swarm.getOverview", cwd ? { cwd } : {})
+      .invoke("swarm.getOverview", { ...(cwd ? { cwd } : {}), ...(reqSessionId ? { sessionId: reqSessionId } : {}) })
       .then((snapshot) => {
         if (reqSeq !== swarmRefreshSeqRef.current) return;
         setSwarm((prev) => mergeGlobalSwarmSnapshot(prev, snapshot));
@@ -2737,9 +2759,19 @@ export function App({ client: injectedClient }: AppProps = {}) {
     setThreadDrafts((prev) => updateThreadScroll(prev, sessionId, scrollTop));
   }, []);
 
+  // A fork may finish after an approval arrives or another conversation becomes active.
+  const sendHoldReason = (summary: SessionSummary) => draftHoldReason(
+    summary.status === "waiting" || pendingApprovals.some((a) => a.sessionId === summary.id)
+      || pendingQuestions.some((q) => q.sessionId === summary.id),
+    peerTurnActive && summary.id === activeSessionId,
+    activeLocale.startsWith("zh"),
+  );
+  const sendHoldReasonRef = useRef(sendHoldReason);
+  sendHoldReasonRef.current = sendHoldReason;
+
   // Local workbench slash-command dispatch before sending normal prompt turns
   const executeSlashOrPrompt = useCallback(
-    async (text: string, attachments: readonly ConversationAttachment[], shiftKey = false) => {
+    async (text: string, attachments: readonly ConversationAttachment[], midTurnOverride?: MidTurnMode) => {
       const trimmed = text.trim();
       const firstWord = trimmed.split(/\s+/)[0]?.toLowerCase() ?? "";
       const argText = trimmed.slice(firstWord.length).trim();
@@ -2986,20 +3018,14 @@ export function App({ client: injectedClient }: AppProps = {}) {
         return;
       }
 
-      const holdReason = draftHoldReason(
-        targetSession.summary.status === "waiting" || pendingApprovals.some((a) => a.sessionId === sid)
-          || pendingQuestions.some((q) => q.sessionId === sid),
-        peerTurnActive && sid === activeSessionId,
-        activeLocale.startsWith("zh"),
-      );
+      const holdReason = sendHoldReasonRef.current(targetSession.summary);
       if (holdReason) {
         showNotice(holdReason);
         return;
       }
       const action = resolveSubmissionAction({
         isStreaming,
-        midTurnMode,
-        shiftKey,
+        midTurnMode: midTurnOverride ?? midTurnMode,
         text: trimmed,
         attachmentsCount: attachments.length,
       });
@@ -3016,35 +3042,7 @@ export function App({ client: injectedClient }: AppProps = {}) {
       setScrollToBottomNonce((n) => n + 1);
 
       try {
-        if (action === "steer") {
-          const res = await client.invoke("session.steer", {
-            sessionId: sid,
-            instruction: trimmed,
-            ...(attachments.length > 0 ? { attachments } : {}),
-          });
-          setActiveSession((prev) =>
-            prev && prev.summary.id === sid ? { ...prev, queuedTurns: res.queuedTurns } : prev,
-          );
-          return;
-        }
-
-        if (action === "followUp") {
-          const res = await client.invoke("session.followUp", {
-            sessionId: sid,
-            instruction: trimmed,
-            ...(attachments.length > 0 ? { attachments } : {}),
-          });
-          setActiveSession((prev) =>
-            prev && prev.summary.id === sid ? { ...prev, queuedTurns: res.queuedTurns } : prev,
-          );
-          return;
-        }
-
-        await client.invoke("session.prompt", {
-          sessionId: sid,
-          prompt: trimmed,
-          ...(attachments.length > 0 ? { attachments } : {}),
-        });
+        await sendSessionTurn({ client, setActiveSession, sessionId: sid, action, text: trimmed, attachments });
       } catch (err) {
         // Restore the failed send draft only if the user hasn't started typing a newer draft.
         const currentSnap = threadDraftsRef.current[sid];
@@ -3086,7 +3084,6 @@ export function App({ client: injectedClient }: AppProps = {}) {
       activeSessionId,
       client,
       midTurnMode,
-      peerTurnActive,
       activeLocale,
       pendingApprovals,
       pendingQuestions,
@@ -3254,80 +3251,76 @@ export function App({ client: injectedClient }: AppProps = {}) {
     [activeSessionId, client, showNotice, tApp],
   );
 
-  const handleDeleteArchived = useCallback(async (request: ArchiveDeletion) => {
-    const draftIds = getDraftSessionIds(threadDraftsRef.current);
-    const selected = request.selected.filter(({ id }) =>
-      id !== activeSessionIdRef.current && id !== splitPane?.sessionId && !draftIds.has(id));
-    const result = await client.invoke("session.deleteArchived", { ...request, selected });
-    const removed = new Set(result.deleted);
-    if (removed.size) {
-      setSessions((prev) => prev.filter((session) => !removed.has(session.id)));
-      const keep = (entry: NavHistoryEntry) => !entry.sessionId || !removed.has(entry.sessionId);
-      setNavIndex((index) => navHistory.slice(0, index + 1).filter(keep).length - 1);
-      setNavHistory((prev) => prev.filter(keep));
-    }
-    const skipped = request.selected.length - removed.size;
+  const removeDeletedRows = useCallback((removed: ReadonlySet<string>) => {
+    if (!removed.size) return;
+    setSessions((prev) => prev.filter((session) => !removed.has(session.id)));
+    const keep = (entry: NavHistoryEntry) => !entry.sessionId || !removed.has(entry.sessionId);
+    setNavIndex((index) => navHistory.slice(0, index + 1).filter(keep).length - 1);
+    setNavHistory((prev) => prev.filter(keep));
+  }, [navHistory]);
+
+  const protectedAtConfirmation = useCallback(() => {
+    const ids = new Set([...protectedSessionIds, ...getDraftSessionIds(threadDraftsRef.current)]);
+    const live = liveComposerSnapshotRef.current;
+    if (live?.sessionId && live.text.trim()) ids.add(live.sessionId);
+    return ids;
+  }, [protectedSessionIds]);
+
+  const handleManageConversations = useCallback(async (request: ConversationBatch) => {
+    const protectedIds = protectedAtConfirmation();
+    const selected = request.selected.filter(({ id }) => id !== activeSessionIdRef.current && !protectedIds.has(id));
+    const result = await client.invoke("session.manage", { ...request, selected });
+    removeDeletedRows(new Set(result.deleted));
+    const changed = result.deleted.length + (result.archived?.length ?? 0);
+    const skipped = request.selected.length - changed;
     const isZh = activeLocale.startsWith("zh");
     if (result.persistenceFailed) {
       showToast({ status: "error", durationMs: 0, message: isZh
-        ? `已移除 ${removed.size} 个会话，跳过 ${skipped} 个。会话列表保存失败，重启后可能重新出现。`
-        : `Removed ${removed.size}, skipped ${skipped}. Couldn’t save the list. Conversations may reappear after restart.` });
+        ? `已处理 ${changed} 个会话，跳过 ${skipped} 个。会话列表保存失败，重启后更改可能丢失。`
+        : `Updated ${changed}, skipped ${skipped}. Couldn’t save the list. Changes may be lost after restart.` });
     } else if (skipped) {
       showToast({ status: "warning", durationMs: 6000, message: isZh
-        ? `已删除 ${removed.size} 个会话，${skipped} 个已变更、正在使用或删除失败。`
-        : `Deleted ${removed.size}. ${skipped} changed, were in use, or could not be deleted.` });
+        ? `已处理 ${changed} 个会话，${skipped} 个已变更、正在使用或操作失败。`
+        : `Updated ${changed}. ${skipped} changed, were in use, or could not be updated.` });
     }
     return result;
-  }, [activeLocale, client, navHistory, showToast, splitPane?.sessionId]);
+  }, [activeLocale, client, protectedAtConfirmation, removeDeletedRows, showToast]);
 
   const handleDeleteSession = useCallback(
-    (sessionId: string) => {
-      void client
-        .invoke("session.delete", { sessionId })
-        .then(async () => {
-          const remaining = sessions.filter((s) => s.id !== sessionId);
-          setSessions(remaining);
-          if (splitPane?.sessionId === sessionId) {
-            setSplitPane(null);
-            setSplitSession(null);
-          }
-          if (activeSessionId === sessionId) {
-            if (remaining[0]) {
-              const next = await client.invoke("session.get", { sessionId: remaining[0].id });
-              setActiveSession(next);
-            } else {
-              handleNewConversation();
-            }
-          }
-        })
-        .catch(() => {});
+    async (sessionId: string, expected: SessionSummary) => {
+      if (protectedAtConfirmation().has(sessionId) || !(await client.invoke("session.delete", { sessionId, expected })).ok) {
+        throw new Error("Conversation changed or is in use.");
+      }
+      removeDeletedRows(new Set([sessionId]));
+      if (activeSessionIdRef.current !== sessionId) return;
+      const next = sessions.find((s) => s.id !== sessionId && !s.archived);
+      if (next) handleSelectSession(next.id);
+      else handleNewConversation();
     },
-    [activeSessionId, client, handleNewConversation, sessions, splitPane?.sessionId],
+    [client, handleNewConversation, handleSelectSession, protectedAtConfirmation, removeDeletedRows, sessions],
   );
 
   const handleRetryMessage = useCallback(
     (assistantMsgId: string) => {
       const cur = activeSessionRef.current;
-      if (!cur || !activeSessionId) return;
-      const idx = cur.messages.findIndex((m) => m.id === assistantMsgId);
-      const prevUser =
-        idx > 0
-          ? [...cur.messages.slice(0, idx)].reverse().find((m) => m.role === "user")
-          : [...cur.messages].reverse().find((m) => m.role === "user");
-      if (!prevUser) return;
-      void client
-        .invoke("session.fork", { sessionId: activeSessionId, entryId: prevUser.parentId })
-        .then((forked) => {
-          activeSessionRef.current = forked;
-          setActiveSession(forked);
-          setSessions((prev) => mergeSessionSummary(prev, forked.summary));
-          return executeSlashOrPrompt(prevUser.content, prevUser.attachments ?? []);
-        })
-        .catch((err: unknown) => {
-          showNotice(err instanceof Error ? err.message : tApp("notice.retryFailed"));
-        });
+      if (!cur || cur.summary.id !== activeSessionId) return;
+      void retryHistoryMessage({
+        client, session: cur, assistantMsgId, midTurnMode, setActiveSession,
+        holdReason: (summary, text) => {
+          if (summary.status === "working" && goalCommandKind(text) === "prompt") {
+            return goalBusyMessage(activeLocale.startsWith("zh"));
+          }
+          return sendHoldReasonRef.current(summary);
+        },
+        onForked: (summary) => {
+          setSessions((prev) => mergeSessionSummary(prev, summary));
+          if (activeSessionIdRef.current === summary.id) setScrollToBottomNonce((n) => n + 1);
+        },
+      }).catch((err: unknown) => {
+        showNotice(err instanceof Error ? err.message : tApp("notice.retryFailed"));
+      });
     },
-    [activeSessionId, client, executeSlashOrPrompt, showNotice, tApp],
+    [activeLocale, activeSessionId, client, midTurnMode, showNotice, tApp],
   );
 
   const handleEditMessage = useCallback(
@@ -3567,6 +3560,24 @@ export function App({ client: injectedClient }: AppProps = {}) {
   const swarmOwner = visibleSwarm.sessionId && visibleSwarm.sessionId !== activeSessionId
     ? sessions.find((session) => session.id === visibleSwarm.sessionId)
     : activeSession?.summary;
+  const swarmText = swarmLabels(activeLocale);
+  const chatSwarm = activeSessionId ? swarmBySession[activeSessionId] : undefined;
+  const canControlSwarm = activeSessionId && visibleSwarm.sessionId === activeSessionId && visibleSwarm.paused !== undefined;
+  const changeSwarm = async (action: "pause" | "resume" | "discard") => {
+    const sessionId = activeSessionId;
+    if (!sessionId || sessionId !== activeSessionIdRef.current) return;
+    try {
+      if (action === "resume") {
+        const snapshot = await client.invoke("swarm.resume", { sessionId });
+        setSwarmBySession((prev) => mergeSwarmSnapshotBySession(prev, snapshot, sessionId));
+        if (sessionId === activeSessionIdRef.current) setSwarm((prev) => mergeGlobalSwarmSnapshot(prev, snapshot));
+      } else {
+        await client.invoke("session.abort", { sessionId, discardSwarm: action === "discard" });
+      }
+    } catch {
+      showNotice(swarmText.controlError);
+    }
+  };
   const swarmMainModel = swarmOwner?.groupId || swarmOwner?.model;
   const delegation = swarmOwner?.swarmModel || (settings && delegationDefault(settings.routing, "worker"));
   const swarmDefaultModel = delegation && delegation !== "inherit" ? delegation : swarmMainModel;
@@ -3656,11 +3667,20 @@ export function App({ client: injectedClient }: AppProps = {}) {
     const isZhQuick = activeLocale.startsWith("zh");
     const submitQuickEntry = async () => {
       const clean = quickEntryDraft.trim();
-      if (!clean || quickEntrySubmitting) return;
+      if (!clean || quickEntrySubmitting || !quickTarget?.available) return;
       setQuickEntrySubmitting(true);
       try {
-        await client.invoke("quickEntry.submit", { prompt: clean });
-        setQuickEntryDraft("");
+        const result = await client.invoke("quickEntry.submit", { prompt: clean, expected: quickTarget });
+        if (result.ok) {
+          setQuickEntryDraft("");
+          setQuickChanged(false);
+        } else {
+          setQuickChanged(true);
+          await refreshQuickTarget();
+        }
+      } catch {
+        setQuickChanged(true);
+        await refreshQuickTarget();
       } finally {
         setQuickEntrySubmitting(false);
       }
@@ -3697,7 +3717,7 @@ export function App({ client: injectedClient }: AppProps = {}) {
           />
           <button
             type="button"
-            disabled={!quickEntryDraft.trim() || quickEntrySubmitting}
+            disabled={!quickEntryDraft.trim() || quickEntrySubmitting || !quickTarget?.available}
             onClick={() => void submitQuickEntry()}
             aria-label="Send quick prompt"
             className="inline-flex h-7 items-center gap-1 rounded-full bg-zenshi-primary px-2.5 text-xs font-medium text-zenshi-primary-fg disabled:opacity-40"
@@ -3706,8 +3726,10 @@ export function App({ client: injectedClient }: AppProps = {}) {
           </button>
         </div>
         <div className="flex items-center justify-between text-[11px] text-zenshi-muted">
-          <span>{activeProject?.name ?? "Zenshi Quick Entry"}</span>
-          <span>Enter · Esc</span>
+          <span data-privacy="sensitive" className="min-w-0 truncate" title={quickTarget?.cwd}>{quickTarget?.label ?? "Zenshi Quick Entry"}</span>
+          <span role="status" className="shrink-0">{quickTarget && !quickTarget.available
+            ? (isZhQuick ? "请先选择可用项目" : "Select an available project")
+            : quickChanged ? (isZhQuick ? "未发送，请确认目标后重试" : "Not sent. Check the destination and retry.") : "Enter · Esc"}</span>
         </div>
       </main>
     );
@@ -4082,6 +4104,9 @@ export function App({ client: injectedClient }: AppProps = {}) {
             projects={projects}
             activeProjectId={activeProjectId}
             sessions={sidebarSessions}
+            managementSessions={sessions}
+            protectedSessionIds={protectedSessionIds}
+            inheritedGroupId={inheritedGroupId}
             activeSessionId={activeSessionId}
             onOpenPeer={peers.open}
             peerPending={peers.pending}
@@ -4115,7 +4140,7 @@ export function App({ client: injectedClient }: AppProps = {}) {
             onStopSession={handleStopSession}
             onExportSession={handleExportSession}
             onDeleteSession={handleDeleteSession}
-            onDeleteArchived={handleDeleteArchived}
+            onManageConversations={handleManageConversations}
             onRevealPath={(targetPath) => {
               void client.invoke("shell.revealPath", { path: targetPath }).catch(() => {});
             }}
@@ -4142,15 +4167,17 @@ export function App({ client: injectedClient }: AppProps = {}) {
                 .catch(() => {});
             }}
             onRemoveProject={(projectId) => {
-              void client
-                .invoke("projects.remove", { projectId })
-                .then((res) => {
-                  setProjects(res.projects);
-                  if (activeProjectId === projectId) {
-                    setActiveProjectId(res.projects[0]?.id ?? null);
-                  }
-                })
-                .catch(() => {});
+              const origin = activeSessionRef.current?.summary.id;
+              const request = blankRequest.current;
+              void client.invoke("projects.remove", { projectId }).then(async ({ projects: remaining }) => {
+                setProjects(remaining);
+                setActiveProjectId((id) => id === projectId ? null : id);
+                const current = activeSessionRef.current;
+                if (request !== blankRequest.current || !current || current.summary.id !== origin ||
+                    current.summary.projectId !== projectId || !hasBlankContent(current) || current.summary.status !== "idle") return;
+                // Keep the removed project's drafts and files with their original conversation.
+                await openWorkspaceBlank(remaining[0] ?? null);
+              }).catch((err: unknown) => showNotice(err instanceof Error ? err.message : tApp("notice.openWorkspaceFailed")));
             }}
             appVersion={updaterState?.currentVersion ?? "0.1.23"}
             hasPendingUpdate={
@@ -4557,7 +4584,21 @@ export function App({ client: injectedClient }: AppProps = {}) {
                 </div>
               ) : null}
 
+              {chatSwarm?.paused && (
+                <div data-testid="chat-swarm-paused" className="flex flex-wrap items-center justify-center gap-2 px-4 pb-2 text-xs text-zenshi-muted">
+                  <span role="status">{swarmText.paused} · {swarmText.queued(chatSwarm.pendingCount ?? 0)}</span>
+                  <button type="button" onClick={() => void changeSwarm("resume")}
+                    className="rounded-md px-2 py-1 font-medium text-zenshi-fg outline-none transition-colors duration-150 hover:bg-[var(--zenshi-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none">
+                    {swarmText.resume}
+                  </button>
+                  <button type="button" onClick={() => void changeSwarm("discard")}
+                    className="rounded-md px-2 py-1 outline-none transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none">
+                    {swarmText.stopDiscard}
+                  </button>
+                </div>
+              )}
               <Composer
+                stopPausesSwarm={chatSwarm?.paused === false && (chatSwarm.active || Boolean(chatSwarm.pendingCount))}
                 session={activeSession?.summary ?? null}
                 onOpenPeer={peers.open}
                 sessions={sessions}
@@ -4642,8 +4683,8 @@ export function App({ client: injectedClient }: AppProps = {}) {
                 onAttachmentsChange={handleAttachmentsChange}
                 onMidTurnModeChange={setMidTurnMode}
                 onQueryMentions={handleQueryMentions}
-                onSubmit={(text, atts, shiftKey) => {
-                  void executeSlashOrPrompt(text, atts, shiftKey);
+                onSubmit={(text, atts, midTurnOverride) => {
+                  void executeSlashOrPrompt(text, atts, midTurnOverride);
                 }}
                 onAbort={() => {
                   if (activeSessionId && activeSessionId === activeSessionIdRef.current) handleStopSession(activeSessionId);
@@ -5125,6 +5166,9 @@ export function App({ client: injectedClient }: AppProps = {}) {
             {...(activeProject?.path ? { activeCwd: activeProject.path } : {})}
             onRefreshGit={handleRefreshGit}
             onRefreshSwarm={handleRefreshSwarm}
+            onPauseSwarm={canControlSwarm ? () => changeSwarm("pause") : undefined}
+            onResumeSwarm={canControlSwarm && visibleSwarm.paused ? () => changeSwarm("resume") : undefined}
+            onDiscardSwarm={canControlSwarm ? () => changeSwarm("discard") : undefined}
             swarmMainModel={swarmMainModel}
             swarmDefaultModel={swarmDefaultModel}
             onUpdateMemberModels={swarmOwner ? async (updates) => {

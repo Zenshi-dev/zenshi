@@ -2,6 +2,9 @@ export function swarmLabels(locale: string) {
   const zh = locale.startsWith("zh");
   return {
     paused: zh ? "蜂群已暂停" : "Swarm paused",
+    frozen: zh ? "已冻结" : "Frozen",
+    frozenSwarm: zh ? "蜂群快照已冻结" : "Swarm snapshot frozen",
+    startFrozen: zh ? "在此会话启动" : "Start in this chat",
     queued: (count: number) => zh ? `${count} 项排队中` : `${count} queued`,
     stopPause: zh ? "停止并暂停蜂群" : "Stop and pause swarm",
     stopDiscard: zh ? "停止并丢弃排队任务" : "Stop and discard queued work",

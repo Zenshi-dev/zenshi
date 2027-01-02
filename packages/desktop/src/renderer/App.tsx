@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { delegationDefault, eligibleGroups } from "./lib/delegation.js";
 import { ArrowDown, ArrowUp, CornerDownLeft, Search, X } from "lucide-react";
 import {
@@ -45,7 +45,6 @@ import {
   SlashCommandItem,
   SubagentItem,
   SwarmOverviewSnapshot,
-  TerminalSessionInfo,
   ThemeMode,
   WindowInfo,
   WorkspaceGitStatus,
@@ -58,6 +57,7 @@ import type {
   ComputerUseSettings,
 } from "../shared/computer-types.js";
 import { getDesktopClient, type ZenshiDesktopClient } from "./lib/client.js";
+import { TerminalSessions } from "./lib/terminal-sessions.js";
 import { retryHistoryMessage, sendSessionTurn } from "./lib/chat-submission.js";
 import { routeGraphGroup } from "./components/route-graph/route-sources.js";
 import { ordinaryReasoningNotice } from "./lib/reasoning-notice.js";
@@ -284,7 +284,8 @@ export function App({ client: injectedClient }: AppProps = {}) {
   const swarmRefreshSeqRef = useRef(0);
   const [subagents, setSubagents] = useState<readonly SubagentItem[]>([]);
   const [backgroundTasks, setBackgroundTasks] = useState<readonly BackgroundTaskItem[]>([]);
-  const [terminals, setTerminals] = useState<readonly TerminalSessionInfo[]>([]);
+  const terminalSessions = useMemo(() => new TerminalSessions(client), [client]);
+  const terminals = useSyncExternalStore(terminalSessions.subscribe, terminalSessions.list, terminalSessions.list);
   const [artifacts, setArtifacts] = useState<readonly ArtifactSummary[]>([]);
   const [scrollToBottomNonce, setScrollToBottomNonce] = useState(0);
   const [pluginPanelModal, setPluginPanelModal] = useState<{
@@ -769,6 +770,8 @@ export function App({ client: injectedClient }: AppProps = {}) {
   useEffect(() => {
     let cancelled = false;
 
+    const disconnectTerminals = terminalSessions.connect();
+    const restoreTerminals = terminalSessions.beginRestore();
     const applyBootstrap = (boot: DesktopBootstrapPayload) => {
       if (cancelled) return;
       if (boot.auth) {
@@ -825,7 +828,7 @@ export function App({ client: injectedClient }: AppProps = {}) {
       }
       setSubagents(boot.subagents);
       setBackgroundTasks(boot.backgroundTasks);
-      setTerminals(boot.terminals);
+      restoreTerminals(boot.terminals);
       setArtifacts(boot.artifacts);
       setSelectedArtifactId(boot.artifacts[0]?.id ?? null);
       setGitStatus(boot.gitStatus);
@@ -1497,19 +1500,7 @@ export function App({ client: injectedClient }: AppProps = {}) {
       client.on("git:updated", (nextGit) => {
         setGitStatus(nextGit);
       }),
-      client.on("terminal:exit", ({ terminalId, exitCode }) => {
-        setTerminals((prev) =>
-          prev.map((t) =>
-            t.id === terminalId
-              ? {
-                  ...t,
-                  status: "exited",
-                  ...(exitCode !== null ? { exitCode } : {}),
-                }
-              : t,
-          ),
-        );
-      }),
+      disconnectTerminals,
       client.on("route:dispatch", (payload) => {
         if (payload.reqId.startsWith("sim-") || payload.sourceId === "route-simulator") {
           return;
@@ -1642,7 +1633,7 @@ export function App({ client: injectedClient }: AppProps = {}) {
       }
       for (const unsub of unsubscribers) unsub();
     };
-  }, [client]);
+  }, [client, terminalSessions]);
 
   // Drag-resizable sash for Left Sidebar (AuxPane owns its own resize sash)
   useEffect(() => {
@@ -3562,13 +3553,14 @@ export function App({ client: injectedClient }: AppProps = {}) {
     : activeSession?.summary;
   const swarmText = swarmLabels(activeLocale);
   const chatSwarm = activeSessionId ? swarmBySession[activeSessionId] : undefined;
+  const frozenSwarm = chatSwarm?.members.some((member) => member.state === "frozen");
   const canControlSwarm = activeSessionId && visibleSwarm.sessionId === activeSessionId && visibleSwarm.paused !== undefined;
   const changeSwarm = async (action: "pause" | "resume" | "discard") => {
     const sessionId = activeSessionId;
     if (!sessionId || sessionId !== activeSessionIdRef.current) return;
     try {
-      if (action === "resume") {
-        const snapshot = await client.invoke("swarm.resume", { sessionId });
+      if (action === "resume" || (action === "discard" && chatSwarm?.paused)) {
+        const snapshot = await client.invoke(action === "resume" ? "swarm.resume" : "swarm.discard", { sessionId });
         setSwarmBySession((prev) => mergeSwarmSnapshotBySession(prev, snapshot, sessionId));
         if (sessionId === activeSessionIdRef.current) setSwarm((prev) => mergeGlobalSwarmSnapshot(prev, snapshot));
       } else {
@@ -4586,10 +4578,10 @@ export function App({ client: injectedClient }: AppProps = {}) {
 
               {chatSwarm?.paused && (
                 <div data-testid="chat-swarm-paused" className="flex flex-wrap items-center justify-center gap-2 px-4 pb-2 text-xs text-zenshi-muted">
-                  <span role="status">{swarmText.paused} · {swarmText.queued(chatSwarm.pendingCount ?? 0)}</span>
+                  <span role="status">{frozenSwarm ? swarmText.frozenSwarm : swarmText.paused} · {swarmText.queued(chatSwarm.pendingCount ?? 0)}</span>
                   <button type="button" onClick={() => void changeSwarm("resume")}
                     className="rounded-md px-2 py-1 font-medium text-zenshi-fg outline-none transition-colors duration-150 hover:bg-[var(--zenshi-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none">
-                    {swarmText.resume}
+                    {frozenSwarm ? swarmText.startFrozen : swarmText.resume}
                   </button>
                   <button type="button" onClick={() => void changeSwarm("discard")}
                     className="rounded-md px-2 py-1 outline-none transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none">
@@ -4903,7 +4895,9 @@ export function App({ client: injectedClient }: AppProps = {}) {
               onRunNow={async (id) => {
                 const res = await client.invoke("scheduled.runNow", { id });
                 setScheduledTasks((prev) => prev.map((t) => (t.id === id ? res.task : t)));
-                showNotice(tApp("notice.triggeredTask", { name: res.task.name }));
+                if (res.task.lastStatus !== "stopped") {
+                  showNotice(tApp("notice.triggeredTask", { name: res.task.name }));
+                }
               }}
               onDeleteTask={async (id) => {
                 await client.invoke("scheduled.delete", { id });
@@ -5162,6 +5156,7 @@ export function App({ client: injectedClient }: AppProps = {}) {
             }}
             gitStatus={gitStatus ?? EMPTY_GIT_STATUS}
             terminals={terminals}
+            terminalSessions={terminalSessions}
             client={client}
             {...(activeProject?.path ? { activeCwd: activeProject.path } : {})}
             onRefreshGit={handleRefreshGit}

@@ -20,6 +20,7 @@ interface ManagedTerminal {
   info: TerminalSessionInfo;
   readonly process: ChildProcess;
   scrollback: string;
+  offset: number;
 }
 
 function interruptChildProcessesOnly(shellPid: number): void {
@@ -128,64 +129,41 @@ export class TerminalManager {
       createdAt: Date.now(),
     };
 
-    const managed: ManagedTerminal = { info, process: proc, scrollback: "" };
+    const managed: ManagedTerminal = { info, process: proc, scrollback: "", offset: 0 };
     this.sessions.set(id, managed);
-
-    const appendScrollback = (chunk: string): void => {
-      managed.scrollback = `${managed.scrollback}${chunk}`;
-      if (managed.scrollback.length > MAX_SCROLLBACK_CHARS) {
-        managed.scrollback = managed.scrollback.slice(-MAX_SCROLLBACK_CHARS);
-      }
-    };
 
     proc.stdout?.setEncoding("utf8");
     proc.stderr?.setEncoding("utf8");
+    proc.stdout?.on("data", (chunk: string) => this.append(managed, "stdout", chunk));
+    proc.stderr?.on("data", (chunk: string) => this.append(managed, "stderr", chunk));
 
-    proc.stdout?.on("data", (chunk: string) => {
-      appendScrollback(chunk);
-      this.onData?.({
-        terminalId: id,
-        stream: "stdout",
-        data: chunk,
-        timestamp: Date.now(),
-      });
-    });
-
-    proc.stderr?.on("data", (chunk: string) => {
-      appendScrollback(chunk);
-      this.onData?.({
-        terminalId: id,
-        stream: "stderr",
-        data: chunk,
-        timestamp: Date.now(),
-      });
-    });
-
-    proc.once("error", (err) => {
-      managed.info = {
-        ...managed.info,
-        status: "exited",
-        exitCode: 1,
-      };
-      this.onData?.({
-        terminalId: id,
-        stream: "system",
-        data: `Shell error: ${err.message}\n`,
-        timestamp: Date.now(),
-      });
-      this.onExit?.({ terminalId: id, exitCode: 1, signal: null });
-    });
-
-    proc.once("exit", (exitCode, signal) => {
+    const finish = (exitCode: number | null, signal: string | null): void => {
+      if (this.sessions.get(id) !== managed || managed.info.status === "exited") return;
       managed.info = {
         ...managed.info,
         status: "exited",
         ...(exitCode !== null ? { exitCode } : {}),
+        ...(signal ? { signal } : {}),
       };
       this.onExit?.({ terminalId: id, exitCode, signal });
+    };
+    proc.once("error", (err) => {
+      if (managed.info.status === "exited") return;
+      this.append(managed, "system", `Shell error: ${err.message}\n`);
+      if (proc.pid === undefined) finish(1, null);
     });
+    proc.once("exit", finish);
 
     return info;
+  }
+
+  private append(entry: ManagedTerminal, stream: TerminalChunkEvent["stream"], data: string): void {
+    // Pipes can drain after exit, but a removed tab must never publish again.
+    const terminalId = entry.info.id;
+    if (this.sessions.get(terminalId) !== entry) return;
+    entry.offset += data.length;
+    entry.scrollback = (entry.scrollback + data).slice(-MAX_SCROLLBACK_CHARS);
+    this.onData?.({ terminalId, stream, data, offset: entry.offset, timestamp: Date.now() });
   }
 
   write(terminalId: string, data: string): boolean {
@@ -197,12 +175,7 @@ export class TerminalManager {
       if (entry.process.pid !== undefined) {
         interruptChildProcessesOnly(entry.process.pid);
       }
-      this.onData?.({
-        terminalId,
-        stream: "system",
-        data: "^C\n",
-        timestamp: Date.now(),
-      });
+      this.append(entry, "system", "^C\n");
       entry.process.stdin.write("\n", "utf8");
       return true;
     }
@@ -216,9 +189,16 @@ export class TerminalManager {
     return entry.scrollback.slice(-maxChars);
   }
 
+  getScrollbackSnapshot(terminalId: string, maxChars = 32_000): { scrollback: string; offset: number } {
+    return {
+      scrollback: this.getScrollback(terminalId, maxChars),
+      offset: this.sessions.get(terminalId)?.offset ?? 0,
+    };
+  }
+
   resize(terminalId: string, cols: number, rows: number): boolean {
     const entry = this.sessions.get(terminalId);
-    if (!entry) return false;
+    if (!entry || entry.info.status !== "running") return false;
     entry.info = {
       ...entry.info,
       cols: Math.max(20, Math.min(400, Math.round(cols))),
@@ -236,7 +216,7 @@ export class TerminalManager {
     } catch {
       // Ignore already-closed stdin.
     }
-    if (entry.process.pid !== undefined && entry.process.exitCode === null) {
+    if (entry.info.status === "running" && entry.process.pid !== undefined && entry.process.exitCode === null) {
       killProcessTree(entry.process.pid);
     }
     return true;

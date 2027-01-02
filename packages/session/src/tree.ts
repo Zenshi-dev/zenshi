@@ -65,6 +65,10 @@ export interface SessionTreeInit {
 
 const PREVIEW_MAX_CHARS = 80;
 
+// A v1 custom record can refer to any existing parent, including the empty root.
+// Replay it as a cursor move, keeping the tree and its branch tips unchanged.
+export const ACTIVE_LEAF_RECORD = "zenshi:active-leaf/v1";
+
 /**
  * Pure in-memory append-only branchable session tree.
  *
@@ -186,6 +190,20 @@ export class SessionTree {
     }
     this.#leafId = entryId;
     return this.#leafId;
+  }
+
+  /** Resolve an older assistant-only transcript using the two boundaries of one turn. */
+  resolveUserEntry(beforeId: string | null, replyId: string): string {
+    const branch = this.getBranch(replyId);
+    const before = beforeId === null ? -1 : branch.findIndex((entry) => entry.id === beforeId);
+    const turn = branch.slice(before + 1).filter((entry) => entry.kind === "message");
+    const prompt = turn[0];
+    if ((beforeId !== null && before === -1) || prompt?.role !== "user" ||
+        turn.some((entry, index) => index > 0 && entry.role === "user") ||
+        !turn.some((entry) => entry.role === "assistant")) {
+      throw new SessionError("AMBIGUOUS_USER_ENTRY", "Cannot identify a single prompt for this reply.");
+    }
+    return prompt.id;
   }
 
   /**
@@ -421,6 +439,11 @@ export class SessionTree {
         "CYCLE_DETECTED",
         `Session entry ${entry.id} cannot reference itself as parentId.`,
       );
+    }
+
+    if (entry.kind === "custom" && entry.customType === ACTIVE_LEAF_RECORD) {
+      this.forkAt(entry.parentId);
+      return;
     }
 
     this.#orderedEntries.push(entry);

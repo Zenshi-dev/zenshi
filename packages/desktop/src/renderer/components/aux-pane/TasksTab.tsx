@@ -41,10 +41,10 @@ export function TasksTab({ tasks, client, onTasksChange }: TasksTabProps) {
   const [localTasks, setLocalTasks] = useState<readonly BackgroundTaskItem[]>(tasks);
   const [filter, setFilter] = useState<TaskFilter>("all");
   const [selectedId, setSelectedId] = useState<string | null>(tasks[0]?.id ?? null);
-  const [stdinValue, setStdinValue] = useState("");
+  const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const [busyId, setBusyId] = useState<string | null>(null);
+  const [pending, setPending] = useState<ReadonlySet<string>>(() => new Set());
   const logEndRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -83,6 +83,12 @@ export function TasksTab({ tasks, client, onTasksChange }: TasksTabProps) {
   const selectedTask = useMemo(() => {
     return filteredTasks.find((t) => t.id === selectedId) ?? filteredTasks[0] ?? null;
   }, [filteredTasks, selectedId]);
+  const stdinValue = selectedTask ? drafts[selectedTask.id] ?? "" : "";
+
+  useEffect(() => {
+    // Pin an automatic selection too, so an incoming row cannot steal focus or input.
+    if (selectedTask) setSelectedId(selectedTask.id);
+  }, [selectedTask?.id]);
 
   useEffect(() => {
     if (selectedTask && logEndRef.current && typeof logEndRef.current.scrollIntoView === "function") {
@@ -102,42 +108,28 @@ export function TasksTab({ tasks, client, onTasksChange }: TasksTabProps) {
     return { running, done, failed };
   }, [localTasks]);
 
-  const handleSendInput = async (task: BackgroundTaskItem): Promise<void> => {
-    const payload = stdinValue;
-    if (!payload.trim() || task.status !== "running") return;
-    setBusyId(task.id);
+  const controlTask = async (task: BackgroundTaskItem, input?: string): Promise<void> => {
+    if (task.status !== "running" || pending.has(task.id)) return;
+    if (input !== undefined && (task.source !== "command" || !input.trim())) return;
+    setPending((prev) => new Set(prev).add(task.id));
     try {
-      await client.invoke("tasks.sendInput", { taskId: task.id, input: `${payload}\n` });
-      setLocalTasks((prev) => {
-        const next = prev.map((t) =>
-          t.id === task.id
-            ? { ...t, logLines: [...t.logLines, `> ${payload}`] }
-            : t,
-        );
-        onTasksChange?.(next);
+      // The engine publishes the input echo and terminal state via task:updated.
+      if (input === undefined) {
+        await client.invoke("tasks.kill", { taskId: task.id });
+      } else {
+        const ack = await client.invoke("tasks.sendInput", { taskId: task.id, input: `${input}\n` });
+        if (ack?.ok === true) {
+          setDrafts((prev) => prev[task.id] === input ? { ...prev, [task.id]: "" } : prev);
+        }
+      }
+    } catch {
+      // Leave the draft and the last confirmed task snapshot available for retry.
+    } finally {
+      setPending((prev) => {
+        const next = new Set(prev);
+        next.delete(task.id);
         return next;
       });
-      setStdinValue("");
-    } finally {
-      setBusyId(null);
-    }
-  };
-
-  const handleKillTask = async (task: BackgroundTaskItem): Promise<void> => {
-    setBusyId(task.id);
-    try {
-      await client.invoke("tasks.kill", { taskId: task.id });
-      setLocalTasks((prev) => {
-        const next = prev.map((t) =>
-          t.id === task.id
-            ? { ...t, status: "stopped" as const, finishedAt: Date.now() }
-            : t,
-        );
-        onTasksChange?.(next);
-        return next;
-      });
-    } finally {
-      setBusyId(null);
     }
   };
 
@@ -267,9 +259,9 @@ export function TasksTab({ tasks, client, onTasksChange }: TasksTabProps) {
               {selectedTask.status === "running" && (
                 <button
                   type="button"
-                  disabled={busyId === selectedTask.id}
+                  disabled={pending.has(selectedTask.id)}
                   onClick={() => {
-                    void handleKillTask(selectedTask);
+                    void controlTask(selectedTask);
                   }}
                   className="inline-flex h-7 items-center gap-1 rounded border border-zenshi-border px-2 text-[11px] font-medium transition-colors duration-150 motion-reduce:transition-none hover:bg-[var(--zenshi-danger-soft)] focus-visible:ring-2 focus-visible:ring-[var(--zenshi-focus-ring)]"
                   style={{ color: "var(--zenshi-danger)" }}
@@ -299,18 +291,21 @@ export function TasksTab({ tasks, client, onTasksChange }: TasksTabProps) {
           </div>
 
           {/* Send Input Form */}
-          <form
+          {selectedTask.source === "command" && <form
             onSubmit={(e) => {
               e.preventDefault();
-              void handleSendInput(selectedTask);
+              void controlTask(selectedTask, stdinValue);
             }}
             className="flex items-center gap-2 border-t border-zenshi-border px-3 py-2"
           >
             <input
               type="text"
               value={stdinValue}
-              onChange={(e) => setStdinValue(e.target.value)}
-              disabled={selectedTask.status !== "running" || busyId === selectedTask.id}
+              onChange={(e) => {
+                const value = e.target.value;
+                setDrafts((prev) => ({ ...prev, [selectedTask.id]: value }));
+              }}
+              disabled={selectedTask.status !== "running" || pending.has(selectedTask.id)}
               aria-label="Standard input"
               placeholder={
                 selectedTask.status === "running"
@@ -324,14 +319,14 @@ export function TasksTab({ tasks, client, onTasksChange }: TasksTabProps) {
               disabled={
                 selectedTask.status !== "running" ||
                 !stdinValue.trim() ||
-                busyId === selectedTask.id
+                pending.has(selectedTask.id)
               }
               className="inline-flex h-7 items-center gap-1 rounded border border-zenshi-border px-2.5 text-xs font-medium text-zenshi-fg transition-colors duration-150 motion-reduce:transition-none hover:bg-[var(--zenshi-hover)] disabled:opacity-40 focus-visible:ring-2 focus-visible:ring-[var(--zenshi-focus-ring)]"
             >
               <Send className="h-3 w-3" />
               <span>{t("composer.send")}</span>
             </button>
-          </form>
+          </form>}
         </div>
       ) : null}
     </div>

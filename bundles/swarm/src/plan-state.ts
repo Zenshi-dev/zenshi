@@ -238,6 +238,9 @@ export class PlanStateStore {
     return await withPathQueue(this.filePath, async () => {
       const existing = await this.readUnlocked();
       if (existing !== undefined) {
+        if (existing.sessionId && sessionId && existing.sessionId !== sessionId) {
+          throw new Error("Swarm plan belongs to a different session.");
+        }
         if (sessionId !== undefined && sessionId !== existing.sessionId) {
           const updated: SwarmPlanState = {
             ...existing,

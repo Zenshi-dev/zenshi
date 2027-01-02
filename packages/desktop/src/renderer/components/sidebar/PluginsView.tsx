@@ -38,6 +38,7 @@ import type {
   PluginProviderSummaryContract,
   PluginSettingsPageContract,
 } from "../../../shared/contracts.js";
+import { skillDraft } from "../../../shared/skill-editor.js";
 import type { ZenshiDesktopClient } from "../../lib/client.js";
 import { useI18n } from "../../lib/i18n.js";
 import { mcpTestSummary, useMcpTest } from "../../lib/mcp-test.js";
@@ -263,6 +264,9 @@ export function PluginsView({
   const [detailSource, setDetailSource] = useState<ExtensionSourceSnapshot | null>(null);
   const [detailSourceDraft, setDetailSourceDraft] = useState("");
   const [detailSaving, setDetailSaving] = useState(false);
+  const [detailError, setDetailError] = useState("");
+  const [sourceRefresh, setSourceRefresh] = useState(0);
+  const sourceRequest = useRef(0);
   const [detailMcpResult, setDetailMcpResult] = useState<McpConnectionTestResult | null>(null);
   const detailProbe = useMcpTest(client, `${activeCwd}:${selectedPluginId}`);
 
@@ -525,11 +529,11 @@ export function PluginsView({
 
   useEffect(() => {
     setDetailMcpResult(null);
-    if (!client || !selectedPlugin) {
-      setDetailSource(null);
-      setDetailSourceDraft("");
-      return;
-    }
+    setDetailSource(null);
+    setDetailSourceDraft("");
+    setDetailError("");
+    const request = ++sourceRequest.current;
+    if (!client || !selectedPlugin) return;
     let cancelled = false;
     void client
       .invoke("plugins.readExtensionSource", {
@@ -538,20 +542,23 @@ export function PluginsView({
       })
       .then((snap) => {
         if (!cancelled) {
+          if (selectedPlugin.category === "skill" && snap.editable) skillDraft(selectedPlugin, snap);
           setDetailSource(snap);
           setDetailSourceDraft(snap.sourceText);
         }
       })
       .catch(() => {
         if (!cancelled) {
-          setDetailSource(null);
-          setDetailSourceDraft("");
+          if (selectedPlugin.category === "skill") {
+            setDetailError(isZh ? "无法完整读取此技能，请重新打开。" : "Could not load the complete skill. Reopen it before saving.");
+          }
         }
       });
     return () => {
       cancelled = true;
+      if (sourceRequest.current === request) sourceRequest.current++;
     };
-  }, [activeCwd, client, selectedPlugin]);
+  }, [activeCwd, client, selectedPlugin?.id, selectedPlugin?.path, sourceRefresh]);
 
   const handleBrowsePath = async (kind: "plugin" | "skill" | "mcp") => {
     if (!client) return;
@@ -575,7 +582,7 @@ export function PluginsView({
         name: skillName.trim(),
         description: skillDesc.trim() || `Skill (${skillName.trim()})`,
         ...(skillSlash.trim() ? { slash: skillSlash.trim() } : {}),
-        body: skillBody.trim() || `# ${skillName.trim()}\n`,
+        body: skillBody,
         scope: skillScope,
         ...(activeCwd ? { cwd: activeCwd } : {}),
       });
@@ -906,7 +913,8 @@ export function PluginsView({
                     </button>
                   ) : null}
 
-                  {detailSource?.editable &&
+                  {detailSource?.editable && detailSource.skillEdit &&
+                  detailSource.pluginId === selectedPlugin.id && detailSource.path === selectedPlugin.path &&
                   selectedPlugin.category === "skill" &&
                   client ? (
                     <button
@@ -916,21 +924,27 @@ export function PluginsView({
                         detailSaving || detailSourceDraft === detailSource.sourceText
                       }
                       onClick={() => {
+                        const edit = detailSource.skillEdit;
+                        if (!edit || detailSaving) return;
+                        const request = sourceRequest.current;
                         setDetailSaving(true);
+                        setDetailError("");
                         void client
                           .invoke("plugins.saveSkill", {
+                            edit, format: "source", scope: edit.scope,
                             name: selectedPlugin.name,
                             description: selectedPlugin.description,
                             body: detailSourceDraft,
-                            scope:
-                              selectedPlugin.author === "workspace" ? "workspace" : "global",
                             ...(activeCwd ? { cwd: activeCwd } : {}),
                           })
                           .then((saved) => {
+                            if (request !== sourceRequest.current) return;
                             onPluginUpserted?.(saved);
-                            setDetailSource((prev) =>
-                              prev ? { ...prev, sourceText: detailSourceDraft } : prev,
-                            );
+                            setDetailSource(null);
+                            setSourceRefresh((seq) => seq + 1);
+                          })
+                          .catch((err) => {
+                            if (request === sourceRequest.current) setDetailError(err instanceof Error ? err.message : (isZh ? "保存技能失败" : "Failed to save skill."));
                           })
                           .finally(() => setDetailSaving(false));
                       }}
@@ -970,9 +984,11 @@ export function PluginsView({
                 </div>
               ) : null}
 
+              {detailError ? <p role="alert" className="text-zenshi-danger">{detailError}</p> : null}
               {detailSource?.editable ? (
                 <textarea
                   rows={14}
+                  disabled={detailSaving}
                   value={detailSourceDraft}
                   onChange={(e) => setDetailSourceDraft(e.target.value)}
                   aria-label="Extension source editor"

@@ -2,7 +2,7 @@ import fsp from "node:fs/promises";
 import path from "node:path";
 import { atomicWriteUtf8, withPathQueue } from "./fs-utils.js";
 
-export type MemberState = "working" | "waiting" | "stopped" | "killed";
+export type MemberState = "working" | "waiting" | "stopped" | "frozen" | "killed";
 
 export type WorkspaceMode = "inherit" | "share" | "branch";
 
@@ -122,6 +122,7 @@ function isMemberState(value: unknown): value is MemberState {
     value === "working" ||
     value === "waiting" ||
     value === "stopped" ||
+    value === "frozen" ||
     value === "killed"
   );
 }
@@ -235,6 +236,9 @@ export class MemberRosterStore {
     return await withPathQueue(this.filePath, async () => {
       const existing = await this.readUnlocked();
       if (existing !== undefined) {
+        if (existing.sessionId && sessionId && existing.sessionId !== sessionId) {
+          throw new Error("Swarm roster belongs to a different session.");
+        }
         const nextTitle = title !== undefined ? title : existing.title;
         const nextSessionId = sessionId !== undefined ? sessionId : existing.sessionId;
         if (nextTitle !== existing.title || nextSessionId !== existing.sessionId) {

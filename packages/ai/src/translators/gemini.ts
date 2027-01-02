@@ -129,6 +129,11 @@ function buildGeminiUsageMetadata(usage: TokenUsage): Record<string, unknown> {
   };
 }
 
+// A signature belongs to the enclosing part, even when only one of several calls is signed.
+function functionCallSignature(value: unknown): { thoughtSignature?: string } {
+  return typeof value === "string" ? { thoughtSignature: value } : {};
+}
+
 function encodeContents(req: GenerationRequest): Record<string, unknown>[] {
   const contents: Array<{ role: "user" | "model"; parts: Record<string, unknown>[] }> = [];
   const callIdToName = new Map<string, string>();
@@ -177,17 +182,10 @@ function encodeContents(req: GenerationRequest): Record<string, unknown>[] {
         }
       } else if (part.type === "tool_call") {
         const args = part.arguments ?? safeParseToolArguments(part.argumentsJson).parsed;
-        const fcPart: Record<string, unknown> = {
-          functionCall: {
-            id: part.id,
-            name: part.name,
-            args,
-          },
-        };
-        if (part.thoughtSignature !== undefined) {
-          fcPart.thoughtSignature = part.thoughtSignature;
-        }
-        parts.push(fcPart);
+        parts.push({
+          functionCall: { id: part.id, name: part.name, args },
+          ...functionCallSignature(part.thoughtSignature),
+        });
       } else if (part.type === "tool_result") {
         const resolvedName =
           part.name ?? callIdToName.get(part.toolCallId) ?? msg.name ?? "tool";
@@ -432,7 +430,6 @@ export const geminiTranslator: ProtocolTranslator = {
             const name = asString(part.functionCall.name) ?? "";
             const argsJson = JSON.stringify(part.functionCall.args ?? {});
             const parsed = safeParseToolArguments(argsJson);
-            const fcSig = asString(part.thoughtSignature);
 
             yield { type: "tool_call_start", id, name, index };
             yield { type: "tool_call_delta", id, argumentsDelta: argsJson, index };
@@ -442,7 +439,7 @@ export const geminiTranslator: ProtocolTranslator = {
               name,
               argumentsJson: parsed.repairedJson,
               arguments: parsed.parsed,
-              ...(fcSig !== undefined ? { thoughtSignature: fcSig } : {}),
+              ...functionCallSignature(part.thoughtSignature),
               ...(parsed.parseError !== undefined ? { parseError: parsed.parseError } : {}),
               index,
             };
@@ -539,6 +536,7 @@ export const geminiTranslator: ProtocolTranslator = {
             name,
             argumentsJson: parsed.repairedJson,
             arguments: parsed.parsed,
+            ...functionCallSignature(part.thoughtSignature),
             index: idx,
           });
         }
@@ -626,6 +624,7 @@ export const geminiTranslator: ProtocolTranslator = {
             name,
             argumentsJson: parsed.repairedJson,
             arguments: parsed.parsed,
+            ...functionCallSignature(rawPart.thoughtSignature),
           });
         } else if (isRecord(rawPart.functionResponse)) {
           const name = asString(rawPart.functionResponse.name) ?? "tool";
@@ -789,6 +788,7 @@ export const geminiTranslator: ProtocolTranslator = {
                           name: event.name,
                           args: event.arguments,
                         },
+                        ...functionCallSignature(event.thoughtSignature),
                       },
                     ],
                   },
@@ -868,6 +868,7 @@ export const geminiTranslator: ProtocolTranslator = {
           name: tc.name,
           args: tc.arguments ?? safeParseToolArguments(tc.argumentsJson).parsed,
         },
+        ...functionCallSignature(tc.thoughtSignature),
       });
     }
 

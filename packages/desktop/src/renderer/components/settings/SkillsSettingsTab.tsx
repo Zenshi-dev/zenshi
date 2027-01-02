@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   FileText,
   FolderOpen,
@@ -9,7 +9,8 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import type { PluginCatalogItem } from "../../../shared/contracts.js";
+import type { PluginCatalogItem, SkillEditTarget } from "../../../shared/contracts.js";
+import { skillDraft } from "../../../shared/skill-editor.js";
 import type { ZenshiDesktopClient } from "../../lib/client.js";
 import { useI18n } from "../../lib/i18n.js";
 
@@ -25,6 +26,8 @@ type SkillScopeFilter = "all" | "builtin" | "local" | "registry";
 interface SkillEditorState {
   readonly open: boolean;
   readonly mode: "create" | "edit";
+  readonly edit?: SkillEditTarget;
+  readonly cwd?: string;
   readonly name: string;
   readonly description: string;
   readonly slash: string;
@@ -41,26 +44,6 @@ function estimateSkillTokens(items: readonly PluginCatalogItem[]): number {
   return Math.ceil(chars / 3.6);
 }
 
-function extractBodyAfterFrontmatter(sourceText: string): {
-  readonly description: string;
-  readonly slash: string;
-  readonly body: string;
-} {
-  const m = /^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/.exec(sourceText);
-  if (!m) {
-    return { description: "", slash: "", body: sourceText.trim() };
-  }
-  const fm = m[1] ?? "";
-  const body = (m[2] ?? "").trim();
-  const descMatch = /^description:\s*(.+)$/m.exec(fm);
-  const slashMatch = /^slash:\s*(.+)$/m.exec(fm);
-  return {
-    description: descMatch?.[1]?.trim().replace(/^["']|["']$/g, "") ?? "",
-    slash: slashMatch?.[1]?.trim().replace(/^["']|["']$/g, "") ?? "",
-    body,
-  };
-}
-
 export function SkillsSettingsTab({
   client,
   activeCwd,
@@ -75,6 +58,9 @@ export function SkillsSettingsTab({
   const [search, setSearch] = useState("");
   const [scopeFilter, setScopeFilter] = useState<SkillScopeFilter>("all");
   const [saving, setSaving] = useState(false);
+  const [editorError, setEditorError] = useState("");
+  const editRequest = useRef(0);
+  const listRequest = useRef(0);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [previewTextById, setPreviewTextById] = useState<Record<string, string>>({});
@@ -91,21 +77,28 @@ export function SkillsSettingsTab({
 
   const refreshSkills = useCallback(async () => {
     if (!client) return;
+    const request = ++listRequest.current;
     setLoading(true);
     try {
       const list = await client.invoke("plugins.list", activeCwd ? { cwd: activeCwd } : {});
-      setSkills(list.filter((item) => item.category === "skill"));
+      if (request === listRequest.current) setSkills(list.filter((item) => item.category === "skill"));
     } catch {
       // Ignore offline preview failures
     } finally {
-      setLoading(false);
+      if (request === listRequest.current) setLoading(false);
     }
   }, [client, activeCwd]);
 
   useEffect(() => {
+    setSkills([]);
     setExpandedId(null);
     setPreviewTextById({});
+    setEditorError("");
     void refreshSkills();
+    return () => {
+      editRequest.current++;
+      listRequest.current++;
+    };
   }, [refreshSkills]);
 
   const filteredSkills = useMemo(() => {
@@ -151,65 +144,68 @@ export function SkillsSettingsTab({
     }
     setExpandedId(item.id);
     if (!client || previewTextById[item.id]) return;
+    const request = listRequest.current;
     try {
       const snap = await client.invoke("plugins.readExtensionSource", {
         id: item.id,
         ...(activeCwd ? { cwd: activeCwd } : {}),
       });
+      if (request !== listRequest.current || (item.path && snap.path !== item.path)) return;
       setPreviewTextById((prev) => ({ ...prev, [item.id]: snap.sourceText }));
     } catch {
-      setPreviewTextById((prev) => ({ ...prev, [item.id]: "" }));
+      if (request === listRequest.current) setPreviewTextById((prev) => ({ ...prev, [item.id]: "" }));
     }
   };
 
   const handleOpenEdit = async (item: PluginCatalogItem) => {
-    if (!client) return;
+    if (!client || saving) return;
+    const request = ++editRequest.current;
+    setEditorError("");
     try {
       const snap = await client.invoke("plugins.readExtensionSource", {
         id: item.id,
         ...(activeCwd ? { cwd: activeCwd } : {}),
       });
-      const parsed = extractBodyAfterFrontmatter(snap.sourceText);
-      setEditor({
-        open: true,
-        mode: "edit",
-        name: item.name,
-        description: parsed.description || item.description,
-        slash: parsed.slash,
-        body: parsed.body,
-        scope: item.id.includes("workspace") ? "workspace" : "global",
-      });
+      if (request !== editRequest.current) return;
+      setEditor({ open: true, mode: "edit", cwd: activeCwd, ...skillDraft(item, snap) });
     } catch {
-      setEditor({
-        open: true,
-        mode: "edit",
-        name: item.name,
-        description: item.description,
-        slash: "",
-        body: "",
-        scope: "global",
-      });
+      if (request === editRequest.current) {
+        setEditorError(isZh ? "无法完整读取此技能，请刷新后重试。" : "Could not load the complete skill. Refresh and try again.");
+      }
     }
+  };
+
+  const closeEditor = () => {
+    editRequest.current++;
+    setEditorError("");
+    setEditor((prev) => ({ ...prev, open: false }));
   };
 
   const handleSaveEditor = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!client) return;
-    const cleanName = editor.name.trim().toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "");
-    if (!cleanName || !editor.description.trim()) return;
+    if (!client || saving || !editor.name.trim() || !editor.description.trim() ||
+        (editor.mode === "edit" && !editor.edit) || editor.cwd !== activeCwd) return;
+    const request = ++editRequest.current;
     setSaving(true);
+    setEditorError("");
     try {
-      await client.invoke("plugins.saveSkill", {
-        name: cleanName,
-        description: editor.description.trim(),
-        ...(editor.slash.trim() ? { slash: editor.slash.trim() } : {}),
-        body: editor.body.trim(),
+      const saved = await client.invoke("plugins.saveSkill", {
+        name: editor.name,
+        description: editor.description,
+        slash: editor.slash,
+        body: editor.body,
         scope: editor.scope,
-        ...(editor.scope === "workspace" && activeCwd ? { cwd: activeCwd } : {}),
+        ...(editor.edit ? { edit: editor.edit } : {}),
+        ...(editor.scope === "workspace" ? { cwd: editor.cwd } : {}),
       });
+      if (request !== editRequest.current) return;
       setEditor((prev) => ({ ...prev, open: false }));
-      onNotify?.(isZh ? `已保存技能 ${cleanName}` : `Saved skill ${cleanName}`);
+      setPreviewTextById({});
+      setExpandedId(null);
+      onNotify?.(isZh ? `已保存技能 ${saved.name}` : `Saved skill ${saved.name}`);
       await refreshSkills();
+    } catch (err) {
+      if (request === editRequest.current) setEditorError(err instanceof Error ? err.message : (isZh ? "保存技能失败" : "Failed to save skill."));
     } finally {
       setSaving(false);
     }
@@ -244,7 +240,7 @@ export function SkillsSettingsTab({
     if (s.source === "builtin") return isZh ? "内置" : "Built-in";
     if (s.skillOrigin === "workspace-agents") return isZh ? "项目 · .agents" : "Project · .agents";
     if (s.skillOrigin === "global-agents") return isZh ? "全局 · .agents" : "Global · .agents";
-    if (s.skillOrigin === "workspace-declared" || s.id.includes("workspace")) return isZh ? "项目" : "Workspace";
+    if (s.skillOrigin === "workspace-declared" || s.id.startsWith("local.skill.workspace.")) return isZh ? "项目" : "Workspace";
     if (s.source === "registry") return isZh ? "市场" : "Registry";
     return isZh ? "全局" : "Global";
   };
@@ -273,17 +269,21 @@ export function SkillsSettingsTab({
           <button
             type="button"
             data-testid="settings-create-skill-btn"
-            onClick={() =>
+            disabled={saving}
+            onClick={() => {
+              editRequest.current++;
+              setEditorError("");
               setEditor({
                 open: true,
                 mode: "create",
+                cwd: activeCwd,
                 name: "",
                 description: "",
                 slash: "",
                 body: "",
                 scope: activeCwd ? "workspace" : "global",
-              })
-            }
+              });
+            }}
             className="inline-flex h-8 items-center gap-1.5 rounded-md bg-zenshi-primary px-3 text-xs font-medium text-zenshi-primary-fg transition-opacity hover:opacity-90"
           >
             <Plus className="h-3.5 w-3.5" aria-hidden="true" />
@@ -330,6 +330,12 @@ export function SkillsSettingsTab({
         </div>
       </div>
 
+      {editorError ? <p role="alert" className="text-xs text-zenshi-danger">{editorError}</p> : null}
+      {editor.open && editor.cwd !== activeCwd ? (
+        <p role="alert" className="text-xs text-zenshi-danger">
+          {isZh ? "项目已切换。请返回原项目保存，或重新打开技能。" : "Project changed. Return to the original project to save or reopen the skill."}
+        </p>
+      ) : null}
       {/* Structured Create / Edit Modal Sheet */}
       {editor.open ? (
         <form
@@ -352,7 +358,8 @@ export function SkillsSettingsTab({
             </span>
             <button
               type="button"
-              onClick={() => setEditor((prev) => ({ ...prev, open: false }))}
+              disabled={saving}
+              onClick={closeEditor}
               className="inline-flex h-7 w-7 items-center justify-center rounded-md text-zenshi-muted hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg"
             >
               <X className="h-4 w-4" aria-hidden="true" />
@@ -395,6 +402,7 @@ export function SkillsSettingsTab({
               <div className="inline-flex h-8 w-full rounded-md border border-zenshi-border-strong bg-zenshi-card p-0.5">
                 <button
                   type="button"
+                  disabled={editor.mode === "edit"}
                   onClick={() => setEditor((prev) => ({ ...prev, scope: "global" }))}
                   className={`flex-1 rounded-md text-xs ${
                     editor.scope === "global"
@@ -406,7 +414,7 @@ export function SkillsSettingsTab({
                 </button>
                 <button
                   type="button"
-                  disabled={!activeCwd}
+                  disabled={!activeCwd || editor.mode === "edit"}
                   onClick={() => setEditor((prev) => ({ ...prev, scope: "workspace" }))}
                   className={`flex-1 rounded-md text-xs disabled:opacity-40 ${
                     editor.scope === "workspace"
@@ -422,7 +430,7 @@ export function SkillsSettingsTab({
 
           <label className="block">
             <span className="mb-1 block font-medium text-zenshi-fg-secondary">
-              {isZh ? "触发描述（将自动生成 YAML Frontmatter）" : "Description (auto-writes YAML frontmatter)"}
+              {isZh ? "触发描述" : "Description"}
             </span>
             <input
               type="text"
@@ -450,14 +458,15 @@ export function SkillsSettingsTab({
           <div className="flex justify-end gap-2">
             <button
               type="button"
-              onClick={() => setEditor((prev) => ({ ...prev, open: false }))}
+              disabled={saving}
+              onClick={closeEditor}
               className="h-8 rounded-md border border-zenshi-border px-3 text-xs text-zenshi-fg-secondary hover:bg-[var(--zenshi-hover)]"
             >
               {isZh ? "取消" : "Cancel"}
             </button>
             <button
               type="submit"
-              disabled={saving}
+              disabled={saving || editor.cwd !== activeCwd || (editor.mode === "edit" && !editor.edit)}
               className="h-8 rounded-md bg-zenshi-primary px-3.5 text-xs font-medium text-zenshi-primary-fg hover:opacity-90 disabled:opacity-50"
             >
               {saving ? (isZh ? "保存中…" : "Saving…") : isZh ? "保存" : "Save"}
@@ -513,15 +522,16 @@ export function SkillsSettingsTab({
                     ) : null}
                     {item.source !== "builtin" && !item.skillReadOnly ? (
                       <>
-                        <button
+                        {item.source === "local" ? <button
                           type="button"
+                          disabled={saving}
                           onClick={() => void handleOpenEdit(item)}
                           title={isZh ? "编辑" : "Edit"}
                           aria-label={isZh ? `编辑 ${item.name}` : `Edit ${item.name}`}
                           className="inline-flex h-7 w-7 items-center justify-center rounded-md text-zenshi-muted hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg"
                         >
                           <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
-                        </button>
+                        </button> : null}
                         <button
                           type="button"
                           disabled={busyId === item.id}

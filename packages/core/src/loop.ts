@@ -62,11 +62,17 @@ export type StreamGeneratorFn = (
   options?: { readonly signal?: AbortSignal; readonly onCompactionWatchdog?: () => void },
 ) => AsyncIterable<StreamEvent>;
 
+/** Exact session boundary of a committed user message. Local-only events omit it. */
+interface UserTurnBoundary {
+  readonly userEntryId?: string;
+  readonly leafIdBefore?: string | null;
+}
+
 /**
  * Structured events yielded by {@link runAgentLoop}.
  */
 export type AgentEvent =
-  | { readonly type: "agent_start"; readonly sessionId: string; readonly model: string; readonly queuedTurnIds?: readonly string[] }
+  | (UserTurnBoundary & { readonly type: "agent_start"; readonly sessionId: string; readonly model: string; readonly queuedTurnIds?: readonly string[] })
   | { readonly type: "turn_start"; readonly turnIndex: number; readonly prefixHash: string }
   | { readonly type: "route_selected"; readonly route: RouteSelectedEvent }
   | {
@@ -104,8 +110,8 @@ export type AgentEvent =
       readonly name: string;
       readonly reason: string;
     }
-  | { readonly type: "steering_injected"; readonly text: string; readonly texts?: readonly string[]; readonly turnIds?: readonly string[] }
-  | { readonly type: "followup_started"; readonly text: string; readonly turnId?: string; readonly internal?: boolean }
+  | (UserTurnBoundary & { readonly type: "steering_injected"; readonly text: string; readonly texts?: readonly string[]; readonly turnIds?: readonly string[] })
+  | (UserTurnBoundary & { readonly type: "followup_started"; readonly text: string; readonly turnId?: string; readonly internal?: boolean })
   | {
       readonly type: "compaction_start";
       readonly reason: "manual" | "auto" | "overflow";
@@ -137,6 +143,8 @@ export type AgentEvent =
  */
 export interface AgentRunSummary {
   readonly sessionId: string;
+  /** Initial user entry, even when the run later consumes follow-ups. */
+  readonly userEntryId?: string;
   readonly leafId: string | null;
   readonly turns: number;
   readonly toolCalls: number;
@@ -620,6 +628,7 @@ export function contextMessageToAiMessage(msg: ContextMessage): AiMessage {
         name: part.name,
         argumentsJson: typeof part.arguments === "string" ? part.arguments : JSON.stringify(part.arguments),
         ...(argsObj !== undefined ? { arguments: argsObj } : {}),
+        ...(part.thoughtSignature !== undefined ? { thoughtSignature: part.thoughtSignature } : {}),
       });
     }
   }
@@ -635,6 +644,7 @@ export function contextMessageToAiMessage(msg: ContextMessage): AiMessage {
         name: tc.name,
         argumentsJson: typeof tc.arguments === "string" ? tc.arguments : JSON.stringify(tc.arguments),
         ...(argsObj !== undefined ? { arguments: argsObj } : {}),
+        ...(tc.thoughtSignature !== undefined ? { thoughtSignature: tc.thoughtSignature } : {}),
       });
     }
   }
@@ -1002,15 +1012,15 @@ export async function* runAgentLoop(
 
   const sessionId = session.getHeader().sessionId;
   const queuedOrigin = config.queuedTurnIds?.length ? { queuedTurnIds: config.queuedTurnIds } : {};
-  const start: AgentEvent = { type: "agent_start", sessionId, model, ...queuedOrigin };
-  if (!config.queuedTurnIds?.length) yield start;
-
   const initialParts = userParts(config.prompt ?? "", config.promptImages);
-  if (initialParts.length > 0) {
-    await session.appendMessage({ role: "user", content: initialParts, ...queuedOrigin });
-  }
-  // An idle promotion acknowledges ownership only once its message is committed.
-  if (config.queuedTurnIds?.length) yield start;
+  const initial = initialParts.length > 0
+    ? await session.appendMessage({ role: "user", content: initialParts, ...queuedOrigin })
+    : undefined;
+  // Acknowledge only committed entries, including idle queue promotions.
+  yield {
+    type: "agent_start", sessionId, model, ...queuedOrigin,
+    ...(initial ? { userEntryId: initial.id, leafIdBefore: initial.parentId } : {}),
+  };
 
   let totalUsage: AiTokenUsage = EMPTY_USAGE;
   let totalTurns = 0;
@@ -1022,19 +1032,21 @@ export async function* runAgentLoop(
     const images = batch.flatMap((item) => typeof item === "string" ? [] : item.images ?? []);
     const turnIds = batch.flatMap((item) => typeof item === "string" ? [] : [item.turnId]);
     mcpFailures.reset();
-    await session.appendMessage({
+    const entry = await session.appendMessage({
       role: "user", content: userParts(text, images), ...(turnIds.length ? { queuedTurnIds: turnIds } : {}),
     });
-    return { type: "steering_injected", text, texts, ...(turnIds.length ? { turnIds } : {}) };
+    return { type: "steering_injected", userEntryId: entry.id, leafIdBefore: entry.parentId,
+      text, texts, ...(turnIds.length ? { turnIds } : {}) };
   };
   const startFollowUp = async (item: string | QueuedTurn): Promise<AgentEvent> => {
     const { text, images, turnId }: QueuedTurnOptions & { text: string } =
       typeof item === "string" ? { text: item } : item;
     mcpFailures.reset();
-    await session.appendMessage({
+    const entry = await session.appendMessage({
       role: "user", content: userParts(text, images), ...(turnId ? { queuedTurnIds: [turnId] } : {}),
     });
-    return { type: "followup_started", text, ...(turnId ? { turnId } : {}) };
+    return { type: "followup_started", userEntryId: entry.id, leafIdBefore: entry.parentId,
+      text, ...(turnId ? { turnId } : {}) };
   };
   let lastStopReason: StopReason = "end_turn";
   let lastAssistantText = "";
@@ -1323,6 +1335,7 @@ export async function* runAgentLoop(
       readonly id: string;
       readonly name: string;
       readonly arguments: Readonly<Record<string, unknown>>;
+      readonly thoughtSignature?: string;
       readonly parseError?: string;
     }> = [];
     let turnUsage: AiTokenUsage = EMPTY_USAGE;
@@ -1448,6 +1461,7 @@ export async function* runAgentLoop(
               id: event.id,
               name: event.name,
               arguments: event.arguments,
+              ...(event.thoughtSignature !== undefined ? { thoughtSignature: event.thoughtSignature } : {}),
               ...(event.parseError !== undefined ? { parseError: event.parseError } : {}),
             });
             break;
@@ -1663,6 +1677,7 @@ export async function* runAgentLoop(
       id: tc.id,
       name: tc.name,
       arguments: { ...tc.arguments },
+      ...(tc.thoughtSignature !== undefined ? { thoughtSignature: tc.thoughtSignature } : {}),
     }));
 
     if (assistantParts.length > 0 || toolCallRecords.length > 0) {
@@ -2250,6 +2265,7 @@ export async function* runAgentLoop(
 
   const summary: AgentRunSummary = {
     sessionId,
+    ...(initial ? { userEntryId: initial.id } : {}),
     leafId: session.getLeafId(),
     turns: totalTurns,
     toolCalls: totalToolCalls,

@@ -48,10 +48,8 @@ import {
   filterAndRankPaletteItems,
   fuzzyMatch,
 } from "../src/renderer/components/command-palette/CommandPalette.js";
-import {
-  PluginsPanel,
-  ScheduledTasksPanel,
-} from "../src/renderer/components/sidebar/Sidebar.js";
+import { PluginsView as PluginsPanel } from "../src/renderer/components/sidebar/PluginsView.js";
+import { AutomationsView as ScheduledTasksPanel } from "../src/renderer/components/sidebar/AutomationsView.js";
 import { OnboardingGate } from "../src/renderer/components/onboarding/OnboardingGate.js";
 
 describe("CommandPalette fuzzy matching & ranking", () => {

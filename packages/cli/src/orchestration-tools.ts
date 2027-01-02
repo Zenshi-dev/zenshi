@@ -19,13 +19,13 @@ import {
   type ToolSchema,
   type ZenshiAgentOptions,
 } from "@zenshi/core";
-import { SessionStore } from "@zenshi/session";
+import { SessionStore, validateSessionEntry } from "@zenshi/session";
 
 const currentDir = path.dirname(fileURLToPath(import.meta.url));
 
-// The first live chat keeps the traditional project board. Concurrent chats
-// must never update each other's roster, even when their cwd is identical.
-const liveSwarmRoots = new Set<string>();
+const liveSwarmScopes = new Set<string>();
+const swarmKey = (id: string) => crypto.createHash("sha256").update(id).digest("hex");
+
 export interface SwarmDispatchState {
   readonly paused: boolean;
   readonly pendingCount: number;
@@ -229,6 +229,8 @@ export type ComputerInteractionCallback = (
 
 export interface OrchestrationToolsetOptions {
   readonly parentSessionId: string;
+  /** Stable local conversation identity supplied by the host, independent of RPC binding. */
+  readonly swarmOwnerId?: string;
   readonly cwd: string;
   readonly getModel: () => string;
   readonly getSubagentModel?: () => string | undefined;
@@ -282,6 +284,8 @@ export interface OrchestrationToolsetHandle {
   setCoordinatorState(state: "working" | "waiting" | "stopped", workDir?: string): Promise<void>;
   pauseSwarmWorkers(): Promise<void>;
   resumeSwarmWorkers(): Promise<void>;
+  discardPausedSwarm(): Promise<void>;
+  captureSwarmSnapshot(): Promise<string>;
   cancelSwarmWorkers(): void;
   dispose(): Promise<void>;
 }
@@ -351,6 +355,7 @@ interface ManagedBackgroundProcess {
   readonly cwd: string;
   readonly child: ChildProcess;
   readonly startedAt: number;
+  stopping?: boolean;
   status: "running" | "done" | "failed" | "stopped";
   finishedAt?: number;
   exitCode?: number;
@@ -364,6 +369,9 @@ const MAX_TASK_LOG_LINES = 200;
 // ---------------------------------------------------------------------------
 
 interface LazySwarmModule {
+  forkSwarmSnapshot(options: {
+    sourceDir: string; targetDir: string; sourceSessionId: string; targetSessionId: string;
+  }): Promise<boolean>;
   SwarmRuntime: new (opts: {
     readonly repoRoot: string;
     readonly stateDir: string;
@@ -373,7 +381,7 @@ interface LazySwarmModule {
     readonly getDefaultModel?: () => string;
     readonly getMainModel?: () => string;
     readonly maxConcurrentWorkers?: number;
-    readonly onWorkerRetired?: (name: string) => void;
+    readonly onWorkerRetired?: (name: string, reason: "kill" | "dispose") => void;
     readonly onWorkerSkipped?: (name: string) => void;
     readonly onWorkerEnqueued?: (record: {
       readonly name: string;
@@ -393,6 +401,8 @@ interface LazySwarmModule {
     }) => Promise<void>;
   }) => {
     init(): Promise<void>;
+    captureSnapshot(): Promise<void>;
+    discardPaused(): Promise<void>;
     updateMemberModels(updates: readonly SwarmMemberModelUpdate[]): Promise<unknown>;
     getCoordinatorModel(): Promise<{ model: string; reasoningEffort?: ReasoningEffort } | undefined>;
     cancelWorkers?(): void;
@@ -419,6 +429,62 @@ interface LazySwarmModule {
       readonly metadata?: Readonly<Record<string, unknown>>;
     }>;
   }[];
+}
+
+// Keep private history separate from the roster, board and all host notifications.
+// A worker starts with a fresh session identity and only its last completed branch.
+function workerHistoryPath(stateDir: string, name: string): string {
+  const dir = path.join(stateDir, "workers");
+  const file = path.join(dir, `${swarmKey(name)}.json`);
+  const directory = fs.lstatSync(dir, { throwIfNoEntry: false });
+  const entry = directory?.isDirectory() ? fs.lstatSync(file, { throwIfNoEntry: false }) : undefined;
+  if ((directory && !directory.isDirectory()) || (entry && (!entry.isFile() || entry.nlink !== 1))) {
+    throw new Error("Invalid swarm worker history location.");
+  }
+  return file;
+}
+
+async function restoreWorkerHistory(file: string, session: SessionStore): Promise<void> {
+  if (!fs.existsSync(file)) return;
+  try {
+    const entries: unknown = JSON.parse(await fs.promises.readFile(file, "utf8"));
+    if (!Array.isArray(entries)) throw new Error();
+    for (const entry of entries) session.getSessionTree().commitPreparedEntry(validateSessionEntry(entry));
+  } catch {
+    // Parser diagnostics may contain private fragments, including tool output.
+    throw new Error("Could not restore the completed swarm worker history.");
+  }
+}
+
+async function saveWorkerHistory(file: string, session: SessionStore, signal: AbortSignal): Promise<void> {
+  const temporary = `${file}.${crypto.randomUUID()}.tmp`;
+  try {
+    await fs.promises.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
+    await fs.promises.writeFile(temporary, JSON.stringify(session.getBranch()), { flag: "wx", mode: 0o600 });
+    signal.throwIfAborted();
+    await fs.promises.rename(temporary, file);
+  } catch (error) {
+    await fs.promises.rm(temporary, { force: true }).catch(() => undefined);
+    throw error;
+  }
+}
+
+// Previous versions used either the project root or a scope keyed by the journal
+// header. Never infer ownership from cwd, launch order, or an unowned roster.
+function legacySwarmSource(root: string, owner: string, journalId: string) {
+  const previous = path.join(root, "sessions", swarmKey(journalId));
+  for (const sourceDir of owner === journalId ? [root] : [previous, root]) {
+    try {
+      if (!fs.lstatSync(sourceDir).isDirectory()) continue;
+      const file = path.join(sourceDir, "members.json");
+      if (!fs.lstatSync(file).isFile()) continue;
+      const id: unknown = JSON.parse(fs.readFileSync(file, "utf8"))?.sessionId;
+      if (id === journalId || (sourceDir === root && id === owner)) {
+        return { sourceDir, sourceSessionId: id };
+      }
+    } catch { /* A missing or unreadable legacy roster cannot establish ownership. */ }
+  }
+  return undefined;
 }
 
 let lastSwarmBundleError: string | null = null;
@@ -466,7 +532,6 @@ export function createOrchestrationToolset(
   );
   const bgTasks = new Map<string, ManagedBackgroundProcess>();
   let nextSubSeq = 1;
-  let nextTaskSeq = 1;
 
   const toTaskSnapshot = (proc: ManagedBackgroundProcess): BackgroundTaskSnapshot => ({
     id: proc.id,
@@ -927,7 +992,8 @@ export function createOrchestrationToolset(
       params.title && params.title.trim().length > 0
         ? params.title.trim()
         : params.command.trim().slice(0, 48);
-    const id = `task_${nextTaskSeq++}`;
+    // The shared task list outlives individual chats and engine restarts.
+    const id = `task_${crypto.randomUUID()}`;
     const isWin = process.platform === "win32";
     const shellCmd = isWin ? "powershell.exe" : "/bin/sh";
     const shellArgs = isWin
@@ -968,18 +1034,50 @@ export function createOrchestrationToolset(
     child.stderr?.on("data", (c: Buffer) => appendTaskLines(record, errDec.write(c)));
     child.on("close", (code) => {
       if (record.status === "running") {
-        record.status = code === 0 ? "done" : "failed";
+        record.status = record.stopping ? "stopped" : code === 0 ? "done" : "failed";
       }
       record.finishedAt = Date.now();
       if (code !== null) record.exitCode = code;
       options.onBackgroundTaskUpdate?.(toTaskSnapshot(record));
     });
     child.on("error", (err) => {
+      if (record.status !== "running") return;
       record.status = "failed";
       record.finishedAt = Date.now();
       appendTaskLines(record, `[spawn error] ${err.message}`);
     });
     return record;
+  };
+
+  const sendTaskInput = (taskId: string, input: string): boolean => {
+    const target = bgTasks.get(taskId);
+    const stdin = target?.child.stdin;
+    if (!target || target.status !== "running" || target.stopping || !stdin ||
+        target.child.exitCode != null || target.child.signalCode != null ||
+        stdin.destroyed || stdin.writableEnded || stdin.writable === false) return false;
+    stdin.write(input.endsWith("\n") ? input : `${input}\n`, "utf8");
+    appendTaskLines(target, `> ${input.trimEnd()}`);
+    return true;
+  };
+
+  const killTask = async (taskId: string): Promise<boolean> => {
+    const target = bgTasks.get(taskId);
+    if (!target || target.status !== "running" || target.stopping || !target.child.pid ||
+        target.child.exitCode != null || target.child.signalCode != null) return false;
+    target.stopping = true;
+    try {
+      await terminateProcessTree(target.child.pid, () => target.finishedAt !== undefined);
+      // The tree helper is best-effort. A timeout alone does not confirm an exit.
+      if (target.finishedAt === undefined) {
+        if (target.child.exitCode == null && target.child.signalCode == null) return false;
+        target.status = "stopped";
+        target.finishedAt = Date.now();
+        options.onBackgroundTaskUpdate?.(toTaskSnapshot(target));
+      }
+      return bgTasks.get(taskId)?.status === "stopped";
+    } finally {
+      target.stopping = false;
+    }
   };
 
   // 4. manage_background_task (Long-running dev servers, watchers, background builds)
@@ -1069,19 +1167,16 @@ export function createOrchestrationToolset(
 
       if (action === "send_input") {
         const input = typeof args["input"] === "string" ? args["input"] : "";
-        if (target.status !== "running" || !target.child.stdin) {
-          return { content: `Task ${target.id} is not running.`, isError: true };
+        if (!sendTaskInput(taskId, input)) {
+          return { content: `Task ${target.id} cannot accept input.`, isError: true };
         }
-        target.child.stdin.write(input.endsWith("\n") ? input : `${input}\n`, "utf8");
-        appendTaskLines(target, `> ${input.trimEnd()}`);
         return { content: `Delivered input to ${target.id}.`, isError: false };
       }
 
       if (action === "kill") {
-        target.status = "stopped";
-        target.finishedAt = Date.now();
-        await terminateProcessTree(target.child.pid);
-        options.onBackgroundTaskUpdate?.(toTaskSnapshot(target));
+        if (!(await killTask(taskId))) {
+          return { content: `Could not stop background task ${target.id}.`, isError: true };
+        }
         return { content: `Terminated background task ${target.id}.`, isError: false };
       }
 
@@ -1105,7 +1200,21 @@ export function createOrchestrationToolset(
     >;
   };
   const swarmByDir = new Map<string, Promise<InitializedSwarmEntry | null>>();
+  const owner = options.swarmOwnerId || options.parentSessionId;
+  const scope = swarmKey(owner);
   let coordinatorRuntime: InitializedSwarmEntry["runtime"] | undefined;
+
+  const swarmStorage = (workDir: string) => {
+    const root = path.join(workDir, ".zenshi", "swarm");
+    const stateDir = path.join(root, "sessions", scope);
+    for (const dir of [path.dirname(root), root, path.dirname(stateDir), stateDir]) {
+      if (fs.lstatSync(dir, { throwIfNoEntry: false })?.isSymbolicLink()) {
+        throw new Error("Invalid swarm state directory.");
+      }
+    }
+    const legacy = fs.existsSync(stateDir) ? undefined : legacySwarmSource(root, owner, options.parentSessionId);
+    return { stateDir, legacy };
+  };
 
   const ensureSwarmInitialized = (workDir: string) => {
     const resolvedDir = path.resolve(workDir);
@@ -1114,16 +1223,12 @@ export function createOrchestrationToolset(
       existing = (async () => {
         const mod = await loadSwarmBundle();
         if (!mod) return null;
-        const rootKey = process.platform === "win32" ? resolvedDir.toLowerCase() : resolvedDir;
-        const scope = liveSwarmRoots.has(rootKey)
-          ? crypto.createHash("sha256").update(options.parentSessionId).digest("hex") : undefined;
-        if (!scope) liveSwarmRoots.add(rootKey);
-        const releaseRoot = () => { if (!scope) liveSwarmRoots.delete(rootKey); };
-        const stateDir = path.join(resolvedDir, ".zenshi", "swarm", ...(scope ? ["sessions", scope] : []));
+        const { stateDir, legacy } = swarmStorage(resolvedDir);
+        const scopeKey = process.platform === "win32" ? stateDir.toLowerCase() : stateDir;
+        const releaseRoot = () => { liveSwarmScopes.delete(scopeKey); };
         const notify = (): void => options.onSwarmUpdate?.(resolvedDir, {
-          paused: runtime.isPaused(), pendingCount: runtime.getPendingCount(), ...(scope ? { scope } : {}),
+          paused: runtime.isPaused(), pendingCount: runtime.getPendingCount(), scope,
         });
-        const workerSessions = new Map<string, SessionStore>();
         const enqueuedWorkers = new Map<
           string,
           {
@@ -1144,7 +1249,7 @@ export function createOrchestrationToolset(
         const runtime = new mod.SwarmRuntime({
           repoRoot: resolvedDir,
           stateDir,
-          sessionId: options.parentSessionId,
+          sessionId: owner,
           title: "Zenshi Swarm Colony",
           getDefaultModel: () => options.getSwarmModel?.() || options.getModel(),
           getMainModel: options.getModel,
@@ -1166,15 +1271,15 @@ export function createOrchestrationToolset(
               summary: queued.brief.slice(0, 160),
             });
           },
-          onWorkerRetired: (name) => {
+          onWorkerRetired: (name, reason) => {
             enqueuedWorkers.delete(name);
-            const session = workerSessions.get(name);
-            workerSessions.delete(name);
-            void session?.close().catch(() => undefined);
+            if (reason === "kill") fs.rmSync(workerHistoryPath(stateDir, name), { force: true });
           },
           onWorkerEnqueued: (rec) => {
-            const workerSubId = `swarm_${rec.name}_${Date.now().toString(36)}_${nextSubSeq++}`;
-            const startedAt = Date.now();
+            // A waiting worker can inherit an earlier group brief without losing its slot in line.
+            const waiting = enqueuedWorkers.get(rec.name);
+            const workerSubId = waiting?.id ?? `swarm_${rec.name}_${Date.now().toString(36)}_${nextSubSeq++}`;
+            const startedAt = waiting?.startedAt ?? Date.now();
             const workerModel = resolveWorkerModel(rec.model);
             const brief = rec.brief ?? "";
             enqueuedWorkers.set(rec.name, {
@@ -1258,8 +1363,7 @@ export function createOrchestrationToolset(
               totalTokens: 0,
             });
 
-            const workerSession = workerSessions.get(wctx.name) ?? SessionStore.inMemory({ cwd: wctx.workspacePath });
-            workerSessions.set(wctx.name, workerSession);
+            const workerSession = SessionStore.inMemory({ cwd: wctx.workspacePath });
             const workerAgent = new ZenshiAgent({
               cwd: wctx.workspacePath,
               model: workerModel,
@@ -1336,11 +1440,15 @@ export function createOrchestrationToolset(
               }
             });
             try {
+              const history = workerHistoryPath(stateDir, wctx.name);
+              await restoreWorkerHistory(history, workerSession);
+              wctx.signal.throwIfAborted();
               const res = await workerAgent.prompt(wctx.brief, { signal: wctx.signal });
               wctx.signal.throwIfAborted();
               if (res.stopReason !== "end_turn" && res.stopReason !== "stop_sequence") {
                 throw new Error(workerError || res.finalText || `Worker stopped: ${res.stopReason}`);
               }
+              await saveWorkerHistory(history, workerSession, wctx.signal);
               const summary = res.finalText.trim().slice(0, 500) || "Completed assigned slice.";
               await wctx.postMessage(`@coordinator [done] ${summary}`);
               emitWorkerSubagent("done", summary.slice(0, 200), readWorkerUsage(), Date.now());
@@ -1353,12 +1461,19 @@ export function createOrchestrationToolset(
             } finally {
               enqueuedWorkers.delete(wctx.name);
               unsubWorker();
+              await workerSession.close();
               notify();
             }
           },
         });
+        if (liveSwarmScopes.has(scopeKey)) throw new Error("Swarm session is already attached.");
+        liveSwarmScopes.add(scopeKey);
         try {
+          if (legacy) {
+            await mod.forkSwarmSnapshot({ ...legacy, targetDir: stateDir, targetSessionId: owner });
+          }
           await runtime.init();
+          notify();
           const createdTools = mod.createSwarmTools(runtime, { defaultAgent: "coordinator" });
           const byName = new Map(createdTools.map((t) => [t.schema.name, t]));
           return { runtime, byName, notify, releaseRoot };
@@ -1370,6 +1485,18 @@ export function createOrchestrationToolset(
       swarmByDir.set(resolvedDir, existing);
     }
     return existing;
+  };
+
+  const pausedSwarm = async () => {
+    const dir = path.resolve(options.cwd);
+    let pending = swarmByDir.get(dir);
+    if (!pending) {
+      const { stateDir, legacy } = swarmStorage(dir);
+      if (legacy || fs.existsSync(path.join(stateDir, "members.json"))) pending = ensureSwarmInitialized(dir);
+    }
+    const sw = await pending;
+    if (!sw?.runtime.isPaused()) throw new Error("No paused swarm in this session.");
+    return sw.runtime;
   };
 
   const makeLazySwarmTool = (schema: ToolSchema): CoreTool => ({
@@ -1832,22 +1959,8 @@ export function createOrchestrationToolset(
       return { taskId: record.id, status: record.status };
     },
     listBackgroundTasks: () => [...bgTasks.values()].map(toTaskSnapshot),
-    sendTaskInput: (taskId, input) => {
-      const target = bgTasks.get(taskId);
-      if (!target || target.status !== "running" || !target.child.stdin) return false;
-      target.child.stdin.write(input.endsWith("\n") ? input : `${input}\n`, "utf8");
-      appendTaskLines(target, `> ${input.trimEnd()}`);
-      return true;
-    },
-    killTask: async (taskId) => {
-      const target = bgTasks.get(taskId);
-      if (!target) return false;
-      target.status = "stopped";
-      target.finishedAt = Date.now();
-      await terminateProcessTree(target.child.pid);
-      options.onBackgroundTaskUpdate?.(toTaskSnapshot(target));
-      return true;
-    },
+    sendTaskInput,
+    killTask,
     updateMemberModels: async (updates) => {
       const entry = await ensureSwarmInitialized(options.cwd);
       if (!entry) throw new Error(lastSwarmBundleError || "Swarm unavailable.");
@@ -1898,11 +2011,15 @@ export function createOrchestrationToolset(
         if (sw) await sw.runtime.pauseAll();
       }));
     },
-    resumeSwarmWorkers: async () => {
-      const sw = await swarmByDir.get(path.resolve(options.cwd));
-      if (!sw?.runtime.isPaused()) throw new Error("No paused swarm in this session.");
-      await sw.runtime.resumeAll();
+    captureSwarmSnapshot: async () => {
+      const dir = path.resolve(options.cwd);
+      // A conversation with no swarm must stay empty when duplicated.
+      const sw = await (swarmByDir.get(dir) ?? (swarmStorage(dir).legacy ? ensureSwarmInitialized(dir) : undefined));
+      await sw?.runtime.captureSnapshot();
+      return scope;
     },
+    resumeSwarmWorkers: async () => { await (await pausedSwarm()).resumeAll(); },
+    discardPausedSwarm: async () => { await (await pausedSwarm()).discardPaused(); },
     cancelSwarmWorkers: () => {
       for (const pending of swarmByDir.values()) {
         void pending.then((sw) => sw?.runtime.cancelWorkers?.()).catch(() => undefined);

@@ -55,6 +55,7 @@ import { SubagentsTab } from "./SubagentsTab.js";
 import { SwarmTab, type SwarmTabProps } from "./SwarmTab.js";
 import { TasksTab } from "./TasksTab.js";
 import { TerminalsTab } from "./TerminalsTab.js";
+import type { TerminalSessions } from "../../lib/terminal-sessions.js";
 
 export const AUX_PANE_MIN_WIDTH = 280;
 export const AUX_PANE_MAX_WIDTH = 760;
@@ -125,7 +126,7 @@ export interface AuxPaneProps {
   readonly onAskSideQuestion?: (question: string) => Promise<string> | void;
   readonly onOpenTranscript?: (subagent: SubagentItem) => void;
   readonly onJumpToSubagentTranscript?: (subagent: SubagentItem) => void;
-  readonly onTerminalsChange?: (terminals: readonly TerminalSessionInfo[]) => void;
+  readonly terminalSessions?: TerminalSessions;
   readonly onBackgroundTasksChange?: (tasks: readonly BackgroundTaskItem[]) => void;
   readonly onOpenInBrowser?: (filePath: string) => void;
 }
@@ -283,7 +284,7 @@ export function AuxPane(props: AuxPaneProps) {
     onAskSideQuestion,
     onOpenTranscript,
     onJumpToSubagentTranscript,
-    onTerminalsChange,
+    terminalSessions,
     onBackgroundTasksChange,
   } = props;
 
@@ -1509,7 +1510,7 @@ export function AuxPane(props: AuxPaneProps) {
               terminals={terminals}
               client={client}
               activeCwd={activeCwd}
-              onTerminalsChange={onTerminalsChange}
+              terminalSessions={terminalSessions}
             />
           </div>
         ) : null}

@@ -1435,6 +1435,7 @@ export interface SwarmTopologyGraph {
 const MEMBER_STATE_ORDER: readonly SwarmMemberState[] = [
   "working",
   "waiting",
+  "frozen",
   "stopped",
   "killed",
 ];
@@ -1505,7 +1506,7 @@ export function collapseRecipientGroups(
 
 /**
  * Deterministically summarize swarm plan threads and group roster members by
- * lifecycle state (`working`, `waiting`, `stopped`, `killed`).
+ * lifecycle state (`working`, `waiting`, `frozen`, `stopped`, `killed`).
  */
 export function groupSwarmThreadsAndMembers(
   snapshot: SwarmOverviewSnapshot,
@@ -1513,6 +1514,7 @@ export function groupSwarmThreadsAndMembers(
   const memberGroups: Record<SwarmMemberState, SwarmMemberItem[]> = {
     working: [],
     waiting: [],
+    frozen: [],
     stopped: [],
     killed: [],
   };
@@ -1755,7 +1757,7 @@ export function buildSwarmTopologyGraph(
   let inactiveRosterCount = 0;
   for (const m of snapshot.members) {
     const lower = m.name.toLowerCase();
-    if (m.state === "stopped" || m.state === "killed") {
+    if (m.state === "stopped" || m.state === "frozen" || m.state === "killed") {
       inactiveRosterCount += 1;
       continue;
     }
@@ -1993,6 +1995,7 @@ function getMemberDotColor(state: SwarmMemberState): string {
       return "var(--zenshi-warning)";
     case "killed":
       return "var(--zenshi-danger)";
+    case "frozen":
     case "stopped":
       return "var(--zenshi-muted)";
   }
@@ -2095,7 +2098,7 @@ export function ZenshiSwarmUnitSprite({
 }) {
   const isWorking = state === "working";
   const isWaiting = state === "waiting";
-  const isSleeping = state === "stopped";
+  const isSleeping = state === "stopped" || state === "frozen";
   const isOffline = state === "killed";
 
   // Deterministic pleasant hue shift for worker members (golden queen for coordinator).
@@ -2364,6 +2367,8 @@ export function SwarmTab({
         return t("swarm.state.working");
       case "waiting":
         return t("swarm.state.waiting");
+      case "frozen":
+        return labels.frozen;
       case "stopped":
         return t("swarm.state.stopped");
       case "killed":
@@ -2443,7 +2448,8 @@ export function SwarmTab({
   }, [summary.memberGroups, hideInactive]);
 
   const effectivePaused = swarmPaused ?? swarm.paused ?? localPaused;
-  const pausedMemberCount = summary.counts.stopped;
+  const hasFrozen = summary.memberGroups.frozen.length > 0;
+  const pausedMemberCount = summary.counts.stopped + summary.memberGroups.frozen.length;
   const canPause = Boolean(onPauseSwarm) && !effectivePaused && !pauseBusy;
   const canResume =
     Boolean(onResumeSwarm) && (effectivePaused || pausedMemberCount > 0) && !pauseBusy;
@@ -2549,7 +2555,7 @@ export function SwarmTab({
                   aria-hidden="true"
                 />
                 <span className="font-medium text-zenshi-fg-secondary">
-                  {effectivePaused ? labels.paused : swarm.active ? t("swarm.active") : t("swarm.idle")}
+                  {hasFrozen ? labels.frozenSwarm : effectivePaused ? labels.paused : swarm.active ? t("swarm.active") : t("swarm.idle")}
                 </span>
                 {effectivePaused && <span className="tabular-nums">{labels.queued(swarm.pendingCount ?? 0)}</span>}
                 <span className="tabular-nums">
@@ -2656,7 +2662,7 @@ export function SwarmTab({
                   <span>{t("swarm.workerRoster")}</span>
                 </h3>
                 <div className="flex items-center gap-2">
-                  {(summary.counts.stopped > 0 || summary.counts.killed > 0) && (
+                  {(pausedMemberCount > 0 || summary.counts.killed > 0) && (
                     <button
                       type="button"
                       data-testid="swarm-toggle-hide-inactive"
@@ -2672,7 +2678,7 @@ export function SwarmTab({
                     </button>
                   )}
                   <span className="font-mono text-[11px] tabular-nums text-zenshi-muted">
-                    {summary.counts.working}W · {summary.counts.waiting}I · {summary.counts.stopped}P ·{" "}
+                    {summary.counts.working}W · {summary.counts.waiting}I · {pausedMemberCount}P ·{" "}
                     {summary.counts.killed}K
                   </span>
                 </div>
@@ -2752,7 +2758,7 @@ export function SwarmTab({
                       >
                         <Play className="h-3 w-3" aria-hidden="true" />
                         <span>
-                          {labels.resume}
+                          {hasFrozen ? labels.startFrozen : labels.resume}
                           {pausedMemberCount > 0 ? ` (${pausedMemberCount})` : ""}
                         </span>
                       </button>

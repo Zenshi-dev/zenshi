@@ -80,16 +80,15 @@ export interface ToolCallRecord {
   readonly id: string;
   readonly name: string;
   readonly arguments: Record<string, unknown> | string;
+  /** Opaque Gemini part metadata to replay with this function call. */
+  readonly thoughtSignature?: string;
 }
 
 /**
  * Inline tool call content part.
  */
-export interface ToolCallContentPart {
+export interface ToolCallContentPart extends ToolCallRecord {
   readonly type: "tool_call";
-  readonly id: string;
-  readonly name: string;
-  readonly arguments: Record<string, unknown> | string;
 }
 
 /**
@@ -461,7 +460,7 @@ function isToolCallRecord(value: unknown): value is ToolCallRecord {
     return false;
   }
   const args = value["arguments"];
-  return typeof args === "string" || isPlainObject(args);
+  return isOptionalString(value["thoughtSignature"]) && (typeof args === "string" || isPlainObject(args));
 }
 
 function isToolResultNestedPart(value: unknown): value is ToolResultNestedPart {

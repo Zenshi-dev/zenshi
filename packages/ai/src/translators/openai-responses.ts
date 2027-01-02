@@ -787,6 +787,8 @@ export const openaiResponsesTranslator: ProtocolTranslator = {
     let finalUsage: TokenUsage | undefined;
     let sawToolCalls = false;
     let sawTextDelta = false;
+    const rCtx = ctx as ResponsesDecodeStreamContext | undefined;
+    const streamedText: string[] | undefined = rCtx?.persistentReasoning ? [] : undefined;
     let sawThinkingDelta = false;
     let sawCurrentReasoningPartDelta = false;
     let emittedDone = false;
@@ -847,6 +849,7 @@ export const openaiResponsesTranslator: ProtocolTranslator = {
           const delta = asString(payload.delta);
           if (delta && delta.length > 0) {
             sawTextDelta = true;
+            streamedText?.push(delta);
             yield { type: "text_delta", text: delta };
           }
           break;
@@ -991,6 +994,7 @@ export const openaiResponsesTranslator: ProtocolTranslator = {
               const txt = isRecord(block) ? asString(block.text) : undefined;
               if (txt && txt.length > 0) {
                 sawTextDelta = true;
+                streamedText?.push(txt);
                 yield { type: "text_delta", text: txt };
               }
             }
@@ -1119,13 +1123,17 @@ export const openaiResponsesTranslator: ProtocolTranslator = {
     }
 
     if (!emittedDone) {
-      const rCtx = ctx as ResponsesDecodeStreamContext | undefined;
       if (
         rCtx?.persistentReasoning &&
         rCtx.baseUrl &&
         responseId &&
         (lastStatus === "in_progress" || lastStatus === "queued")
       ) {
+        // Polling emits one terminal snapshot. Validate it before releasing any new calls
+        // or text: the already delivered prefix can span several messages and blocks.
+        const snapshot: StreamEvent[] = [];
+        const prefix = streamedText?.join("") ?? "";
+        let recoveredText = "";
         for await (const polledEvent of pollBackgroundResponse({
           baseUrl: rCtx.baseUrl,
           responseId,
@@ -1138,22 +1146,65 @@ export const openaiResponsesTranslator: ProtocolTranslator = {
           ...(rCtx.pollIntervalMs !== undefined ? { pollIntervalMs: rCtx.pollIntervalMs } : {}),
           ...(rCtx.maxPollMs !== undefined ? { maxPollMs: rCtx.maxPollMs } : {}),
         })) {
-          if (polledEvent.type === "text_delta" && sawTextDelta) continue;
-          if (polledEvent.type === "thinking_delta" && sawThinkingDelta) continue;
-          if (
-            (polledEvent.type === "tool_call_start" ||
-              polledEvent.type === "tool_call_delta" ||
-              polledEvent.type === "tool_call_end") &&
-            sawToolCalls
-          ) {
+          snapshot.push(polledEvent);
+          if (prefix && polledEvent.type === "text_delta") recoveredText += polledEvent.text;
+        }
+        if (recoveredText && !recoveredText.startsWith(prefix)) {
+          const usage = snapshot.find((event) => event.type === "usage");
+          if (usage) yield usage;
+          yield {
+            type: "error",
+            error: {
+              code: "RESPONSE_TEXT_MISMATCH",
+              message: "Background response text does not match the streamed prefix",
+              retryable: false,
+            },
+          };
+          return;
+        }
+
+        let skip = prefix.length;
+        const callsById = new Map([...byItemId.values()].map((fn) => [fn.callId, fn]));
+        const completedCalls = new Set<string>();
+        for (const polledEvent of snapshot) {
+          if (polledEvent.type === "text_delta" && skip > 0) {
+            const suffix = polledEvent.text.slice(skip);
+            skip = Math.max(0, skip - polledEvent.text.length);
+            if (suffix) yield { ...polledEvent, text: suffix };
             continue;
           }
+          if (polledEvent.type === "thinking_delta" && sawThinkingDelta) continue;
+          if (
+            polledEvent.type === "tool_call_start" ||
+            polledEvent.type === "tool_call_delta" ||
+            polledEvent.type === "tool_call_end"
+          ) {
+            const fn = callsById.get(polledEvent.id);
+            if (fn?.closed || completedCalls.has(polledEvent.id)) continue;
+            if (polledEvent.type === "tool_call_end") {
+              // The terminal call carries the complete parsed arguments.
+              completedCalls.add(polledEvent.id);
+              if (fn) fn.closed = true;
+            } else if (fn) {
+              if (polledEvent.type === "tool_call_delta") {
+                const sent = fn.chunks.join("");
+                if (polledEvent.argumentsDelta.startsWith(sent)) {
+                  const suffix = polledEvent.argumentsDelta.slice(sent.length);
+                  if (suffix) yield { ...polledEvent, argumentsDelta: suffix };
+                }
+              }
+              continue;
+            }
+          }
           if (polledEvent.type === "done") {
-            emittedDone = true;
             for (const fn of byItemId.values()) {
               if (!fn.closed) {
                 yield finalizeFnCall(fn);
               }
+            }
+            if (sawToolCalls && polledEvent.stopReason === "end_turn") {
+              yield { ...polledEvent, stopReason: "tool_use" };
+              continue;
             }
           }
           yield polledEvent;

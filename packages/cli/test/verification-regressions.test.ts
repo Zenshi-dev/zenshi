@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -116,7 +117,8 @@ describe("Verification regressions: Swarm add, deferred tools, plan bash lock, h
     expect(swarmEvents.length).toBeGreaterThan(0);
     expect(subagentEvents.some((s) => s.id.startsWith("swarm_w1_"))).toBe(true);
 
-    const membersPath = path.join(cwd, ".zenshi", "swarm", "members.json");
+    const scope = createHash("sha256").update(handle.sessionId).digest("hex");
+    const membersPath = path.join(cwd, ".zenshi", "swarm", "sessions", scope, "members.json");
     expect(fs.existsSync(membersPath)).toBe(true);
     const membersJson = JSON.parse(fs.readFileSync(membersPath, "utf8")) as {
       members: Record<string, { name: string; state?: string; status?: string }>;

@@ -89,6 +89,8 @@ const ERR_INTERNAL = -32603;
 interface ManagedSession {
   readonly handle: AgentSessionHandle;
   readonly peerMessaging: boolean;
+  readonly scheduledRunId?: string;
+  scheduledPrompt?: AbortController;
   readonly unsubscribeEvents: () => void;
   unsubscribeTelemetry?: () => void;
   explicitSubagentModel?: boolean;
@@ -267,9 +269,11 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
     }
   };
 
-  const assertSessionIdentity = (id: string, filePath: string | null): void => {
-    const previous = sessions.get(id)?.handle;
-    if (previous && (!filePath || previous.session.getFilePath?.() !== filePath || previous.agent.isRunning)) {
+  const assertSessionIdentity = (id: string, filePath: string | null, scheduledRunId?: string): void => {
+    const existing = sessions.get(id);
+    const previous = existing?.handle;
+    if (previous && (scheduledRunId || existing?.scheduledRunId || !filePath ||
+        previous.session.getFilePath?.() !== filePath || previous.agent.isRunning)) {
       throw Object.assign(
         new Error("Session ID already in use. Duplicate the transcript to create an independent copy."),
         { rpcCode: ERR_INVALID_PARAMS },
@@ -279,7 +283,12 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
 
   const registerSession = (
     handle: AgentSessionHandle,
-    flags?: { readonly explicitSubagentModel?: boolean; readonly explicitSwarmModel?: boolean; readonly peerMessaging?: boolean },
+    flags?: {
+      readonly explicitSubagentModel?: boolean;
+      readonly explicitSwarmModel?: boolean;
+      readonly peerMessaging?: boolean;
+      readonly scheduledRunId?: string;
+    },
   ): ManagedSession => {
     const unsubscribeEvents = handle.subscribe((event) => {
       sendNotification("session.event", {
@@ -290,6 +299,7 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
 
     const managed: ManagedSession = {
       handle,
+      ...(flags?.scheduledRunId ? { scheduledRunId: flags.scheduledRunId } : {}),
       peerMessaging: flags?.peerMessaging === true && typeof handle.promptPeer === "function",
       unsubscribeEvents,
       ...(flags?.explicitSubagentModel !== undefined
@@ -301,7 +311,7 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
     };
     bindTelemetry(managed);
     sessions.set(handle.sessionId, managed);
-    activeSessionId = handle.sessionId;
+    if (!managed.scheduledRunId) activeSessionId = handle.sessionId;
     return managed;
   };
 
@@ -498,6 +508,11 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
   ): Promise<unknown> => {
     switch (method) {
       case "session.create": {
+        const swarmOwnerId = params["swarmOwnerId"];
+        if (swarmOwnerId !== undefined &&
+            (typeof swarmOwnerId !== "string" || !/^sess-[\w-]{1,128}$/.test(swarmOwnerId))) {
+          throw Object.assign(new Error("Invalid local swarm owner."), { rpcCode: ERR_INVALID_PARAMS });
+        }
         const approvalPolicy =
           params["approvalPolicy"] === "ask" ||
           params["approvalPolicy"] === "read-only" ||
@@ -581,6 +596,8 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
 
         // Per-session lexical binding prevents multi-session concurrency cross-talk!
         const sessionBinding = { id: "" };
+        const scheduledRunId = typeof params["scheduledRunId"] === "string"
+          ? params["scheduledRunId"].trim() || undefined : undefined;
 
         const merged: CreateAgentSessionOptions = {
           enableSearchTools: params["enableSearchTools"] !== false,
@@ -598,7 +615,7 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
           },
           onQuestionRequest: requestClientQuestion,
           onBackgroundTaskUpdate: (task) => {
-            sendNotification("task.updated", task);
+            sendNotification("task.updated", { ...task, sessionId: sessionBinding.id });
           },
           onSwarmUpdate: (swarmCwd, dispatch) => {
             sendNotification("swarm.updated", {
@@ -695,6 +712,8 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
               }
             : {}),
           ...sessionDefaults,
+          // A child created by a plugin never inherits the host's local identity.
+          swarmOwnerId,
           onApiKeyActivity: (activity) => {
             // Explicit projection: never serialize a provider entry or an upstream error.
             const { endpointId, keyId, inflight, status, cooldownUntil, timestamp, lastErrorCode } = activity;
@@ -730,7 +749,7 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
           ...(paramGroups !== undefined ? { groups: paramGroups } : {}),
           ...(!model && sharedActiveGroupId ? { group: sharedActiveGroupId } : {}),
           inheritGroup: !group && !model,
-          assertSessionIdentity,
+          assertSessionIdentity: (id, filePath) => assertSessionIdentity(id, filePath, scheduledRunId),
           ...(params["retryPolicy"] && typeof params["retryPolicy"] === "object"
             ? { retryPolicy: params["retryPolicy"] as RetryPolicyConfig }
             : sharedRetryPolicy !== undefined
@@ -802,13 +821,14 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
         // A legacy copy may have the same header ID in a different file. Check
         // immediately before registration so concurrent opens cannot steal a handle.
         try {
-          assertSessionIdentity(handle.sessionId, handle.session.getFilePath?.() ?? null);
+          assertSessionIdentity(handle.sessionId, handle.session.getFilePath?.() ?? null, scheduledRunId);
         } catch (err) {
           if (handle !== sessions.get(handle.sessionId)?.handle) await handle.close().catch(() => undefined);
           throw err;
         }
         sessionBinding.id = handle.sessionId;
         const managed = registerSession(handle, {
+          scheduledRunId,
           peerMessaging: Boolean(merged.peerMessaging),
           explicitSubagentModel: subagentModel !== undefined,
           explicitSwarmModel: swarmModel !== undefined,
@@ -929,6 +949,10 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
           });
         }
         const handle = resolveUserInputSession(params);
+        const managed = sessions.get(handle.sessionId)!;
+        if (managed.scheduledRunId !== params["scheduledRunId"] || managed.scheduledPrompt) {
+          throw Object.assign(new Error("Unknown or busy scheduled run."), { rpcCode: ERR_INVALID_PARAMS });
+        }
         const goalContext = typeof params["goalContext"] === "string" && /^\/goal\s/i.test(promptText?.trim() ?? "")
           ? params["goalContext"] : undefined;
         const turn = {
@@ -936,12 +960,17 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
           turnId: typeof params["computerTurnId"] === "string" ? params["computerTurnId"] : randomUUID(),
           closed: false,
         };
+        // Abort may arrive during prompt preparation, before the agent has a running turn.
+        const controller = managed.scheduledRunId ? new AbortController() : undefined;
+        if (controller) managed.scheduledPrompt = controller;
+        const promptOptions = goalContext !== undefined ? { goalContext, images } : images.length > 0 ? { images } : undefined;
         try {
           return await computerTurns.run(turn, () => handle.prompt(
             promptText ?? "",
-            goalContext !== undefined ? { goalContext, images } : images.length > 0 ? { images } : undefined,
+            controller ? { ...promptOptions, signal: controller.signal } : promptOptions,
           ));
         } finally {
+          if (controller) delete managed.scheduledPrompt;
           turn.closed = true;
         }
       }
@@ -973,6 +1002,7 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
           ...(typeof params["checkpointId"] === "string"
             ? { checkpointId: params["checkpointId"] }
             : {}),
+          ...(typeof params["userEntryId"] === "string" ? { userEntryId: params["userEntryId"] } : {}),
           ...(typeof params["sinceTimestamp"] === "number"
             ? { sinceTimestamp: params["sinceTimestamp"] }
             : {}),
@@ -993,6 +1023,7 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
           ...(typeof params["checkpointId"] === "string"
             ? { checkpointId: params["checkpointId"] }
             : {}),
+          ...(typeof params["userEntryId"] === "string" ? { userEntryId: params["userEntryId"] } : {}),
           ...(typeof params["sinceTimestamp"] === "number"
             ? { sinceTimestamp: params["sinceTimestamp"] }
             : {}),
@@ -1173,6 +1204,12 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
 
       case "session.abort": {
         const handle = resolveSession(params);
+        const managed = sessions.get(handle.sessionId)!;
+        if (managed.scheduledRunId !== params["scheduledRunId"] ||
+            (managed.scheduledRunId && !managed.scheduledPrompt)) {
+          return { ok: false, sessionId: handle.sessionId };
+        }
+        managed.scheduledPrompt?.abort();
         handle.abort(params["swarm"] === "pause" ? "pause" : "discard");
         const idle = (await handle.waitForIdle?.(1500)) ?? true;
         return { ok: true, sessionId: handle.sessionId, idle };
@@ -1210,13 +1247,16 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
         if (!managed) {
           return { ok: true, sessionId: requestedId, disposed: false };
         }
+        if (managed.scheduledRunId !== params["scheduledRunId"]) {
+          return { ok: false, sessionId: requestedId, disposed: false };
+        }
         sessions.delete(requestedId);
+        managed.scheduledPrompt?.abort();
         managed.unsubscribeEvents();
         managed.unsubscribeTelemetry?.();
-        managed.handle.abort();
         await managed.handle.close();
         if (activeSessionId === requestedId) {
-          const remaining = [...sessions.keys()];
+          const remaining = [...sessions.keys()].filter((id) => !sessions.get(id)?.scheduledRunId);
           activeSessionId = remaining.length > 0 ? remaining[remaining.length - 1]! : null;
         }
         return { ok: true, sessionId: requestedId, disposed: true };
@@ -1311,13 +1351,21 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
       }
 
       case "session.fork": {
-        const rawEntryId = params["entryId"];
+        const handle = resolveUserInputSession(params);
+        if (handle.agent.isRunning) {
+          throw Object.assign(new Error("Cannot fork a running session."), { rpcCode: ERR_INVALID_REQUEST });
+        }
+        let rawEntryId = params["entryId"];
+        // Old desktop snapshots only mapped replies. Resolve the prompt on that exact branch.
+        if (rawEntryId === undefined && typeof params["replyId"] === "string" &&
+            (typeof params["beforeId"] === "string" || params["beforeId"] === null)) {
+          rawEntryId = handle.session.getSessionTree().resolveUserEntry(params["beforeId"], params["replyId"]);
+        }
         if (rawEntryId !== null && typeof rawEntryId !== "string") {
           throw Object.assign(new Error("session.fork requires 'entryId' (string or null)."), {
             rpcCode: ERR_INVALID_PARAMS,
           });
         }
-        const handle = resolveSession(params);
         const leafId = handle.fork(rawEntryId);
         const ctx = buildSessionContext(handle.session);
         return {
@@ -1458,12 +1506,25 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
         };
       }
 
+      case "swarm.captureSnapshot": {
+        const sourceOwnerId = params["sourceOwnerId"];
+        if (typeof params["sessionId"] !== "string" || !params["sessionId"].trim() ||
+            typeof sourceOwnerId !== "string" || !sourceOwnerId.trim()) {
+          throw Object.assign(new Error("Swarm capture requires a sessionId and sourceOwnerId."), {
+            rpcCode: ERR_INVALID_PARAMS,
+          });
+        }
+        return resolveSession(params).captureSwarmSnapshot(sourceOwnerId);
+      }
+
+      case "swarm.discard":
       case "swarm.resume": {
         if (typeof params["sessionId"] !== "string" || !params["sessionId"].trim()) {
-          throw Object.assign(new Error("Swarm resume requires a sessionId."), { rpcCode: ERR_INVALID_PARAMS });
+          throw Object.assign(new Error(`${method} requires a sessionId.`), { rpcCode: ERR_INVALID_PARAMS });
         }
         const handle = resolveSession(params);
-        await handle.resumeSwarm();
+        if (method === "swarm.discard") await handle.discardPausedSwarm();
+        else await handle.resumeSwarm();
         return { ok: true, sessionId: handle.sessionId };
       }
 
@@ -1894,33 +1955,31 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
       }
 
       case "tasks.list": {
-        const allTasks = [...sessions.values()].flatMap((m) => m.handle.listBackgroundTasks());
+        const allTasks = [...sessions.values()].flatMap(({ handle }) =>
+          handle.listBackgroundTasks().map((task) => ({ ...task, sessionId: handle.sessionId })),
+        );
         return { tasks: allTasks };
       }
 
-      case "tasks.sendInput": {
-        const taskId = typeof params["taskId"] === "string" ? params["taskId"] : "";
-        const inputStr = typeof params["input"] === "string" ? params["input"] : "";
-        let ok = false;
-        for (const m of sessions.values()) {
-          if (m.handle.sendBackgroundTaskInput(taskId, inputStr)) {
-            ok = true;
-            break;
-          }
-        }
-        return { ok };
-      }
-
+      case "tasks.sendInput":
       case "tasks.kill": {
-        const taskId = typeof params["taskId"] === "string" ? params["taskId"] : "";
-        let ok = false;
-        for (const m of sessions.values()) {
-          if (await m.handle.killBackgroundTask(taskId)) {
-            ok = true;
-            break;
-          }
+        const taskId = params["taskId"];
+        const sessionId = params["sessionId"];
+        if (typeof taskId !== "string" || !taskId ||
+            (sessionId !== undefined && typeof sessionId !== "string")) return { ok: false };
+        // Older callers supply only an ID. Resolve a unique owner before any side effect.
+        const candidates = sessionId === undefined ? sessions.values() : [sessions.get(sessionId)];
+        let owner: AgentSessionHandle | undefined;
+        for (const candidate of candidates) {
+          const task = candidate?.handle.listBackgroundTasks().find((item) => item.id === taskId);
+          if (!task) continue;
+          if (owner || task.status !== "running") return { ok: false };
+          owner = candidate?.handle;
         }
-        return { ok };
+        if (!owner) return { ok: false };
+        if (method === "tasks.kill") return { ok: await owner.killBackgroundTask(taskId) };
+        const input = params["input"];
+        return { ok: typeof input === "string" && owner.sendBackgroundTaskInput(taskId, input) };
       }
 
       default:
@@ -2033,7 +2092,7 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
     for (const managed of sessions.values()) {
       managed.unsubscribeEvents();
       managed.unsubscribeTelemetry?.();
-      managed.handle.abort();
+      managed.scheduledPrompt?.abort();
       await managed.handle.close();
     }
     sessions.clear();

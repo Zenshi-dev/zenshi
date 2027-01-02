@@ -57,6 +57,8 @@ export {
   GitWorktreeIsolator,
   WORKTREE_INCLUDE_FILENAME,
   applyWorktreeInclude,
+  createProjectWorktree,
+  gitWorkspaceBackend,
   isPathWithinRoot,
   parseWorktreeListPorcelain,
   validateIncludePattern,
@@ -70,7 +72,11 @@ export {
   type ProvisionedWorkspace,
   type WorktreeDiffSummary,
   type WorktreeIncludeResult,
+  type WorkspaceBackend,
+  type WorkspaceBackendRequest,
+  type WorkspaceBackendResult,
 } from "./worktree.js";
+export { reflinkWorkspaceBackend } from "./reflink-backend.js";
 
 export {
   StallMonitor,
@@ -78,6 +84,12 @@ export {
   type StallDiagnosisKind,
   type StallMonitorOptions,
 } from "./monitor.js";
+
+export {
+  forkSwarmSnapshot,
+  type ForkSwarmSnapshotOptions,
+  type SwarmRuntimeSnapshot,
+} from "./snapshot.js";
 
 export {
   SwarmRuntime,

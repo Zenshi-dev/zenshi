@@ -1,4 +1,5 @@
-import { execFile, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
+import { createProjectWorktree } from "../../../../bundles/swarm/src/worktree.js";
 import { openPluginDirectory } from "./plugin-directory-action.js";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -92,6 +93,8 @@ import {
 import { DesktopSessionIndex, settleMessages } from "./session-index.js";
 import { formatSessionAsMarkdown } from "../shared/session-markdown.js";
 import { duplicateSessionTranscript } from "./session-transcript.js";
+import { copyConversationSwarm, locateSwarm, swarmScope } from "./swarm-snapshot.js";
+import { forkOffline, forkTarget, legacyForkSelection, type ForkResult } from "./session-fork.js";
 import { engineKeyPool } from "./routing-connection.js";
 import { classifyTurnError } from "../shared/turn-error.js";
 import { canDeleteConfirmed, deleteArchived, manageConversations } from "../shared/archive-deletion.js";
@@ -620,6 +623,7 @@ export class DesktopMainRuntime {
   private readonly pendingQuestions = new Map<string, PendingQuestionEntry>();
   private readonly registeredPartitions = new Set<string>();
   private readonly runningScheduledIds = new Set<string>();
+  private readonly scheduledStops = new Map<string, () => Promise<boolean>>();
   private scheduleSupervisorTimer: ReturnType<typeof setInterval> | null = null;
   private persistSessionsTimer: ReturnType<typeof setTimeout> | null = null;
   private persistTracesTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1027,6 +1031,7 @@ export class DesktopMainRuntime {
     const effective = this.workspace.getEffectiveProjectSettings(rec.summary.projectId);
     const sessionFile = path.join(this.sessionsDir, `${rec.summary.id}.jsonl`);
     try {
+      const savedFork = await legacyForkSelection(sessionFile, rec);
       const created = await this.sidecar.request<{
         readonly sessionId: string;
         readonly model: string;
@@ -1041,6 +1046,7 @@ export class DesktopMainRuntime {
         {
           cwd: rec.summary.cwd,
           group: rec.summary.groupId,
+          swarmOwnerId: rec.summary.id,
           sessionFile,
           reasoningEffort: rec.summary.reasoningEffort,
           ...(rec.summary.persistentReasoning ? { persistentReasoning: true } : {}),
@@ -1086,6 +1092,16 @@ export class DesktopMainRuntime {
       // Never direct a model change or approval to another desktop session.
       if ([...this.sessions.values()].some((other) => other !== rec && other.remoteSessionId === created.sessionId)) {
         throw new Error("This transcript has the same ID as another open session. Duplicate it to create an independent copy.");
+      }
+      if (savedFork) {
+        const { leafId } = await this.sidecar.request<ForkResult>("session.fork", {
+          sessionId: created.sessionId, entryId: savedFork.entryId,
+        });
+        if (leafId !== savedFork.entryId) throw new Error("Could not restore the saved fork.");
+        if (savedFork.id && leafId) {
+          (rec.remoteLeafByMsgId ??= new Map()).set(savedFork.id, leafId);
+          this.schedulePersistSessions();
+        }
       }
       // A pick can arrive during asynchronous session warm-up.
       if (created.model !== rec.summary.groupId) {
@@ -2118,12 +2134,20 @@ export class DesktopMainRuntime {
         const ids = ev["queuedTurnIds"].filter((id): id is string => typeof id === "string");
         if (ev["type"] === "agent_start") {
           this.beginQueuedRun(mappedSession, ids);
+          const userId = mappedSession.messages.find((m) => m.id === mappedSession.queuedRun?.token)?.parentId;
+          if (userId && mappedSession.queuedRun?.turnId === ids[0] && typeof ev["userEntryId"] === "string") {
+            (mappedSession.remoteLeafByMsgId ??= new Map()).set(userId, ev["userEntryId"]);
+          }
           return;
         }
         const run = mappedSession.queuedRun;
         if (ev["type"] === "agent_end" && run && run.turnId === ids[0] && run.token === mappedSession.activeRunToken) {
           const messageId = mappedSession.activeAssistantMsgId ?? run.token;
-          const reason = (ev["summary"] as { stopReason?: string } | undefined)?.stopReason;
+          const summary = ev["summary"] as { stopReason?: string; leafId?: string } | undefined;
+          const reason = summary?.stopReason;
+          if (typeof summary?.leafId === "string") {
+            (mappedSession.remoteLeafByMsgId ??= new Map()).set(messageId, summary.leafId);
+          }
           delete mappedSession.activeRunToken;
           delete mappedSession.activeAssistantMsgId;
           delete mappedSession.queuedRun;
@@ -2144,6 +2168,12 @@ export class DesktopMainRuntime {
       if (!activeMsg) return;
 
       const evType = ev["type"];
+
+      if (evType === "agent_start" && typeof ev["userEntryId"] === "string" && ev["userEntryId"] &&
+          activeMsg.role === "assistant" && activeMsg.id === mappedSession.activeRunToken && activeMsg.parentId) {
+        (mappedSession.remoteLeafByMsgId ??= new Map()).set(activeMsg.parentId, ev["userEntryId"]);
+        this.schedulePersistSessions();
+      }
 
       if (evType === "turn_retry_reset") {
         // Preserve already-completed tool/compaction steps from earlier turns in the same
@@ -2416,6 +2446,13 @@ export class DesktopMainRuntime {
           createdAt: now,
         };
         mappedSession.messages.push(userMsg);
+        if (typeof ev["userEntryId"] === "string") {
+          const leaves = mappedSession.remoteLeafByMsgId ??= new Map();
+          leaves.set(userMsg.id, ev["userEntryId"]);
+          // A single prompt RPC can settle several assistants. Each rewind needs
+          // the actual parent of its queued message, including the first one.
+          if (typeof ev["leafIdBefore"] === "string") leaves.set(prevFrozen.id, ev["leafIdBefore"]);
+        }
         this.emitEvent({
           type: "session:message",
           payload: { sessionId, message: userMsg },
@@ -3137,12 +3174,34 @@ export class DesktopMainRuntime {
     this.emitEvent({ type: "session:updated", payload: { session: rec.summary } });
   }
 
+  private storedSwarm(rec: MainSessionRecord, strict = false) {
+    try {
+      return locateSwarm(rec.summary, path.join(this.sessionsDir, `${rec.summary.id}.jsonl`), rec.remoteSessionId);
+    } catch (error) {
+      // A broken or linked state folder must not prevent opening the rest of the project.
+      if (strict) throw error;
+      return undefined;
+    }
+  }
+
   private resolveSwarmOverviewForCwd(cwd?: string, sessionId?: string): import("../shared/contracts.js").SwarmOverviewSnapshot {
     const rec = sessionId ? this.sessions.get(sessionId) : undefined;
     const live = rec?.swarmDispatch;
     if (rec && live && rec.remoteSessionId === live.remoteId) {
       const overview = this.workspace.getSwarmOverview(rec.summary.cwd, live.scope);
       return { ...overview, sessionId: rec.summary.id, paused: live.paused, pendingCount: live.pendingCount };
+    }
+    if (rec) {
+      const saved = this.storedSwarm(rec);
+      if (saved) {
+        const snapshot = this.workspace.getSwarmOverview(rec.summary.cwd, saved.scope);
+        if (snapshot.sessionId === saved.owner) return { ...snapshot, sessionId: rec.summary.id };
+      }
+      // Do not attribute a sibling's project board to a session that never owned it.
+      if (!this.workspace.getSettings().appearance.shareAgentsAcrossSessions) {
+        return { sessionId: rec.summary.id, cwd: rec.summary.cwd, active: false, goal: "", updatedAt: 0,
+          members: [], messages: [], threads: [], screenshots: [] };
+      }
     }
     const rawSnap = this.workspace.getSwarmOverview(cwd);
     const hasSnapData =
@@ -3204,6 +3263,12 @@ export class DesktopMainRuntime {
       return { root, cwd: create(path.join(app.getPath("userData"), "zenshi-state", "Scratch")) };
     }
   };
+
+  private requireSkillProject(cwd?: string): void {
+    if (!cwd || !path.isAbsolute(cwd) || !this.workspace.listProjects().some((project) => !path.relative(project.path, cwd))) {
+      throw new Error("Select an open project before editing project skills.");
+    }
+  }
 
   private workspaceCwd(cwd: string): string {
     if (cwd && cwd !== ".") return cwd;
@@ -3608,6 +3673,9 @@ export class DesktopMainRuntime {
         ? "正在处理会话消息。请等它结束或先停止，草稿已保留。"
         : "Wait for the incoming message to finish or stop it first. Your draft was kept.");
     };
+    const unavailableCheckpoint = () => this.isZhUi()
+      ? "此消息的文件检查点不可用。若只想撤销对话，请取消勾选“还原文件更改”。"
+      : "The file checkpoint for this message is unavailable. Uncheck Revert file changes to undo only the conversation.";
     const queueBlocked = (rec: MainSessionRecord) => rec.summary.status === "waiting" ||
       [...this.pendingApprovals.values(), ...this.pendingQuestions.values()].some(({ item }) => item.sessionId === rec.summary.id);
     const enqueue = async (
@@ -3697,7 +3765,7 @@ export class DesktopMainRuntime {
           plugins: this.workspace.listPlugins(defaultCwd),
           slashCommands,
           scheduledTasks: this.workspace.listScheduledTasks(),
-          swarm: this.resolveSwarmOverviewForCwd(defaultCwd),
+          swarm: this.resolveSwarmOverviewForCwd(defaultCwd, activeRec?.summary.id),
           subagents: [...this.subagents],
           backgroundTasks: [...this.backgroundTasks],
           terminals: this.terminals.list(),
@@ -3788,31 +3856,7 @@ export class DesktopMainRuntime {
         return { archivedCount };
       },
       "projects.createWorktree": async ({ cwd, branchName }) => {
-        const safeCwd = path.resolve(cwd);
-        const stamp = Date.now().toString(36).slice(-5);
-        const branch =
-          branchName && branchName.trim().length > 0
-            ? branchName.trim()
-            : `zenshi/wt-${stamp}`;
-        const repoBase = path.basename(safeCwd);
-        const worktreesRoot = path.join(os.homedir(), ".zenshi", "worktrees");
-        fs.mkdirSync(worktreesRoot, { recursive: true });
-        const worktreePath = path.join(worktreesRoot, `${repoBase}-${stamp}`);
-
-        await new Promise<void>((resolve, reject) => {
-          execFile(
-            "git",
-            ["worktree", "add", "-b", branch, worktreePath],
-            { cwd: safeCwd, windowsHide: true },
-            (err, _stdout, stderr) => {
-              if (err) {
-                reject(new Error((stderr || err.message).trim()));
-              } else {
-                resolve();
-              }
-            },
-          );
-        });
+        const { worktreePath, branch } = await createProjectWorktree({ cwd, branchName });
         const project = await this.workspace.openProject(worktreePath);
         return { ok: true, worktreePath, branch, project };
       },
@@ -4103,11 +4147,21 @@ export class DesktopMainRuntime {
         return hits.filter((hit) => this.sessions.has(hit.sessionId)).slice(0, 40);
       },
 
-      "session.duplicate": ({ sessionId }) => {
+      "session.duplicate": async ({ sessionId }) => {
         const src = this.getSessionOrThrow(sessionId);
+        const remote = src.remoteSessionId;
+        if (remote && this.sidecar.getStatus().state === "ready" && (src.swarmDispatch || this.storedSwarm(src))) {
+          const ack = await this.sidecar.request<{ ok: boolean; scope?: string }>("swarm.captureSnapshot", {
+            sessionId: remote, sourceOwnerId: sessionId,
+          });
+          if (!ack?.ok || (ack.scope && ack.scope !== swarmScope(sessionId)) || src.remoteSessionId !== remote ||
+              this.sessions.get(sessionId) !== src) throw new Error("The swarm changed while preparing the copy.");
+        }
+        const source = this.storedSwarm(src, true);
+        if (src.swarmDispatch && !source) throw new Error("Could not verify the source swarm for this conversation.");
         const now = Date.now();
-        const newId = `sess-${crypto.randomUUID().slice(0, 8)}`;
-        const clonedMessages = src.messages.map((m) => ({ ...m }));
+        const newId = `sess-${crypto.randomUUID()}`;
+        const clonedMessages = settleMessages(structuredClone(src.messages), now);
         const clonedSummary: SessionSummary = {
           ...src.summary,
           ...duplicateDirectory(src.summary, this.createScratch),
@@ -4120,7 +4174,8 @@ export class DesktopMainRuntime {
         };
         const srcJsonl = path.join(this.sessionsDir, `${src.summary.id}.jsonl`);
         const dstJsonl = path.join(this.sessionsDir, `${newId}.jsonl`);
-        if (fs.existsSync(srcJsonl)) duplicateSessionTranscript(srcJsonl, dstJsonl, clonedSummary.cwd);
+        const hasJournal = fs.existsSync(srcJsonl);
+        if (hasJournal) duplicateSessionTranscript(srcJsonl, dstJsonl, clonedSummary.cwd);
         const rec: MainSessionRecord = {
           summary: clonedSummary,
           messages: clonedMessages,
@@ -4130,10 +4185,18 @@ export class DesktopMainRuntime {
             ? { remoteLeafByMsgId: new Map(src.remoteLeafByMsgId.entries()) }
             : {}),
         };
+        if (source) {
+          try { await copyConversationSwarm(source, clonedSummary); }
+          catch (error) {
+            if (hasJournal) fs.rmSync(dstJsonl, { force: true });
+            throw error;
+          }
+        }
         this.sessions.set(newId, rec);
         this.activeSessionId = newId;
         this.schedulePersistSessions();
         this.emitEvent({ type: "session:updated", payload: { session: clonedSummary } });
+        if (source) this.emitEvent({ type: "swarm:updated", payload: this.resolveSwarmOverviewForCwd(clonedSummary.cwd, newId) });
         return this.toSessionDetail(rec);
       },
 
@@ -4403,6 +4466,7 @@ export class DesktopMainRuntime {
           void this.sidecar
             .request<{
               readonly leafId?: string | null;
+              readonly userEntryId?: string;
               readonly finalText?: string;
               readonly peerResult?: string;
               readonly stopReason?: string;
@@ -4501,6 +4565,9 @@ export class DesktopMainRuntime {
 
               if (!rec.remoteLeafByMsgId) {
                 rec.remoteLeafByMsgId = new Map();
+              }
+              if (typeof runSummary?.userEntryId === "string" && runSummary.userEntryId) {
+                rec.remoteLeafByMsgId.set(userMsg.id, runSummary.userEntryId);
               }
               if (typeof runSummary?.leafId === "string" && runSummary.leafId) {
                 rec.remoteLeafByMsgId.set(finalAssistantId, runSummary.leafId);
@@ -5095,74 +5162,48 @@ export class DesktopMainRuntime {
 
       "session.fork": async ({ sessionId, entryId }) => {
         const rec = this.getSessionOrThrow(sessionId);
-        let projected: ChatMessageItem[];
-        let remoteTargetId: string | null = null;
-
-        if (entryId === null) {
-          projected = [];
-          remoteTargetId = null;
-        } else {
-          const idx = rec.messages.findIndex((m) => m.id === entryId);
-          if (idx === -1) {
-            throw new Error(`Cannot fork session "${sessionId}": message "${entryId}" not found.`);
-          }
-          projected = rec.messages.slice(0, idx + 1);
-          const directRemote = rec.remoteLeafByMsgId?.get(entryId);
-          if (directRemote !== undefined) {
-            remoteTargetId = directRemote;
-          } else {
-            // Walk backwards from idx to find the nearest recorded remote leaf before this point
-            for (let k = idx - 1; k >= 0; k -= 1) {
-              const candidate = rec.remoteLeafByMsgId?.get(rec.messages[k]!.id);
-              if (candidate !== undefined) {
-                remoteTargetId = candidate;
-                break;
-              }
-            }
-          }
+        if (rec.activeRunToken || rec.activeAssistantMsgId || rec.compacting) {
+          throw new Error("Cannot fork a running session.");
         }
-
-        if (this.sidecar.getStatus().state === "ready" && rec.remoteSessionId) {
-          if (entryId !== null && remoteTargetId === null) {
-            // Remote leaf mapping unavailable (e.g. session restored after restart): dispose & reset cleanly
-            const oldRemote = rec.remoteSessionId;
-            delete rec.remoteSessionId;
-            await this.sidecar
-              .request("session.dispose", { sessionId: oldRemote })
-              .catch(() => undefined);
-          } else {
-            const forked = await this.sidecar.request<{
-              readonly leafId: string | null;
-              readonly branches: readonly {
-                readonly leafId: string;
-                readonly label: string | null;
-                readonly depth: number;
-                readonly lastTimestamp: number;
-              }[];
-            }>("session.fork", { sessionId: rec.remoteSessionId, entryId: remoteTargetId });
-
-            rec.branches = forked.branches.map((b, idx) => ({
-              branchId: `branch-${idx + 1}`,
-              leafId: b.leafId,
-              ...(b.label ? { label: b.label } : {}),
-              messageCount: b.depth,
-              updatedAt: b.lastTimestamp,
-            }));
+        const { target, projected } = forkTarget(rec.messages, rec.remoteLeafByMsgId, entryId);
+        const sessionFile = path.join(this.sessionsDir, `${sessionId}.jsonl`);
+        const ready = this.sidecar.getStatus().state === "ready";
+        let forked: ForkResult | undefined;
+        if (ready && (rec.remoteSessionId || fs.existsSync(sessionFile) || this.pendingRemoteSessions.has(sessionId))) {
+          // A restored tab may not yet have opened its journal in the new sidecar.
+          const remote = rec.remoteSessionId ?? await this.ensureRemoteSession(rec);
+          if (!remote) throw new Error(this.lastEnsureSessionError || "Could not open the conversation.");
+          forked = await this.sidecar.request<ForkResult>("session.fork", { sessionId: remote, ...target });
+          if (!forked || !Array.isArray(forked.branches)) throw new Error("The engine did not confirm the fork.");
+        } else if (fs.existsSync(sessionFile)) {
+          forked = await forkOffline(sessionFile, target, () =>
+            this.sidecar.getStatus().state !== "ready" && !this.pendingRemoteSessions.has(sessionId));
+        } else if (entryId !== null) {
+          throw new Error("Could not open the conversation journal.");
+        }
+        if (forked) {
+          if (("entryId" in target && forked.leafId !== target.entryId) || (entryId !== null && !forked.leafId)) {
+            throw new Error("The engine did not select the requested message.");
           }
-        } else if (projected.length === 0) {
-          const sessionFile = path.join(this.sessionsDir, `${rec.summary.id}.jsonl`);
-          try {
-            if (fs.existsSync(sessionFile)) fs.unlinkSync(sessionFile);
-          } catch {
-            // Ignore unlink error
-          }
+          if (entryId && forked.leafId) (rec.remoteLeafByMsgId ??= new Map()).set(entryId, forked.leafId);
+          // Interior selections are desktop snapshots, absent from the engine's list of tips.
+          const selections = rec.branches.filter((b) => b.label?.startsWith("fork-") &&
+            (b.leafId === "root" || rec.remoteLeafByMsgId?.has(b.leafId)));
+          rec.branches = forked.branches.map((b) => ({
+            branchId: `entry-${b.leafId}`,
+            leafId: b.leafId,
+            ...(b.label ? { label: b.label } : {}),
+            messageCount: b.messageCount,
+            updatedAt: b.updatedAt,
+          }));
+          rec.branches.push(...selections);
         }
 
         const newBranchNum = rec.branches.length + 1;
         const nextUiLeaf = projected[projected.length - 1]?.id ?? null;
         if (!rec.branches.some((b) => b.leafId === (nextUiLeaf ?? "root"))) {
           rec.branches.push({
-            branchId: `branch-${newBranchNum}`,
+            branchId: `fork-${nextUiLeaf ?? "root"}`,
             leafId: nextUiLeaf ?? "root",
             label: `fork-${newBranchNum}`,
             messageCount: projected.length,
@@ -5178,7 +5219,7 @@ export class DesktopMainRuntime {
           branchCount: rec.branches.length,
           updatedAt: Date.now(),
         };
-        this.schedulePersistSessions();
+        if (!this.flushSessionsIndexSync()) this.schedulePersistSessions();
         this.emitEvent({ type: "session:updated", payload: { session: rec.summary } });
         return this.toSessionDetail(rec);
       },
@@ -5414,26 +5455,15 @@ export class DesktopMainRuntime {
             error: `Message "${messageId}" not found.`,
           };
         }
-        const targetMsg = rec.messages[idx]!;
-        let leafIdBefore: string | null = null;
-        for (let k = idx - 1; k >= 0; k -= 1) {
-          const candidate = rec.remoteLeafByMsgId?.get(rec.messages[k]!.id);
-          if (candidate !== undefined) {
-            leafIdBefore = candidate;
-            break;
-          }
-        }
-
-        if (this.sidecar.getStatus().state === "ready" && rec.remoteSessionId) {
+        const userEntryId = rec.remoteLeafByMsgId?.get(messageId);
+        if (userEntryId && this.sidecar.getStatus().state === "ready" && rec.remoteSessionId) {
           try {
             const preview = await this.sidecar.request<{
+              readonly unavailable?: boolean;
               readonly checkpointId: string | null;
               readonly files: readonly RevertFilePreviewItem[];
-            }>("session.revertPreview", {
-              sessionId: rec.remoteSessionId,
-              leafIdBefore,
-              sinceTimestamp: targetMsg.createdAt,
-            });
+            }>("session.revertPreview", { sessionId: rec.remoteSessionId, userEntryId });
+            if (preview.unavailable) throw new Error(unavailableCheckpoint());
             return {
               ok: true,
               checkpointId: preview.checkpointId ?? null,
@@ -5452,7 +5482,8 @@ export class DesktopMainRuntime {
         }
 
         return {
-          ok: true,
+          ok: false,
+          error: unavailableCheckpoint(),
           checkpointId: null,
           files: [],
           fileRevertBlockedByFork: false,
@@ -5469,124 +5500,54 @@ export class DesktopMainRuntime {
         const restoredText = targetMsg.content;
         const restoredAttachments = targetMsg.attachments ?? [];
 
-        // Rewind conversation strictly BEFORE the target user message so the prompt can be restored to composer
-        const projected = rec.messages.slice(0, idx);
-        let remoteLeafBefore: string | null = null;
-        for (let k = idx - 1; k >= 0; k -= 1) {
-          const candidate = rec.remoteLeafByMsgId?.get(rec.messages[k]!.id);
-          if (candidate !== undefined) {
-            remoteLeafBefore = candidate;
-            break;
-          }
+        if (rec.activeRunToken || rec.activeAssistantMsgId || rec.compacting) {
+          throw new Error("Cannot undo a running session.");
         }
+        // Validate the exact predecessor before touching files. A queued turn can
+        // have the same outer run as its predecessor but a different parent.
+        const entryId = rec.messages[idx - 1]?.id ?? null;
+        forkTarget(rec.messages, rec.remoteLeafByMsgId, entryId);
 
         let restoredFiles: readonly string[] = [];
         let deletedNewFiles: readonly string[] = [];
         let skippedHandEditedFiles: readonly string[] = [];
 
-        if (this.sidecar.getStatus().state === "ready" && rec.remoteSessionId) {
-          if (!conversationOnly) {
-            try {
-              const rb = await this.sidecar.request<{
-                readonly ok: boolean;
-                readonly restoredFiles: readonly string[];
-                readonly deletedNewFiles: readonly string[];
-                readonly skippedHandEditedFiles: readonly string[];
-                readonly checkpoints: readonly Record<string, unknown>[];
-              }>("session.rollback", {
-                sessionId: rec.remoteSessionId,
-                ...(checkpointId ? { checkpointId } : {}),
-                leafIdBefore: remoteLeafBefore,
-                sinceTimestamp: targetMsg.createdAt,
-                forceAll: true,
-              });
-              restoredFiles = rb.restoredFiles ?? [];
-              deletedNewFiles = rb.deletedNewFiles ?? [];
-              skippedHandEditedFiles = rb.skippedHandEditedFiles ?? [];
-              const mappedCps: DesktopCheckpointItem[] = (rb.checkpoints ?? []).map((c, ci) => ({
-                id: typeof c["id"] === "string" ? c["id"] : `cp-${ci + 1}`,
-                index: typeof c["index"] === "number" ? c["index"] : ci + 1,
-                label: typeof c["label"] === "string" ? c["label"] : "Edit",
-                createdAt: typeof c["createdAt"] === "number" ? c["createdAt"] : Date.now(),
-                files: Array.isArray(c["files"])
-                  ? c["files"]
-                      .map((f) =>
-                        typeof f === "string"
-                          ? f
-                          : typeof (f as { relativePath?: unknown })?.relativePath === "string"
-                            ? String((f as { relativePath: string }).relativePath)
-                            : "",
-                      )
-                      .filter(Boolean)
-                  : [],
-              }));
-              this.emitEvent({
-                type: "checkpoint:updated",
-                payload: { sessionId, checkpoints: mappedCps },
-              });
-              void this.workspace
-                .getGitStatus(rec.summary.cwd)
-                .then((nextGit) => {
-                  this.emitEvent({ type: "git:updated", payload: nextGit });
-                })
-                .catch(() => undefined);
-            } catch {
-              // No file checkpoints for this turn; still proceed with conversation revert cleanly
-            }
+        if (!conversationOnly) {
+          const userEntryId = rec.remoteLeafByMsgId?.get(messageId);
+          if (!userEntryId || this.sidecar.getStatus().state !== "ready" || !rec.remoteSessionId) {
+            throw new Error(unavailableCheckpoint());
           }
-
-          if (projected.length > 0 && remoteLeafBefore === null) {
-            const oldRemote = rec.remoteSessionId;
-            delete rec.remoteSessionId;
-            await this.sidecar
-              .request("session.dispose", { sessionId: oldRemote })
-              .catch(() => undefined);
-          } else {
-            try {
-              const forked = await this.sidecar.request<{
-                readonly leafId: string | null;
-                readonly branches: readonly {
-                  readonly leafId: string;
-                  readonly label: string | null;
-                  readonly depth: number;
-                  readonly lastTimestamp: number;
-                }[];
-              }>("session.fork", { sessionId: rec.remoteSessionId, entryId: remoteLeafBefore });
-              rec.branches = forked.branches.map((b, bi) => ({
-                branchId: `branch-${bi + 1}`,
-                leafId: b.leafId,
-                ...(b.label ? { label: b.label } : {}),
-                messageCount: b.depth,
-                updatedAt: b.lastTimestamp,
-              }));
-            } catch {
-              // Ignore sidecar fork failure on empty/disposed branch
-            }
-          }
-        } else if (projected.length === 0) {
-          const sessionFile = path.join(this.sessionsDir, `${rec.summary.id}.jsonl`);
-          try {
-            if (fs.existsSync(sessionFile)) fs.unlinkSync(sessionFile);
-          } catch {
-            // Ignore unlink error
-          }
+          const rb = await this.sidecar.request<{
+            readonly ok: boolean;
+            readonly restoredFiles: readonly string[];
+            readonly deletedNewFiles: readonly string[];
+            readonly skippedHandEditedFiles: readonly string[];
+            readonly checkpoints: readonly Record<string, unknown>[];
+          }>("session.rollback", {
+            sessionId: rec.remoteSessionId,
+            userEntryId,
+            ...(checkpointId ? { checkpointId } : {}),
+            forceAll: true,
+          });
+          if (!rb.ok) throw new Error(unavailableCheckpoint());
+          restoredFiles = rb.restoredFiles ?? [];
+          deletedNewFiles = rb.deletedNewFiles ?? [];
+          skippedHandEditedFiles = rb.skippedHandEditedFiles ?? [];
+          this.handleSidecarNotification("checkpoint.updated", {
+            sessionId: rec.remoteSessionId, checkpoints: rb.checkpoints,
+          });
+          void this.workspace
+            .getGitStatus(rec.summary.cwd)
+            .then((nextGit) => {
+              this.emitEvent({ type: "git:updated", payload: nextGit });
+            })
+            .catch(() => undefined);
         }
 
-        const nextUiLeaf = projected[projected.length - 1]?.id ?? null;
-        rec.messages = projected;
-        rec.summary = {
-          ...rec.summary,
-          ...(projected.length === 0 ? { title: "New Conversation", contextUsedTokens: 0 } : {}),
-          leafId: nextUiLeaf,
-          messageCount: projected.length,
-          branchCount: Math.max(1, rec.branches.length),
-          updatedAt: Date.now(),
-        };
-        this.schedulePersistSessions();
-        this.emitEvent({ type: "session:updated", payload: { session: rec.summary } });
+        const session = await handlers["session.fork"]!({ sessionId, entryId });
         return {
           ok: true,
-          session: this.toSessionDetail(rec),
+          session,
           restoredText,
           restoredAttachments,
           restoredFiles,
@@ -6056,11 +6017,26 @@ export class DesktopMainRuntime {
       },
       "swarm.resume": async ({ sessionId }) => {
         const rec = this.getSessionOrThrow(sessionId);
-        const remoteId = rec.remoteSessionId;
-        if (!remoteId || rec.swarmDispatch?.remoteId !== remoteId || !rec.swarmDispatch.paused) {
-          throw new Error("No paused swarm in this session.");
+        const saved = this.resolveSwarmOverviewForCwd(rec.summary.cwd, sessionId);
+        if (saved.sessionId !== sessionId || !saved.paused) throw new Error("No paused swarm in this session.");
+        const remoteId = rec.remoteSessionId ?? await this.ensureRemoteSession(rec);
+        if (!remoteId || rec.remoteSessionId !== remoteId) throw new Error("Swarm session unavailable.");
+        const ack = await this.sidecar.request<{ ok: boolean; sessionId?: string }>("swarm.resume", { sessionId: remoteId });
+        if (!ack?.ok || (ack.sessionId !== undefined && ack.sessionId !== remoteId) || rec.remoteSessionId !== remoteId) {
+          throw new Error("Could not resume this swarm.");
         }
-        await this.sidecar.request("swarm.resume", { sessionId: remoteId });
+        return this.resolveSwarmOverviewForCwd(rec.summary.cwd, sessionId);
+      },
+      "swarm.discard": async ({ sessionId }) => {
+        const rec = this.getSessionOrThrow(sessionId);
+        const saved = this.resolveSwarmOverviewForCwd(rec.summary.cwd, sessionId);
+        if (!saved.paused || saved.sessionId !== sessionId) throw new Error("No paused swarm in this session.");
+        const remoteId = rec.remoteSessionId ?? await this.ensureRemoteSession(rec);
+        if (!remoteId || rec.remoteSessionId !== remoteId) throw new Error("Swarm session unavailable.");
+        const ack = await this.sidecar.request<{ ok: boolean; sessionId: string }>("swarm.discard", { sessionId: remoteId });
+        if (!ack?.ok || ack.sessionId !== remoteId || rec.remoteSessionId !== remoteId) {
+          throw new Error("The swarm did not confirm discarding its queue.");
+        }
         return this.resolveSwarmOverviewForCwd(rec.summary.cwd, sessionId);
       },
       "swarm.readBoard": ({ sessionId, ...request }) => {
@@ -6068,34 +6044,44 @@ export class DesktopMainRuntime {
         const owner = this.resolveSwarmOverviewForCwd(rec.summary.cwd, sessionId).sessionId;
         if (owner && owner !== sessionId) throw new Error("Swarm session changed.");
         const dispatch = rec.swarmDispatch;
-        const scope = dispatch?.remoteId === rec.remoteSessionId ? dispatch?.scope : undefined;
-        return this.workspace.readSwarmBoard(rec.summary.cwd, request, scope);
+        if (dispatch && dispatch.remoteId === rec.remoteSessionId) {
+          return this.workspace.readSwarmBoard(rec.summary.cwd, request, dispatch.scope);
+        }
+        const stored = this.storedSwarm(rec);
+        if (!stored) return { messages: [], total: 0, raw: "" };
+        return this.workspace.readSwarmBoard(rec.summary.cwd, request, stored.scope);
       },
       "swarm.getOverview": ({ cwd, sessionId }) => this.resolveSwarmOverviewForCwd(cwd, sessionId),
 
       "tasks.list": () => [...this.backgroundTasks],
       "tasks.sendInput": async ({ taskId, input }) => {
-        if (this.sidecar.getStatus().state === "ready") {
-          const res = await this.sidecar
-            .request<{ readonly ok: boolean }>("tasks.sendInput", { taskId, input })
-            .catch(() => ({ ok: false }));
-          return { ok: Boolean(res?.ok) };
-        }
-        return { ok: false };
+        const task = this.backgroundTasks.find((t) => t.id === taskId);
+        if (task?.source !== "command" || task.status !== "running" ||
+            this.sidecar.getStatus().state !== "ready") return { ok: false };
+        const res = await this.sidecar
+          .request<{ readonly ok: boolean }>("tasks.sendInput", { taskId, input, sessionId: task.sessionId })
+          .catch(() => undefined);
+        return { ok: res?.ok === true };
       },
       "tasks.kill": async ({ taskId }) => {
-        if (this.sidecar.getStatus().state === "ready") {
-          await this.sidecar.request("tasks.kill", { taskId }).catch(() => undefined);
+        const task = this.backgroundTasks.find((t) => t.id === taskId);
+        if (task?.status !== "running") return { ok: false };
+        if (task.source === "scheduler") {
+          return { ok: (await this.scheduledStops.get(taskId)?.()) ?? false };
         }
+        if (this.sidecar.getStatus().state !== "ready") return { ok: false };
+        const res = await this.sidecar
+          .request<{ readonly ok: boolean }>("tasks.kill", { taskId, sessionId: task.sessionId })
+          .catch(() => undefined);
+        if (res?.ok !== true) return { ok: false };
+        // A notification may already have settled the row or moved it during the request.
         const idx = this.backgroundTasks.findIndex((t) => t.id === taskId);
-        if (idx === -1) return { ok: false };
-        const updated: BackgroundTaskItem = {
-          ...this.backgroundTasks[idx]!,
-          status: "stopped",
-          finishedAt: Date.now(),
-        };
-        this.backgroundTasks[idx] = updated;
-        this.emitEvent({ type: "task:updated", payload: updated });
+        const current = this.backgroundTasks[idx];
+        if (current?.status === "running" && current.sessionId === task.sessionId) {
+          const updated: BackgroundTaskItem = { ...current, status: "stopped", finishedAt: Date.now() };
+          this.backgroundTasks[idx] = updated;
+          this.emitEvent({ type: "task:updated", payload: updated });
+        }
         return { ok: true };
       },
 
@@ -6375,6 +6361,7 @@ export class DesktopMainRuntime {
         return { ok: false, pluginId, config: patch };
       },
       "plugins.readExtensionSource": ({ id, cwd, forMcpEdit }) => {
+        if (id.startsWith("local.skill.workspace.")) this.requireSkillProject(cwd);
         const activeRec = this.activeSessionId
           ? (this.sessions.get(this.activeSessionId) ?? null)
           : null;
@@ -6386,6 +6373,7 @@ export class DesktopMainRuntime {
         return { ...snap, sourceText: snap.mcpServerName ?? "MCP", mcpServerSpec: undefined };
       },
       "plugins.saveSkill": (input) => {
+        if (input.scope === "workspace" || input.edit?.scope === "workspace") this.requireSkillProject(input.cwd);
         const activeRec = this.activeSessionId
           ? (this.sessions.get(this.activeSessionId) ?? null)
           : null;
@@ -6428,9 +6416,8 @@ export class DesktopMainRuntime {
 
       "terminal.create": (params) => this.terminals.create(params),
       "terminal.list": () => this.terminals.list(),
-      "terminal.getScrollback": ({ terminalId, maxChars }) => ({
-        scrollback: this.terminals.getScrollback(terminalId, maxChars ?? 32_000),
-      }),
+      "terminal.getScrollback": ({ terminalId, maxChars }) =>
+        this.terminals.getScrollbackSnapshot(terminalId, maxChars),
       "terminal.write": ({ terminalId, data }) => ({
         ok: this.terminals.write(terminalId, data),
       }),
@@ -7308,12 +7295,11 @@ export class DesktopMainRuntime {
       return found;
     }
 
-    this.runningScheduledIds.add(id);
     const project = found.projectId
       ? this.workspace.listProjects().find((p) => p.id === found.projectId)
       : this.workspace.listProjects()[0];
     const cwd = project?.path ?? this.resolveScratchDir();
-    const bgId = `sched-run-${crypto.randomUUID().slice(0, 8)}`;
+    const bgId = `sched-run-${crypto.randomUUID()}`;
     const bgItem: BackgroundTaskItem = {
       id: bgId,
       title: `[Schedule] ${found.name}`,
@@ -7325,10 +7311,47 @@ export class DesktopMainRuntime {
       source: "scheduler",
       scheduledTaskId: found.id,
     };
+    let tempRemoteSessionId: string | undefined;
+    let stopping: Promise<boolean> | undefined;
+    let result: ScheduledTaskItem | undefined;
+    const finish = (status: "done" | "failed" | "stopped", lines: string[] = []): ScheduledTaskItem => {
+      if (result) return result;
+      this.scheduledStops.delete(bgId);
+      const finishedAt = Date.now();
+      const row: BackgroundTaskItem = {
+        ...bgItem, status, finishedAt,
+        ...(status === "stopped" ? {} : { exitCode: status === "done" ? 0 : 1 }),
+        logLines: [...bgItem.logLines, ...lines],
+      };
+      const idx = this.backgroundTasks.findIndex((b) => b.id === bgId);
+      if (idx >= 0) this.backgroundTasks[idx] = row;
+      this.persistScheduledRunsHistory();
+      this.emitEvent({ type: "task:updated", payload: row });
+      // Deleting the schedule mid-run must not recreate it or change the terminal row.
+      result = found;
+      if (this.workspace.listScheduledTasks().some((task) => task.id === id)) {
+        result = this.workspace.recordScheduledTaskExecution(id, status === "done" ? "success" : status, finishedAt);
+        this.emitEvent({ type: "scheduled:updated", payload: result });
+      }
+      return result;
+    };
+    const stop = async (): Promise<boolean> => {
+      if (tempRemoteSessionId) {
+        if (this.sidecar.getStatus().state !== "ready") return false;
+        const ack = await this.sidecar.request<{ ok: boolean; idle?: boolean; sessionId?: string }>(
+          "session.abort", { sessionId: tempRemoteSessionId, scheduledRunId: bgId },
+        ).catch(() => undefined);
+        if (ack?.ok !== true || ack.idle === false ||
+            (ack.sessionId !== undefined && ack.sessionId !== tempRemoteSessionId)) return false;
+      }
+      // During warm-up the local guard below can still prevent dispatch entirely.
+      finish("stopped");
+      return true;
+    };
+    this.runningScheduledIds.add(id);
+    this.scheduledStops.set(bgId, () => stopping ??= stop().finally(() => { stopping = undefined; }));
     this.backgroundTasks.unshift(bgItem);
     this.emitEvent({ type: "task:updated", payload: bgItem });
-
-    let tempRemoteSessionId: string | null = null;
     try {
       const routerState = buildEngineRouterPayload(this.workspace.getSettings().routing);
       if (this.sidecar.getStatus().state !== "ready" || !routerState.hasLiveEndpoint) {
@@ -7337,7 +7360,8 @@ export class DesktopMainRuntime {
         );
       }
 
-      await this.syncRouterToEngine();
+      if (!this.routerConfigured) await this.syncRouterToEngine();
+      if (result) return result;
       const effective = this.workspace.getEffectiveProjectSettings(project?.id ?? "");
       const sessionFile = path.join(this.sessionsDir, `sched-${found.id}.jsonl`);
       const created = await this.sidecar.request<{ readonly sessionId: string }>(
@@ -7345,6 +7369,7 @@ export class DesktopMainRuntime {
         {
           cwd,
           group: effective.activeRoutingGroupId,
+          scheduledRunId: bgId,
           sessionFile,
           approvalPolicy: mapExecutionPolicyToApproval(effective.execution.policy),
           executionPolicy: effective.execution,
@@ -7360,53 +7385,33 @@ export class DesktopMainRuntime {
           maxTurns: 100,
         },
       );
+      if (typeof created.sessionId !== "string" || !created.sessionId.trim()) {
+        throw new Error("Scheduled session unavailable.");
+      }
       tempRemoteSessionId = created.sessionId;
-      const summary = await this.sidecar.request<{ readonly finalText?: string }>(
+      if (result) return result;
+      const summary = await this.sidecar.request<{ readonly finalText?: string; readonly stopReason?: string }>(
         "session.prompt",
         {
-          sessionId: created.sessionId,
+          sessionId: tempRemoteSessionId,
+          scheduledRunId: bgId,
           prompt: `[Scheduled Automation Trigger: ${found.name}]\n${found.prompt}`,
         },
       );
-      const doneBg: BackgroundTaskItem = {
-        ...bgItem,
-        status: "done",
-        finishedAt: Date.now(),
-        exitCode: 0,
-        logLines: [
-          ...bgItem.logLines,
-          ...(summary.finalText ? summary.finalText.split(/\r?\n/).slice(0, 60) : ["(completed)"]),
-        ],
-      };
-      const idx = this.backgroundTasks.findIndex((b) => b.id === bgId);
-      if (idx >= 0) this.backgroundTasks[idx] = doneBg;
-      this.persistScheduledRunsHistory();
-      this.emitEvent({ type: "task:updated", payload: doneBg });
-
-      const updated = this.workspace.recordScheduledTaskExecution(id, "success", Date.now());
-      this.emitEvent({ type: "scheduled:updated", payload: updated });
-      return updated;
+      // The prompt can settle before the abort reply. Only one outcome owns history.
+      if (stopping) await stopping;
+      if (summary.stopReason === "cancelled") return finish("stopped");
+      const failed = summary.stopReason === "error";
+      return finish(failed ? "failed" : "done", summary.finalText
+        ? summary.finalText.split(/\r?\n/).slice(0, 60) : [failed ? "(failed)" : "(completed)"]);
     } catch (err) {
-      const errMsg = err instanceof Error ? err.message : String(err);
-      const failedBg: BackgroundTaskItem = {
-        ...bgItem,
-        status: "failed",
-        finishedAt: Date.now(),
-        exitCode: 1,
-        logLines: [...bgItem.logLines, `Error: ${errMsg}`],
-      };
-      const idx = this.backgroundTasks.findIndex((b) => b.id === bgId);
-      if (idx >= 0) this.backgroundTasks[idx] = failedBg;
-      this.persistScheduledRunsHistory();
-      this.emitEvent({ type: "task:updated", payload: failedBg });
-
-      const updated = this.workspace.recordScheduledTaskExecution(id, "failed", Date.now());
-      this.emitEvent({ type: "scheduled:updated", payload: updated });
-      return updated;
+      if (stopping) await stopping;
+      return finish("failed", [`Error: ${err instanceof Error ? err.message : String(err)}`]);
     } finally {
+      this.scheduledStops.delete(bgId);
       if (tempRemoteSessionId && this.sidecar.getStatus().state === "ready") {
-        void this.sidecar
-          .request("session.dispose", { sessionId: tempRemoteSessionId })
+        await this.sidecar
+          .request("session.dispose", { sessionId: tempRemoteSessionId, scheduledRunId: bgId })
           .catch(() => undefined);
       }
       this.runningScheduledIds.delete(id);

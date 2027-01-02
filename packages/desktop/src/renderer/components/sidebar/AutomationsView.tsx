@@ -563,7 +563,7 @@ export function AutomationsView({
                     <div key={runItem.id} className="space-y-1 px-4 py-3">
                       <div className="flex items-center justify-between gap-3">
                         <span className="text-[13px] font-medium text-zenshi-fg">
-                          {runItem.title}
+                          {runItem.title} · {t(`tasks.status.${runItem.status}`)}
                         </span>
                         <span className="font-mono text-xs tabular-nums text-zenshi-muted">
                           {t("scheduled.triggeredAt", {

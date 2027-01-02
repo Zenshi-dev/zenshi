@@ -1786,6 +1786,8 @@ export interface CreateAgentSessionOptions {
   readonly persistentReasoning?: boolean;
   readonly subagentModel?: string;
   readonly swarmModel?: string;
+  /** Stable local conversation ID from a trusted host. Defaults to the journal session ID. */
+  readonly swarmOwnerId?: string;
   readonly subagentReasoningEffort?: ReasoningEffort;
   readonly contextWindow?: number;
   readonly reserveTokens?: number;
@@ -1846,6 +1848,8 @@ export interface AgentSessionHandle {
   }): QueuedTurnsSnapshot;
   abort(swarm?: "pause" | "discard"): void;
   resumeSwarm(): Promise<void>;
+  discardPausedSwarm(): Promise<void>;
+  captureSwarmSnapshot(sourceOwnerId: string): Promise<{ readonly ok: true; readonly scope?: string }>;
   waitForIdle(timeoutMs?: number): Promise<boolean>;
   resetTransientCooldowns(): void;
   runGoalCommand(command: string): Promise<{
@@ -3004,7 +3008,11 @@ export async function createAgentSession(
   let currentSubagentReasoningEffort: ReasoningEffort | undefined = options.subagentReasoningEffort;
 
   // 1. Filesystem Checkpoints + `/plan` physical read-only turn lock + optional Lifecycle Hooks
-  const checkpoints = new FileCheckpointManager(cwd);
+  const checkpoints = new FileCheckpointManager(cwd, () => new Set(session.getBranch().map((entry) => entry.id)));
+  let checkpointLabel: string | undefined;
+  const commitCheckpoint = () => {
+    if (checkpoints.commitTurn()) options.onCheckpointUpdate?.(checkpoints.listCheckpoints());
+  };
   let turnReadOnlyActive = false;
   let modelPlanModeActive = false;
   let latestApprovedOrDraftPlan: string | undefined;
@@ -3750,6 +3758,7 @@ export async function createAgentSession(
   if (options.enableOrchestrationTools) {
     orchestrationHandle = createOrchestrationToolset({
       parentSessionId: sessionId,
+      swarmOwnerId: options.swarmOwnerId,
       cwd,
       getModel: () => currentModelLabel,
       getSubagentModel: () => currentSubagentModel,
@@ -4732,6 +4741,19 @@ export async function createAgentSession(
   });
   agentRef = agent;
   agentCompactorRef = (opts) => agent.compact(opts);
+  // Each committed input owns a snapshot window. Tool rounds, retries and internal
+  // continuations stay with the input that caused them, including queue wake-ups.
+  agent.subscribe((event) => {
+    if (event.type === "agent_end") {
+      commitCheckpoint();
+    } else if (event.type === "agent_start" || event.type === "steering_injected" ||
+        (event.type === "followup_started" && !event.internal)) {
+      commitCheckpoint();
+      const label = event.type === "agent_start" ? checkpointLabel ?? "Queued turn" : event.text;
+      checkpointLabel = undefined;
+      checkpoints.beginTurn(label, event.leafIdBefore ?? null, event.userEntryId);
+    }
+  });
   agent.subscribe(async (event) => {
     if (event.type === "error" && event.error.code === "MCP_REPEATED_FAILURE" &&
         goalManager.getSnapshot().status === "active") {
@@ -5276,7 +5298,9 @@ export async function createAgentSession(
 
   const performUndo = (turns = 1): RollbackResult & { readonly leafId: string | null } => {
     const count = Math.max(1, Math.floor(turns));
-    const rb = checkpoints.rollback({ count });
+    const inputs = session.getBranch().filter((entry) => checkpoints.hasTurn(entry.id));
+    const selected = inputs.at(-count) ?? inputs[0];
+    const rb = checkpoints.rollback(selected ? { userEntryId: selected.id } : { count });
     options.onCheckpointUpdate?.(checkpoints.listCheckpoints());
     let targetLeaf: string | null = rb.targetLeafId;
     if (!rb.ok) {
@@ -5788,7 +5812,7 @@ export async function createAgentSession(
       preActivateDeferredForPrompt(text, duePeriodicMemoryCheck);
     }
     goalManager.resetPerPromptCounters();
-    checkpoints.beginTurn(text, session.getLeafId());
+    checkpointLabel = text;
     let turnCompletedCleanly = false;
     try {
       const stopRevision = swarmStopRevision;
@@ -5803,14 +5827,13 @@ export async function createAgentSession(
       return result;
     } finally {
       turnReadOnlyActive = false;
-      const committed = checkpoints.commitTurn();
-      if (committed) {
-        options.onCheckpointUpdate?.(checkpoints.listCheckpoints());
-      }
+      checkpointLabel = undefined;
+      // Also close a partial window if the stream throws before agent_end.
+      commitCheckpoint();
       orchestrationHandle?.endCoordinatorTurn();
-      // Reset Swarm coordinator back to waiting once the main turn finishes.
+      // Finish the roster write before a host can copy the just-completed turn.
       if (orchestrationHandle) {
-        void orchestrationHandle.setCoordinatorState("waiting", cwd).catch(() => undefined);
+        await orchestrationHandle.setCoordinatorState("waiting", cwd).catch(() => undefined);
       }
       // Detached post-turn background memory review (never mutates user prompt or blocks replies).
       if (
@@ -5979,13 +6002,14 @@ export async function createAgentSession(
           throw new Error("Receiving session is busy.");
         }
         return peerMessaging.run(peer, text, async (frame) => {
-          checkpoints.beginTurn(`Peer ${peer.id}`, session.getLeafId());
+          checkpointLabel = `Peer ${peer.id}`;
           try {
             const summary = await agent.prompt(frame);
             const peerResult = peerMessaging.taskResult(summary);
             return peerResult ? { ...summary, peerResult } : summary;
           } finally {
-            if (checkpoints.commitTurn()) options.onCheckpointUpdate?.(checkpoints.listCheckpoints());
+            checkpointLabel = undefined;
+            commitCheckpoint();
           }
         });
       },
@@ -6058,7 +6082,11 @@ export async function createAgentSession(
         goal: res.snapshot,
       };
     },
-    fork: (entryId) => agent.fork(entryId),
+    fork: (entryId) => {
+      const leafId = agent.fork(entryId);
+      options.onCheckpointUpdate?.(checkpoints.listCheckpoints());
+      return leafId;
+    },
     listBranches: () => agent.listBranches(),
     getTree: () => agent.getTree(),
     compact: async (opts) => await agent.compact(opts),
@@ -6189,14 +6217,27 @@ export async function createAgentSession(
     setSubagentModel: (model) => {
       currentSubagentModel = model?.trim() || undefined;
     },
+    captureSwarmSnapshot: async (sourceOwnerId) => {
+      if (closing || sourceOwnerId !== (options.swarmOwnerId || sessionId)) {
+        throw new Error("Swarm snapshot owner does not match the active session.");
+      }
+      const scope = await orchestrationHandle?.captureSwarmSnapshot();
+      return { ok: true, ...(scope ? { scope } : {}) };
+    },
+    discardPausedSwarm: async () => {
+      if (closing || !orchestrationHandle || disabledSet.has("zenshi.bundle.swarm")) {
+        throw new Error("Swarm unavailable.");
+      }
+      await orchestrationHandle.discardPausedSwarm();
+    },
     resumeSwarm: async () => {
-      if (!orchestrationHandle || disabledSet.has("zenshi.bundle.swarm")) {
+      if (closing || !orchestrationHandle || disabledSet.has("zenshi.bundle.swarm")) {
         throw new Error("Swarm unavailable.");
       }
       await orchestrationHandle.resumeSwarmWorkers();
     },
     updateSwarmMemberModels: async (updates) => {
-      if (!orchestrationHandle || disabledSet.has("zenshi.bundle.swarm")) {
+      if (closing || !orchestrationHandle || disabledSet.has("zenshi.bundle.swarm")) {
         throw new Error("Swarm unavailable.");
       }
       await orchestrationHandle.updateMemberModels(updates);
@@ -6224,6 +6265,10 @@ export async function createAgentSession(
     getStats: () => agent.getStats(),
     close: async () => {
       closing = true;
+      // Closing a host freezes its swarm. Only an explicit stop discards queued work.
+      swarmStopRevision++;
+      desktopGoalAbort?.abort();
+      agent.abort();
       mcpDiscovery.abort();
       await extensionQueue;
       proactiveLoop.stop();

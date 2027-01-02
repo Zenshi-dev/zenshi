@@ -3,6 +3,26 @@
 All notable changes to Zenshi are documented in this file.
 Full release downloads and platform installers are published on [GitHub Releases](https://github.com/Zenshi-dev/zenshi/releases).
 
+## [0.1.48] - 2027-01-02
+
+### Added
+- A [workspace backend](./docs/WORKSPACE-BACKENDS.md) can prepare isolated checkouts for the desktop and swarm workers. The optional reflink backend shares disk blocks on supported filesystems and falls back to Git elsewhere (#201).
+- Duplicating a conversation takes a separate copy of its swarm, board, plan, saved worker history and queue. Unfinished work stays frozen until you start it in the copy (#202).
+
+### Changed
+- The desktop now runs on Electron 45. Automation and plugin panels load when opened (#122).
+
+### Fixed
+- Editing a long project skill keeps the entire file (#186). Saving uses the original skill path, so names such as `report_daily` and `report-daily` stay distinct (#187).
+- When a worker retires before it gets a slot, the swarm keeps its unstarted group assignment available (#188).
+- A fork survives a restart even if you haven’t sent another message (#189). Forking on a user message keeps that message in the next model request (#190).
+- Undo uses the selected turn’s file history, including for a replacement reply (#191) or a queued follow-up (#192).
+- Changes recognizes Windows short paths. Reverting a hunk restores deleted SQL comments (#193), unstaging a rename clears both paths (#194), and staging a bracketed route leaves matching siblings alone (#195).
+- If a background response finishes after the stream disconnects, the recovered answer includes the missing text without repeating the part already shown (#196).
+- Gemini tool calls retain their signatures in follow-up requests (#197).
+- Background input and Stop target the selected task across chats (#198). Stopping a scheduled run cancels its prompt and preserves its final status (#199).
+- Exiting a terminal leaves the other tabs and their output available when you return to the panel (#200).
+
 ## [0.1.47] - 2027-01-02
 
 ### Added

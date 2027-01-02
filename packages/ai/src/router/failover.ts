@@ -608,7 +608,11 @@ export function sanitizeRequestForDialect(
     for (const part of msg.content) {
       if (part.type === "tool_call") {
         const safeId = resolveSafeId(part.id);
-        if (safeId !== part.id) {
+        if (dialect !== "gemini" && part.thoughtSignature !== undefined) {
+          const { thoughtSignature: _signature, ...call } = part;
+          msgChanged = true;
+          nextParts.push({ ...call, id: safeId });
+        } else if (safeId !== part.id) {
           msgChanged = true;
           nextParts.push({ ...part, id: safeId });
         } else {

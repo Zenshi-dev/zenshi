@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { WorkspaceService } from "../src/main/workspace-service.js";
 import type { WorkspaceGitStatus } from "../src/shared/contracts.js";
 import { gitHunkPatches } from "../src/shared/git-hunks.js";
-import { FilesChangedTab } from "../src/renderer/components/aux-pane/FilesChangedTab.js";
+import { FilesChangedTab, parseUnifiedDiff } from "../src/renderer/components/aux-pane/FilesChangedTab.js";
 import type { ZenshiDesktopClient } from "../src/renderer/lib/client.js";
 import { I18nProvider } from "../src/renderer/lib/i18n.js";
 
@@ -44,7 +44,7 @@ function renderFile(status: WorkspaceGitStatus, name: string) {
 }
 
 beforeEach(() => {
-  sandbox = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "git-selection-")));
+  sandbox = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "git-selection-")));
   root = path.join(sandbox, "repo with spaces");
   app = path.join(root, "app");
   vi.stubEnv("HOME", sandbox);
@@ -96,6 +96,70 @@ describe("#167 exact Git selections", () => {
     await service.gitDiscard(root, { paths: ["notes.txt"] });
     expect(read("notes.txt")).toBe("base: notes.txt\n");
     expect(read("app/app/notes.txt")).toBe("edit: app/app/notes.txt\n");
+  }, 20_000);
+
+  it.runIf(process.platform === "win32")("recognizes a workspace opened via a Windows short path", async () => {
+    write("app/notes.txt", "original\n");
+    commit();
+    write("app/notes.txt", "edited\n");
+    // Volumes with 8.3 names disabled return the original name. Both forms must work.
+    const alias = execFileSync("cmd.exe", ["/d", "/c", "for %I in (.) do @echo %~fsI"], {
+      cwd: app, windowsHide: true, encoding: "utf8",
+    }).trim();
+    const existing = await service.getGitStatus(alias);
+    expect(existing.cwd).toBe(path.resolve(alias));
+    expect(existing.repositoryRoot).toBe(root);
+    expect(row(existing, "app/notes.txt").openPath).toBe(path.join(app, "notes.txt"));
+    await service.gitStage(alias, ["app/notes.txt"], true);
+    expect(git("diff", "--cached", "--name-only")).toBe("app/notes.txt\n");
+  }, 20_000);
+
+  it("#193 keeps deleted SQL comments in the preview, counts and complete reverse patch", async () => {
+    const name = "migration.sql";
+    const original = "-- retain this migration note\nSELECT 1;\n";
+    write(name, original);
+    commit();
+    write(name, "SELECT 2;\n");
+    const file = row(await service.getGitStatus(root), name);
+    expect(file).toMatchObject({ additions: 1, deletions: 2 });
+    const parsed = parseUnifiedDiff(file.diff);
+    expect(parsed).toMatchObject({ additions: 1, deletions: 2 });
+    expect(parsed.hunks[0]!.lines[0]).toMatchObject({ kind: "del", content: "-- retain this migration note" });
+    const patches = gitHunkPatches(file.diff);
+    expect(patches).toHaveLength(1);
+    await service.gitDiscard(root, { paths: [name], patch: patches[0]!, reverse: true });
+    expect(read(name)).toBe(original);
+    expect(git("status", "--short")).toBe("");
+  }, 20_000);
+
+  it("#194 clears both rename entries when unstaging all visible rows", async () => {
+    write("old.txt", "original\n");
+    commit();
+    git("mv", "old.txt", "new.txt");
+    const status = await service.getGitStatus(root);
+    const selected = status.files.filter((file) => file.staged && !file.readOnly).map((file) => file.path);
+    expect(selected).toEqual(["new.txt"]);
+    const after = await service.gitStage(root, selected, false);
+    expect(after.files.filter((file) => file.staged)).toEqual([]);
+    expect(git("diff", "--cached", "--name-status")).toBe("");
+    expect(read("new.txt")).toBe("original\n");
+    expect(fs.existsSync(path.join(root, "old.txt"))).toBe(false);
+  }, 20_000);
+
+  it("#195 commits only a selected bracketed route and leaves its sibling unstaged", async () => {
+    const route = "pages/[id].tsx";
+    const sibling = "pages/i.tsx";
+    write(route, "dynamic base\n");
+    write(sibling, "static base\n");
+    commit();
+    write(route, "dynamic edit\n");
+    write(sibling, "static edit\n");
+    const after = await service.gitStage(root, [route], true);
+    expect(after.files.filter((f) => f.staged).map((f) => f.path)).toEqual([route]);
+    expect(git("diff", "--cached", "--name-only")).toBe(`${route}\n`);
+    git("-c", "user.name=Fixture", "-c", "user.email=fixture@invalid.invalid", "commit", "-qm", "selected route");
+    expect(git("show", `HEAD:${sibling}`)).toBe("static base\n");
+    expect(read(sibling)).toBe("static edit\n");
   }, 20_000);
 
   it("validates a single literal hunk against the selected file and preserves the other hunk", async () => {

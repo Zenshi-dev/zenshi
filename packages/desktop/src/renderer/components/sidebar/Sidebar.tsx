@@ -49,25 +49,10 @@ import { clickOrigin, ConversationConfirmation, type ClickOrigin } from "./Conve
 import { formatShortcut } from "../../lib/shortcuts.js";
 import type { PeerTarget } from "../../lib/peer-messages.js";
 import { AgentPulseMatrix } from "../chrome/TitleBar.js";
-import {
-  AutomationsView,
-  type ScheduledTasksPanelProps,
-} from "./AutomationsView.js";
-import {
-  PluginsView,
-  type PluginsPanelProps,
-  type PluginsTopTabId,
-} from "./PluginsView.js";
 
-export {
-  AutomationsView,
-  AutomationsView as ScheduledTasksPanel,
-  PluginsView,
-  PluginsView as PluginsPanel,
-  type PluginsPanelProps,
-  type PluginsTopTabId,
-  type ScheduledTasksPanelProps,
-};
+// Keep the two panels behind the app's lazy imports, including when Sidebar is loaded at startup.
+export type { ScheduledTasksPanelProps } from "./AutomationsView.js";
+export type { PluginsPanelProps, PluginsTopTabId } from "./PluginsView.js";
 
 export type SplitDirection = "horizontal" | "vertical";
 type SidebarSession = SessionSummary & { readonly pendingPeers?: number };

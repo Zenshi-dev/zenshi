@@ -13,6 +13,8 @@ import { decodeWorkspaceText, encodeWorkspaceText, fileRevision, INLINE_IMAGE_LI
 import { SwarmBoardReader } from "./swarm-board-reader.js";
 import { findPluginBundleEntries, findPluginManifest, readPluginDirectory, type PluginDirectory } from "@zenshi/plugin-host";
 import { discoverSkillsAndRules } from "../../../skills/src/discovery.js";
+import { newSkillSlug, type SkillSave } from "../shared/skill-editor.js";
+import { readEditableSkill, writeSkillSource } from "./skill-file.js";
 import { keyAllowsModel, noEligibleKeyMessage, resolveWireModel } from "../shared/provider-defaults.js";
 import {
   keyOverrides,
@@ -2362,8 +2364,10 @@ export class WorkspaceService {
       const { stdout } = await execFileAsync("git", ["rev-parse", "--show-toplevel"], {
         cwd: resolved, windowsHide: true,
       });
-      const repositoryRoot = fs.realpathSync(stdout.replace(/\r?\n$/, ""));
-      const project = fs.realpathSync(resolved);
+      // Git expands Windows short names (including 8.3 TEMP aliases). Compare both
+      // directories in their native form before deciding which files are in scope.
+      const repositoryRoot = fs.realpathSync.native(stdout.replace(/\r?\n$/, ""));
+      const project = fs.realpathSync.native(resolved);
       const relative = path.relative(repositoryRoot, project);
       if (path.isAbsolute(relative) || relative === ".." || relative.startsWith(`..${path.sep}`)) return fallback;
       const prefix = relative ? `${relative.split(path.sep).join("/")}/` : "";
@@ -3578,6 +3582,8 @@ export class WorkspaceService {
 
     const planRaw = readJsonSafe<Record<string, unknown>>(planPath);
     const membersRaw = readJsonSafe<Record<string, unknown>>(membersPath);
+    const runtime = readJsonSafe<Record<string, unknown>>(path.join(swarmDir, "runtime.json"));
+    const ownedRuntime = runtime?.sessionId && runtime.sessionId === membersRaw?.sessionId ? runtime : undefined;
 
     const members: SwarmMemberItem[] = [];
     const rawMembersContainer = membersRaw ? membersRaw["members"] : undefined;
@@ -3594,6 +3600,7 @@ export class WorkspaceService {
         stateRaw === "working" ||
         stateRaw === "waiting" ||
         stateRaw === "stopped" ||
+        stateRaw === "frozen" ||
         stateRaw === "killed"
           ? stateRaw
           : "waiting";
@@ -3747,8 +3754,11 @@ export class WorkspaceService {
       }
     }
 
+    const frozen = members.some((m) => m.state === "frozen");
     return {
       active,
+      ...(frozen || ownedRuntime?.paused === true ? { paused: true,
+        pendingCount: typeof ownedRuntime?.pendingCount === "number" ? Math.max(0, ownedRuntime.pendingCount) : 0 } : {}),
       goal,
       cwd: root,
       ...(typeof planRaw?.["sessionId"] === "string" && planRaw["sessionId"].trim().length > 0
@@ -3844,7 +3854,7 @@ export class WorkspaceService {
 
   recordScheduledTaskExecution(
     id: string,
-    outcome: "success" | "failed",
+    outcome: NonNullable<ScheduledTaskItem["lastStatus"]>,
     ranAt = Date.now(),
   ): ScheduledTaskItem {
     let updated: ScheduledTaskItem | null = null;
@@ -3861,7 +3871,7 @@ export class WorkspaceService {
         lastStatus: outcome,
         runCount: task.runCount + 1,
         enabled: isOnce ? false : task.enabled,
-        status: isOnce ? (outcome === "success" ? "completed" : "failed") : task.status,
+        status: !isOnce ? task.status : outcome === "success" ? "completed" : outcome === "stopped" ? "paused" : "failed",
         ...(nextRunAt !== undefined ? { nextRunAt } : {}),
       };
       return updated;
@@ -4739,6 +4749,8 @@ export class WorkspaceService {
         const isEnabled = this.pluginEnabledMap[pluginId] === true;
         const skillDir = path.join(skillsRoot, def.slug);
         const skillMd = path.join(skillDir, "SKILL.md");
+        // A locally created skill may own this slug even when the registry entry is disabled.
+        if (this.customLocalPlugins.some((p) => p.category === "skill" && p.path && !path.relative(p.path, skillMd))) continue;
         if (isInstalled && isEnabled) {
           fs.mkdirSync(skillDir, { recursive: true });
           const doc = `---\nname: ${def.slug}\ndescription: ${def.description}\ninvoke: auto\n---\n\n${def.body}`;
@@ -5897,6 +5909,10 @@ export class WorkspaceService {
       cwd && cwd !== "." ? cwd : (this.projects[0]?.path ?? process.cwd()),
     );
 
+    if (found.category === "skill" && found.source === "local" && !found.skillReadOnly) {
+      return readEditableSkill(found, activeRoot, this.extensionsDir);
+    }
+
     if (pluginId.startsWith("local.mcp.")) {
       const serverName = pluginId.slice("local.mcp.".length);
       for (const candidate of [
@@ -5955,7 +5971,7 @@ export class WorkspaceService {
           pluginId,
           kind: found.category === "skill" ? "skill" : found.category === "mcp" ? "mcp" : "plugin",
           path: targetFile,
-          editable: found.source === "local" && found.category === "skill" && !found.skillReadOnly,
+          editable: false,
           sourceText: text,
         };
       }
@@ -5975,7 +5991,7 @@ export class WorkspaceService {
           pluginId,
           kind: "skill",
           path: candidateSkill,
-          editable: found.source === "local" && !found.skillReadOnly,
+          editable: false,
           sourceText: fs.readFileSync(candidateSkill, "utf8").slice(0, 65_536),
         };
       }
@@ -6001,72 +6017,38 @@ export class WorkspaceService {
     };
   }
 
-  saveCustomSkill(input: {
-    readonly name: string;
-    readonly description: string;
-    readonly slash?: string;
-    readonly body: string;
-    readonly scope?: "global" | "workspace";
-    readonly cwd?: string;
-  }): PluginCatalogItem {
-    const cleanName = input.name.trim().replace(/^["']|["']$/g, "");
-    if (!cleanName) {
-      throw new Error("Skill name is required.");
-    }
-    const slug = cleanName.toLowerCase().replace(/[^a-z0-9._-]/g, "-").replace(/^-+|-+$/g, "");
-    if (!slug || slug === "." || slug === "..") {
-      throw new Error("Skill name must contain alphanumeric characters.");
-    }
-    const cleanDesc = input.description.trim() || `Procedural skill (${cleanName})`;
-    const cleanSlash = input.slash?.trim().replace(/^\/+/, "");
-    const activeRoot = path.resolve(
-      input.cwd && input.cwd !== "." ? input.cwd : (this.projects[0]?.path ?? process.cwd()),
-    );
+  saveCustomSkill(input: SkillSave): PluginCatalogItem {
     const isWorkspace = input.scope === "workspace";
-    const destDir = isWorkspace
-      ? path.join(activeRoot, ".zenshi", "skills", slug)
-      : path.join(this.extensionsDir, "skills", slug);
-    const skillMdPath = path.join(destDir, "SKILL.md");
-    if ([path.dirname(path.dirname(destDir)), path.dirname(destDir), destDir, skillMdPath].some((entry) =>
-      fs.lstatSync(entry, { throwIfNoEntry: false })?.isSymbolicLink())) {
-      throw new Error("Linked skills are read-only.");
+    if (isWorkspace && (!input.cwd || !path.isAbsolute(input.cwd) || !fs.lstatSync(input.cwd).isDirectory())) {
+      throw new Error("Select a project before saving a project skill.");
     }
-    fs.mkdirSync(destDir, { recursive: true });
+    const activeRoot = path.resolve(input.cwd ?? this.projects[0]?.path ?? process.cwd());
+    const catalog = this.listPlugins(activeRoot);
+    if (input.edit !== undefined) {
+      const current = catalog.find((item) => item.id === input.edit?.id);
+      if (!current) throw new Error("Skill no longer available. Reopen it before saving.");
+      const original = readEditableSkill(current, activeRoot, this.extensionsDir);
+      const saved = writeSkillSource(input, current, original);
+      if (this.customLocalPlugins.some((item) => item.id === current.id)) {
+        this.customLocalPlugins = this.customLocalPlugins.map((item) => item.id === current.id ? saved : item);
+        writeJsonAtomic(this.customPluginsFile, this.customLocalPlugins);
+      }
+      return saved;
+    }
 
-    const trimmedBody = input.body.trim();
-    const fullDoc = trimmedBody.startsWith("---\n") || trimmedBody.startsWith("---\r\n")
-      ? `${trimmedBody}\n`
-      : [
-          "---",
-          `name: ${slug}`,
-          `description: ${cleanDesc.replace(/\r?\n/g, " ")}`,
-          "invoke: auto",
-          ...(cleanSlash ? [`command: /${cleanSlash}`] : []),
-          "---",
-          "",
-          trimmedBody || `# ${cleanName}\n`,
-          "",
-        ].join("\n");
-
-    const tmp = `${skillMdPath}.${process.pid}.tmp`;
-    fs.writeFileSync(tmp, fullDoc, "utf8");
-    fs.renameSync(tmp, skillMdPath);
-
+    const slug = newSkillSlug(input.name);
     const id = isWorkspace ? `local.skill.workspace.${slug}` : `local.skill.${slug}`;
-    const item: PluginCatalogItem = {
-      id,
-      name: slug,
-      version: "0.1.0",
-      description: cleanDesc,
-      category: "skill",
-      hasAuxPanel: true,
-      author: isWorkspace ? "workspace" : "local",
-      installed: true,
-      enabled: true,
-      verifiedSignature: false,
-      source: "local",
-      path: skillMdPath,
-    };
+    const root = isWorkspace ? path.join(activeRoot, ".zenshi") : this.extensionsDir;
+    if (catalog.some((entry) => entry.id === id || (entry.category === "skill" && entry.source === "local" &&
+        !entry.skillReadOnly && entry.name === slug && entry.id.startsWith("local.skill.workspace.") === isWorkspace))) {
+      throw new Error("A skill with this name already exists. Open it to edit it.");
+    }
+    const item = writeSkillSource(input, {
+      id, name: slug, version: "0.1.0", description: input.description,
+      category: "skill", hasAuxPanel: true, author: isWorkspace ? "workspace" : "local",
+      installed: true, enabled: true, verifiedSignature: false, source: "local",
+      path: path.join(root, "skills", slug, "SKILL.md"),
+    });
 
     if (!isWorkspace) {
       this.customLocalPlugins = [item, ...this.customLocalPlugins.filter((p) => p.id !== id)];

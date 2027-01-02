@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -81,7 +82,8 @@ it("cancels pending and active work without starting another request or reportin
     await handle.dispose();
     expect(calls).toBe(1);
     expect([...statuses.values()]).toEqual(["error", "error"]);
-    const board = await fsp.readFile(path.join(cwd, ".zenshi", "swarm", "board.jsonl"), "utf8");
+    const scope = createHash("sha256").update("test").digest("hex");
+    const board = await fsp.readFile(path.join(cwd, ".zenshi", "swarm", "sessions", scope, "board.jsonl"), "utf8");
     expect(board).not.toMatch(/\[done\]|\[stall\]|second/);
   } finally {
     release();

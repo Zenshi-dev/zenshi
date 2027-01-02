@@ -1,3 +1,4 @@
+import { closeSync, constants, fdatasyncSync, openSync, writeFileSync } from "node:fs";
 import { type FileHandle, mkdir, open, readdir, readFile, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import {
@@ -21,7 +22,7 @@ import {
   validateSessionEntry,
   validateSessionHeader,
 } from "./schema.js";
-import { type BranchInfo, SessionTree, type SessionTreeNode } from "./tree.js";
+import { ACTIVE_LEAF_RECORD, type BranchInfo, SessionTree, type SessionTreeNode } from "./tree.js";
 
 /**
  * Structured warning emitted when crash recovery quarantines or skips corrupt JSONL data.
@@ -155,6 +156,7 @@ export class SessionStore {
   readonly #recoveryWarnings: SessionRecoveryWarning[];
   #needsLeadingNewline: boolean;
   #writeChain: Promise<void> = Promise.resolve();
+  #pendingAppends = 0;
   #activeHandle: FileHandle | null = null;
   #pendingDatasync = false;
   #idleReleaseTimer: ReturnType<typeof setTimeout> | null = null;
@@ -474,9 +476,28 @@ export class SessionStore {
   }
 
   /**
-   * Moves the active leaf pointer to any historical entry without mutating sibling branches.
+   * Persist an explicit selection before acknowledging the synchronous fork. The next
+   * ordinary append advances the cursor naturally, including after a fork to root.
    */
   forkAt(entryId: string | null): string | null {
+    // Read-only callers may still browse the tree privately.
+    if (this.#filePath === null || this.#readOnly) return this.#tree.forkAt(entryId);
+    if (this.#pendingAppends) {
+      throw new SessionError("SESSION_BUSY", "Wait for pending session writes before forking.");
+    }
+    if (entryId === this.getLeafId()) return entryId;
+    const selection = this.#tree.prepareEntry({
+      kind: "custom", customType: ACTIVE_LEAF_RECORD, parentId: entryId, data: {},
+    });
+    // Never recreate a missing journal with only a cursor and no header.
+    const fd = openSync(this.#filePath, constants.O_WRONLY | constants.O_APPEND);
+    try {
+      writeFileSync(fd, encodeJsonLine(selection, this.#needsLeadingNewline));
+      this.#needsLeadingNewline = false;
+      if (this.#fsync) fdatasyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
     return this.#tree.forkAt(entryId);
   }
 
@@ -519,6 +540,7 @@ export class SessionStore {
       );
     }
 
+    this.#pendingAppends++;
     const resultPromise = this.#writeChain.then(async (): Promise<SessionEntry> => {
       const prepared = this.#tree.prepareEntry(input);
 
@@ -546,7 +568,7 @@ export class SessionStore {
       }
 
       return this.#tree.commitPreparedEntry(prepared);
-    });
+    }).finally(() => { this.#pendingAppends--; });
 
     // Keep the queue alive even if a single append rejects due to validation/IO error.
     this.#writeChain = resultPromise.then(

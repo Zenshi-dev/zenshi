@@ -1403,7 +1403,7 @@ export interface WorkspaceGitStatus {
 // Swarm Overview, Subagents, Background Tasks & Terminals
 // ---------------------------------------------------------------------------
 
-export type SwarmMemberState = "working" | "waiting" | "stopped" | "killed";
+export type SwarmMemberState = "working" | "waiting" | "frozen" | "stopped" | "killed";
 export type SwarmWorkspaceMode = "inherit" | "share" | "branch";
 
 export interface SwarmMemberModelUpdate {
@@ -1489,7 +1489,7 @@ export interface SwarmBoardPage {
 
 export interface SwarmOverviewSnapshot {
   readonly active: boolean;
-  /** Present only for an attached, controllable runtime. */
+  /** True for paused runtimes and saved snapshots awaiting an explicit start. */
   readonly paused?: boolean;
   readonly pendingCount?: number;
   readonly boardTotal?: number;
@@ -1592,6 +1592,8 @@ export interface BackgroundTaskItem {
   readonly exitCode?: number;
   readonly logLines: readonly string[];
   readonly source: "command" | "scheduler";
+  /** Engine owner for command controls in the shared task list. */
+  readonly sessionId?: string;
   readonly scheduledTaskId?: string;
 }
 
@@ -1618,6 +1620,7 @@ export interface TerminalSessionInfo {
   readonly cwd: string;
   readonly status: "running" | "exited";
   readonly exitCode?: number;
+  readonly signal?: string;
   readonly cols: number;
   readonly rows: number;
   readonly createdAt: number;
@@ -1627,6 +1630,8 @@ export interface TerminalChunkEvent {
   readonly terminalId: string;
   readonly stream: "stdout" | "stderr" | "system";
   readonly data: string;
+  /** End position in the session's UTF-16 output, including discarded scrollback. */
+  readonly offset?: number;
   readonly timestamp: number;
 }
 
@@ -1645,7 +1650,7 @@ export interface ScheduledTaskItem {
   readonly status: "active" | "paused" | "completed" | "failed";
   readonly lastRunAt?: number;
   readonly nextRunAt?: number;
-  readonly lastStatus?: "success" | "failed";
+  readonly lastStatus?: "success" | "failed" | "stopped";
   readonly runCount: number;
   readonly projectId?: string;
 }
@@ -1747,12 +1752,27 @@ export interface PluginCatalogItem {
   readonly installSource?: string;
 }
 
+export interface SkillEditTarget {
+  readonly id: string;
+  readonly path: string;
+  readonly scope: "global" | "workspace";
+  readonly cwd?: string;
+  readonly revision: string;
+}
+
 export interface ExtensionSourceSnapshot {
   readonly pluginId: string;
   readonly kind: "skill" | "mcp" | "plugin";
   readonly path?: string;
   readonly editable: boolean;
   readonly sourceText: string;
+  readonly skillEdit?: SkillEditTarget;
+  readonly skillFields?: {
+    readonly description: string;
+    readonly command: string;
+    readonly bodyOffset: number;
+    readonly sourceLength: number;
+  };
   readonly mcpServerName?: string;
   readonly mcpServerSpec?: Readonly<Record<string, unknown>>;
 }
@@ -2963,6 +2983,10 @@ export interface DesktopRpcMap {
     readonly params: { readonly sessionId: string };
     readonly result: SwarmOverviewSnapshot;
   };
+  "swarm.discard": {
+    readonly params: { readonly sessionId: string };
+    readonly result: SwarmOverviewSnapshot;
+  };
   "swarm.readBoard": {
     readonly params: SwarmBoardPageRequest & { readonly sessionId: string };
     readonly result: SwarmBoardPage;
@@ -3201,6 +3225,9 @@ export interface DesktopRpcMap {
   };
   "plugins.saveSkill": {
     readonly params: {
+      /** Without a snapshot this is an exclusive create, never an overwrite. */
+      readonly edit?: SkillEditTarget;
+      readonly format?: "body" | "source";
       readonly name: string;
       readonly description: string;
       readonly slash?: string;
@@ -3266,7 +3293,7 @@ export interface DesktopRpcMap {
   };
   "terminal.getScrollback": {
     readonly params: { readonly terminalId: string; readonly maxChars?: number };
-    readonly result: { readonly scrollback: string };
+    readonly result: { readonly scrollback: string; readonly offset?: number };
   };
   "terminal.write": {
     readonly params: { readonly terminalId: string; readonly data: string };

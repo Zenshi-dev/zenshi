@@ -17,6 +17,7 @@ export interface TurnCheckpointRecord {
   readonly index: number;
   readonly label: string;
   readonly createdAt: number;
+  readonly userEntryId?: string;
   readonly leafIdBefore: string | null;
   readonly files: Map<string, FileSnapshotEntry>;
 }
@@ -26,6 +27,7 @@ export interface CheckpointSummary {
   readonly index: number;
   readonly label: string;
   readonly createdAt: number;
+  readonly userEntryId?: string;
   readonly leafIdBefore: string | null;
   readonly files: readonly {
     readonly relativePath: string;
@@ -42,11 +44,14 @@ export interface RevertFilePreview {
 }
 
 export interface RollbackPreviewResult {
+  readonly unavailable?: boolean;
   readonly checkpointId: string | null;
   readonly files: readonly RevertFilePreview[];
 }
 
 export interface RollbackQueryOptions {
+  /** Exact committed user entry. An optional checkpoint ID must agree with this boundary. */
+  readonly userEntryId?: string;
   readonly count?: number;
   readonly checkpointId?: string;
   readonly sinceTimestamp?: number;
@@ -161,16 +166,18 @@ export class FileCheckpointManager {
   private readonly cwd: string;
   private readonly checkpoints: TurnCheckpointRecord[] = [];
   private activeCheckpoint: TurnCheckpointRecord | null = null;
+  // Empty turns are valid undo boundaries but must not consume file snapshot slots.
+  private readonly turns = new Map<string, { index: number; leafIdBefore: string | null }>();
   private seq = 0;
 
-  constructor(cwd: string) {
+  constructor(cwd: string, private readonly getBranchIds?: () => ReadonlySet<string>) {
     this.cwd = path.resolve(cwd);
   }
 
   /**
    * Open a new checkpoint turn window before running a user prompt.
    */
-  beginTurn(label: string, leafIdBefore: string | null): void {
+  beginTurn(label: string, leafIdBefore: string | null, userEntryId?: string): void {
     this.seq += 1;
     const cleanLabel = label.replace(/\s+/g, " ").trim().slice(0, 72) || `Turn ${this.seq}`;
     this.activeCheckpoint = {
@@ -178,6 +185,7 @@ export class FileCheckpointManager {
       index: this.seq,
       label: cleanLabel,
       createdAt: Date.now(),
+      ...(userEntryId ? { userEntryId } : {}),
       leafIdBefore,
       files: new Map(),
     };
@@ -189,18 +197,33 @@ export class FileCheckpointManager {
   commitTurn(): CheckpointSummary | null {
     const current = this.activeCheckpoint;
     this.activeCheckpoint = null;
-    if (!current || current.files.size === 0) {
-      return null;
+    if (!current) return null;
+    if (current.userEntryId) {
+      this.turns.set(current.userEntryId, { index: current.index, leafIdBefore: current.leafIdBefore });
     }
+    if (current.files.size === 0) return null;
     this.checkpoints.push(current);
     if (this.checkpoints.length > MAX_CHECKPOINTS_PER_SESSION) {
-      this.checkpoints.splice(0, this.checkpoints.length - MAX_CHECKPOINTS_PER_SESSION);
+      const expired = this.checkpoints.shift()!;
+      // Do not silently restore a partial range after losing its first snapshot.
+      for (const [id, turn] of this.turns) {
+        if (turn.index > expired.index) break;
+        this.turns.delete(id);
+      }
     }
     return this.toSummary(current);
   }
 
+  private onBranch(ids: ReadonlySet<string> | undefined): TurnCheckpointRecord[] {
+    return this.checkpoints.filter((cp) => !ids || !cp.userEntryId || ids.has(cp.userEntryId));
+  }
+
   listCheckpoints(): readonly CheckpointSummary[] {
-    return this.checkpoints.map((cp) => this.toSummary(cp));
+    return this.onBranch(this.getBranchIds?.()).map((cp) => this.toSummary(cp));
+  }
+
+  hasTurn(userEntryId: string): boolean {
+    return this.turns.has(userEntryId);
   }
 
   private ensureActiveSlot(): TurnCheckpointRecord {
@@ -298,37 +321,47 @@ export class FileCheckpointManager {
     };
   }
 
-  private resolveStartIndex(options: RollbackQueryOptions): number {
-    if (this.checkpoints.length === 0) return -1;
+  /** Undefined means unavailable. An empty array is a known turn with no file changes. */
+  private resolveRange(options: RollbackQueryOptions): TurnCheckpointRecord[] | undefined {
+    const branch = this.getBranchIds?.();
+    const active = this.onBranch(branch);
+    if (options.userEntryId !== undefined) {
+      const turn = this.turns.get(options.userEntryId);
+      if (!turn || (branch && !branch.has(options.userEntryId))) return undefined;
+      const range = active.filter((cp) => cp.index >= turn.index);
+      if (options.checkpointId !== undefined && options.checkpointId !== range[0]?.id) return undefined;
+      return range;
+    }
+    if (!active.length) return undefined;
     if (options.checkpointId) {
-      return this.checkpoints.findIndex(
-        (c) => c.id === options.checkpointId || String(c.index) === options.checkpointId,
-      );
+      const index = active.findIndex((c) => c.id === options.checkpointId || String(c.index) === options.checkpointId);
+      return index < 0 ? undefined : active.slice(index);
     }
-    if (options.leafIdBefore !== undefined && options.leafIdBefore !== null) {
-      const byLeaf = this.checkpoints.findIndex((c) => c.leafIdBefore === options.leafIdBefore);
-      if (byLeaf !== -1) return byLeaf;
+    // Compatibility for clients without a user entry. Never choose the first sibling.
+    const since = options.sinceTimestamp;
+    if (options.leafIdBefore !== undefined) {
+      const index = active.findLastIndex((c) => c.leafIdBefore === options.leafIdBefore &&
+        (since === undefined || c.createdAt >= since));
+      if (index >= 0) return active.slice(index);
+      if (since === undefined) return undefined;
     }
-    if (typeof options.sinceTimestamp === "number" && Number.isFinite(options.sinceTimestamp)) {
-      const threshold = options.sinceTimestamp - 1500;
-      const byTime = this.checkpoints.findIndex((c) => c.createdAt >= threshold);
-      if (byTime !== -1) return byTime;
-      return -1;
+    if (since !== undefined) {
+      const index = active.findIndex((c) => c.createdAt >= since);
+      return index < 0 ? undefined : active.slice(index);
     }
     const steps = Math.max(1, Math.floor(options.count ?? 1));
-    return Math.max(0, this.checkpoints.length - steps);
+    return active.slice(-steps);
   }
 
   /**
    * Preview what workspace file changes will occur if we roll back to the given checkpoint/timestamp.
    */
   previewRollback(options: RollbackQueryOptions = {}): RollbackPreviewResult {
-    const startIdx = this.resolveStartIndex(options);
-    if (startIdx === -1) {
-      return { checkpointId: null, files: [] };
+    const slice = this.resolveRange(options);
+    if (!slice) {
+      return { checkpointId: null, files: [], ...(options.userEntryId !== undefined ? { unavailable: true } : {}) };
     }
 
-    const slice = this.checkpoints.slice(startIdx);
     const baselineByPath = new Map<string, FileSnapshotEntry>();
     for (const cp of slice) {
       for (const [absPath, snap] of cp.files.entries()) {
@@ -412,8 +445,8 @@ export class FileCheckpointManager {
    * last write are left untouched unless `forceAll: true` (`--all`) is passed.
    */
   rollback(options: RollbackQueryOptions = {}): RollbackResult {
-    const startIdx = this.resolveStartIndex(options);
-    if (startIdx === -1) {
+    const slice = this.resolveRange(options);
+    if (!slice) {
       return {
         ok: false,
         restoredFiles: [],
@@ -424,8 +457,8 @@ export class FileCheckpointManager {
       };
     }
 
-    const slice = this.checkpoints.slice(startIdx);
-    const targetLeafId = slice[0]?.leafIdBefore ?? null;
+    const targetLeafId = options.userEntryId !== undefined
+      ? this.turns.get(options.userEntryId)!.leafIdBefore : slice[0]?.leafIdBefore ?? null;
 
     // For each file across the rewound range, the earliest snapshot in `slice` holds the true baseline,
     // while the latest snapshot in `slice` holds the final `postAgentHash` left by the agent.
@@ -476,14 +509,22 @@ export class FileCheckpointManager {
       }
     }
 
-    this.checkpoints.splice(startIdx);
+    // A forced restore only skips files on I/O failure. Keep its snapshots for retry.
+    const failed = options.forceAll === true && skippedHandEditedFiles.length > 0;
+    if (!failed) {
+      // Sibling branches can be interleaved with the selected checkpoints.
+      const rewound = new Set(slice);
+      for (let i = this.checkpoints.length - 1; i >= 0; i--) {
+        if (rewound.has(this.checkpoints[i]!)) this.checkpoints.splice(i, 1);
+      }
+    }
 
     return {
-      ok: true,
+      ok: !failed,
       restoredFiles,
       deletedNewFiles,
       skippedHandEditedFiles,
-      checkpointsRewound: slice.length,
+      checkpointsRewound: failed ? 0 : slice.length,
       targetLeafId,
     };
   }
@@ -494,6 +535,7 @@ export class FileCheckpointManager {
       index: cp.index,
       label: cp.label,
       createdAt: cp.createdAt,
+      ...(cp.userEntryId ? { userEntryId: cp.userEntryId } : {}),
       leafIdBefore: cp.leafIdBefore,
       files: [...cp.files.values()].map((f) => ({
         relativePath: f.relativePath,

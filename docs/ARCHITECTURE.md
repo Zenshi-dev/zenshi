@@ -53,7 +53,7 @@ flowchart TD
 | `@zenshi/bundle-sandbox` | Pluggable `ToolGuard` workspace realpath enforcement, command filtering & review approvals | Opt-in policy layer |
 | `@zenshi/bundle-scheduler` | 5-field cron parser, one-shot timers & persistent task scheduler | Opt-in automation |
 | `@zenshi/bundle-search` | `.gitignore`-aware and binary-safe glob & grep tools | Opt-in search layer |
-| `@zenshi/bundle-swarm` | Shared multi-agent coordination board & git worktree isolator | Opt-in multi-agent mode |
+| `@zenshi/bundle-swarm` | Shared multi-agent coordination board & [workspace backends](WORKSPACE-BACKENDS.md) | Opt-in multi-agent mode |
 | `@zenshi/bundle-ui-slop-linter` | Pure Node 20-rule static anti-slop UI linter, W3C DTCG `tokens.json` validator & WCAG 2.2 checker | Design/UI verification gate |
 | `@zenshi/bundle-ui-playwright-audit` | 3-viewport (`320`, `768`, `1440`) runtime DOM probes & Blind Two-Pass Critique packager (`playwright` optional peer) | Opt-in runtime UI audit |
 

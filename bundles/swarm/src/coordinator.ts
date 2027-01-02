@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import path from "node:path";
 import {
   SwarmBoard,
@@ -17,10 +18,16 @@ import {
 import { StallMonitor, type StallMonitorOptions } from "./monitor.js";
 import { PlanStateStore, type PlanGoal, type SwarmPlanState } from "./plan-state.js";
 import {
+  loadRuntimeSnapshot, saveRuntimeSnapshot,
+  type Assignment, type SavedWorker, type SwarmRuntimeSnapshot,
+} from "./snapshot.js";
+import {
+  DEFAULT_BRANCH_PREFIX,
   GitWorktreeIsolator,
   type CleanupWorkspaceOptions,
   type CleanupWorkspaceResult,
   type ProvisionedWorkspace,
+  type WorkspaceBackend,
 } from "./worktree.js";
 
 const RATE_LIMIT_ERROR_RE =
@@ -113,12 +120,13 @@ export interface SwarmRuntimeOptions {
   readonly getMainModel?: () => string;
   readonly availableModels?: readonly string[];
   readonly branchPrefix?: string;
+  readonly workspaceBackend?: WorkspaceBackend;
   readonly workerExecutor?: WorkerExecutor;
   /** Maximum concurrently executing swarm workers (default: 0 / unlimited). */
   readonly maxConcurrentWorkers?: number;
-  /** Optional callback fired immediately when a worker is enqueued in `"waiting"` state before acquiring a slot. */
+  /** Fired on enqueue and when a waiting worker inherits an earlier group brief. */
   readonly onWorkerEnqueued?: (record: SwarmMemberRecord) => void;
-  readonly onWorkerRetired?: (name: string) => void;
+  readonly onWorkerRetired?: (name: string, reason: "kill" | "dispose") => void;
   readonly onWorkerSkipped?: (name: string) => void;
   readonly onStateChange?: () => void;
   readonly boardPollIntervalMs?: number;
@@ -145,16 +153,9 @@ export interface KillMemberOptions extends CleanupWorkspaceOptions {
   readonly caller?: string;
 }
 
-interface Assignment {
-  readonly target: string;
-  readonly brief: string;
-  readonly caller: string;
-  readonly candidates: readonly string[];
-  readonly continuation?: boolean;
-}
-
 export interface SwarmWorkStatus {
   readonly active: readonly string[];
+  readonly frozen: readonly string[];
   readonly idle: readonly string[];
   readonly blocked: readonly string[];
   readonly pending: readonly { readonly target: string; readonly brief: string }[];
@@ -182,6 +183,8 @@ interface RunningWorkerHandle {
   readonly started: boolean;
   readonly reserved: boolean;
   readonly brief: string;
+  readonly waitingAssignment?: Assignment;
+  reassign(task: Assignment): void;
   readonly controller: AbortController;
   readonly completion: Promise<void>;
 }
@@ -231,8 +234,11 @@ export class SwarmRuntime {
   private readonly executors = new Map<string, WorkerExecutor>();
   private readonly blockedWorkers = new Set<string>();
   private readonly pending: Assignment[] = [];
+  private readonly frozen = new Map<string, SavedWorker>();
+  private readonly reservations = new Map<string, SavedWorker>();
+  private nextAssignmentOrder = 0;
   private readonly seenAssignments = new Set<string>();
-  private readonly onWorkerRetired?: (name: string) => void;
+  private readonly onWorkerRetired?: (name: string, reason: "kill" | "dispose") => void;
   private readonly onWorkerSkipped?: (name: string) => void;
   private disposed = false;
   private generation = 0;
@@ -242,6 +248,7 @@ export class SwarmRuntime {
   private pauseTransition: Promise<readonly SwarmMemberRecord[]> = Promise.resolve([]);
   private monitor: StallMonitor | undefined;
   private initialized = false;
+  private initializing?: Promise<void>;
 
   public constructor(options: SwarmRuntimeOptions) {
     this.repoRoot = path.resolve(options.repoRoot);
@@ -266,19 +273,28 @@ export class SwarmRuntime {
     });
     this.roster = new MemberRosterStore(path.join(this.stateDir, "members.json"));
     this.plan = new PlanStateStore(path.join(this.stateDir, "plan.json"));
+    const scope = this.sessionId ? createHash("sha256").update(this.sessionId).digest("hex") : undefined;
     this.worktrees = new GitWorktreeIsolator({
       repoRoot: this.repoRoot,
-      branchPrefix: options.branchPrefix,
+      backend: options.workspaceBackend,
+      branchPrefix: scope ? `${options.branchPrefix ?? DEFAULT_BRANCH_PREFIX}/${scope}` : options.branchPrefix,
+      ...(scope ? {
+        worktreesDir: path.join(this.repoRoot, ".zenshi", "worktrees", scope),
+        branchesDir: path.join(this.repoRoot, ".zenshi", "branches", scope),
+      } : {}),
     });
   }
 
   public async init(title?: string, initialGoal?: PlanGoal): Promise<void> {
-    if (this.initialized) {
-      return;
-    }
-    await this.board.init();
-    await this.roster.init(title, this.sessionId);
+    if (this.initialized) return;
+    this.initializing ??= this.initialize(title, initialGoal).finally(() => { this.initializing = undefined; });
+    return this.initializing;
+  }
+
+  private async initialize(title?: string, initialGoal?: PlanGoal): Promise<void> {
+    const roster = await this.roster.init(title, this.sessionId);
     await this.plan.init(initialGoal, this.sessionId);
+    await this.board.init();
 
     const existingCoordinator = await this.roster.getMember("coordinator");
     if (!existingCoordinator) {
@@ -302,15 +318,77 @@ export class SwarmRuntime {
           modelSource: "default",
         });
       }
-      // Reconcile any orphaned "working" members persisted from a previous dead process.
-      const members = await this.roster.listMembers();
-      for (const m of members) {
-        if (m.state === "working" && !this.runningWorkers.has(m.name)) {
-          await this.roster.updateState(m.name, "waiting").catch(() => undefined);
-        }
+    }
+    const members = Object.values(roster.members);
+    if (this.sessionId) {
+      const saved = await loadRuntimeSnapshot(this.stateDir, this.sessionId, members);
+      this.paused ||= saved.paused;
+      for (const name of saved.pausedWorkers) this.pausedWorkers.add(name);
+      for (const name of saved.blocked) this.blockedWorkers.add(name);
+      for (const run of saved.frozen) this.frozen.set(run.name, run);
+      for (const run of saved.reservations) this.reservations.set(run.name, run);
+      for (const key of saved.seenAssignments) this.seenAssignments.add(key);
+      this.pending.push(...saved.pending);
+      this.nextAssignmentOrder = saved.nextAssignmentOrder;
+    }
+    for (const member of members) {
+      if (member.state === "killed") continue;
+      if (this.sessionId && member.name !== "coordinator") {
+        validateWorkerName(member.name);
+        if (this.defaultExecutor) this.executors.set(member.name, this.defaultExecutor);
+        const handle = this.restoredWorkspace(member);
+        if (handle) this.workspaces.set(member.name, handle);
+      }
+      const frozen = this.frozen.get(member.name);
+      if (frozen && (member.state !== "frozen" || member.brief !== frozen.brief)) {
+        await this.roster.updateState(member.name, "frozen", { brief: frozen.brief, waitSince: null });
+      } else if (!frozen && (member.state === "working" || member.state === "frozen")) {
+        await this.roster.updateState(member.name, "waiting", { waitSince: null });
       }
     }
     this.initialized = true;
+    await this.persistDispatch();
+  }
+
+  private restoredWorkspace(member: SwarmMemberRecord): ProvisionedWorkspace | undefined {
+    if (member.workspaceMode === "inherit" || !member.workspacePath) return undefined;
+    const dir = member.workspaceMode === "share" ? this.worktrees.worktreesDir : this.worktrees.branchesDir;
+    if (path.relative(path.join(dir, member.name), member.workspacePath) ||
+        member.branchName !== `${this.worktrees.branchPrefix}/${member.name}`) return undefined;
+    return {
+      name: member.name, mode: member.workspaceMode, repoRoot: this.repoRoot,
+      workspacePath: member.workspacePath, branchName: member.branchName,
+      includedFiles: [], rejectedIncludePatterns: [],
+    };
+  }
+
+  private dispatchSnapshot(sessionId: string): SwarmRuntimeSnapshot {
+    const frozen = [...this.frozen.values()];
+    const reservations = [...this.reservations.values()];
+    for (const [name, worker] of this.runningWorkers) {
+      if (worker.controller.signal.aborted || this.reservations.has(name)) continue;
+      if (worker.started) frozen.push({ name, brief: worker.brief });
+      else reservations.push({ name, brief: worker.brief, assignment: worker.waitingAssignment });
+    }
+    return {
+      schemaVersion: 1, sessionId, paused: this.paused,
+      pausedWorkers: [...this.pausedWorkers], blocked: [...this.blockedWorkers], frozen, reservations,
+      pending: [...this.pending], pendingCount: reservations.length + this.pending.length,
+      seenAssignments: [...this.seenAssignments], nextAssignmentOrder: this.nextAssignmentOrder,
+    };
+  }
+
+  private async persistDispatch(): Promise<void> {
+    if (this.sessionId && this.initialized && !this.disposed) {
+      await saveRuntimeSnapshot(this.stateDir, this.dispatchSnapshot(this.sessionId));
+    }
+  }
+
+  /** Flush the current dispatch revision without pausing or signalling any worker. */
+  public async captureSnapshot(): Promise<void> {
+    await this.init();
+    if (this.disposed || !this.sessionId) throw new Error("No active session-owned swarm.");
+    await this.persistDispatch();
   }
 
   public async getCoordinatorModel(): Promise<{ model: string; reasoningEffort?: SwarmReasoningEffort } | undefined> {
@@ -596,6 +674,7 @@ export class SwarmRuntime {
       created.push(record);
     }
 
+    await this.persistDispatch();
     return created;
   }
 
@@ -608,7 +687,7 @@ export class SwarmRuntime {
   }
 
   public getPendingCount(): number {
-    let count = this.pending.length;
+    let count = this.pending.length + this.reservations.size;
     for (const worker of this.runningWorkers.values()) {
       if (this.isPending(worker) && !worker.controller.signal.aborted) count++;
     }
@@ -620,11 +699,13 @@ export class SwarmRuntime {
     const parked = handles.filter(([, worker]) => this.isPending(worker));
     return {
       active: handles.filter(([, worker]) => !this.isPending(worker)).map(([name]) => name),
+      frozen: [...this.frozen.keys()],
       idle: [...this.executors.keys()].filter((name) =>
         !this.runningWorkers.has(name) && !this.blockedWorkers.has(name) && !this.paused,
       ),
       blocked: [...this.blockedWorkers],
       pending: [
+        ...[...this.reservations.values()].map(({ name, brief }) => ({ target: name, brief })),
         ...parked.map(([target, worker]) => ({ target, brief: worker.brief })),
         ...this.pending.map(({ target, brief }) => ({ target, brief })),
       ],
@@ -652,19 +733,28 @@ export class SwarmRuntime {
       throw new Error(`Worker "${caller}" may only assign its own helpers.`);
     }
     const candidates = eligible.map((m) => m.name);
+    const reservations = new Set<string>();
+    for (const { assignment } of this.reservations.values()) {
+      if (assignment?.candidates.some((name) => candidates.includes(name))) reservations.add(assignment.brief);
+    }
+    for (const worker of this.runningWorkers.values()) {
+      const task = worker.waitingAssignment;
+      if (task?.candidates.some((name) => candidates.includes(name))) reservations.add(task.brief);
+    }
     let accepted = 0;
     for (const raw of briefs) {
       const brief = raw.trim();
       const key = this.assignmentKey(target, brief);
-      if (this.seenAssignments.has(key)) continue;
+      if (this.seenAssignments.has(key) || reservations.has(brief)) continue;
       if (this.pending.some((task) => task.brief === brief &&
           task.candidates.some((name) => candidates.includes(name)))) continue;
       this.seenAssignments.add(key);
-      this.pending.push({ target, brief, caller, candidates, continuation });
+      this.pending.push({ order: this.nextAssignmentOrder++, target, brief, caller, candidates, continuation });
       accepted++;
     }
     if (accepted) {
       for (const member of eligible) this.dispatchNext(member);
+      await this.persistDispatch();
       this.onStateChange?.();
     }
     return { accepted, duplicates: briefs.length - accepted, work: this.getWorkStatus() };
@@ -673,7 +763,8 @@ export class SwarmRuntime {
   private dispatchNext(record: SwarmMemberRecord): void {
     const executor = this.executors.get(record.name);
     if (!executor || this.paused || this.disposed || this.runningWorkers.has(record.name) ||
-        record.state === "killed" || record.state === "stopped") return;
+        record.state === "killed" || record.state === "stopped" || this.frozen.has(record.name) ||
+        this.reservations.has(record.name)) return;
     const blocked = this.blockedWorkers.has(record.name);
     const index = this.pending.findIndex((task) =>
       (!blocked || task.continuation) && task.candidates.includes(record.name),
@@ -682,9 +773,30 @@ export class SwarmRuntime {
     const [task] = this.pending.splice(index, 1);
     if (!task) return;
     this.blockedWorkers.delete(record.name);
-    this.seenAssignments.add(this.assignmentKey(record.name, task.brief));
     if (record.group) this.seenAssignments.add(this.assignmentKey(record.group, task.brief));
     this.launchWorker(record, task.brief, executor, task);
+  }
+
+  private returnAssignment(task: Assignment): void {
+    // Later group tasks may already be waiting for slots. Keep those workers'
+    // positions, shifting their briefs forward before restoring the last task.
+    for (const [name, worker] of this.reservations) {
+      const later = worker.assignment;
+      if (!later || later.target !== task.target || later.order <= task.order ||
+          !this.executors.has(name) || !task.candidates.includes(name)) continue;
+      this.reservations.set(name, { name, brief: task.brief, assignment: task });
+      task = later;
+    }
+    for (const [name, worker] of this.runningWorkers) {
+      const later = worker.waitingAssignment;
+      if (!later || later.target !== task.target || later.order <= task.order ||
+          !this.executors.has(name) || !task.candidates.includes(name)) continue;
+      worker.reassign(task);
+      if (worker.controller.signal.aborted) return; // Dispatch was discarded during notification.
+      task = later;
+    }
+    const index = this.pending.findIndex((other) => other.order > task.order);
+    this.pending.splice(index < 0 ? this.pending.length : index, 0, task);
   }
 
   private launchWorker(
@@ -696,12 +808,12 @@ export class SwarmRuntime {
     const generation = this.generation;
     const controller = new AbortController();
     let stalled = false;
+    let workspace = this.workspaces.get(record.name);
     const ctx: WorkerContext = {
       name: record.name,
-      brief,
+      get brief() { return brief; },
       workspaceMode: record.workspaceMode,
-      workspacePath: record.workspacePath,
-      ...(record.branchName !== undefined ? { branchName: record.branchName } : {}),
+      workspacePath: this.repoRoot,
       ...(record.group !== undefined ? { group: record.group } : {}),
       board: this.board,
       roster: this.roster,
@@ -761,11 +873,12 @@ export class SwarmRuntime {
     };
 
     let started = false;
+    let committed = !assignment;
     const completion = (async () => {
       let acquired = false;
       let hitError = false;
       let hitRateLimit = false;
-      let postedBrief = !assignment;
+      let provisionFailed = false;
       try {
         for (;;) {
           acquired = await acquireWorkerSlot();
@@ -774,9 +887,26 @@ export class SwarmRuntime {
           if (!latest || latest.state === "killed" || controller.signal.aborted) return;
           const latestKey = this.resolveMemberModel(latest);
           if (modelKey === latestKey && !this.paused) {
-            if (assignment && !postedBrief) {
+            // A fork has no ownership over the source checkout. Allocate its own
+            // only when an explicit dispatch reaches the front of the queue.
+            if (record.workspaceMode !== "inherit" && !workspace) {
+              try {
+                workspace = await this.worktrees.provision({ name: record.name, mode: record.workspaceMode });
+                this.workspaces.set(record.name, workspace);
+                await this.roster.updateState(record.name, latest.state, {
+                  workspacePath: workspace.workspacePath, branchName: workspace.branchName,
+                });
+              } catch (err) {
+                provisionFailed = true;
+                throw err;
+              }
+              if (controller.signal.aborted) return;
+            }
+            if (!this.paused && assignment && !committed) {
+              // Once the board write begins the brief belongs to this worker.
+              committed = true;
+              this.seenAssignments.add(this.assignmentKey(record.name, brief));
               await this.board.append({ agent: assignment.caller, text: `@${record.name} ${brief}`, kind: "brief" });
-              postedBrief = true;
             }
             if (controller.signal.aborted) return;
             if (!this.paused) {
@@ -784,9 +914,14 @@ export class SwarmRuntime {
               if (controller.signal.aborted) return;
               if (!this.paused) {
                 started = true;
+                await this.persistDispatch();
                 this.onStateChange?.();
                 if (!controller.signal.aborted) {
-                  await executor({ ...ctx, model: this.resolveMemberModel(current), reasoningEffort: current.reasoningEffort });
+                  await executor({
+                    ...ctx, model: this.resolveMemberModel(current), reasoningEffort: current.reasoningEffort,
+                    workspacePath: workspace?.workspacePath ?? this.repoRoot,
+                    ...(workspace?.branchName ? { branchName: workspace.branchName } : {}),
+                  });
                 }
                 break;
               }
@@ -824,12 +959,18 @@ export class SwarmRuntime {
         ) {
           this.recordModelSuccess(modelKey);
         }
-        if (acquired) {
-          this.releaseSlot(modelKey);
-        }
+        if (acquired && !provisionFailed) this.releaseSlot(modelKey);
         const nextState = this.pausedWorkers.has(record.name) ? "stopped" : "waiting";
         const current = await this.roster.updateState(record.name, nextState, { waitSince: null }).catch(() => undefined);
         this.runningWorkers.delete(record.name);
+        if (provisionFailed) {
+          // Keep the original brief for a retry. Never fall back to the shared project.
+          if (!controller.signal.aborted) {
+            this.paused = true;
+            this.reservations.set(record.name, { name: record.name, brief, assignment });
+          }
+          if (acquired) this.releaseSlot(modelKey);
+        }
         if (!started) this.onWorkerSkipped?.(record.name);
         if (current && this.executors.has(record.name)) {
           if (generation === this.generation && !controller.signal.aborted && (hitError || stalled)) {
@@ -838,16 +979,27 @@ export class SwarmRuntime {
           if (generation === this.generation) this.dispatchNext(current);
         }
         if (!this.runningWorkers.size) this.board.notifyIdle();
+        await this.persistDispatch().catch(() => undefined);
         this.onStateChange?.();
       }
     })();
 
+    const notifyWaiting = () => this.onWorkerEnqueued?.({
+      ...record, model: this.resolveMemberModel(record), brief, state: "waiting",
+    });
     this.runningWorkers.set(record.name, {
-      controller, completion, brief,
+      controller, completion,
+      get brief() { return brief; },
+      get waitingAssignment() { return !committed && !controller.signal.aborted ? assignment : undefined; },
+      reassign: (task) => {
+        assignment = task;
+        brief = task.brief;
+        notifyWaiting();
+      },
       get started() { return started; },
       get reserved() { return reserved; },
     });
-    this.onWorkerEnqueued?.({ ...record, model: this.resolveMemberModel(record), brief, state: "waiting" });
+    notifyWaiting();
     this.onStateChange?.();
   }
 
@@ -1085,6 +1237,7 @@ export class SwarmRuntime {
       text: `Paused swarm (${updated.length} member(s))${suffix}.`,
       kind: "system",
     });
+    await this.persistDispatch();
     this.onStateChange?.();
     return updated;
   }
@@ -1103,14 +1256,18 @@ export class SwarmRuntime {
 
   private async finishResume(reason: string | undefined, caller: string) {
     const revision = this.pauseRevision;
+    await this.init();
     await this.pauseTransition;
     if (revision !== this.pauseRevision || !this.paused || this.disposed) return [];
     const members = await this.roster.listMembers();
+    if ((this.frozen.size || this.getPendingCount()) && !this.executors.size) {
+      throw new Error("A worker executor is required to resume this swarm.");
+    }
     const updated: SwarmMemberRecord[] = [];
     for (const member of members) {
       if (revision !== this.pauseRevision || !this.paused) return [];
       if (member.state === "killed" || member.name === "coordinator") continue;
-      if (!this.pausedWorkers.has(member.name)) {
+      if (!this.pausedWorkers.has(member.name) && !this.frozen.has(member.name)) {
         if (member.state === "waiting") updated.push(member);
         continue;
       }
@@ -1120,6 +1277,16 @@ export class SwarmRuntime {
     if (revision !== this.pauseRevision || !this.paused) return [];
     this.pausedWorkers.clear();
     this.paused = false;
+    for (const run of [...this.frozen.values(), ...this.reservations.values()]) {
+      if (revision !== this.pauseRevision || this.paused || this.disposed) return [];
+      const member = updated.find((m) => m.name === run.name);
+      const executor = this.executors.get(run.name);
+      if (!member || !executor) continue;
+      this.frozen.delete(run.name);
+      this.reservations.delete(run.name);
+      this.blockedWorkers.delete(run.name);
+      this.launchWorker(member, run.brief, executor, run.assignment);
+    }
     this.pumpWaitQueue();
     for (const member of updated) this.dispatchNext(member);
 
@@ -1129,6 +1296,7 @@ export class SwarmRuntime {
       text: `Resumed swarm (${updated.length} member(s))${suffix}.`,
       kind: "system",
     });
+    await this.persistDispatch();
     this.onStateChange?.();
     return updated;
   }
@@ -1185,13 +1353,13 @@ export class SwarmRuntime {
     await this.init();
     const caller = (options.caller ?? "coordinator").trim().toLowerCase();
     const isCoordinator = caller === "coordinator";
-    const exact = await this.roster.getMember(name);
+    const all = await this.roster.listMembers();
+    const exact = all.find((member) => member.name === name);
 
     let targets: SwarmMemberRecord[];
     if (exact) {
       targets = [exact];
     } else {
-      const all = await this.roster.listMembers();
       targets = all.filter(
         (m) =>
           m.state !== "killed" &&
@@ -1214,28 +1382,29 @@ export class SwarmRuntime {
     for (const member of targets) {
       this.executors.delete(member.name);
       this.blockedWorkers.delete(member.name);
+      this.pausedWorkers.delete(member.name);
+      this.frozen.delete(member.name);
     }
     for (let i = this.pending.length - 1; i >= 0; i--) {
       if (!this.pending[i]!.candidates.some((name) => this.executors.has(name))) this.pending.splice(i, 1);
     }
     const handles = targets.map((m) => this.runningWorkers.get(m.name));
-    for (const handle of handles) handle?.controller.abort();
+    for (const member of targets) {
+      const handle = this.runningWorkers.get(member.name);
+      const task = handle?.waitingAssignment ?? this.reservations.get(member.name)?.assignment;
+      this.reservations.delete(member.name);
+      handle?.controller.abort();
+      if (task && task.candidates.some((candidate) => this.executors.has(candidate))) {
+        this.returnAssignment(task);
+        for (const member of all) {
+          if (task.candidates.includes(member.name)) this.dispatchNext(member);
+        }
+      }
+    }
     await Promise.allSettled(handles.map((handle) => handle?.completion));
     let lastCleanup: CleanupWorkspaceResult | undefined;
     for (const member of targets) {
-      const handle =
-        this.workspaces.get(member.name) ??
-        (member.workspaceMode !== "inherit"
-          ? {
-              name: member.name,
-              mode: member.workspaceMode,
-              repoRoot: this.repoRoot,
-              workspacePath: member.workspacePath,
-              ...(member.branchName !== undefined ? { branchName: member.branchName } : {}),
-              includedFiles: [],
-              rejectedIncludePatterns: [],
-            }
-          : undefined);
+      const handle = this.workspaces.get(member.name) ?? this.restoredWorkspace(member);
 
       if (handle) {
         lastCleanup = await this.worktrees.cleanup(handle, options);
@@ -1243,9 +1412,10 @@ export class SwarmRuntime {
       }
 
       await this.roster.markKilled(member.name);
-      this.onWorkerRetired?.(member.name);
+      this.onWorkerRetired?.(member.name, "kill");
     }
-
+    await this.persistDispatch();
+    this.onStateChange?.();
     return lastCleanup;
   }
 
@@ -1344,25 +1514,46 @@ export class SwarmRuntime {
   }
 
   public cancelWorkers(): void {
+    void this.discardWorkers().catch(() => undefined);
+  }
+
+  public async discardPaused(): Promise<void> {
+    await this.init();
+    if (!this.paused || this.disposed) throw new Error("No paused swarm in this session.");
+    await this.discardWorkers();
+  }
+
+  private async discardWorkers(): Promise<void> {
     this.generation++;
     this.pauseRevision++;
     this.resuming = undefined;
     this.paused = false;
     this.pending.length = 0;
     this.seenAssignments.clear();
-    for (const worker of this.runningWorkers.values()) worker.controller.abort();
-    for (const name of this.pausedWorkers) {
-      if (!this.runningWorkers.has(name) && this.executors.has(name)) {
-        void this.roster.updateState(name, "waiting").then(() => this.onStateChange?.()).catch(() => undefined);
-      }
+    const writes: Promise<unknown>[] = [];
+    for (const worker of this.runningWorkers.values()) {
+      worker.controller.abort();
+      writes.push(worker.completion);
+    }
+    for (const name of new Set([...this.pausedWorkers, ...this.frozen.keys()])) {
+      if (!this.runningWorkers.has(name)) writes.push(this.roster.updateState(name, "waiting", { waitSince: null }));
     }
     this.pausedWorkers.clear();
+    this.frozen.clear();
+    this.reservations.clear();
+    writes.push(this.persistDispatch());
+    this.onStateChange?.();
+    await Promise.all(writes);
     this.onStateChange?.();
   }
 
   public async dispose(options: { readonly cleanupWorktrees?: boolean } = {}): Promise<void> {
+    if (this.disposed) return;
     this.disposed = true;
-    this.cancelWorkers();
+    const saved = this.initialized && this.sessionId ? this.dispatchSnapshot(this.sessionId) : undefined;
+    this.generation++;
+    this.pauseRevision++;
+    for (const worker of this.runningWorkers.values()) worker.controller.abort();
     this.stopMonitor();
     if (this.cooldownWakeTimer !== undefined) {
       clearTimeout(this.cooldownWakeTimer);
@@ -1372,11 +1563,21 @@ export class SwarmRuntime {
     await Promise.allSettled([...this.runningWorkers.values()].map((worker) => worker.completion));
     this.runningWorkers.clear();
 
-    const members = await this.roster.listMembers().catch(() => []);
+    // Closing a session preserves its work. Only an explicit discard clears it.
+    const members = this.initialized ? await this.roster.listMembers().catch(() => []) : [];
     for (const m of members) {
-      if (m.state === "working") {
+      const run = saved?.frozen.find((item) => item.name === m.name);
+      if (run && m.state !== "frozen") {
+        await this.roster.updateState(m.name, "frozen", { brief: run.brief, waitSince: null });
+      } else if (m.state === "working") {
         await this.roster.updateState(m.name, "waiting").catch(() => undefined);
       }
+    }
+    if (saved) {
+      for (const run of saved.frozen) this.frozen.set(run.name, run);
+      for (const run of saved.reservations) this.reservations.set(run.name, run);
+      this.paused = saved.paused || saved.frozen.length > 0 || saved.pendingCount > 0;
+      await saveRuntimeSnapshot(this.stateDir, { ...saved, paused: this.paused });
     }
     this.onStateChange?.();
 
@@ -1390,7 +1591,7 @@ export class SwarmRuntime {
       this.workspaces.clear();
     }
 
-    for (const name of this.executors.keys()) this.onWorkerRetired?.(name);
+    for (const name of this.executors.keys()) this.onWorkerRetired?.(name, "dispose");
     this.executors.clear();
     this.blockedWorkers.clear();
     this.board.dispose();

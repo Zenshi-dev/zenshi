@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -226,7 +227,8 @@ describe("Orchestration tools: Subagents, Swarm, AskQuestion & Background Tasks"
     });
     const finalText = (prompted["result"] as { finalText: string }).finalText;
     expect(finalText).toContain("Node.js 22");
-    expect(fs.existsSync(path.join(cwd, ".zenshi", "swarm", "board.jsonl"))).toBe(true);
+    const scope = createHash("sha256").update(sessionId).digest("hex");
+    expect(fs.existsSync(path.join(cwd, ".zenshi", "swarm", "sessions", scope, "board.jsonl"))).toBe(true);
 
     await rpc.stop();
   });

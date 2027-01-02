@@ -22,6 +22,18 @@ afterEach(async () => {
 });
 
 describe("#143 member model choices", () => {
+  it("#202 shows a frozen worker and an explicit local start action in both languages", () => {
+    const swarm = { active: false, paused: true, goal: "Review", updatedAt: 1, pendingCount: 2,
+      threads: [], screenshots: [], messages: [], members: [{ name: "review", role: "worker", state: "frozen" as const,
+        workspaceMode: "inherit" as const, model: "demo", lastSeenAt: 1, taskSummary: "Inspect" }] };
+    for (const mode of ["en-US", "zh-CN"] as const) {
+      const html = renderToStaticMarkup(<I18nProvider mode={mode}><SwarmTab swarm={swarm} onResumeSwarm={() => {}} /></I18nProvider>);
+      expect(html).toContain(mode === "zh-CN" ? "蜂群快照已冻结" : "Swarm snapshot frozen");
+      expect(html).toContain(mode === "zh-CN" ? "在此会话启动" : "Start in this chat");
+      expect(html).toContain(mode === "zh-CN" ? "2 项排队中" : "2 queued");
+    }
+  });
+
   it("preserves sparse updates in the preview client across refreshes", async () => {
     const client = createDesktopClient();
     try {

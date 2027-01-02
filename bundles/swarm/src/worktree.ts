@@ -1,9 +1,12 @@
 import { execFile } from "node:child_process";
+import { constants } from "node:fs";
 import fsp from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { removePathWithRetry, retryWindowsIo } from "./fs-utils.js";
 import type { WorkspaceMode } from "./members.js";
+import { reflinkWorkspaceBackend } from "./reflink-backend.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -20,6 +23,36 @@ export interface WorktreeIncludeResult {
   readonly rejectedPatterns: readonly string[];
 }
 
+export interface WorkspaceBackendRequest {
+  readonly source: "desktop" | "worker";
+  readonly mode: Exclude<WorkspaceMode, "inherit">;
+  readonly name: string;
+  readonly repoRoot: string;
+  readonly workspacePath: string;
+  readonly branchName: string;
+  readonly baseCommit: string;
+}
+
+export interface WorkspaceBackendResult extends WorktreeIncludeResult {
+  readonly dependencyDirectories?: readonly string[];
+}
+
+/** Trusted host code. Provision a persistent Git checkout at the supplied path. */
+export interface WorkspaceBackend {
+  readonly id: string;
+  supports(request: WorkspaceBackendRequest): boolean | Promise<boolean>;
+  provision(
+    request: WorkspaceBackendRequest,
+    provisionGit: (options?: { readonly cloneIncludes?: boolean }) => Promise<WorktreeIncludeResult>,
+  ): Promise<WorkspaceBackendResult>;
+}
+
+export const gitWorkspaceBackend: WorkspaceBackend = {
+  id: "git",
+  supports: () => true,
+  provision: (_request, provisionGit) => provisionGit(),
+};
+
 export interface ProvisionedWorkspace {
   readonly name: string;
   readonly mode: WorkspaceMode;
@@ -29,6 +62,8 @@ export interface ProvisionedWorkspace {
   readonly baseCommit?: string;
   readonly includedFiles: readonly string[];
   readonly rejectedIncludePatterns: readonly string[];
+  readonly backendId?: string;
+  readonly dependencyDirectories?: readonly string[];
 }
 
 export interface ProvisionWorkspaceOptions {
@@ -77,6 +112,7 @@ export interface GitWorktreeIsolatorOptions {
   readonly branchPrefix?: string;
   readonly worktreesDir?: string;
   readonly branchesDir?: string;
+  readonly backend?: WorkspaceBackend;
 }
 
 const SKIP_WALK_DIRS = new Set([".git", "node_modules"]);
@@ -133,7 +169,7 @@ export function validateIncludePattern(rawPattern: string): string | null {
       return null;
     }
   }
-  if (segments[0] === ".git") {
+  if (segments.some((segment) => /^\.git[. ]*$/i.test(segment) || segment.includes(":"))) {
     return null;
   }
   return stripped;
@@ -233,6 +269,28 @@ async function walkFilesForInclude(
   }
 }
 
+async function existingEntry(file: string) {
+  try {
+    return await fsp.lstat(file);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw error;
+  }
+}
+
+// A checkout can contain a tracked link at any level of an include's destination.
+async function safeIncludeDestination(root: string, file: string): Promise<boolean> {
+  let current = root;
+  for (const segment of path.relative(root, file).split(path.sep).slice(0, -1)) {
+    current = path.join(current, segment);
+    const entry = await existingEntry(current);
+    if (!entry) await fsp.mkdir(current);
+    else if (!entry.isDirectory()) return false;
+  }
+  const leaf = await existingEntry(file);
+  return !leaf || (leaf.isFile() && leaf.nlink === 1);
+}
+
 /**
  * Read `.worktreeinclude` from `repoRoot` and safely copy matching files into
  * `destWorktreePath`, blocking any path-traversal patterns or symlink escapes.
@@ -241,8 +299,12 @@ export async function applyWorktreeInclude(
   repoRoot: string,
   destWorktreePath: string,
   extraIgnoredDirs: readonly string[] = [],
+  cloneFiles = false,
 ): Promise<WorktreeIncludeResult> {
   const includeFilePath = path.join(repoRoot, WORKTREE_INCLUDE_FILENAME);
+  if ((await existingEntry(includeFilePath))?.isSymbolicLink()) {
+    return { copied: [], rejectedPatterns: [WORKTREE_INCLUDE_FILENAME] };
+  }
   let rawContent: string;
   try {
     rawContent = await fsp.readFile(includeFilePath, "utf8");
@@ -284,6 +346,10 @@ export async function applyWorktreeInclude(
     ...extraIgnoredDirs.map((dir) => normalizeForContainment(dir)),
   ]);
 
+  const isAllowedSource = (real: string) =>
+    isPathWithinRoot(repoRealRoot, real) &&
+    validateIncludePattern(path.relative(repoRealRoot, real)) !== null &&
+    ![...ignoredAbsPaths].some((dir) => isPathWithinRoot(dir, real, true));
   let walkedFiles: string[] | undefined;
   const matchedRelPaths = new Set<string>();
 
@@ -295,7 +361,12 @@ export async function applyWorktreeInclude(
         continue;
       }
       try {
-        const stat = await fsp.stat(candidateAbs);
+        const real = await fsp.realpath(candidateAbs);
+        if (!isAllowedSource(real)) {
+          rejectedPatterns.push(pattern);
+          continue;
+        }
+        const stat = await fsp.stat(real);
         if (stat.isFile()) {
           matchedRelPaths.add(pattern);
         } else if (stat.isDirectory()) {
@@ -328,7 +399,7 @@ export async function applyWorktreeInclude(
 
   const copied: string[] = [];
   for (const rel of [...matchedRelPaths].sort()) {
-    if (rel === ".git" || rel.startsWith(".git/")) {
+    if (!validateIncludePattern(rel)) {
       rejectedPatterns.push(rel);
       continue;
     }
@@ -339,7 +410,7 @@ export async function applyWorktreeInclude(
     } catch {
       continue;
     }
-    if (!isPathWithinRoot(repoRealRoot, srcReal)) {
+    if (!isAllowedSource(srcReal)) {
       rejectedPatterns.push(rel);
       continue;
     }
@@ -349,13 +420,12 @@ export async function applyWorktreeInclude(
     }
 
     const destPath = path.resolve(destRealRoot, rel);
-    if (!isPathWithinRoot(destRealRoot, destPath)) {
+    if (!isPathWithinRoot(destRealRoot, destPath) || !(await safeIncludeDestination(destRealRoot, destPath))) {
       rejectedPatterns.push(rel);
       continue;
     }
 
-    await fsp.mkdir(path.dirname(destPath), { recursive: true });
-    await fsp.copyFile(srcReal, destPath);
+    await fsp.copyFile(srcReal, destPath, cloneFiles ? constants.COPYFILE_FICLONE : 0);
     copied.push(rel);
   }
 
@@ -410,6 +480,72 @@ export function parseWorktreeListPorcelain(stdout: string): readonly GitWorktree
   return items;
 }
 
+async function provisionCheckout(
+  request: WorkspaceBackendRequest,
+  backend?: WorkspaceBackend,
+  ignoredDirs: readonly string[] = [],
+): Promise<ProvisionedWorkspace> {
+  const { repoRoot, workspacePath, mode, branchName, baseCommit, source } = request;
+  await fsp.mkdir(path.dirname(workspacePath), { recursive: true });
+  if (await existingEntry(workspacePath)) {
+    throw new Error(`Workspace path already exists: "${workspacePath}"`);
+  }
+  const candidate = backend ?? (
+    process.env.ZENSHI_WORKSPACE_BACKEND === "reflink" ? reflinkWorkspaceBackend : gitWorkspaceBackend
+  );
+  const selected = (await candidate.supports(request)) ? candidate : gitWorkspaceBackend;
+  // Never retry with a different backend after creation starts. A failed checkout may contain work.
+  const result = await selected.provision(request, async (options) => {
+    if (mode === "share") {
+      if (source === "worker") await runGit(["worktree", "prune"], repoRoot);
+      await runGit(["worktree", "add", "-b", branchName, workspacePath, baseCommit], repoRoot);
+    } else {
+      await runGit(["clone", "--local", "--no-hardlinks", repoRoot, workspacePath], repoRoot);
+      await runGit(["checkout", "-b", branchName, baseCommit], workspacePath);
+    }
+    if (source === "desktop" && !options?.cloneIncludes) return { copied: [], rejectedPatterns: [] };
+    return applyWorktreeInclude(repoRoot, workspacePath, ignoredDirs, options?.cloneIncludes);
+  });
+  if (selected !== gitWorkspaceBackend) {
+    const marker = await existingEntry(path.join(workspacePath, ".git"));
+    if (!(await existingEntry(workspacePath))?.isDirectory() ||
+        !(mode === "share" ? marker?.isFile() : marker?.isDirectory())) {
+      throw new Error(`Backend ${selected.id} did not create a Git ${mode} workspace at ${workspacePath}`);
+    }
+    const { stdout } = await runGit(["rev-parse", "HEAD", "--symbolic-full-name", "HEAD"], workspacePath);
+    const [commit, ref] = stdout.trim().split(/\r?\n/);
+    if (commit !== baseCommit || ref !== `refs/heads/${branchName}`) {
+      throw new Error(`Backend ${selected.id} created an unexpected checkout at ${workspacePath}`);
+    }
+  }
+  return {
+    name: request.name, repoRoot, workspacePath, branchName, mode, baseCommit,
+    backendId: selected.id,
+    includedFiles: result.copied,
+    rejectedIncludePatterns: result.rejectedPatterns,
+    dependencyDirectories: result.dependencyDirectories,
+  };
+}
+
+/** Keep host configuration separate from the two serializable desktop RPC parameters. */
+export async function createProjectWorktree(
+  { cwd, branchName }: { readonly cwd: string; readonly branchName?: string },
+  host: { readonly worktreesDir?: string; readonly backend?: WorkspaceBackend } = {},
+) {
+  const repoRoot = path.resolve(cwd);
+  const stamp = Date.now().toString(36).slice(-5);
+  const branch = branchName?.trim() || `zenshi/wt-${stamp}`;
+  const name = `${path.basename(repoRoot)}-${stamp}`;
+  const worktreesDir = path.resolve(host.worktreesDir ?? path.join(os.homedir(), ".zenshi", "worktrees"));
+  const worktreePath = path.join(worktreesDir, name);
+  const baseCommit = (await runGit(["rev-parse", "--verify", "HEAD"], repoRoot)).stdout.trim();
+  const handle = await provisionCheckout({
+    source: "desktop", mode: "share", name, repoRoot, workspacePath: worktreePath,
+    branchName: branch, baseCommit,
+  }, host.backend, [worktreesDir]);
+  return { worktreePath, branch, handle };
+}
+
 /**
  * Production-grade Git worktree isolator orchestrating `inherit`, `share`
  * (dedicated `git worktree`), and `branch` (isolated local clone) workspaces,
@@ -421,6 +557,7 @@ export class GitWorktreeIsolator {
   public readonly branchPrefix: string;
   public readonly worktreesDir: string;
   public readonly branchesDir: string;
+  private readonly backend?: WorkspaceBackend;
 
   public constructor(optionsOrRoot: string | GitWorktreeIsolatorOptions) {
     if (typeof optionsOrRoot === "string") {
@@ -429,6 +566,7 @@ export class GitWorktreeIsolator {
       this.worktreesDir = path.join(this.repoRoot, ".zenshi", "worktrees");
       this.branchesDir = path.join(this.repoRoot, ".zenshi", "branches");
     } else {
+      this.backend = optionsOrRoot.backend;
       this.repoRoot = path.resolve(optionsOrRoot.repoRoot);
       this.branchPrefix = optionsOrRoot.branchPrefix ?? DEFAULT_BRANCH_PREFIX;
       this.worktreesDir = path.resolve(
@@ -460,61 +598,16 @@ export class GitWorktreeIsolator {
     const baseRef = options.baseRef ?? "HEAD";
     const branchPrefix = options.branchPrefix ?? this.branchPrefix;
     const branchName = `${branchPrefix}/${safeName}`;
-    const baseCommit = (await runGit(["rev-parse", baseRef], this.repoRoot)).stdout.trim();
-
-    if (options.mode === "share") {
-      await fsp.mkdir(this.worktreesDir, { recursive: true });
-      const worktreePath = path.join(this.worktreesDir, safeName);
-      if (!isPathWithinRoot(this.worktreesDir, worktreePath)) {
-        throw new Error(`Worktree path escapes worktreesDir: "${worktreePath}"`);
-      }
-
-      // Prune stale worktree metadata before adding.
-      await runGit(["worktree", "prune"], this.repoRoot);
-      await runGit(["worktree", "add", "-b", branchName, worktreePath, baseRef], this.repoRoot);
-
-      const includeResult = await applyWorktreeInclude(this.repoRoot, worktreePath, [
-        this.worktreesDir,
-        this.branchesDir,
-      ]);
-
-      return {
-        name: safeName,
-        mode: "share",
-        repoRoot: this.repoRoot,
-        workspacePath: worktreePath,
-        branchName,
-        baseCommit,
-        includedFiles: includeResult.copied,
-        rejectedIncludePatterns: includeResult.rejectedPatterns,
-      };
-    }
-
-    // Isolated local clone (`branch` mode)
-    await fsp.mkdir(this.branchesDir, { recursive: true });
-    const clonePath = path.join(this.branchesDir, safeName);
-    if (!isPathWithinRoot(this.branchesDir, clonePath)) {
-      throw new Error(`Clone path escapes branchesDir: "${clonePath}"`);
-    }
-
-    await runGit(["clone", "--local", "--no-hardlinks", this.repoRoot, clonePath], this.repoRoot);
-    await runGit(["checkout", "-b", branchName, baseCommit], clonePath);
-
-    const includeResult = await applyWorktreeInclude(this.repoRoot, clonePath, [
-      this.worktreesDir,
-      this.branchesDir,
-    ]);
-
-    return {
-      name: safeName,
-      mode: "branch",
-      repoRoot: this.repoRoot,
-      workspacePath: clonePath,
-      branchName,
-      baseCommit,
-      includedFiles: includeResult.copied,
-      rejectedIncludePatterns: includeResult.rejectedPatterns,
-    };
+    const baseCommit = (await runGit(
+      ["rev-parse", "--verify", "--end-of-options", `${baseRef}^{commit}`], this.repoRoot,
+    )).stdout.trim();
+    const dir = options.mode === "share" ? this.worktreesDir : this.branchesDir;
+    const workspacePath = path.join(dir, safeName);
+    if (!isPathWithinRoot(dir, workspacePath)) throw new Error(`Invalid workspace path: ${workspacePath}`);
+    return provisionCheckout({
+      source: "worker", name: safeName, mode: options.mode, repoRoot: this.repoRoot,
+      workspacePath, branchName, baseCommit,
+    }, this.backend, [this.worktreesDir, this.branchesDir]);
   }
 
   public async listWorktrees(): Promise<readonly GitWorktreeInfo[]> {
@@ -605,6 +698,16 @@ export class GitWorktreeIsolator {
       };
     }
 
+    const root = handle.mode === "share" ? this.worktreesDir : this.branchesDir;
+    if (
+      !handle.workspacePath ||
+      path.relative(this.repoRoot, handle.repoRoot) !== "" ||
+      path.relative(root, handle.workspacePath) !== handle.name ||
+      !isPathWithinRoot(root, handle.workspacePath) ||
+      isPathWithinRoot(handle.workspacePath, this.repoRoot, true)
+    ) {
+      throw new Error(`Refusing to remove an unexpected workspace path: ${handle.workspacePath}`);
+    }
     let mergedCommits = 0;
 
     if (handle.mode === "share") {

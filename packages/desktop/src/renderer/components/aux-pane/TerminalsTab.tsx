@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import {
   ChevronRight,
   Eraser,
@@ -14,12 +14,13 @@ import type {
 } from "../../../shared/contracts.js";
 import type { ZenshiDesktopClient } from "../../lib/client.js";
 import { useI18n } from "../../lib/i18n.js";
+import { TerminalSessions } from "../../lib/terminal-sessions.js";
 
 export interface TerminalsTabProps {
   readonly terminals: readonly TerminalSessionInfo[];
   readonly client: ZenshiDesktopClient;
   readonly activeCwd?: string;
-  readonly onTerminalsChange?: (terminals: readonly TerminalSessionInfo[]) => void;
+  readonly terminalSessions?: TerminalSessions;
 }
 
 export type AnsiTone =
@@ -37,13 +38,6 @@ export interface AnsiSegment {
   readonly bold: boolean;
 }
 
-interface BufferedTerminalChunk {
-  readonly id: number;
-  readonly stream: TerminalChunkEvent["stream"];
-  readonly data: string;
-}
-
-const MAX_CHUNKS_PER_TERMINAL = 1500;
 const ANSI_ALL_RE = /\u001b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\u0007\u001b]*(?:\u0007|\u001b\\))/g;
 const ANSI_SGR_RE = /\u001b\[([0-9;]*)m/g;
 
@@ -251,109 +245,39 @@ export function TerminalsTab({
   terminals,
   client,
   activeCwd,
-  onTerminalsChange,
+  terminalSessions,
 }: TerminalsTabProps) {
   const { t } = useI18n();
-  const [sessions, setSessions] = useState<readonly TerminalSessionInfo[]>(terminals);
-  const [activeId, setActiveId] = useState<string | null>(terminals[0]?.id ?? null);
-  const [buffers, setBuffers] = useState<Readonly<Record<string, readonly BufferedTerminalChunk[]>>>(
-    {},
-  );
+  const store = useMemo(() => terminalSessions ?? new TerminalSessions(client, terminals), [client, terminalSessions]);
+  const { sessions, activeId, chunks: activeChunks } = useSyncExternalStore(store.subscribe, store.snapshot, store.snapshot);
+  const activeSession = sessions.find((s) => s.id === activeId);
   const [commandInput, setCommandInput] = useState("");
   const [history, setHistory] = useState<readonly string[]>([]);
   const [historyIdx, setHistoryIdx] = useState(-1);
   const [coloredAnsi, setColoredAnsi] = useState(true);
   const [confirmKillId, setConfirmKillId] = useState<string | null>(null);
   const [canvasFocused, setCanvasFocused] = useState(false);
-  const chunkCounterRef = useRef(1);
-  const hydratedIdsRef = useRef<Set<string>>(new Set());
   const outputEndRef = useRef<HTMLDivElement | null>(null);
   const viewportRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
-    setSessions(terminals);
-    setActiveId((prev) =>
-      prev && terminals.some((t) => t.id === prev) ? prev : (terminals[0]?.id ?? null),
-    );
-    for (const term of terminals) {
-      if (hydratedIdsRef.current.has(term.id)) continue;
-      hydratedIdsRef.current.add(term.id);
-      void client
-        .invoke("terminal.getScrollback", { terminalId: term.id, maxChars: 32_000 })
-        .then((res) => {
-          if (!res.scrollback) return;
-          const nextId = chunkCounterRef.current;
-          chunkCounterRef.current += 1;
-          setBuffers((prev) => {
-            const existing = prev[term.id] ?? [];
-            if (existing.length > 0) return prev;
-            return {
-              ...prev,
-              [term.id]: [{ id: nextId, stream: "stdout", data: res.scrollback }],
-            };
-          });
-        })
-        .catch(() => undefined);
-    }
-  }, [terminals, client]);
+    const disconnect = terminalSessions ? undefined : store.connect();
+    void store.refresh();
+    return disconnect;
+  }, [store, terminalSessions]);
 
   useEffect(() => {
-    const unsubData = client.on("terminal:data", (chunk) => {
-      const nextId = chunkCounterRef.current;
-      chunkCounterRef.current += 1;
-      setBuffers((prev) => {
-        const current = prev[chunk.terminalId] ?? [];
-        const appended = [
-          ...current,
-          { id: nextId, stream: chunk.stream, data: chunk.data },
-        ];
-        const trimmed =
-          appended.length > MAX_CHUNKS_PER_TERMINAL
-            ? appended.slice(appended.length - MAX_CHUNKS_PER_TERMINAL)
-            : appended;
-        return { ...prev, [chunk.terminalId]: trimmed };
-      });
-    });
-
-    const unsubExit = client.on("terminal:exit", (ev) => {
-      setSessions((prev) => {
-        const next = prev.map((t) =>
-          t.id === ev.terminalId
-            ? {
-                ...t,
-                status: "exited" as const,
-                ...(ev.exitCode !== null ? { exitCode: ev.exitCode } : {}),
-              }
-            : t,
-        );
-        onTerminalsChange?.(next);
-        return next;
-      });
-    });
-
-    return () => {
-      unsubData();
-      unsubExit();
-    };
-  }, [client, onTerminalsChange]);
-
-  const activeSession = useMemo(() => {
-    return sessions.find((s) => s.id === activeId) ?? sessions[0] ?? null;
-  }, [sessions, activeId]);
-
-  const activeChunks = useMemo(() => {
-    if (!activeSession) return [];
-    return buffers[activeSession.id] ?? [];
-  }, [buffers, activeSession]);
+    if (activeId) void store.hydrate(activeId);
+  }, [store, activeId]);
 
   useEffect(() => {
     if (outputEndRef.current && typeof outputEndRef.current.scrollIntoView === "function") {
       outputEndRef.current.scrollIntoView({ block: "end" });
     }
-  }, [activeSession?.id, activeChunks.length, commandInput]);
+  }, [activeSession?.id, activeChunks, commandInput]);
 
   useEffect(() => {
-    if (!activeSession || typeof ResizeObserver === "undefined" || !viewportRef.current) return;
+    if (activeSession?.status !== "running" || typeof ResizeObserver === "undefined" || !viewportRef.current) return;
     const el = viewportRef.current;
     const ro = new ResizeObserver((entries) => {
       const rect = entries[0]?.contentRect;
@@ -366,38 +290,11 @@ export function TerminalsTab({
     });
     ro.observe(el);
     return () => ro.disconnect();
-  }, [activeSession?.id, client]);
+  }, [activeSession?.id, activeSession?.status, client]);
 
-  const handleCreateTerminal = async (): Promise<void> => {
-    const created = await client.invoke("terminal.create", {
-      ...(activeCwd ? { cwd: activeCwd } : {}),
-    });
-    setSessions((prev) => {
-      const next = [...prev, created];
-      onTerminalsChange?.(next);
-      return next;
-    });
-    setActiveId(created.id);
-  };
-
-  const handleKillTerminal = async (terminalId: string): Promise<void> => {
-    await client.invoke("terminal.kill", { terminalId });
-    setSessions((prev) => {
-      const next = prev.filter((t) => t.id !== terminalId);
-      onTerminalsChange?.(next);
-      return next;
-    });
-    setBuffers((prev) => {
-      const next = { ...prev };
-      delete next[terminalId];
-      return next;
-    });
-    setActiveId((prev) => {
-      if (prev !== terminalId) return prev;
-      const remaining = sessions.filter((s) => s.id !== terminalId);
-      return remaining[0]?.id ?? null;
-    });
-  };
+  // A lost IPC reply can still mean the main process completed the operation.
+  const handleCreateTerminal = () => store.create(activeCwd).catch(() => store.refresh());
+  const handleKillTerminal = (terminalId: string) => store.remove(terminalId).catch(() => store.refresh());
 
   const handleSendInterrupt = async (): Promise<void> => {
     if (!activeSession || activeSession.status !== "running") return;
@@ -406,7 +303,7 @@ export function TerminalsTab({
 
   const handleClearBuffer = (): void => {
     if (!activeSession) return;
-    setBuffers((prev) => ({ ...prev, [activeSession.id]: [] }));
+    store.clear(activeSession.id);
   };
 
   const handleSubmitCommand = async (): Promise<void> => {
@@ -538,7 +435,8 @@ export function TerminalsTab({
             >
               <button
                 type="button"
-                onClick={() => setActiveId(session.id)}
+                onClick={() => store.select(session.id)}
+                aria-pressed={isSelected}
                 className="flex items-center gap-1.5 px-2 py-1 text-xs focus-visible:ring-2 focus-visible:ring-[var(--zenshi-focus-ring)]"
               >
                 <span
@@ -727,7 +625,7 @@ export function TerminalsTab({
               placeholder={
                 activeSession.status === "running"
                   ? t("terminals.inputPlaceholder")
-                  : t("terminals.exited", { code: activeSession.exitCode ?? 0 })
+                  : t("terminals.exited", { code: activeSession.exitCode ?? activeSession.signal ?? "—" })
               }
               className="h-7 flex-1 bg-transparent font-mono text-xs text-zenshi-fg placeholder:text-[var(--zenshi-placeholder)] disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-[var(--zenshi-focus-ring)]"
             />

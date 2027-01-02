@@ -143,6 +143,94 @@ describe("swarm follow-up assignments", () => {
     expect(calls.slice(2).sort()).toEqual(["a", "b", "c", "d"].map((brief) => `new:${runtime.repoRoot}:${brief}`));
   });
 
+  it.each([2, 3])("keeps group tasks FIFO when retiring a slot waiter among %i workers (#188)", async (n) => {
+    const entered = gate();
+    const release = gate();
+    const calls: string[] = [];
+    const { runtime, run } = await setup(async ({ name, brief, signal }) => {
+      if (brief === "init") return;
+      calls.push(`${name}:${brief}`);
+      if (brief === "A") {
+        signal.addEventListener("abort", release.release, { once: true });
+        entered.release();
+        await release.promise;
+      }
+    }, 1);
+    await runtime.addMember({ name: "review", n, brief: "init" });
+    await runtime.waitForAllWorkers();
+    const since = await runtime.board.getHead();
+    const queue = { action: "queue", name: "review", tasks: ["A", "B", "C"] };
+    expect((await run("swarm", queue)).metadata?.accepted).toBe(3);
+    await entered.promise;
+    expect(runtime.getWorkStatus().pending[0]).toEqual({ target: "review-2", brief: "B" });
+    expect((await runtime.board.readBoard({ since })).messages.map((m) => m.text)).toEqual(["@review-1 A"]);
+    expect(await runtime.queueWork("review-1", ["B"], "coordinator", true)).toMatchObject({ accepted: 0, duplicates: 1 });
+    expect((await run("swarm", { action: "kill", name: "review-2" })).isError).toBe(false);
+    expect(runtime.getWorkStatus().pending.map((job) => job.brief)).toEqual(["B", "C"]);
+    expect(runtime.getPendingCount()).toBe(2);
+    expect(await runtime.queueWork("review", [" B "])).toMatchObject({ accepted: 0, duplicates: 1 });
+    release.release();
+    await runtime.waitForAllWorkers();
+    expect(calls).toEqual(["review-1:A", n === 2 ? "review-1:B" : "review-3:B", expect.stringMatching(/^review-[13]:C$/)]);
+    const briefs = (await runtime.board.readBoard({ since })).messages.filter((m) => m.kind === "brief");
+    expect(briefs.map((m) => m.text)).toEqual(calls.map((call) => `@${call.replace(":", " ")}`));
+    expect(runtime.getPendingCount()).toBe(0);
+    expect(await runtime.queueWork("review", queue.tasks)).toMatchObject({ accepted: 0, duplicates: 3 });
+  });
+
+  it.each(["resume", "discard", "retire group"])("keeps retired waiters' group work paused until %s (#188)", async (decision) => {
+    const entered = gate();
+    const calls: string[] = [];
+    const { runtime } = await setup(async ({ brief, signal }) => {
+      if (brief === "init") return;
+      calls.push(brief);
+      if (brief === "A") {
+        entered.release();
+        await new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }));
+      }
+    }, 1);
+    await runtime.addMember({ name: "review", n: 2, brief: "init" });
+    await runtime.waitForAllWorkers();
+    await runtime.queueWork("review", ["A", "B", "C"]);
+    await entered.promise;
+    await runtime.pauseAll();
+    await runtime.killMember("review-2");
+    expect(runtime.getWorkStatus().pending.map((job) => job.brief)).toEqual(["B", "C"]);
+    expect(calls).toEqual(["A"]);
+    if (decision === "discard") runtime.cancelWorkers();
+    if (decision === "retire group") await runtime.killMember("review");
+    await runtime.resumeAll();
+    await runtime.waitForAllWorkers();
+    expect(calls).toEqual(decision === "resume" ? ["A", "B", "C"] : ["A"]);
+    expect(runtime.getPendingCount()).toBe(0);
+  });
+
+  it("does not transfer a private continuation or replay a started task on retirement (#188)", async () => {
+    const entered = gate();
+    const release = gate();
+    const calls: string[] = [];
+    const { runtime } = await setup(async ({ brief, signal }) => {
+      if (brief === "init") return;
+      calls.push(brief);
+      if (brief === "active") {
+        signal.addEventListener("abort", release.release, { once: true });
+        entered.release();
+        await release.promise;
+      }
+    }, 1);
+    await runtime.addMember({ name: "review", n: 3, brief: "init" });
+    await runtime.waitForAllWorkers();
+    await runtime.queueWork("review", ["active"]);
+    await entered.promise;
+    await runtime.queueWork("review-2", ["private"], "coordinator", true);
+    await runtime.queueWork("review", ["next"]);
+    await runtime.killMember("review-2");
+    await runtime.killMember("review-1");
+    await runtime.waitForAllWorkers();
+    expect(calls).toEqual(["active", "next"]);
+    expect(runtime.getPendingCount()).toBe(0);
+  });
+
   it("holds the backlog after a stall until an explicit follow-up succeeds", async () => {
     const calls: string[] = [];
     const { runtime, run } = await setup(async (ctx) => {

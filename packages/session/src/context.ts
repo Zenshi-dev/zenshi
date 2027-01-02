@@ -387,15 +387,7 @@ function cloneContentPart(part: MessageContentPart): MessageContentPart {
         ...(part.signature !== undefined ? { signature: part.signature } : {}),
       };
     case "tool_call":
-      return {
-        type: "tool_call",
-        id: part.id,
-        name: part.name,
-        arguments:
-          typeof part.arguments === "string"
-            ? part.arguments
-            : structuredClone(part.arguments),
-      };
+      return { type: "tool_call", ...cloneToolCall(part) };
     case "tool_result":
       return {
         type: "tool_result",
@@ -427,5 +419,6 @@ function cloneToolCall(tc: ToolCallRecord): ToolCallRecord {
       typeof tc.arguments === "string"
         ? tc.arguments
         : structuredClone(tc.arguments),
+    ...(tc.thoughtSignature !== undefined ? { thoughtSignature: tc.thoughtSignature } : {}),
   };
 }

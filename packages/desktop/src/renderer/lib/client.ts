@@ -1,3 +1,4 @@
+import { assertSkillEdit, newSkillSlug, skillSourceForSave } from "../../shared/skill-editor.js";
 import { withRoutingEndpoints } from "../../shared/routing-membership.js";
 import type {
   AppUpdaterState,
@@ -355,6 +356,12 @@ function createBrowserPreviewBridge(): ZenshiDesktopBridge {
     "workspace-agents": "",
   };
 
+  const previewSkills = new Map<string, {
+    item: PluginCatalogItem;
+    source: DesktopRpcMap["plugins.readExtensionSource"]["result"];
+  }>();
+  const previewSkill = (id: string, cwd?: string) => [...previewSkills.values()].find(({ source }) =>
+    source.pluginId === id && (!source.skillEdit?.cwd || source.skillEdit.cwd === cwd));
   let plugins: PluginCatalogItem[] = [
     {
       id: "zenshi.bundle.swarm",
@@ -604,6 +611,13 @@ function createBrowserPreviewBridge(): ZenshiDesktopBridge {
     },
   ];
 
+  const terminalOutput = new Map<string, { scrollback: string; offset: number }>();
+  const emitTerminalData = (terminalId: string, stream: "system" | "stdout", data: string) => {
+    const previous = terminalOutput.get(terminalId);
+    const offset = (previous?.offset ?? 0) + data.length;
+    terminalOutput.set(terminalId, { scrollback: ((previous?.scrollback ?? "") + data).slice(-64_000), offset });
+    emit({ type: "terminal:data", payload: { terminalId, stream, data, timestamp: Date.now(), offset } });
+  };
   let terminals: TerminalSessionInfo[] = [
     {
       id: "term-preview-1",
@@ -705,6 +719,7 @@ function createBrowserPreviewBridge(): ZenshiDesktopBridge {
     screenshots: [],
   };
 
+  const forkedSwarms = new Map<string, SwarmOverviewSnapshot>();
   const subagents: SubagentItem[] = [
     {
       id: "sub-audit-1",
@@ -1858,6 +1873,18 @@ function createBrowserPreviewBridge(): ZenshiDesktopBridge {
               },
             };
             sessions.set(id, dup);
+            const origin = forkedSwarms.get(p.sessionId) ?? (swarmSnapshot.sessionId === p.sessionId ||
+              (!swarmSnapshot.sessionId && p.sessionId === "sess-preview-1") ? swarmSnapshot : undefined);
+            if (origin) {
+              const fork: SwarmOverviewSnapshot = {
+                ...structuredClone(origin), sessionId: id, cwd: dup.summary.cwd, updatedAt: Date.now(),
+                active: false, paused: Boolean(origin.paused || origin.active || origin.pendingCount),
+                members: origin.members.map((member) => member.state === "working"
+                  ? { ...member, state: "frozen" as const } : structuredClone(member)),
+              };
+              forkedSwarms.set(id, fork);
+              emit({ type: "swarm:updated", payload: fork });
+            }
             emit({ type: "session:updated", payload: { session: dup.summary } });
             return dup;
           }
@@ -2247,11 +2274,12 @@ function createBrowserPreviewBridge(): ZenshiDesktopBridge {
             return settings;
           }
           case "swarm.updateMemberModels": {
-            const { updates } = params as DesktopRpcMap["swarm.updateMemberModels"]["params"];
-            swarmSnapshot = {
-              ...swarmSnapshot,
+            const { updates, sessionId } = params as DesktopRpcMap["swarm.updateMemberModels"]["params"];
+            const current = forkedSwarms.get(sessionId) ?? swarmSnapshot;
+            const edited: SwarmOverviewSnapshot = {
+              ...current,
               updatedAt: Date.now(),
-              members: swarmSnapshot.members.map((member) => {
+              members: current.members.map((member) => {
                 const update = updates.find((entry) => entry.name === member.name);
                 if (!update) return member;
                 const { reasoningEffort, ...rest } = member;
@@ -2265,29 +2293,43 @@ function createBrowserPreviewBridge(): ZenshiDesktopBridge {
                 };
               }),
             };
-            return swarmSnapshot;
+            if (forkedSwarms.has(sessionId)) forkedSwarms.set(sessionId, edited);
+            else swarmSnapshot = edited;
+            return edited;
           }
+          case "swarm.discard":
           case "swarm.resume": {
             const { sessionId } = params as DesktopRpcMap["swarm.resume"]["params"];
-            if (sessionId !== swarmSnapshot.sessionId || !swarmSnapshot.paused) throw new Error("No paused swarm.");
-            swarmSnapshot = { ...swarmSnapshot, paused: false, updatedAt: Date.now() };
-            emit({ type: "swarm:updated", payload: swarmSnapshot });
-            return swarmSnapshot;
+            const current = forkedSwarms.get(sessionId) ?? swarmSnapshot;
+            if (sessionId !== current.sessionId || !current.paused) throw new Error("No paused swarm.");
+            const resume = method === "swarm.resume";
+            const changed: SwarmOverviewSnapshot = { ...current, paused: false, updatedAt: Date.now(),
+              active: resume, pendingCount: 0, members: current.members.map((m) => m.state === "frozen"
+                ? { ...m, state: resume ? "working" : "waiting" } : m) };
+            if (forkedSwarms.has(sessionId)) forkedSwarms.set(sessionId, changed);
+            else swarmSnapshot = changed;
+            emit({ type: "swarm:updated", payload: changed });
+            return changed;
           }
-          case "swarm.readBoard":
-            return { messages: swarmSnapshot.messages, total: swarmSnapshot.messages.length,
-              raw: swarmSnapshot.messages.map((m) => JSON.stringify(m)).join("\n") };
+          case "swarm.readBoard": {
+            const { sessionId } = params as DesktopRpcMap["swarm.readBoard"]["params"];
+            const { messages } = forkedSwarms.get(sessionId) ?? swarmSnapshot;
+            return { messages, total: messages.length, raw: messages.map((m) => JSON.stringify(m)).join("\n") };
+          }
           case "swarm.getOverview":
-            return swarmSnapshot;
+            return forkedSwarms.get((params as DesktopRpcMap["swarm.getOverview"]["params"]).sessionId ?? "") ?? swarmSnapshot;
           case "tasks.list":
             return backgroundTasks;
           case "tasks.sendInput":
-            return { ok: true };
           case "tasks.kill": {
-            const p = params as DesktopRpcMap["tasks.kill"]["params"];
-            backgroundTasks = backgroundTasks.map((t) =>
-              t.id === p.taskId ? { ...t, status: "stopped", finishedAt: Date.now() } : t,
-            );
+            const { taskId } = params as DesktopRpcMap["tasks.kill"]["params"];
+            const task = backgroundTasks.find((t) => t.id === taskId);
+            if (task?.status !== "running" || task.source !== "command") return { ok: false };
+            const updated: BackgroundTaskItem = method === "tasks.kill"
+              ? { ...task, status: "stopped", finishedAt: Date.now() }
+              : { ...task, logLines: [...task.logLines, `> ${(params as DesktopRpcMap["tasks.sendInput"]["params"]).input.trimEnd()}`] };
+            backgroundTasks = backgroundTasks.map((t) => t.id === taskId ? updated : t);
+            emit({ type: "task:updated", payload: updated });
             return { ok: true };
           }
           case "scheduled.list":
@@ -2378,12 +2420,20 @@ function createBrowserPreviewBridge(): ZenshiDesktopBridge {
             scheduledTasks = scheduledTasks.filter((t) => t.id !== p.id);
             return { ok: true };
           }
-          case "plugins.list":
-            return plugins;
+          case "plugins.list": {
+            const { cwd } = params as DesktopRpcMap["plugins.list"]["params"];
+            const skills = [...previewSkills.values()].filter(({ source }) => !source.skillEdit?.cwd || source.skillEdit.cwd === cwd);
+            return [...skills.map(({ item }) => item), ...plugins];
+          }
           case "plugins.openSourceDirectory":
             return { ok: false };
           case "plugins.toggle": {
             const p = params as DesktopRpcMap["plugins.toggle"]["params"];
+            const skill = previewSkill(p.id, p.cwd);
+            if (skill) {
+              skill.item = { ...skill.item, enabled: p.enabled };
+              return skill.item;
+            }
             let out: PluginCatalogItem | null = null;
             plugins = plugins.map((pl) => {
               if (pl.id !== p.id) return pl;
@@ -2395,6 +2445,11 @@ function createBrowserPreviewBridge(): ZenshiDesktopBridge {
           }
           case "plugins.uninstall": {
             const p = params as DesktopRpcMap["plugins.uninstall"]["params"];
+            const skill = previewSkill(p.id, p.cwd);
+            if (skill?.item.path) {
+              previewSkills.delete(skill.item.path);
+              return null;
+            }
             const existing = plugins.find((pl) => pl.id === p.id);
             if (!existing) throw new Error(`Unknown plugin "${p.id}".`);
             if (existing.source === "local" && !existing.skillReadOnly) {
@@ -2495,32 +2550,46 @@ function createBrowserPreviewBridge(): ZenshiDesktopBridge {
             return { path: null };
           case "plugins.readExtensionSource": {
             const p = params as DesktopRpcMap["plugins.readExtensionSource"]["params"];
+            const skill = previewSkill(p.id, p.cwd);
+            if (skill) return structuredClone(skill.source);
             const hit = plugins.find((pl) => pl.id === p.id);
             return {
               pluginId: p.id,
               kind: hit?.category === "skill" ? "skill" : hit?.category === "mcp" ? "mcp" : "plugin",
-              editable: hit?.source === "local" && hit.category === "skill" && !hit.skillReadOnly,
+              editable: false,
               sourceText: `# ${hit?.name ?? p.id}\n${hit?.description ?? ""}\n`,
             };
           }
           case "plugins.saveSkill": {
             const p = params as DesktopRpcMap["plugins.saveSkill"]["params"];
-            const slug = p.name.trim().toLowerCase().replace(/[^a-z0-9._-]/g, "-") || "custom-skill";
-            const item: PluginCatalogItem = {
-              id: `local.skill.${slug}`,
-              name: slug,
-              version: "0.1.0",
-              description: p.description.trim() || `Skill (${slug})`,
-              category: "skill",
-              hasAuxPanel: true,
-              author: p.scope === "workspace" ? "workspace" : "local",
-              installed: true,
-              enabled: true,
-              verifiedSignature: false,
-              source: "local",
-              path: `~/.zenshi/extensions/skills/${slug}/SKILL.md`,
+            const scope = p.scope ?? "global";
+            if (scope === "workspace" && !p.cwd) throw new Error("Select a project before saving a project skill.");
+            const original = p.edit && previewSkill(p.edit.id, p.cwd);
+            if (p.edit) assertSkillEdit(p, original?.source.skillEdit, original?.item.name ?? "");
+            const name = original?.item.name ?? newSkillSlug(p.name);
+            const id = scope === "workspace" ? `local.skill.workspace.${name}` : `local.skill.${name}`;
+            const root = scope === "workspace" ? `${p.cwd}/.zenshi` : "~/.zenshi/extensions";
+            const file = `${root}/skills/${name}/SKILL.md`;
+            if (!original && previewSkills.has(file)) throw new Error("A skill with this name already exists.");
+            const sourceText = skillSourceForSave(p, original?.source);
+            const header = /^\uFEFF?---\r?\n([\s\S]*?)\r?\n(?:---|\.\.\.)(?:\r?\n|$)/.exec(sourceText);
+            const field = (key: string) => {
+              const raw = new RegExp(`^${key}:[ \\t]*(.+)$`, "m").exec(header?.[1] ?? "")?.[1]?.trim() ?? "";
+              return raw.startsWith('"') ? String(JSON.parse(raw)) : raw.replace(/^'|'$/g, "");
             };
-            plugins = [item, ...plugins.filter((pl) => pl.id !== item.id)];
+            if (!header || field("name") !== name) throw new Error("The skill name cannot be changed while saving.");
+            const description = field("description");
+            const command = field("command") || field("slashCommand");
+            const item: PluginCatalogItem = {
+              id, name, version: "0.1.0", description, category: "skill", hasAuxPanel: true,
+              author: scope === "workspace" ? "workspace" : "local", installed: true,
+              enabled: original?.item.enabled ?? true, verifiedSignature: false, source: "local", path: file,
+            };
+            previewSkills.set(file, { item, source: {
+              pluginId: id, kind: "skill", editable: true, path: file, sourceText,
+              skillEdit: { id, path: file, scope, revision: String(++previewRevision), ...(scope === "workspace" ? { cwd: p.cwd } : {}) },
+              skillFields: { description, command, bodyOffset: header[0].length, sourceLength: sourceText.length },
+            } });
             return item;
           }
           case "mcp.saveServer": {
@@ -2571,40 +2640,29 @@ function createBrowserPreviewBridge(): ZenshiDesktopBridge {
               createdAt: Date.now(),
             };
             terminals = [...terminals, info];
-            emit({
-              type: "terminal:data",
-              payload: {
-                terminalId: info.id,
-                stream: "system",
-                data: `Zenshi preview terminal attached (${info.cwd})\n`,
-                timestamp: Date.now(),
-              },
-            });
+            emitTerminalData(info.id, "system", `Zenshi preview terminal attached (${info.cwd})\n`);
             return info;
           }
           case "terminal.list":
             return terminals;
-          case "terminal.getScrollback":
-            return { scrollback: "" };
+          case "terminal.getScrollback": {
+            const { terminalId, maxChars } = params as DesktopRpcMap["terminal.getScrollback"]["params"];
+            const output = terminalOutput.get(terminalId);
+            return { scrollback: output?.scrollback.slice(-(maxChars ?? 32_000)) ?? "", offset: output?.offset ?? 0 };
+          }
           case "terminal.write": {
             const p = params as DesktopRpcMap["terminal.write"]["params"];
-            emit({
-              type: "terminal:data",
-              payload: {
-                terminalId: p.terminalId,
-                stream: "stdout",
-                data: `$ ${p.data.trim()}\n[preview] command received\n`,
-                timestamp: Date.now(),
-              },
-            });
+            if (!terminals.some((s) => s.id === p.terminalId && s.status === "running")) return { ok: false };
+            emitTerminalData(p.terminalId, "stdout", `$ ${p.data.trim()}\n[preview] command received\n`);
             return { ok: true };
           }
           case "terminal.resize":
             return { ok: true };
           case "terminal.kill": {
             const p = params as DesktopRpcMap["terminal.kill"]["params"];
+            if (!terminals.some((s) => s.id === p.terminalId)) return { ok: false };
             terminals = terminals.filter((t) => t.id !== p.terminalId);
-            emit({ type: "terminal:exit", payload: { terminalId: p.terminalId, exitCode: 0, signal: null } });
+            terminalOutput.delete(p.terminalId);
             return { ok: true };
           }
           case "pluginView.open": {

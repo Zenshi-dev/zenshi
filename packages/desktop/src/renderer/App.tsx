@@ -2739,7 +2739,7 @@ export function App({ client: injectedClient }: AppProps = {}) {
 
   // Local workbench slash-command dispatch before sending normal prompt turns
   const executeSlashOrPrompt = useCallback(
-    async (text: string, attachments: readonly ConversationAttachment[]) => {
+    async (text: string, attachments: readonly ConversationAttachment[], shiftKey = false) => {
       const trimmed = text.trim();
       const firstWord = trimmed.split(/\s+/)[0]?.toLowerCase() ?? "";
       const argText = trimmed.slice(firstWord.length).trim();
@@ -2999,6 +2999,7 @@ export function App({ client: injectedClient }: AppProps = {}) {
       const action = resolveSubmissionAction({
         isStreaming,
         midTurnMode,
+        shiftKey,
         text: trimmed,
         attachmentsCount: attachments.length,
       });
@@ -4641,8 +4642,8 @@ export function App({ client: injectedClient }: AppProps = {}) {
                 onAttachmentsChange={handleAttachmentsChange}
                 onMidTurnModeChange={setMidTurnMode}
                 onQueryMentions={handleQueryMentions}
-                onSubmit={(text, atts) => {
-                  void executeSlashOrPrompt(text, atts);
+                onSubmit={(text, atts, shiftKey) => {
+                  void executeSlashOrPrompt(text, atts, shiftKey);
                 }}
                 onAbort={() => {
                   if (activeSessionId && activeSessionId === activeSessionIdRef.current) handleStopSession(activeSessionId);

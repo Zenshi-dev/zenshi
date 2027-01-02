@@ -482,12 +482,14 @@ export function resolveSubmissionAction(input: {
   readonly latestRouteTrace?: RouteTraceRecord | null;
   readonly liveStreamSpeed?: { readonly ttftMs?: number; readonly tps?: number } | null;
   readonly midTurnMode: MidTurnMode;
+  readonly shiftKey?: boolean;
   readonly text: string;
   readonly attachmentsCount: number;
 }): ComposerSubmissionAction {
   const hasPayload = input.text.trim().length > 0 || input.attachmentsCount > 0;
   if (!hasPayload) return "noop";
   if (!input.isStreaming) return "prompt";
+  if (input.shiftKey) return input.midTurnMode === "steer" ? "followUp" : "steer";
   return input.midTurnMode;
 }
 
@@ -959,7 +961,7 @@ export interface ComposerProps {
   readonly onAttachmentsChange: (attachments: readonly ConversationAttachment[]) => void;
   readonly onMidTurnModeChange: (mode: MidTurnMode) => void;
   readonly onQueryMentions: (query: string) => void;
-  readonly onSubmit: (text: string, attachments: readonly ConversationAttachment[]) => void;
+  readonly onSubmit: (text: string, attachments: readonly ConversationAttachment[], shiftKey?: boolean) => void;
   readonly onAbort: () => void;
   readonly onChangeGroup: (groupId: string) => void;
   readonly onChangeReasoningEffort: (effort: ReasoningEffort) => void;
@@ -2264,7 +2266,7 @@ export function Composer({
     });
   };
 
-  const triggerSubmit = () => {
+  const triggerSubmit = (shiftKey = false) => {
     if (holdReason) {
       if (canSubmit) onNotice?.(holdReason);
       return;
@@ -2289,6 +2291,7 @@ export function Composer({
     const action = resolveSubmissionAction({
       isStreaming,
       midTurnMode,
+      shiftKey,
       text: draftText,
       attachmentsCount: attachments.length,
     });
@@ -2306,7 +2309,7 @@ export function Composer({
     publishDraftSnapshot("", 0, 0, nextVersion);
     setPreviewAttachmentId(null);
     setPreviewEditDraft("");
-    onSubmit(payloadText, attachments);
+    onSubmit(payloadText, attachments, shiftKey);
   };
 
   const handleKeyDown = (event: React.KeyboardEvent<HTMLTextAreaElement>) => {
@@ -4137,7 +4140,7 @@ export function Composer({
                     {canSubmit && !holdReason ? (
                       <button
                         type="button"
-                        onClick={triggerSubmit}
+                        onClick={(event) => triggerSubmit(event.shiftKey)}
                         aria-label={
                           isZhLocale
                             ? midTurnMode === "steer"
@@ -4172,7 +4175,7 @@ export function Composer({
                 ) : canSubmit ? (
                   <button
                     type="button"
-                    onClick={triggerSubmit}
+                    onClick={() => triggerSubmit()}
                     aria-label={t("composer.send")}
                     title={t("composer.send")}
                     data-testid="composer-send-button"

@@ -287,6 +287,23 @@ describe("Inline unified diff hunk parser", () => {
     }
   });
 
+  it("keeps escaped pipes inside chat table cells", () => {
+    const md = [
+      "| Pattern | Pass | Fail |",
+      "| --- | --- | --- |",
+      "| red\\|blue | 12 | 3 |",
+      "| green | 9 | 1 |",
+    ].join("\n");
+
+    const blocks = parseMarkdownBlocks(md);
+    expect(blocks).toHaveLength(1);
+    if (blocks[0]?.kind === "table") {
+      expect(blocks[0].headers).toEqual(["Pattern", "Pass", "Fail"]);
+      expect(blocks[0].rows[0]).toEqual(["red|blue", "12", "3"]);
+      expect(blocks[0].rows[1]).toEqual(["green", "9", "1"]);
+    }
+  });
+
   it("encodes 16kHz 16-bit mono RIFF PCM WAV headers and downsamples float audio frames", () => {
     const chunk = new Float32Array(48_000).fill(0.25); // 1 second at 48kHz
     const wav = encodeMonoWavBytes([chunk], 48_000, 16_000);

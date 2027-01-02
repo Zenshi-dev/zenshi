@@ -337,6 +337,14 @@ export function startAcpServer(options: AcpServerOptions = {}): AcpServerHandle 
       return;
     }
 
+    if (
+      Object.prototype.hasOwnProperty.call(msg, "params") &&
+      (typeof msg.params !== "object" || msg.params === null || Array.isArray(msg.params))
+    ) {
+      if (hasId) sendError(id, ERR_INVALID_PARAMS, "ACP params must be an object.");
+      return;
+    }
+
     const params: Record<string, unknown> =
       typeof msg.params === "object" && msg.params !== null && !Array.isArray(msg.params)
         ? (msg.params as Record<string, unknown>)

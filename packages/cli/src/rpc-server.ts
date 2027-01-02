@@ -1953,6 +1953,14 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
       return;
     }
 
+    if (
+      Object.prototype.hasOwnProperty.call(req, "params") &&
+      (typeof req.params !== "object" || req.params === null || Array.isArray(req.params))
+    ) {
+      if (hasId) sendError(id, ERR_INVALID_PARAMS, "JSON-RPC params must be an object.");
+      return;
+    }
+
     const params: Record<string, unknown> =
       typeof req.params === "object" && req.params !== null && !Array.isArray(req.params)
         ? req.params

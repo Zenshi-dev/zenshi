@@ -4460,7 +4460,7 @@ export class WorkspaceService {
 
     discoverSkillsAndRules({
       cwd: activeRoot,
-      homeDir: home,
+      homeDir: fs.existsSync(home) ? fs.realpathSync.native(home) : home,
       onSkillCandidate: (skill, id, sourcePath) => {
         const layer = skill.sourceLayer;
         const builtin = layer === "builtin";
@@ -6022,7 +6022,8 @@ export class WorkspaceService {
     if (isWorkspace && (!input.cwd || !path.isAbsolute(input.cwd) || !fs.lstatSync(input.cwd).isDirectory())) {
       throw new Error("Select a project before saving a project skill.");
     }
-    const activeRoot = path.resolve(input.cwd ?? this.projects[0]?.path ?? process.cwd());
+    const activeRoot = isWorkspace ? fs.realpathSync.native(input.cwd!)
+      : path.resolve(input.cwd ?? this.projects[0]?.path ?? process.cwd());
     const catalog = this.listPlugins(activeRoot);
     if (input.edit !== undefined) {
       const current = catalog.find((item) => item.id === input.edit?.id);

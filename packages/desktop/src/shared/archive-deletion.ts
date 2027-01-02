@@ -1,5 +1,5 @@
 import type { SessionDetail, SessionSummary } from "./contracts.js";
-import { hasBlankContent, isPristineBlank } from "./blank-session.js";
+import { hasBlankContent, isPristineBlank, isSidebarBlank } from "./blank-session.js";
 
 export interface ArchiveDeletion {
   readonly projectId: string;
@@ -43,10 +43,17 @@ export function sameConversation(current: SessionSummary | undefined, expected: 
   return true;
 }
 
-export function conversationSelectable(s: SessionSummary, archived: boolean, emptyOnly: boolean): boolean {
+export function conversationSelectable(
+  s: SessionSummary, archived: boolean, emptyOnly: boolean, inheritedGroupId?: string,
+): boolean {
   if (Boolean(s.archived) !== archived || s.pinned || s.status === "working" || s.status === "waiting") return false;
-  return !emptyOnly || (isPristineBlank(archived ? { ...s, archived: false } : s) &&
-    (s.cacheHitRatePct ?? 0) === 0 && (s.groupSource === "inherited" || !s.groupId?.startsWith("model/")));
+  if (!emptyOnly) return true;
+  const row = archived ? { ...s, archived: false } : s;
+  // A confirmed selection can include old root sentinels and previously inherited
+  // routes. Without a trusted project default keep the strict compatibility rule.
+  if (inheritedGroupId) return isSidebarBlank(row, inheritedGroupId);
+  return isPristineBlank(row) && (s.cacheHitRatePct ?? 0) === 0 &&
+    (s.groupSource === "inherited" || !s.groupId?.startsWith("model/"));
 }
 
 export function archiveSelectable(session: SessionSummary, emptyOnly: boolean): boolean {
@@ -109,6 +116,7 @@ export function manageConversations(
   protectedIds: ReadonlySet<string>,
   remove: (id: string) => boolean,
   archive: (id: string) => boolean,
+  inheritedGroupId?: string,
 ): ConversationBatchResult {
   const { action, archived, emptyOnly, selected, projectId, cwd } = request;
   if ((action !== "delete" && action !== "archive") || (archived && action === "archive") ||
@@ -124,11 +132,10 @@ export function manageConversations(
     const { summary } = record;
     const inScope = root === undefined ? summary.cwd === cwd : managedScratchRoot(summary) === root;
     if (summary.id !== id || summary.projectId !== projectId || !inScope ||
-        !conversationSelectable(summary, archived, emptyOnly)) return false;
+        !conversationSelectable(summary, archived, emptyOnly, inheritedGroupId)) return false;
     if (emptyOnly && (record.hasPeerHistory || !hasBlankContent(record))) return false;
     return action === "archive" ? archive(id) : remove(id);
   };
-  if (archived && root === undefined) return deleteArchived(request, sessions, protectedIds, apply);
   const changed: string[] = [];
   for (const id of confirmed.keys()) {
     try {

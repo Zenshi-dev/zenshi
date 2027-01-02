@@ -1819,7 +1819,7 @@ function createBrowserPreviewBridge(): ZenshiDesktopBridge {
               sessions.set(id, { ...current, summary });
               emit({ type: "session:updated", payload: { session: summary } });
               return true;
-            });
+            }, settings.projectOverrides[request.projectId]?.activeRoutingGroupId ?? settings.routing.activeGroupId);
             if (sessions.size === 0) await this.invoke("session.create", {});
             return result;
           }

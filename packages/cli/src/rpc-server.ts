@@ -2087,18 +2087,21 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
   };
 
   const cleanupSessions = async (): Promise<void> => {
-    rejectPendingClientCalls("RPC server shutting down.");
-    await disposeSidebar();
+    const cleanup = [disposeSidebar()];
     for (const managed of sessions.values()) {
       managed.unsubscribeEvents();
       managed.unsubscribeTelemetry?.();
       managed.scheduledPrompt?.abort();
-      await managed.handle.close();
+      cleanup.push(managed.handle.close());
     }
+    const results = await Promise.allSettled(cleanup);
     sessions.clear();
+    const failure = results.find((r) => r.status === "rejected");
+    if (failure) throw failure.reason;
   };
 
-  const closed = new Promise<void>((resolve) => {
+  let shutdown!: () => void;
+  const closed = new Promise<void>((resolve, reject) => {
     const onData = (chunk: Buffer | string): void => {
       buffer += typeof chunk === "string" ? chunk : decoder.write(chunk);
       let nl = buffer.indexOf("\n");
@@ -2110,29 +2113,31 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
       }
     };
 
-    const onEnd = (): void => {
+    // Streams normally emit both end and close. All shutdown paths must wait
+    // for the same pending requests and the final persisted swarm snapshots.
+    shutdown = (): void => {
+      if (stopped) return;
+      stopped = true;
+      input.off("data", onData);
+      input.off("end", shutdown);
+      input.off("close", shutdown);
       buffer += decoder.end();
-      if (buffer.trim().length > 0) {
-        handleLine(buffer);
-        buffer = "";
-      }
-      void Promise.allSettled([...inFlight])
-        .then(() => cleanupSessions())
-        .finally(resolve);
+      if (buffer.trim().length > 0) handleLine(buffer);
+      buffer = "";
+      rejectPendingClientCalls("RPC server shutting down.");
+      void Promise.allSettled([...inFlight]).then(cleanupSessions).then(resolve, reject);
     };
 
     input.on("data", onData);
-    input.once("end", onEnd);
-    input.once("close", onEnd);
+    input.once("end", shutdown);
+    input.once("close", shutdown);
   });
 
   return {
     closed,
-    async stop() {
-      if (stopped) return;
-      stopped = true;
-      await Promise.allSettled([...inFlight]);
-      await cleanupSessions();
+    stop() {
+      shutdown();
+      return closed;
     },
   };
 }

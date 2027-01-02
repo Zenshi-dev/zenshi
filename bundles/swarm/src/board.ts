@@ -603,7 +603,10 @@ export class SwarmBoard {
         const parentDir = path.dirname(this.filePath);
         const targetBase = path.basename(this.filePath).toLowerCase();
         if (fs.existsSync(parentDir)) {
-          watcher = fs.watch(parentDir, (_eventType, filename) => {
+          // Windows reports long names in directory change events even when a
+          // caller opened the project through an 8.3 alias. Watch the native path.
+          const watchDir = process.platform === "win32" ? fs.realpathSync.native(parentDir) : parentDir;
+          watcher = fs.watch(watchDir, (_eventType, filename) => {
             if (!filename || filename.toLowerCase() === targetBase) {
               triggerCheck();
             }

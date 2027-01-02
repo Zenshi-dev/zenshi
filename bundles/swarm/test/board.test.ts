@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -111,6 +112,24 @@ describe("SwarmBoard file-backed append-only log & reactive wakeups", () => {
     expect(m4.seq).toBe(4);
 
     board.dispose();
+  });
+
+  it.runIf(process.platform === "win32")("watches a board through a short directory alias and sees long-path writes", async () => {
+    const dir = await makeTempDir();
+    const alias = execFileSync("cmd.exe", ["/d", "/c", "for %I in (.) do @echo %~fsI"], {
+      cwd: dir, windowsHide: true, encoding: "utf8",
+    }).trim();
+    const board = new SwarmBoard(path.join(alias, "board.jsonl"));
+    const writer = new SwarmBoard(path.join(await fsp.realpath(dir), "board.jsonl"));
+    try {
+      await board.init();
+      const waiting = board.waitForMention("reader", 0, { timeoutMs: 2000 });
+      await writer.append({ agent: "other", text: "@reader a new post" });
+      expect((await waiting).map((item) => item.text)).toEqual(["@reader a new post"]);
+    } finally {
+      board.dispose();
+      writer.dispose();
+    }
   });
 
   it("wakes reactive waiters on @mention, ignores self-posts, and cleans up on AbortSignal", async () => {

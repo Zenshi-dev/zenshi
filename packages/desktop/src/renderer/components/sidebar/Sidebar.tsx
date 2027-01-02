@@ -526,6 +526,7 @@ export const Sidebar = memo(function Sidebar({
     <ArchiveManager sessions={managementSessions} projects={projects} activeProjectId={activeProjectId}
       activeSessionId={activeSessionId} splitSessionId={splitSessionId} draftIds={threadDraftIds}
       protectedIds={protectedIds} initialArchived={initialArchived} compaction={compactionStatusBySession}
+      inheritedGroupId={inheritedGroupId}
       onDelete={onManageConversations} isZh={isZh} />
   ) : null;
   const archiveManager = archivedList.length ? renderManager(true) : null;

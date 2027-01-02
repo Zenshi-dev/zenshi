@@ -13,6 +13,7 @@ Full release downloads and platform installers are published on [GitHub Releases
 - The desktop now runs on Electron 45. Automation and plugin panels load when opened (#122).
 
 ### Fixed
+- Empty-only selection in Manage Conversations includes unused chats restored from earlier releases. Drafts, open chats and previous activity stay protected (#203).
 - Editing a long project skill keeps the entire file (#186). Saving uses the original skill path, so names such as `report_daily` and `report-daily` stay distinct (#187).
 - When a worker retires before it gets a slot, the swarm keeps its unstarted group assignment available (#188).
 - A fork survives a restart even if you haven’t sent another message (#189). Forking on a user message keeps that message in the next model request (#190).

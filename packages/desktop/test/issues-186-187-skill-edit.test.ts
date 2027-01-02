@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -13,7 +14,7 @@ afterEach(() => {
 });
 
 function fixture() {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "zenshi-skill-edit-"));
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "zenshi-skill-edit-")));
   roots.push(root);
   const home = path.join(root, "home");
   const cwd = path.join(root, "project");
@@ -37,6 +38,19 @@ function fixture() {
 
 const source = (name: string, body: string) => `---\nname: ${name}\ndescription: Test\n---\n${body}`;
 const text = (file: string) => fs.readFileSync(file, "utf8");
+
+it.runIf(process.platform === "win32")("round-trips a project skill across short and long Windows directory names", () => {
+  const { service, cwd, open } = fixture();
+  const alias = execFileSync("cmd.exe", ["/d", "/c", "for %I in (.) do @echo %~fsI"], {
+    cwd, windowsHide: true, encoding: "utf8",
+  }).trim();
+  expect(fs.realpathSync.native(alias)).toBe(cwd);
+  const item = service.saveCustomSkill({ name: "report_daily", description: "Review", scope: "workspace", cwd: alias, body: "before" });
+  expect(item.path).toBe(path.join(cwd, ".zenshi", "skills", "report_daily", "SKILL.md"));
+  const { draft } = open(item.path!, alias);
+  service.saveCustomSkill({ ...draft, cwd, body: "after" });
+  expect(open(item.path!, cwd).draft.body).toContain("after");
+});
 
 it.each([65_536, 70_000, 1_600_000])("preserves all %i characters after a structured one-character edit", (size) => {
   const { service, cwd, open } = fixture();

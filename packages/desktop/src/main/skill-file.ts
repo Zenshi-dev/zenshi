@@ -27,11 +27,14 @@ function skillScope(item: PluginCatalogItem, file: string, cwd: string, extensio
   if (item.source !== "local" || item.category !== "skill" || item.skillReadOnly || item.skillOrigin ||
       !path.isAbsolute(file) || path.basename(file) !== "SKILL.md") throw new Error("This skill is read-only.");
   if (item.id === `local.skill.${slug}` && !path.relative(path.join(extensionsDir, "skills"), skills)) return "global";
-  if (item.id === `local.skill.user.${slug}` && !path.relative(path.join(os.homedir(), ".zenshi", "skills"), skills)) return "global";
+  if (item.id === `local.skill.user.${slug}` &&
+      !path.relative(path.join(fs.realpathSync.native(os.homedir()), ".zenshi", "skills"), skills)) return "global";
   if (item.id === `local.skill.workspace.${slug}`) {
     // Discovery also exposes skills from ancestors up to the repository root.
-    let current = cwd;
-    const boundary = findGitRoot(cwd) ?? cwd;
+    // Match discovery's native root, including 8.3 aliases. The skill directories
+    // themselves must still pass the separate link and regular-file checks.
+    let current = fs.realpathSync.native(cwd);
+    const boundary = findGitRoot(current) ?? current;
     for (;;) {
       if (!path.relative(path.join(current, ".zenshi", "skills"), skills)) return "workspace";
       if (!path.relative(current, boundary) || path.dirname(current) === current) break;
@@ -64,7 +67,8 @@ export function readEditableSkill(item: PluginCatalogItem, cwd: string, extensio
   }
   return {
     pluginId: item.id, kind: "skill", path: file, editable: true, sourceText,
-    skillEdit: { id: item.id, path: file, scope, revision, ...(scope === "workspace" ? { cwd } : {}) },
+    skillEdit: { id: item.id, path: file, scope, revision,
+      ...(scope === "workspace" ? { cwd: fs.realpathSync.native(cwd) } : {}) },
     skillFields: { description: frontmatter.description, command: frontmatter.command ?? "", bodyOffset, sourceLength: sourceText.length },
   };
 }

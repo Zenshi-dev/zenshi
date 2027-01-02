@@ -42,6 +42,26 @@ describe("#157 empty conversation visibility and management", () => {
     }
   });
 
+  it.each([false, true])("#203 selects four restored default blanks without enabling their automatic reuse (archived=%s)", (archived) => {
+    const legacy = [row("one", { groupSource: "session" }), row("two", { leafId: "root" }),
+      row("three", { title: "新建对话" }), row("four", { contextUsedTokens: undefined })]
+      .map((s) => ({ ...s, archived }));
+    const keep = [row("draft"), row("route", { groupSource: "session", groupId: "group/custom" }),
+      row("waiting", { status: "waiting" }), row("history", { hasSessionActivity: true }), row("pinned", { pinned: true })]
+      .map((s) => ({ ...s, archived }));
+    for (const s of legacy) {
+      expect(conversationSelectable(s, archived, true, "group/base")).toBe(true);
+      expect(isPristineBlank({ ...s, archived: false })).toBe(false);
+    }
+    const selected = [...legacy, ...keep];
+    const records = new Map(selected.map((s) => [s.id, detail(s)]));
+    const remove = vi.fn(() => true);
+    const result = manageConversations(batch(selected, { archived, emptyOnly: true }), records, new Set(["draft"]),
+      remove, () => false, "group/base");
+    expect(result.deleted).toEqual(["one", "two", "three", "four"]);
+    expect(remove).toHaveBeenCalledTimes(4);
+  });
+
   it("hides only unprotected placeholders and exposes the manager with no archives", () => {
     const sessions = ["legacy", "active", "split", "draft", "file", "request", "incoming", "goal", "queued"]
       .map((id) => row(id, { groupSource: "session", hasSessionActivity: id === "queued" }));

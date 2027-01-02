@@ -4037,7 +4037,18 @@ export class DesktopMainRuntime {
       },
 
       "session.manage": (request) => {
-        const result = manageConversations(request, this.sessions, protectedConversations(true),
+        const protectedIds = protectedConversations(true);
+        if (request.emptyOnly) {
+          for (const { id } of request.selected) {
+            const rec = this.sessions.get(id);
+            if (!rec) continue;
+            try {
+              this.sessionIndex.open(rec);
+              if (rec.remoteLeafByMsgId?.size || rec.swarmDispatch || this.storedSwarm(rec, true)) protectedIds.add(id);
+            } catch { protectedIds.add(id); }
+          }
+        }
+        const result = manageConversations(request, this.sessions, protectedIds,
           (id) => !this.peers.hasPendingExchange(id) && this.removeSession(id, true),
           (id) => {
             if (this.peers.hasPendingExchange(id)) return false;
@@ -4045,7 +4056,7 @@ export class DesktopMainRuntime {
             rec.summary = { ...rec.summary, archived: true, pinned: false };
             this.emitEvent({ type: "session:updated", payload: { session: rec.summary } });
             return true;
-          });
+          }, resolveSessionRouting(this.workspace.getSettings(), request.projectId).groupId);
         if ((result.deleted.length || result.archived?.length) && !this.flushSessionsIndexSync()) {
           this.schedulePersistSessions();
           return { ...result, persistenceFailed: true };

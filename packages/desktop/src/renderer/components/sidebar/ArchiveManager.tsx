@@ -16,6 +16,7 @@ interface Props {
   readonly isZh: boolean;
   readonly initialArchived?: boolean;
   readonly protectedIds?: ReadonlySet<string>;
+  readonly inheritedGroupId?: (projectId: string) => string | undefined;
   readonly onDelete: ManageConversations;
 }
 
@@ -72,7 +73,7 @@ export function ArchiveDialog(props: Props & { readonly close: () => void }) {
   }
   const matches = sessions.filter((s) => scopeKey(s) === scope && Boolean(s.archived) === archived &&
     (!emptyOnly || s.messageCount === 0));
-  const eligible = new Set(matches.filter((s) => conversationSelectable(s, archived, emptyOnly) &&
+  const eligible = new Set(matches.filter((s) => conversationSelectable(s, archived, emptyOnly, props.inheritedGroupId?.(s.projectId)) &&
     !props.protectedIds?.has(s.id) && s.id !== props.activeSessionId && s.id !== props.splitSessionId && !props.draftIds.has(s.id) &&
     props.compaction?.[s.id]?.phase !== "running").map((s) => s.id));
   const selected = matches.filter((s) => eligible.has(s.id) && checked.has(s.id));
@@ -120,6 +121,10 @@ export function ArchiveDialog(props: Props & { readonly close: () => void }) {
           <span className="min-w-0 flex-1 truncate" data-privacy="sensitive">{isZh && s.title === "New Conversation" ? "新建对话" : s.title}</span>
           <span className="text-xs tabular-nums text-zenshi-muted">{props.draftIds.has(s.id) ? (isZh ? "草稿" : "Draft")
             : s.id === props.activeSessionId || s.id === props.splitSessionId ? (isZh ? "已打开" : "Open")
+            : s.pinned ? (isZh ? "已置顶" : "Pinned")
+            : s.status === "working" || s.status === "waiting" ? (isZh ? "使用中" : "In use")
+            : emptyOnly && (s.hasSessionActivity || s.lastPromptAt != null || s.branchCount > 1 || (s.leafId && s.leafId !== "root"))
+              ? (isZh ? "有历史记录" : "Has history")
             : !eligible.has(s.id) ? (isZh ? "已保护" : "Protected") : (isZh ? `${s.messageCount} 条消息` : `${s.messageCount} message${s.messageCount === 1 ? "" : "s"}`)}</span>
         </label>)}
         {!matches.length && <p className="py-3 text-center text-zenshi-muted">{isZh ? "无匹配会话" : "No matching conversations"}</p>}

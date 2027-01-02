@@ -63,6 +63,35 @@ function collectFrames(stream: PassThrough): {
   };
 }
 
+it("waits for exactly one durable shutdown across stream end, close and concurrent stop requests", async () => {
+  const input = new PassThrough(), output = new PassThrough();
+  const collector = collectFrames(output);
+  let closeCalls = 0;
+  let release!: () => void;
+  let started!: () => void;
+  const hold = new Promise<void>((resolve) => { release = resolve; });
+  const closing = new Promise<void>((resolve) => { started = resolve; });
+  const server = startRpcServer({ input, output, sessionFactory: async () => ({
+    ...createFakeSession("swarm-session"),
+    async close() { closeCalls++; started(); await hold; },
+  }) });
+  input.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "session.create", params: {} }) + "\n");
+  expect(await collector.waitFor((frame) => frame.id === 1)).toHaveProperty("result");
+  input.end();
+  await closing;
+  const pending = [server.closed, server.stop(), server.stop()];
+  let completed = 0;
+  for (const item of pending) void item.then(() => { completed++; });
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  try {
+    expect(closeCalls).toBe(1);
+    expect(completed).toBe(0);
+  } finally { release(); }
+  await Promise.all(pending);
+  expect(completed).toBe(3);
+  expect(closeCalls).toBe(1);
+});
+
 describe("RPC and ACP parameter validation", () => {
   it.each(["rpc", "acp"] as const)("%s distinguishes missing params from null and ignores malformed notifications", async (protocol) => {
     const input = new PassThrough();

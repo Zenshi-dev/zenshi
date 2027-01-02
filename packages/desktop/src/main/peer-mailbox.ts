@@ -64,6 +64,8 @@ export class PeerMailbox {
   private readonly prefs = new Map<string, Preferences>();
   private entries: Entry[] = [];
   private readonly preparing = new Set<string>();
+  // User review concerns the exact task, never a tool permission. Do not persist it or accept it from tool arguments.
+  private readonly reviewedTasks = new Map<string, Pick<Entry, "from" | "to" | "text" | "sourceScope" | "targetScope">>();
   private readonly now: () => number;
   private timer?: ReturnType<typeof setTimeout>;
   private disposed = false;
@@ -113,6 +115,10 @@ export class PeerMailbox {
 
   private changed(...ids: string[]): void {
     this.checkAvailable();
+    for (const [id, review] of this.reviewedTasks) {
+      if (!this.entries.some((m) => m.id === id && (PENDING.has(m.status) || ACTIVE.has(m.status)) &&
+          m.sourceScope === review.sourceScope && m.targetScope === review.targetScope)) this.reviewedTasks.delete(id);
+    }
     const file = this.host.file;
     if (file) {
       const tmp = `${file}.${process.pid}.tmp`;
@@ -172,6 +178,7 @@ export class PeerMailbox {
     const prev = this.entries[i];
     if (!prev) return;
     this.entries[i] = { ...prev, ...update, updatedAt: this.now() };
+    if (update.status && !PENDING.has(update.status) && !ACTIVE.has(update.status)) this.reviewedTasks.delete(id);
     if (lifecycle) this.lifecycleChange(prev.from, prev.to);
     else this.changed(prev.from, prev.to);
   }
@@ -264,6 +271,9 @@ export class PeerMailbox {
         throw new Error("Too many pending messages. Review the inbox before sending more.");
       }
     }
+    if (!fromAgent && input.confirmTask === true && kind === "task" && !message.awaitingSender) {
+      this.reviewedTasks.set(message.id, message);
+    }
     if (visible(message, recipient.id)) {
       this.changed(sender.id, recipient.id);
       this.wake(recipient.id);
@@ -301,6 +311,7 @@ export class PeerMailbox {
           this.prefs.set(sid, pref);
         }
         const granted = { ...item, grantId, awaitingSender: undefined };
+        if (item.kind === "task" && command.confirmTask === true) this.reviewedTasks.set(item.id, item);
         this.patch(item.id, { grantId, awaitingSender: undefined, status: this.mayAccept(current, target, granted) ? "queued" : "held" });
         this.wake(target.id);
         break;
@@ -432,6 +443,23 @@ export class PeerMailbox {
     return this.entries.find((m) => m.to === sid && ACTIVE.has(m.status));
   }
 
+  /** A live receipt can present an approval to the local user, never grant execution by itself. */
+  taskContext(sid: string, id: string) {
+    if (this.disposed || this.storageError) return;
+    const task = this.entries.find((m) => m.id === id && m.to === sid && m.kind === "task" && ACTIVE.has(m.status));
+    if (!task || this.now() - task.createdAt >= TTL) return;
+    const sessions = this.host.sessions();
+    const sender = sessions.find((s) => s.id === task.from);
+    const recipient = sessions.find((s) => s.id === task.to);
+    const pref = this.prefs.get(task.to);
+    if (!sender || !recipient || pref?.policy === "refuse" || pref?.blocked.includes(task.from) ||
+        task.sourceScope !== scope(sender) || task.targetScope !== scope(recipient) || !this.authorized(sender, recipient, task)) return;
+    const reviewed = this.reviewedTasks.get(id);
+    const confirmed = !!reviewed && reviewed.text === task.text && reviewed.from === task.from && reviewed.to === sid &&
+      reviewed.sourceScope === task.sourceScope && reviewed.targetScope === task.targetScope;
+    return { confirmed, senderId: sender.id, recipientTitle: recipient.title, expiresAt: task.createdAt + TTL };
+  }
+
   private nextQueued(sid: string): Entry | undefined {
     return this.entries.find((m) => m.to === sid && m.status === "queued" && !m.waitForTask);
   }
@@ -557,6 +585,7 @@ export class PeerMailbox {
   }
 
   disconnect(): void {
+    this.reviewedTasks.clear();
     if (this.storageError || this.disposed) return;
     const affected = new Set<string>();
     this.entries = this.entries.map((m) => {
@@ -571,6 +600,7 @@ export class PeerMailbox {
   }
 
   dispose(): void {
+    this.reviewedTasks.clear();
     this.disposed = true;
     clearTimeout(this.timer);
   }

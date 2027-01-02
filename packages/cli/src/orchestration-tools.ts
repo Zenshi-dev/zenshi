@@ -374,6 +374,7 @@ interface LazySwarmModule {
   }): Promise<boolean>;
   SwarmRuntime: new (opts: {
     readonly repoRoot: string;
+    readonly manageStorage?: boolean;
     readonly stateDir: string;
     readonly sessionId?: string;
     readonly title?: string;
@@ -1248,6 +1249,7 @@ export function createOrchestrationToolset(
             : Math.max(1, Math.floor(options.maxConcurrentWorkers));
         const runtime = new mod.SwarmRuntime({
           repoRoot: resolvedDir,
+          manageStorage: true,
           stateDir,
           sessionId: owner,
           title: "Zenshi Swarm Colony",

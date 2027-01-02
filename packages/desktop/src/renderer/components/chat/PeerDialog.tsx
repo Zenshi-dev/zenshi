@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { ArrowLeft, Pause, Play, Send, Settings2, X } from "lucide-react";
 import type { PeerCommand, PeerPolicy } from "../../../shared/peer-messages.js";
 import { useI18n } from "../../lib/i18n.js";
@@ -8,6 +8,7 @@ import { PeerActivity, PeerError, peerButton, peerSubmit, usePeerAction } from "
 const field = "min-w-0 rounded-md border border-zenshi-border-strong bg-zenshi-card px-2 py-1.5 text-[13px] text-zenshi-fg outline-none focus-visible:ring-2 focus-visible:ring-zenshi-primary";
 
 interface PeerDialogProps {
+  readonly approvals?: ReactNode;
   readonly ownerLabel: string;
   readonly target: PeerTarget;
   readonly mailbox?: PeerMailbox;
@@ -17,7 +18,7 @@ interface PeerDialogProps {
   readonly onJumpSession: (id: string) => void;
 }
 
-export default function PeerDialog({ ownerLabel, target, mailbox, error, onRetry, onClose, onJumpSession }: PeerDialogProps) {
+export default function PeerDialog({ approvals, ownerLabel, target, mailbox, error, onRetry, onClose, onJumpSession }: PeerDialogProps) {
   const { isZh } = useI18n();
   const dialog = useRef<HTMLDialogElement>(null);
   const input = useRef<HTMLTextAreaElement>(null);
@@ -58,6 +59,7 @@ export default function PeerDialog({ ownerLabel, target, mailbox, error, onRetry
     retry.current = preparePeerSend({
       sessionId, to: recipient, message: text.trim(),
       kind: replyTo ? "reply" : task ? "task" : "message",
+      ...(task && !replyTo ? { confirmTask: true } : {}),
       ...(replyTo ? { replyTo } : {}),
     }, retry.current);
     if (await apply(retry.current)) {
@@ -122,6 +124,7 @@ export default function PeerDialog({ ownerLabel, target, mailbox, error, onRetry
         </div>
       )}
       {!snapshot && !error && <p role="status" className="text-xs text-zenshi-muted">{isZh ? "正在加载…" : "Loading…"}</p>}
+      {approvals}
       {snapshot && page === "inbox" && (
         <>
           <div className="mb-2 flex flex-wrap items-center justify-between gap-1">
@@ -172,7 +175,7 @@ export default function PeerDialog({ ownerLabel, target, mailbox, error, onRetry
               onChange={(event) => void apply({ action: "autoAcceptTasks", sessionId, enabled: event.target.checked })} />
           </label>
           <p className="text-xs leading-relaxed text-zenshi-muted">
-            {isZh ? "任务按顺序排队并回传结果。命令和文件修改仍需逐次批准。屏蔽或拒收会同时拒绝待处理消息。" : "Tasks run in order and return a result. Each command or edit still needs approval. Blocking or refusing also declines pending messages."}
+            {isZh ? "自动接收只允许任务排队。命令和文件修改仍需审批。" : "Auto-accept queues tasks. Commands and edits still require approval."}
           </p>
           <div className="space-y-1 border-t border-zenshi-border pt-3">
             <p>{isZh ? "跨项目发送授权" : "Cross-project send permissions"}</p>
@@ -228,7 +231,7 @@ export default function PeerDialog({ ownerLabel, target, mailbox, error, onRetry
               }
             }}
           />
-          {task && <p className="text-xs text-zenshi-muted">{isZh ? "对方开启自动接收后，任务直接排队。命令和文件修改仍需逐次批准。" : "Tasks queue automatically if the receiver opts in. Each command or edit still needs approval."}</p>}
+          {task && <p className="text-xs text-zenshi-muted">{isZh ? "按接收会话的权限执行。你可以在这里审批操作。" : "The recipient’s permissions apply. You can review operations here."}</p>}
           {invalid && <p role="alert" className="text-xs text-zenshi-danger">{isZh ? "消息不能以斜杠命令开头。" : "Messages can’t start with a slash command."}</p>}
           <div className="flex items-center justify-between gap-2">
             {replyTo ? <span className="text-xs text-zenshi-muted">{isZh ? "只读回复" : "Read-only reply"}</span> : (
@@ -237,7 +240,7 @@ export default function PeerDialog({ ownerLabel, target, mailbox, error, onRetry
                 <option value="task">{isZh ? "任务（需确认执行）" : "Task (requires approval)"}</option>
               </select>
             )}
-            <button type="submit" className={peerSubmit} disabled={!canSend}>{isZh ? "发送" : "Send"}</button>
+            <button type="submit" className={peerSubmit} disabled={!canSend}>{task && !replyTo ? (isZh ? "确认派发" : "Confirm task") : (isZh ? "发送" : "Send")}</button>
           </div>
         </form>
       )}

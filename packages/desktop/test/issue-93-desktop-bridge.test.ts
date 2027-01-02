@@ -71,7 +71,7 @@ async function send() {
   const other = await ctx.call("session.create", { title: "Team" }) as { summary: { id: string } };
   const to = other.summary.id;
   const response = await ctx.manage({
-    action: "send", requestId: "first", sessionId: "sess-main", to, kind: "task", message: "Review @conversation:sess-main",
+    action: "send", requestId: "first", sessionId: "sess-main", to, kind: "task", confirmTask: true, message: "Review @conversation:sess-main",
   });
   return { ...ctx, to, id: response.messages[0]!.id };
 }
@@ -350,6 +350,40 @@ describe("desktop collaboration through the main IPC registry", () => {
     await new Promise<void>((r) => setImmediate(r));
     expect(fixture.request.mock.calls.some(([name]) => name === "session.prompt")).toBe(false);
     expect((await manage({ action: "list", sessionId: to })).messages[0]?.status).toBe("failed");
+  });
+
+  it("#211 shares one live operation with the sender and rejects stale actions after a block", async () => {
+    const { call, runtime, manage, to, id } = await send();
+    fixture.ready = true;
+    const events = vi.spyOn((runtime as unknown as { ipcBus: DesktopIpcBus }).ipcBus, "broadcast");
+    const remote = "task-recipient";
+    fixture.request.mockImplementation(async (method: string, params: Record<string, unknown>) => {
+      if (method === "session.create") return { sessionId: remote, model: params.group, peerMessaging: params.enablePeerMessaging };
+      if (method === "session.prompt") return new Promise(() => {});
+      return {};
+    });
+    await manage({ action: "accept", sessionId: to, id });
+    await new Promise<void>((r) => setImmediate(r));
+    const frame = fixture.request.mock.calls.find(([method]) => method === "session.prompt")?.[1];
+    expect(frame.peer).toMatchObject({ taskConfirmed: true, taskReviewed: true });
+    fixture.options!.onNotification!("peer.started", { sessionId: remote, id });
+    const request = (requestId: string) => fixture.options!.onServerRequest!("approval.request", {
+      requestId, sessionId: remote, peerMessageId: id, toolName: "edit", args: { path: "notes.md" },
+    });
+    const first = request("review-1");
+    expect(events.mock.calls.filter(([event]) => event.type === "approval:requested")).toMatchObject([[{
+      payload: { sessionId: to, requestId: "review-1", oneTimeOnly: true, peerTask: { senderId: "sess-main", messageId: id, recipientTitle: "Team" } },
+    }]]);
+    expect(await request("review-1")).toMatchObject({ decision: "decline" });
+    const respond = (requestId: string) => call("session.respondApproval", { requestId, decision: "accept" });
+    expect(await respond("review-1")).toEqual({ ok: true });
+    expect(await first).toMatchObject({ decision: "accept" });
+    expect(await respond("review-1")).toEqual({ ok: false });
+    const blocked = request("review-2");
+    await manage({ action: "block", sessionId: to, peerId: "sess-main" });
+    expect(await blocked).toMatchObject({ decision: "decline" });
+    expect(await respond("review-2")).toEqual({ ok: false });
+    events.mockRestore();
   });
 
   it("keeps peer text literal, separates prompts, and drops all old approval requests when the engine exits", async () => {

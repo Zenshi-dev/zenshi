@@ -1,4 +1,4 @@
-import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Fragment, memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   AlertTriangle,
@@ -49,6 +49,7 @@ import type {
   SessionDetail,
   ToolCallBlock,
 } from "../../../shared/contracts.js";
+import { mountArtifactMenu } from "./artifact-menu.js";
 import { TurnErrorNoticeCard } from "./TurnErrorNoticeCard.js";
 import { PeerActivity } from "./PeerActivity.js";
 import { peerTimeline, type PeerMailbox } from "../../lib/peer-messages.js";
@@ -4269,6 +4270,8 @@ function ArtifactStats({ stats }: { readonly stats?: ArtifactChanges }) {
   );
 }
 
+const resourceMenuItemClass = "flex min-h-8 w-full items-center gap-2 rounded-md px-2.5 text-left text-zenshi-fg-secondary outline-none transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none";
+
 const ResourceCard = memo(function ResourceCard({
   artifact,
   stats,
@@ -4288,9 +4291,12 @@ const ResourceCard = memo(function ResourceCard({
 }) {
   const { locale } = useI18n();
   const isZh = locale.startsWith("zh");
-  const [menuOpen, setMenuOpen] = useState(false);
+  const [menuFocus, setMenuFocus] = useState<"first" | "last" | null>(null);
+  const menuOpen = menuFocus !== null;
+  const menuId = useId();
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
   const [copiedField, setCopiedField] = useState<"path" | "content" | null>(null);
-  const menuContainerRef = useRef<HTMLDivElement | null>(null);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const meta = useMemo(() => getArtifactVisualMeta(artifact, isZh), [artifact, isZh]);
@@ -4300,45 +4306,25 @@ const ResourceCard = memo(function ResourceCard({
   const parent = parts.pop();
   const label = parent ? `${parent}/${name}` : name;
 
-  useEffect(() => {
-    if (!menuOpen) return;
-    const handlePointerDown = (event: MouseEvent) => {
-      if (
-        menuContainerRef.current &&
-        !menuContainerRef.current.contains(event.target as Node)
-      ) {
-        setMenuOpen(false);
-      }
-    };
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        event.stopPropagation();
-        setMenuOpen(false);
-      }
-    };
-    document.addEventListener("mousedown", handlePointerDown);
-    document.addEventListener("keydown", handleKeyDown);
+  useLayoutEffect(() => {
+    if (!menuFocus || !triggerRef.current || !menuRef.current) return;
+    const unmount = mountArtifactMenu(triggerRef.current, menuRef.current, menuFocus, () => setMenuFocus(null));
     return () => {
-      document.removeEventListener("mousedown", handlePointerDown);
-      document.removeEventListener("keydown", handleKeyDown);
-    };
-  }, [menuOpen]);
-
-  useEffect(() => {
-    return () => {
+      unmount();
       if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
     };
-  }, []);
+  }, [menuFocus]);
 
   const flashCopied = (field: "path" | "content", text: string) => {
+    const menu = menuRef.current;
     void copyTextToClipboard(text).then((ok) => {
-      if (!ok) return;
+      if (!ok || !menu || menuRef.current !== menu) return;
       if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
       setCopiedField(field);
       copyTimerRef.current = setTimeout(() => {
         copyTimerRef.current = null;
-        setCopiedField(null);
-        setMenuOpen(false);
+        if (menu.contains(document.activeElement)) triggerRef.current?.focus({ preventScroll: true });
+        setMenuFocus(null);
       }, 900);
     });
   };
@@ -4369,10 +4355,7 @@ const ResourceCard = memo(function ResourceCard({
         <ArtifactStats stats={stats} />
       </button>
 
-      <div
-        ref={menuContainerRef}
-        className="relative flex shrink-0 items-center gap-0.5"
-      >
+      <div className="relative flex shrink-0 items-center gap-0.5">
         <button
           type="button"
           onClick={() => onOpen(artifact)}
@@ -4387,13 +4370,24 @@ const ResourceCard = memo(function ResourceCard({
 
         <button
           type="button"
+          ref={triggerRef}
+          id={`${menuId}-trigger`}
           aria-haspopup="menu"
           aria-expanded={menuOpen}
+          aria-controls={menuOpen ? menuId : undefined}
           aria-label={isZh ? `${label} 更多操作` : `More actions for ${label}`}
           data-testid="resource-card-menu-btn"
           onClick={(e) => {
             e.stopPropagation();
-            setMenuOpen((prev) => !prev);
+            setCopiedField(null);
+            setMenuFocus(menuOpen ? null : "first");
+          }}
+          onKeyDown={(e) => {
+            if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
+            e.preventDefault();
+            e.stopPropagation();
+            setCopiedField(null);
+            setMenuFocus(e.key === "ArrowUp" ? "last" : "first");
           }}
           className={`inline-flex h-7 w-7 items-center justify-center rounded-md text-zenshi-muted outline-none transition-all duration-150 ease-out hover:bg-[var(--zenshi-fill-muted)] hover:text-zenshi-fg focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none ${
             menuOpen ? "opacity-100 bg-[var(--zenshi-fill-muted)] text-zenshi-fg" : "opacity-0 group-hover/row:opacity-100 group-focus-within/row:opacity-100"
@@ -4404,18 +4398,25 @@ const ResourceCard = memo(function ResourceCard({
 
         {menuOpen ? (
           <div
+            ref={menuRef}
+            id={menuId}
             role="menu"
+            popover="manual"
+            aria-labelledby={`${menuId}-trigger`}
             data-testid="resource-card-menu"
-            className="absolute right-0 top-full z-40 mt-1 min-w-[176px] rounded-xl border border-zenshi-border-strong bg-zenshi-card p-1 text-xs shadow-[var(--zenshi-shadow-md)]"
+            onClick={(e) => e.stopPropagation()}
+            onWheel={(e) => e.stopPropagation()}
+            className="zenshi-no-drag fixed inset-auto z-40 m-0 w-max overflow-y-auto overscroll-contain rounded-xl border border-zenshi-border-strong bg-zenshi-card p-1 text-xs [overflow-wrap:anywhere] shadow-[var(--zenshi-shadow-md)]"
           >
             <button
               type="button"
               role="menuitem"
+              tabIndex={-1}
               onClick={() => {
-                setMenuOpen(false);
+                setMenuFocus(null);
                 onOpen(artifact);
               }}
-              className="flex h-8 w-full items-center gap-2 rounded-md px-2.5 text-left text-zenshi-fg-secondary outline-none transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none"
+              className={resourceMenuItemClass}
             >
               <Eye className="h-3.5 w-3.5 shrink-0 text-zenshi-muted" aria-hidden="true" />
               <span>{isZh ? "预览" : "Preview"}</span>
@@ -4425,15 +4426,16 @@ const ResourceCard = memo(function ResourceCard({
               <button
                 type="button"
                 role="menuitem"
+                tabIndex={-1}
                 onClick={() => {
-                  setMenuOpen(false);
+                  setMenuFocus(null);
                   if (artifact.path && onOpenExternalUrl) {
                     onOpenExternalUrl(toLocalFileUrl(artifact.path));
                   } else {
                     onOpen(artifact);
                   }
                 }}
-                className="flex h-8 w-full items-center gap-2 rounded-md px-2.5 text-left text-zenshi-fg-secondary outline-none transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none"
+                className={resourceMenuItemClass}
               >
                 <ExternalLink className="h-3.5 w-3.5 shrink-0 text-zenshi-muted" aria-hidden="true" />
                 <span>{isZh ? "在浏览器中打开" : "Open in browser"}</span>
@@ -4444,11 +4446,12 @@ const ResourceCard = memo(function ResourceCard({
               <button
                 type="button"
                 role="menuitem"
+                tabIndex={-1}
                 onClick={() => {
-                  setMenuOpen(false);
+                  setMenuFocus(null);
                   onOpenWorkspaceFile(artifact.path!);
                 }}
-                className="flex h-8 w-full items-center gap-2 rounded-md px-2.5 text-left text-zenshi-fg-secondary outline-none transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none"
+                className={resourceMenuItemClass}
               >
                 <FileCode2 className="h-3.5 w-3.5 shrink-0 text-zenshi-muted" aria-hidden="true" />
                 <span>{isZh ? "在编辑器中查看源码" : "View source in editor"}</span>
@@ -4459,8 +4462,9 @@ const ResourceCard = memo(function ResourceCard({
               <button
                 type="button"
                 role="menuitem"
+                tabIndex={-1}
                 onClick={() => flashCopied("path", artifact.path!)}
-                className="flex h-8 w-full items-center gap-2 rounded-md px-2.5 text-left text-zenshi-fg-secondary outline-none transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none"
+                className={resourceMenuItemClass}
               >
                 {copiedField === "path" ? (
                   <Check className="h-3.5 w-3.5 shrink-0 text-zenshi-success" aria-hidden="true" />
@@ -4478,8 +4482,9 @@ const ResourceCard = memo(function ResourceCard({
             <button
               type="button"
               role="menuitem"
+              tabIndex={-1}
               onClick={() => flashCopied("content", artifact.content)}
-              className="flex h-8 w-full items-center gap-2 rounded-md px-2.5 text-left text-zenshi-fg-secondary outline-none transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none"
+              className={resourceMenuItemClass}
             >
               {copiedField === "content" ? (
                 <Check className="h-3.5 w-3.5 shrink-0 text-zenshi-success" aria-hidden="true" />
@@ -4603,7 +4608,7 @@ export const ArtifactCardStack = memo(function ArtifactCardStack({
   );
 });
 
-function PendingApprovalBanner({
+export function PendingApprovalBanner({
   item,
   onRespond,
 }: {
@@ -4684,8 +4689,13 @@ function PendingApprovalBanner({
       className="rounded-2xl border border-zenshi-border-strong bg-zenshi-surface p-2.5 text-xs"
       data-testid="tool-approval-card"
     >
+      {item.peerTask && (
+        <div className="mb-1.5 truncate text-xs text-zenshi-fg-secondary" data-testid="peer-approval-recipient" data-privacy="sensitive">
+          {isZh ? "执行会话" : "Receiving conversation"} · {item.peerTask.recipientTitle} · {item.sessionId.slice(-6)}
+        </div>
+      )}
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <span className="inline-flex items-center gap-1.5 font-semibold text-zenshi-fg">
+        <span className="inline-flex min-w-0 flex-wrap items-center gap-1.5 break-all font-semibold text-zenshi-fg">
           <ShieldAlert className="h-3.5 w-3.5 text-zenshi-warning" aria-hidden="true" />
           <span>{t("approval.required")}:</span>
           <span className="font-mono text-zenshi-primary">{item.toolName}</span>
@@ -4715,7 +4725,7 @@ function PendingApprovalBanner({
 
       <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
         <span className="font-mono text-[11px] text-zenshi-muted">
-          {item.approvalScopeLabel
+          {item.peerTask ? (isZh ? "仅本次操作" : "This operation only") : item.approvalScopeLabel
             ? `Covers: ${item.approvalScopeLabel}`
             : `Scope: ${item.toolName}`}
         </span>
@@ -4745,7 +4755,7 @@ function PendingApprovalBanner({
               color: "var(--zenshi-primary-fg)",
             }}
           >
-            {t("approval.approve")}
+            {item.peerTask ? (isZh ? "允许一次" : "Allow once") : t("approval.approve")}
           </button>
         </div>
       </div>
@@ -6443,6 +6453,7 @@ export const ChatCanvas = memo(function ChatCanvas({
         }}
         style={{ overflowAnchor: stickToBottomRef.current ? "none" : "auto" }}
         className="relative flex min-h-0 flex-1 flex-col overflow-y-auto bg-transparent"
+        data-chat-scroller=""
         data-testid="conversation-view"
       >
       {/* Floating Selection Quick-Ask (`/btw` | Quote | Copy) Pill */}
@@ -6515,7 +6526,7 @@ export const ChatCanvas = memo(function ChatCanvas({
         </div>
       ) : null}
 
-      {timeline.length === 0 && !compactionRunning && !compactionResult ? (
+      {timeline.length === 0 && pendingApprovals.length === 0 && !compactionRunning && !compactionResult ? (
         <div className="zenshi-stage-enter flex min-h-full flex-1 flex-col px-4 pb-1">
           {/* Optical 32vh Horizon Spacer */}
           <div

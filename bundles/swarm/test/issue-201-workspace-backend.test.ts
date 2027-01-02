@@ -135,7 +135,7 @@ describe("workspace provisioning backends", () => {
     const { handle, branch, worktreePath } = await createProjectWorktree({ cwd: repoRoot }, { worktreesDir });
     expect(probe).toHaveBeenCalledWith(expect.objectContaining({ source: "desktop", mode: "share" }));
     expect(branch).toMatch(/^zenshi\/wt-/);
-    if (process.platform === "win32") expect(handle.backendId).toBe("git");
+    expect(["git", "reflink"]).toContain(handle.backendId);
     if (handle.backendId === "reflink") {
       expect(handle.dependencyDirectories).toContain("node_modules");
       const relative = path.join("node_modules", "pkg", "data");
@@ -162,7 +162,8 @@ describe("workspace provisioning backends", () => {
       if (path.basename(String(from)) === "unsupported") throw Object.assign(new Error(), { code: "EXDEV" });
       await copy(from, to, flags & constants.COPYFILE_EXCL);
     });
-    const isolator = new GitWorktreeIsolator({ repoRoot, backend: { ...reflinkWorkspaceBackend, supports: () => true } });
+    const { reusableWorkspaceBackend } = await import("../src/reflink-backend.js");
+    const isolator = new GitWorktreeIsolator({ repoRoot, backend: { ...reusableWorkspaceBackend("reflink", false), supports: () => true } });
     const handle = await isolator.provision({ name: "seeded", mode: "branch" });
     expect(handle.dependencyDirectories).toEqual(["node_modules"]);
     expect(copies.mock.calls.map(([, , flags]) => flags)).toContain(constants.COPYFILE_FICLONE);

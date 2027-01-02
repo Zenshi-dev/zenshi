@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import { constants } from "node:fs";
 import fsp from "node:fs/promises";
@@ -6,7 +7,11 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { removePathWithRetry, retryWindowsIo } from "./fs-utils.js";
 import type { WorkspaceMode } from "./members.js";
-import { reflinkWorkspaceBackend } from "./reflink-backend.js";
+import { availableWorkspaceMode, reflinkWorkspaceBackend, reusableWorkspaceBackend } from "./reflink-backend.js";
+import { seedWindowsFile } from "./windows-workspace.js";
+import { getWorkspacePolicy, withWorkspaceStorage, workspaceInventoryOptions } from "./workspace-storage.js";
+import { createWorkspaceCheckpoint, listWorkspaceCheckpoints } from "./workspace-checkpoints.js";
+import { listWorkspaceStorage, resolveRegisteredWorkspace, touchWorkspace, unregisterWorkspace, type WorkspaceInventoryOptions } from "./workspace-inventory.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -43,7 +48,7 @@ export interface WorkspaceBackend {
   supports(request: WorkspaceBackendRequest): boolean | Promise<boolean>;
   provision(
     request: WorkspaceBackendRequest,
-    provisionGit: (options?: { readonly cloneIncludes?: boolean }) => Promise<WorktreeIncludeResult>,
+    provisionGit: (options?: { readonly cloneIncludes?: boolean; readonly windowsMode?: "compact" | "reflink" }) => Promise<WorktreeIncludeResult>,
   ): Promise<WorkspaceBackendResult>;
 }
 
@@ -63,6 +68,7 @@ export interface ProvisionedWorkspace {
   readonly includedFiles: readonly string[];
   readonly rejectedIncludePatterns: readonly string[];
   readonly backendId?: string;
+  readonly storageRegistered?: boolean;
   readonly dependencyDirectories?: readonly string[];
 }
 
@@ -112,6 +118,7 @@ export interface GitWorktreeIsolatorOptions {
   readonly branchPrefix?: string;
   readonly worktreesDir?: string;
   readonly branchesDir?: string;
+  readonly manageStorage?: boolean;
   readonly backend?: WorkspaceBackend;
 }
 
@@ -217,7 +224,7 @@ function globToRegExp(pattern: string): RegExp {
 
 async function runGit(args: readonly string[], cwd: string): Promise<GitCommandResult> {
   try {
-    const result = await execFileAsync("git", [...args], {
+    const result = await execFileAsync("git", process.platform === "win32" ? ["-c", "core.longpaths=true", ...args] : [...args], {
       cwd,
       windowsHide: true,
       maxBuffer: 16 * 1024 * 1024,
@@ -300,6 +307,7 @@ export async function applyWorktreeInclude(
   destWorktreePath: string,
   extraIgnoredDirs: readonly string[] = [],
   cloneFiles = false,
+  windowsMode?: "compact" | "reflink",
 ): Promise<WorktreeIncludeResult> {
   const includeFilePath = path.join(repoRoot, WORKTREE_INCLUDE_FILENAME);
   if ((await existingEntry(includeFilePath))?.isSymbolicLink()) {
@@ -425,7 +433,13 @@ export async function applyWorktreeInclude(
       continue;
     }
 
-    await fsp.copyFile(srcReal, destPath, cloneFiles ? constants.COPYFILE_FICLONE : 0);
+    if (windowsMode && !(await existingEntry(destPath))) {
+      if (!(await seedWindowsFile(srcReal, destPath, windowsMode))) {
+        await fsp.copyFile(srcReal, destPath, constants.COPYFILE_EXCL);
+      }
+    } else {
+      await fsp.copyFile(srcReal, destPath, cloneFiles && !windowsMode ? constants.COPYFILE_FICLONE : 0);
+    }
     copied.push(rel);
   }
 
@@ -484,7 +498,18 @@ async function provisionCheckout(
   request: WorkspaceBackendRequest,
   backend?: WorkspaceBackend,
   ignoredDirs: readonly string[] = [],
+  storage?: WorkspaceInventoryOptions,
 ): Promise<ProvisionedWorkspace> {
+  if (storage) return withWorkspaceStorage(storage, request, async (reuse) => {
+    let chosen = backend;
+    if (!chosen && (reuse || process.env.ZENSHI_WORKSPACE_BACKEND === "auto")) {
+      const parent = path.dirname(request.workspacePath);
+      await fsp.mkdir(parent, { recursive: true });
+      const mode = await availableWorkspaceMode(request.repoRoot, parent);
+      chosen = mode === "git" ? gitWorkspaceBackend : reusableWorkspaceBackend(mode);
+    }
+    return provisionCheckout(request, chosen, ignoredDirs);
+  });
   const { repoRoot, workspacePath, mode, branchName, baseCommit, source } = request;
   await fsp.mkdir(path.dirname(workspacePath), { recursive: true });
   if (await existingEntry(workspacePath)) {
@@ -504,7 +529,7 @@ async function provisionCheckout(
       await runGit(["checkout", "-b", branchName, baseCommit], workspacePath);
     }
     if (source === "desktop" && !options?.cloneIncludes) return { copied: [], rejectedPatterns: [] };
-    return applyWorktreeInclude(repoRoot, workspacePath, ignoredDirs, options?.cloneIncludes);
+    return applyWorktreeInclude(repoRoot, workspacePath, ignoredDirs, options?.cloneIncludes, options?.windowsMode);
   });
   if (selected !== gitWorkspaceBackend) {
     const marker = await existingEntry(path.join(workspacePath, ".git"));
@@ -530,19 +555,20 @@ async function provisionCheckout(
 /** Keep host configuration separate from the two serializable desktop RPC parameters. */
 export async function createProjectWorktree(
   { cwd, branchName }: { readonly cwd: string; readonly branchName?: string },
-  host: { readonly worktreesDir?: string; readonly backend?: WorkspaceBackend } = {},
+  host: { readonly worktreesDir?: string; readonly backend?: WorkspaceBackend; readonly manageStorage?: boolean; readonly baseCommit?: string } = {},
 ) {
-  const repoRoot = path.resolve(cwd);
-  const stamp = Date.now().toString(36).slice(-5);
+  const repoRoot = await fsp.realpath(cwd);
+  const stamp = `${Date.now().toString(36).slice(-5)}-${randomUUID().slice(0, 6)}`;
   const branch = branchName?.trim() || `zenshi/wt-${stamp}`;
   const name = `${path.basename(repoRoot)}-${stamp}`;
   const worktreesDir = path.resolve(host.worktreesDir ?? path.join(os.homedir(), ".zenshi", "worktrees"));
   const worktreePath = path.join(worktreesDir, name);
-  const baseCommit = (await runGit(["rev-parse", "--verify", "HEAD"], repoRoot)).stdout.trim();
+  if (host.baseCommit && !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(host.baseCommit)) throw new Error("Expected a checkpoint commit.");
+  const baseCommit = (await runGit(["rev-parse", "--verify", "--end-of-options", `${host.baseCommit ?? "HEAD"}^{commit}`], repoRoot)).stdout.trim();
   const handle = await provisionCheckout({
     source: "desktop", mode: "share", name, repoRoot, workspacePath: worktreePath,
     branchName: branch, baseCommit,
-  }, host.backend, [worktreesDir]);
+  }, host.backend, [worktreesDir], host.manageStorage ? workspaceInventoryOptions(repoRoot, [], worktreesDir) : undefined);
   return { worktreePath, branch, handle };
 }
 
@@ -558,6 +584,7 @@ export class GitWorktreeIsolator {
   public readonly worktreesDir: string;
   public readonly branchesDir: string;
   private readonly backend?: WorkspaceBackend;
+  private readonly manageStorage?: boolean;
 
   public constructor(optionsOrRoot: string | GitWorktreeIsolatorOptions) {
     if (typeof optionsOrRoot === "string") {
@@ -567,6 +594,7 @@ export class GitWorktreeIsolator {
       this.branchesDir = path.join(this.repoRoot, ".zenshi", "branches");
     } else {
       this.backend = optionsOrRoot.backend;
+      this.manageStorage = optionsOrRoot.manageStorage;
       this.repoRoot = path.resolve(optionsOrRoot.repoRoot);
       this.branchPrefix = optionsOrRoot.branchPrefix ?? DEFAULT_BRANCH_PREFIX;
       this.worktreesDir = path.resolve(
@@ -607,7 +635,24 @@ export class GitWorktreeIsolator {
     return provisionCheckout({
       source: "worker", name: safeName, mode: options.mode, repoRoot: this.repoRoot,
       workspacePath, branchName, baseCommit,
-    }, this.backend, [this.worktreesDir, this.branchesDir]);
+    }, this.backend, [this.worktreesDir, this.branchesDir], this.manageStorage ? workspaceInventoryOptions(this.repoRoot) : undefined);
+  }
+
+  public async reacquire(handle: ProvisionedWorkspace): Promise<void> {
+    if (!this.manageStorage || handle.mode === "inherit") return;
+    await touchWorkspace(workspaceInventoryOptions(this.repoRoot), handle.workspacePath).catch(() => undefined);
+  }
+
+  public async checkpointOnTurn(handle: ProvisionedWorkspace): Promise<void> {
+    if (!this.manageStorage || handle.mode === "inherit") return;
+    const o = workspaceInventoryOptions(this.repoRoot);
+    if (!(await getWorkspacePolicy(o)).autoCheckpoint) return;
+    const row = (await listWorkspaceStorage(o)).find((e) => e.registered && !path.relative(e.path, handle.workspacePath));
+    if (row) await createWorkspaceCheckpoint(await resolveRegisteredWorkspace(o, row.id));
+  }
+
+  private async forget(handle: ProvisionedWorkspace): Promise<void> {
+    if (this.manageStorage) await unregisterWorkspace(workspaceInventoryOptions(this.repoRoot), handle.workspacePath).catch(() => undefined);
   }
 
   public async listWorktrees(): Promise<readonly GitWorktreeInfo[]> {
@@ -746,6 +791,7 @@ export class GitWorktreeIsolator {
         }
       }
 
+      await this.forget(handle);
       return {
         name: handle.name,
         mode: "share",
@@ -757,6 +803,16 @@ export class GitWorktreeIsolator {
       };
     }
 
+    // Pin local recovery points in the source object store before retiring a private clone.
+    if (this.manageStorage) {
+      for (const point of await listWorkspaceCheckpoints(handle.workspacePath)) {
+        const ref = `refs/zenshi/checkpoints/${point.id}`;
+        await runGit(["fetch", "--no-write-fetch-head", "--no-tags", "--no-recurse-submodules", "--", handle.workspacePath, `${ref}:${ref}`], this.repoRoot);
+        if ((await runGit(["rev-parse", "--verify", ref], this.repoRoot)).stdout.trim() !== point.commit) {
+          throw new Error("Could not preserve the workspace checkpoint.");
+        }
+      }
+    }
     // `branch` mode cleanup
     if (handle.branchName && mergeBack !== "none") {
       await runGit(["fetch", handle.workspacePath, handle.branchName], this.repoRoot);
@@ -764,6 +820,7 @@ export class GitWorktreeIsolator {
     }
 
     await removePathWithRetry(handle.workspacePath, retryOpts);
+    await this.forget(handle);
     return {
       name: handle.name,
       mode: "branch",

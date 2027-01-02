@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { createProjectWorktree } from "../../../../bundles/swarm/src/worktree.js";
+import { DesktopWorktreeStorage } from "./worktree-storage.js";
 import { openPluginDirectory } from "./plugin-directory-action.js";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -582,6 +582,7 @@ function addLedgerRollup(
 
 interface PendingApprovalEntry {
   readonly item: PendingToolApprovalItem;
+  readonly stillValid?: () => boolean;
   readonly resolve: (decision: ApprovalDecisionType) => void;
 }
 
@@ -603,6 +604,7 @@ export class DesktopMainRuntime {
   private readonly artifactsFile: string;
   private readonly scheduledRunsFile: string;
   private readonly workspace: WorkspaceService;
+  private readonly worktreeStorage: DesktopWorktreeStorage;
   private readonly terminals: TerminalManager;
   private readonly runtimeManager: HotSidecarRuntimeManager;
   private readonly sidecar: SidecarSupervisor;
@@ -870,6 +872,16 @@ export class DesktopMainRuntime {
       this.seedInitialSession();
       this.schedulePersistSessions();
     }
+    this.worktreeStorage = new DesktopWorktreeStorage(() => this.workspace.listProjects(), () => [
+      ...[...this.sessions.values()].map((record) => record.summary.cwd),
+      ...this.terminals.list().filter((item) => item.status === "running").map((item) => item.cwd),
+      ...this.backgroundTasks.filter((item) => item.status === "running").map((item) => item.cwd),
+      ...this.workspace.listScheduledTasks().flatMap((task) => {
+        const project = task.projectId && this.workspace.listProjects().find((item) => item.id === task.projectId);
+        return project ? [project.path] : [];
+      }),
+    ]);
+    void this.worktreeStorage.maintain();
     this.peers = new PeerMailbox({
       file: path.join(dataDir, "session-inbox.json"),
       sessions: () => this.peerSessions(),
@@ -885,6 +897,7 @@ export class DesktopMainRuntime {
         }
         // An empty scratch conversation may have pending mail before it has a chat row.
         if (retain) this.flushSessionsIndexSync();
+        this.dropInvalidPeerApprovals();
         this.emitEvent({ type: "peer:changed", payload: { sessionIds } });
       },
       prepare: async (id) => {
@@ -940,6 +953,12 @@ export class DesktopMainRuntime {
     this.routeActivity.accept(event);
     this.captureRouteTrace(event);
     this.ipcBus.broadcast(event);
+    if (event.type === "session:done" && !event.payload.newerTurnRunning) {
+      const record = this.sessions.get(event.payload.sessionId);
+      if (record?.summary.status === "done" && record.summary.cwd) {
+        void this.worktreeStorage.checkpointOnTurn(record.summary.cwd, event.payload.messageId).catch(() => undefined);
+      }
+    }
     if (event.type === "session:done" || (event.type === "session:queue" && !event.payload.queuedTurns.length) ||
         (event.type === "goal:updated" && event.payload.status !== "active")) {
       this.peers?.wake(event.payload.sessionId);
@@ -1274,7 +1293,17 @@ export class DesktopMainRuntime {
     }
   }
 
+  private dropInvalidPeerApprovals(): void {
+    for (const [requestId, entry] of this.pendingApprovals) {
+      if (!entry.stillValid || entry.stillValid()) continue;
+      this.pendingApprovals.delete(requestId);
+      entry.resolve("decline");
+      this.emitEvent({ type: "approval:resolved", payload: { requestId, sessionId: entry.item.sessionId, decision: "decline" } });
+    }
+  }
+
   private async pushExecutionPolicyToActiveSessions(): Promise<void> {
+    this.dropInvalidPeerApprovals();
     for (const [requestId, entry] of [...this.pendingApprovals.entries()]) {
       const rec = this.sessions.get(entry.item.sessionId);
       const effective = this.workspace.getEffectiveProjectSettings(rec?.summary.projectId ?? "");
@@ -1336,6 +1365,18 @@ export class DesktopMainRuntime {
       if (params["peerMessageId"] !== undefined && (!peer || params["peerMessageId"] !== peer.id)) {
         return { decision: "decline" as ApprovalDecisionType };
       }
+      if (this.pendingApprovals.has(requestId)) return { decision: "decline" };
+      const task = peer?.kind === "task" ? this.peers.taskContext(peer.to, peer.id) : undefined;
+      if (peer && (!task || params["peerMessageId"] !== peer.id)) return { decision: "decline" };
+      const token = targetRec?.activeRunToken;
+      const policy = task && JSON.stringify(effective.execution);
+      const stillValid = task && peer && targetRec ? () => {
+        const current = this.peers.taskContext(peer.to, peer.id);
+        return !!current && current.confirmed === task.confirmed && current.senderId === task.senderId &&
+          targetRec.remoteSessionId === remoteSid && !!token && targetRec.activeRunToken === token &&
+          JSON.stringify(this.workspace.getEffectiveProjectSettings(targetRec.summary.projectId).execution) === policy;
+      } : undefined;
+      if (stillValid && !stillValid()) return { decision: "decline" };
       const externalInput = params["externalDesktopInput"] === true;
       const canReviewInput = () => Boolean(
         !peer && targetRec?.activeRunToken && targetRec.activeRunToken === params["computerTurnId"] &&
@@ -1355,6 +1396,9 @@ export class DesktopMainRuntime {
         sessionId: localSessionId,
         toolCallId: typeof params["toolCallId"] === "string" ? params["toolCallId"] : requestId,
         ...(peer || externalInput ? { oneTimeOnly: true } : {}),
+        ...(task?.confirmed && peer ? { peerTask: {
+          messageId: peer.id, senderId: task.senderId, recipientTitle: task.recipientTitle,
+        } } : {}),
         ...(externalInput ? { externalDesktopInput: true } : {}),
         toolName,
         argsSummary: summarizeToolArgs(argsObj),
@@ -1375,13 +1419,15 @@ export class DesktopMainRuntime {
 
       this.markSessionWaitingForHuman(localSessionId, true);
       const decision = await new Promise<ApprovalDecisionType>((resolve) => {
-        this.pendingApprovals.set(requestId, { item, resolve });
+        const timer = task ? setTimeout(() => this.dropInvalidPeerApprovals(), Math.max(1, task.expiresAt - Date.now())) : undefined;
+        timer?.unref();
+        this.pendingApprovals.set(requestId, { item, stillValid, resolve: (choice) => { clearTimeout(timer); resolve(choice); } });
         this.emitEvent({ type: "approval:requested", payload: item });
         this.maybeNotifyDesktop("Zenshi Approval Required", `${toolName}: ${item.argsSummary}`, localSessionId);
       });
       this.markSessionWaitingForHuman(localSessionId, false);
 
-      if (peer && this.peers.active(localSessionId)?.id !== peer.id) return { decision: "decline" };
+      if (stillValid && !stillValid()) return { decision: "decline" };
       if (externalInput && !canReviewInput()) return { decision: "decline" };
       return { decision: peer && decision === "acceptForSession" ? "accept" : decision };
     }
@@ -3866,8 +3912,17 @@ export class DesktopMainRuntime {
         }
         return { archivedCount };
       },
+      "projects.worktreeStorage": ({ cwd }) => this.worktreeStorage.list(cwd),
+      "projects.saveWorktreePolicy": ({ cwd, policy }) => this.worktreeStorage.save(cwd, policy),
+      "projects.worktreeCheckpoints": ({ cwd, id, create }) => this.worktreeStorage.checkpoints(cwd, id, create),
+      "projects.forkWorktreeCheckpoint": ({ cwd, id, checkpointId }) => this.worktreeStorage.fork(cwd, id, checkpointId),
+      "projects.cleanWorktrees": async ({ cwd, ids }) => {
+        const { paths, removed, skipped, interrupted } = await this.worktreeStorage.clean(cwd, ids);
+        const projects = this.workspace.forgetWorktrees(paths);
+        return { projects, removed, skipped, interrupted };
+      },
       "projects.createWorktree": async ({ cwd, branchName }) => {
-        const { worktreePath, branch } = await createProjectWorktree({ cwd, branchName });
+        const { worktreePath, branch } = await this.worktreeStorage.create(cwd, branchName);
         const project = await this.workspace.openProject(worktreePath);
         return { ok: true, worktreePath, branch, project };
       },
@@ -4501,7 +4556,10 @@ export class DesktopMainRuntime {
                 peer: {
                   id: peer.id, from: peer.from, title: peer.fromTitle, kind: peer.kind,
                   ...(peer.replyTo ? { replyTo: peer.replyTo } : {}),
-                  ...(peer.kind === "task" ? { taskConfirmed: true } : {}),
+                  ...(peer.kind === "task" ? {
+                    taskConfirmed: true,
+                    ...(this.peers.taskContext(sessionId, peer.id)?.confirmed ? { taskReviewed: true } : {}),
+                  } : {}),
                 },
               } : { computerTurnId: assistantId }),
               // Parse the original command before attaching context, especially for /goal resume.
@@ -5702,6 +5760,7 @@ export class DesktopMainRuntime {
       },
 
       "session.respondApproval": ({ requestId, decision }) => {
+        this.dropInvalidPeerApprovals();
         const pending = this.pendingApprovals.get(requestId);
         if (!pending) return { ok: false };
         if (pending.item.oneTimeOnly && decision === "acceptForSession") return { ok: false };

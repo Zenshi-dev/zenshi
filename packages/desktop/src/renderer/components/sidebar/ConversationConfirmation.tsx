@@ -1,5 +1,4 @@
 import { useId, useLayoutEffect, useRef, useState, type MouseEvent } from "react";
-import { Archive, Trash2 } from "lucide-react";
 import type { SessionSummary } from "../../../shared/contracts.js";
 
 export type ClickOrigin = Pick<MouseEvent, "clientX" | "clientY" | "timeStamp">;
@@ -81,7 +80,6 @@ export function ConversationConfirmation({ isZh, sessions, workspace, archive, o
       </button>
       <button type="button" disabled={busy || blocked || failed || !count} onClick={submit}
         className={`${button} ${archive ? "bg-[var(--zenshi-fill-muted)]" : "bg-[var(--zenshi-danger-soft)] text-zenshi-danger"}`}>
-        {archive ? <Archive className="h-3.5 w-3.5" aria-hidden="true" /> : <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />}
         {archive ? (isZh ? "确认归档" : "Confirm archive") : (isZh ? "确认删除" : "Confirm deletion")}
       </button>
     </div>

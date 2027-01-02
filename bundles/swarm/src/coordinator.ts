@@ -121,6 +121,7 @@ export interface SwarmRuntimeOptions {
   readonly availableModels?: readonly string[];
   readonly branchPrefix?: string;
   readonly workspaceBackend?: WorkspaceBackend;
+  readonly manageStorage?: boolean;
   readonly workerExecutor?: WorkerExecutor;
   /** Maximum concurrently executing swarm workers (default: 0 / unlimited). */
   readonly maxConcurrentWorkers?: number;
@@ -277,6 +278,7 @@ export class SwarmRuntime {
     this.worktrees = new GitWorktreeIsolator({
       repoRoot: this.repoRoot,
       backend: options.workspaceBackend,
+      manageStorage: options.manageStorage,
       branchPrefix: scope ? `${options.branchPrefix ?? DEFAULT_BRANCH_PREFIX}/${scope}` : options.branchPrefix,
       ...(scope ? {
         worktreesDir: path.join(this.repoRoot, ".zenshi", "worktrees", scope),
@@ -337,7 +339,10 @@ export class SwarmRuntime {
         validateWorkerName(member.name);
         if (this.defaultExecutor) this.executors.set(member.name, this.defaultExecutor);
         const handle = this.restoredWorkspace(member);
-        if (handle) this.workspaces.set(member.name, handle);
+        if (handle) {
+          await this.worktrees.reacquire(handle);
+          this.workspaces.set(member.name, handle);
+        }
       }
       const frozen = this.frozen.get(member.name);
       if (frozen && (member.state !== "frozen" || member.brief !== frozen.brief)) {
@@ -922,6 +927,9 @@ export class SwarmRuntime {
                     workspacePath: workspace?.workspacePath ?? this.repoRoot,
                     ...(workspace?.branchName ? { branchName: workspace.branchName } : {}),
                   });
+                  if (workspace && !controller.signal.aborted) {
+                    await this.worktrees.checkpointOnTurn(workspace).catch(() => undefined);
+                  }
                 }
                 break;
               }

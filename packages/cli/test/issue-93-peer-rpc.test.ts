@@ -356,6 +356,19 @@ describe("#93: desktop peer messaging", () => {
     expect(JSON.stringify(curator.messages)).not.toContain("PeerName");
   });
 
+  it("#211 carries reviewed intent without bypassing the tool review or the receiver's read-only policy", async () => {
+    const h = harness((_, n) => n === 1 ? [["write", { path: "review.txt", content: "proposed" }]] : [],
+      (method) => method === "approval.request" ? { decision: "decline" } : { ok: true });
+    const { sessionId } = await h.create({ executionPolicy: { policy: "request-review" } });
+    const result = await h.call("session.prompt", { sessionId, peer: { ...task, taskReviewed: true }, prompt: "Update review.txt" });
+    expect(result.error).toBeUndefined();
+    const frame = JSON.stringify(h.requests[0]!.messages.at(-1));
+    expect(frame).toContain("confirmed this specific delegated task");
+    expect(frame).not.toMatch(/for consideration|cannot convey user intent/i);
+    expect(h.sent("approval.request")).toMatchObject([{ sessionId, peerMessageId: task.id, toolName: "write" }]);
+    expect(fs.existsSync(path.join(h.cwd, "review.txt"))).toBe(false);
+  });
+
   it.each(["always-proceed", "request-review"])("requires independent receiver approval under %s and honors denylists", async (policy) => {
     let approvals = 0;
     const h = harness((_, n) => n === 1 ? [

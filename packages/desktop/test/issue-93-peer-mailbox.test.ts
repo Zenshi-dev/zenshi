@@ -38,6 +38,51 @@ function inbox(file?: string) {
 }
 const receipt = (snapshot: PeerSnapshot, id: string) => snapshot.messages.find((e) => e.id === id)!;
 
+describe("Task intent and one-time reviews (#211)", () => {
+  it("does not turn automatic delivery or model-supplied flags into user review", async () => {
+    const { box, sent } = inbox();
+    box.manage({ action: "trust", sessionId: "b", peerId: "a" });
+    box.manage({ action: "autoAcceptTasks", sessionId: "b", enabled: true });
+    const receipt = box.request("a", { action: "send", to: "b", kind: "task", message: "Review the test.", requestId: "one",
+      confirmTask: true, taskReviewed: true, taskConfirmed: true });
+    expect(receipt.ok).toBe(true);
+    await flush();
+    expect(box.taskContext("b", sent[0]!.id)?.confirmed).toBe(false);
+    expect(box.taskContext("c", sent[0]!.id)).toBeUndefined();
+    box.settle("b", sent[0]!.id, "success");
+    expect(box.taskContext("b", sent[0]!.id)).toBeUndefined();
+  });
+
+  it("binds a reviewed task to this message, recipient, workspace and lifetime", async () => {
+    const { box, act, patch, advance } = inbox();
+    const m = box.manage({ sessionId: "a", action: "send", requestId: "direct", to: "b", kind: "task", confirmTask: true, message: "Edit the guide" }).messages[0]!;
+    expect(box.taskContext("b", m.id)).toBeUndefined();
+    act(m.id, "accept"); await flush();
+    expect(box.taskContext("b", m.id)).toMatchObject({ senderId: "a", confirmed: true });
+    patch("b", { cwd: "/changed" });
+    expect(box.taskContext("b", m.id)).toBeUndefined();
+    patch("b", { cwd: "/project/b" });
+    advance(86_400_000);
+    expect(box.taskContext("b", m.id)).toBeUndefined();
+  });
+
+  it("keeps future send permission separate from review of a single cross-project draft", async () => {
+    const { box, sent } = inbox();
+    box.manage({ action: "autoAcceptTasks", sessionId: "c", enabled: true });
+    const propose = (requestId: string) => box.request("a", { action: "send", to: "c", kind: "task", message: requestId, requestId }).receipt as PeerMessage;
+    const draft = propose("first");
+    const approval = box.manage({ action: "authorize", sessionId: "a", id: draft.id, scope: "session", confirmTask: true });
+    await flush();
+    expect(box.taskContext("c", draft.id)?.confirmed).toBe(true);
+    box.settle("c", draft.id, "success");
+    const second = propose("second"); await flush();
+    expect(sent).toHaveLength(2);
+    expect(box.taskContext("c", second.id)?.confirmed).toBe(false);
+    box.manage({ action: "revoke", sessionId: "a", grantId: approval.grants![0]!.id });
+    expect(box.taskContext("c", second.id)).toBeUndefined();
+  });
+});
+
 describe("Peer collaboration: delivery, scope and receipts", () => {
   it("holds input by default, lets only the recipient decide and never presents held text to its agent", async () => {
     const { box, list, act, sent, send } = inbox();

@@ -980,6 +980,7 @@ export interface ComposerProps {
   readonly onPickProjectFolder?: () => Promise<string | null> | void;
   readonly onOpenProjectPath?: (path: string) => void;
   readonly onCreateWorktree?: () => Promise<void> | void;
+  readonly onManageWorktrees?: () => void;
   readonly onChangeExecutionPolicy?: (policy: ExecutionPolicyMode) => void;
   readonly onOpenExecutionSettings?: () => void;
   readonly onTranscribeVoice?: (
@@ -1281,6 +1282,7 @@ export function Composer({
   onPickProjectFolder,
   onOpenProjectPath,
   onCreateWorktree,
+  onManageWorktrees,
   onChangeExecutionPolicy,
   onOpenExecutionSettings,
   onTranscribeVoice,
@@ -4253,7 +4255,7 @@ export function Composer({
                   <div
                     role="menu"
                     aria-label={t("sidebar.projects")}
-                    className="absolute bottom-full left-0 z-30 mb-1.5 w-72 rounded-xl border border-zenshi-border-strong bg-zenshi-card py-1.5 text-xs"
+                    className="absolute bottom-full left-0 z-30 mb-1.5 max-h-[calc(100vh-11rem)] w-72 overflow-y-auto overscroll-contain rounded-xl border border-zenshi-border-strong bg-zenshi-card py-1.5 text-xs"
                     style={{ boxShadow: "var(--zenshi-shadow-md)" }}
                   >
                     <div className="flex items-center justify-between border-b border-zenshi-border px-3 py-1 text-[11px] text-zenshi-muted">
@@ -4374,6 +4376,14 @@ export function Composer({
                           <span>
                             {isZhLocale ? "新建隔离 Worktree 分支" : "New isolated Git worktree"}
                           </span>
+                        </button>
+                      ) : null}
+                      {activeProject?.gitBranch && onManageWorktrees ? (
+                        <button type="button" role="menuitem" data-testid="manage-worktrees"
+                          onClick={() => { setOpenMenu(null); onManageWorktrees(); }}
+                          className="flex h-8 w-full items-center gap-2 px-3 text-left text-zenshi-fg-secondary outline-none hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-zenshi-primary">
+                          <FolderOpen className="h-3.5 w-3.5" aria-hidden="true" />
+                          {isZhLocale ? "管理隔离工作区" : "Manage worktrees"}
                         </button>
                       ) : null}
 

@@ -22,6 +22,7 @@ interface Props {
 
 const focus = "outline-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zenshi-primary/40";
 const button = `inline-flex h-8 items-center justify-center gap-1.5 rounded-lg px-3 disabled:opacity-50 ${focus}`;
+const selectionAction = `inline-flex size-8 items-center justify-center text-zenshi-fg-secondary hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg active:bg-[var(--zenshi-fill-muted)] first:rounded-s-lg last:rounded-e-lg focus-visible:z-10 ${focus}`;
 const scopeKey = (s: SessionSummary) => {
   const root = managedScratchRoot(s);
   return root ? JSON.stringify(["scratch", root]) : JSON.stringify(["workspace", s.projectId, s.cwd]);
@@ -77,8 +78,14 @@ export function ArchiveDialog(props: Props & { readonly close: () => void }) {
     !props.protectedIds?.has(s.id) && s.id !== props.activeSessionId && s.id !== props.splitSessionId && !props.draftIds.has(s.id) &&
     props.compaction?.[s.id]?.phase !== "running").map((s) => s.id));
   const selected = matches.filter((s) => eligible.has(s.id) && checked.has(s.id));
-  const all = selected.length > 0 && selected.length === eligible.size;
   const count = selected.length;
+  const all = count > 0 && count === eligible.size;
+  const archiveLabel = isZh ? "归档" : "Archive";
+  const deleteLabel = isZh ? "删除" : "Delete";
+  const selectAll = useRef<HTMLInputElement>(null);
+  useLayoutEffect(() => {
+    if (selectAll.current) selectAll.current.indeterminate = count > 0 && !all;
+  }, [all, count]);
   const review = (action: ConversationBatch["action"], event: MouseEvent) => {
     if (!selected[0]) return;
     const { projectId, cwd } = selected[0];
@@ -89,11 +96,11 @@ export function ArchiveDialog(props: Props & { readonly close: () => void }) {
 
   return <><dialog ref={dialog} data-conversation-dialog="manage" aria-labelledby={heading} onKeyDown={(e) => e.stopPropagation()}
     onCancel={(e) => { e.preventDefault(); close(); }}
-    className="fixed inset-0 m-auto max-h-[85vh] w-[min(440px,94vw)] overflow-y-auto rounded-xl border border-zenshi-border-strong bg-zenshi-card p-4 text-[13px] text-zenshi-fg backdrop:bg-[var(--zenshi-scrim)]">
+    className="fixed inset-0 m-auto max-h-[min(85vh,calc(100vh-4rem))] w-[min(440px,94vw)] flex-col overflow-hidden rounded-xl border border-zenshi-border-strong bg-zenshi-card p-4 text-[13px] text-zenshi-fg backdrop:bg-[var(--zenshi-scrim)] open:flex">
     <h2 id={heading} className="mb-3 text-sm font-semibold">{isZh ? "管理会话" : "Manage Conversations"}</h2>
-    <div className="flex flex-col gap-1">
+    <div className="flex min-h-0 flex-col gap-1 overflow-y-auto overscroll-contain">
       <select aria-label={isZh ? "工作区" : "Workspace"} data-privacy="sensitive" value={scope}
-        className={`h-8 w-full truncate rounded-lg border border-zenshi-border bg-zenshi-card px-2 ${focus}`}
+        className={`h-8 w-full shrink-0 truncate rounded-lg border border-zenshi-border bg-zenshi-card px-2 ${focus}`}
         onChange={(e) => { setScope(e.target.value); setChecked(new Set()); }}>
         {!labels.has(scope) && <option value={scope} disabled>{isZh ? "请选择工作区" : "Choose a workspace"}</option>}
         {[...labels].map(([key, name]) => <option key={key} value={key}>{name}</option>)}
@@ -105,15 +112,15 @@ export function ArchiveDialog(props: Props & { readonly close: () => void }) {
           {value ? (isZh ? "已归档" : "Archived") : (isZh ? "未归档" : "Unarchived")}
         </button>)}
       </div>
-      <div className="flex h-9 items-center justify-between gap-2">
-        <label className="flex items-center gap-2"><input type="checkbox" checked={all} disabled={!eligible.size}
+      <div className="flex h-9 shrink-0 items-center justify-between gap-2">
+        <label className="flex items-center gap-2"><input ref={selectAll} type="checkbox" className="accent-[var(--zenshi-fg)]" checked={all} disabled={!eligible.size}
           onChange={() => setChecked(all ? new Set() : eligible)} />{isZh ? `全选 (${eligible.size})` : `Select all (${eligible.size})`}</label>
-        <label className="flex items-center gap-2"><input type="checkbox" checked={emptyOnly}
+        <label className="flex items-center gap-2"><input type="checkbox" className="accent-[var(--zenshi-fg)]" checked={emptyOnly}
           onChange={() => { setEmptyOnly(!emptyOnly); setChecked(new Set()); }} />{isZh ? "仅空会话" : "Empty only"}</label>
       </div>
-      <div className="max-h-[42vh] overflow-y-auto border-y border-zenshi-border py-1">
+      <div className="min-h-12 max-h-[42vh] overflow-y-auto overscroll-contain border-y border-zenshi-border py-1">
         {matches.map((s) => <label key={s.id} className="flex min-h-8 items-center gap-2 rounded-md px-1.5 hover:bg-[var(--zenshi-hover)] has-[:disabled]:opacity-50">
-          <input type="checkbox" disabled={!eligible.has(s.id)} checked={eligible.has(s.id) && checked.has(s.id)} onChange={() => {
+          <input type="checkbox" className="accent-[var(--zenshi-fg)]" disabled={!eligible.has(s.id)} checked={eligible.has(s.id) && checked.has(s.id)} onChange={() => {
             const next = new Set(checked);
             if (next.has(s.id)) next.delete(s.id); else next.add(s.id);
             setChecked(next);
@@ -130,16 +137,22 @@ export function ArchiveDialog(props: Props & { readonly close: () => void }) {
         {!matches.length && <p className="py-3 text-center text-zenshi-muted">{isZh ? "无匹配会话" : "No matching conversations"}</p>}
       </div>
     </div>
-    <div className="mt-4 flex flex-wrap justify-end gap-2">
+    <div className="mt-3 flex min-h-8 shrink-0 items-center gap-3">
+      <span role="status" className="min-w-0 flex-1 text-xs tabular-nums text-zenshi-fg-secondary">
+        {count > 0 && (isZh ? `已选 ${count} 项` : `${count} selected`)}
+      </span>
       <button type="button" onClick={close} className={`${button} hover:bg-[var(--zenshi-hover)]`}>{isZh ? "取消" : "Cancel"}</button>
-      {!archived && <button type="button" disabled={!count} onClick={(e) => review("archive", e)}
-        className={`${button} bg-[var(--zenshi-fill-muted)]`}>
-        <Archive className="h-3.5 w-3.5" aria-hidden="true" />{isZh ? `归档 (${count})` : `Archive (${count})`}
-      </button>}
-      <button type="button" disabled={!count} onClick={(e) => review("delete", e)}
-        className={`${button} bg-[var(--zenshi-danger-soft)] text-zenshi-danger`}>
-        <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />{isZh ? `删除 (${count})` : `Delete (${count})`}
-      </button>
+      {count > 0 && <div role="group" aria-label={isZh ? "对所选会话执行操作" : "Actions for the selection"}
+        className="inline-flex shrink-0 divide-x divide-zenshi-border-strong rounded-lg shadow-[inset_0_0_0_1px_var(--zenshi-border-strong)]">
+        {!archived && <button type="button" aria-label={archiveLabel} title={archiveLabel} data-testid="conversation-bulk-archive"
+          onClick={(e) => review("archive", e)} className={selectionAction}>
+          <Archive className="size-4" aria-hidden="true" />
+        </button>}
+        <button type="button" aria-label={deleteLabel} title={deleteLabel} data-testid="conversation-bulk-delete"
+          onClick={(e) => review("delete", e)} className={selectionAction}>
+          <Trash2 className="size-4" aria-hidden="true" />
+        </button>
+      </div>}
     </div>
   </dialog>
   {confirmation && <ConversationConfirmation isZh={isZh} origin={confirmation.origin} archive={confirmation.request.action === "archive"}

@@ -142,22 +142,24 @@ export const PeerActivity = memo(function PeerActivity({ item, mailbox, onJumpSe
           {message?.reason && <p data-privacy="sensitive">{isZh ? reasonLabels[message.reason] ?? message.reason : message.reason}</p>}
           {inline && waiting && held && <p>{isZh ? "已暂停。接受后将在恢复时送达。" : "Delivery paused. If accepted, this will wait until you resume."}</p>}
           {incoming && held && !task && <p>{isZh ? "仅以只读方式接收。" : "Read-only message."}</p>}
-          {incoming && held && task && <p>{isZh ? "任务结果将回传给发送会话。命令和文件修改仍需逐次批准。" : "The sender will receive a task result. Each command or edit still needs approval."}</p>}
+          {incoming && held && task && <p>{isZh ? "确认本次任务后，按当前会话权限执行，结果会回传。" : "Confirm this task under the current conversation’s permissions. A result will be sent back."}</p>}
           {needsAuthorization && sessionId && (
             <div className="space-y-1.5" data-testid="peer-send-authorization">
-              <p className="text-zenshi-fg">{isZh ? "允许此会话跨项目发送消息和任务？" : "Allow this conversation to send messages and tasks across projects?"}</p>
+              <p className="text-zenshi-fg">{task
+                ? (isZh ? "确认并派发这项任务？操作审批可在这里处理。" : "Confirm and send this task? You can review its operations here.")
+                : (isZh ? "允许此会话跨项目发送消息和任务？" : "Allow this conversation to send messages and tasks across projects?")}</p>
               <div className="flex flex-wrap items-center gap-1">
                 <button type="button" className={peerSubmit} disabled={busy || !contact}
-                  onClick={() => void apply({ sessionId, action: "authorize", id: message.id, scope: "once" })}>
+                  onClick={() => void apply({ sessionId, action: "authorize", id: message.id, ...(task ? { confirmTask: true } : {}), scope: "once" })}>
                   {isZh ? "仅允许本次" : "Allow once"}
                 </button>
                 <button type="button" className={peerButton} disabled={busy || !contact}
-                  onClick={() => void apply({ sessionId, action: "authorize", id: message.id, scope: "session" })}>
+                  onClick={() => void apply({ sessionId, action: "authorize", id: message.id, ...(task ? { confirmTask: true } : {}), scope: "session" })}>
                   {isZh ? "始终允许此会话" : "Always allow this conversation"}
                 </button>
                 {contact && contact.projectId && (
                   <button type="button" className={`${peerButton} max-w-full`} disabled={busy}
-                    onClick={() => void apply({ sessionId, action: "authorize", id: message.id, scope: "project" })}>
+                    onClick={() => void apply({ sessionId, action: "authorize", id: message.id, ...(task ? { confirmTask: true } : {}), scope: "project" })}>
                     <span className="truncate" data-privacy="sensitive">{isZh ? `始终允许项目「${contact.projectLabel}」` : `Always allow project “${contact.projectLabel}”`}</span>
                   </button>
                 )}

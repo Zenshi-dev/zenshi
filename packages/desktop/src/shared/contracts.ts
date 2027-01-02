@@ -490,6 +490,35 @@ export interface SessionSearchHit {
 
 export type ThreadStatus = "idle" | "working" | "waiting" | "done" | "error";
 
+export interface WorktreeStoragePolicy {
+  readonly reuse: boolean;
+  readonly maxBytes: number;
+  readonly idleDays: number;
+  readonly autoCheckpoint: boolean;
+}
+
+export interface WorktreeStorageRow {
+  readonly id: string;
+  readonly path: string;
+  readonly source: "worker" | "desktop";
+  readonly mode: "share" | "branch";
+  readonly branch: string;
+  readonly backendId: string;
+  readonly bytes: number;
+  readonly allocatedBytes?: number;
+  readonly lastUsedAt: number;
+  readonly registered: boolean;
+  readonly blocked?: string;
+  readonly orphaned?: boolean;
+  readonly dependencyDirectories?: readonly string[];
+}
+
+export interface WorktreeStorageSnapshot {
+  readonly policy: WorktreeStoragePolicy;
+  readonly mode: "git" | "reflink" | "compact";
+  readonly entries: readonly WorktreeStorageRow[];
+}
+
 export interface ProjectWorktreeInfo {
   readonly path: string;
   readonly branch: string;
@@ -758,6 +787,8 @@ export interface ChatMessageItem {
 export type ApprovalDecisionType = "accept" | "acceptForSession" | "decline";
 
 export interface PendingToolApprovalItem {
+  /** Host-bound metadata for the same one-time decision in either conversation. */
+  readonly peerTask?: { readonly messageId: string; readonly senderId: string; readonly recipientTitle: string };
   readonly externalDesktopInput?: boolean;
   readonly oneTimeOnly?: boolean;
   readonly requestId: string;
@@ -1722,6 +1753,8 @@ export interface PluginSettingsPageContract {
 }
 
 export interface PluginCatalogItem {
+  /** Local install generation, including reinstalls of the same version. */
+  readonly installationId?: string;
   readonly id: string;
   readonly skillOrigin?: "workspace-agents" | "global-agents" | "workspace-declared" | "global-declared";
   readonly skillReadOnly?: boolean;
@@ -2577,6 +2610,28 @@ export interface DesktopRpcMap {
       readonly tokensAfter?: number;
     };
   };
+  "projects.worktreeStorage": {
+    readonly params: { readonly cwd: string };
+    readonly result: WorktreeStorageSnapshot;
+  };
+  "projects.saveWorktreePolicy": {
+    readonly params: { readonly cwd: string; readonly policy: WorktreeStoragePolicy };
+    readonly result: WorktreeStoragePolicy;
+  };
+  "projects.cleanWorktrees": {
+    readonly params: { readonly cwd: string; readonly ids: readonly string[] };
+    readonly result: { readonly removed: readonly string[]; readonly skipped: readonly string[];
+      readonly interrupted?: readonly { readonly id: string; readonly recoveryPath: string }[];
+      readonly projects: readonly ProjectWorkspace[] };
+  };
+  "projects.worktreeCheckpoints": {
+    readonly params: { readonly cwd: string; readonly id: string; readonly create?: boolean };
+    readonly result: readonly { readonly id: string; readonly createdAt: number; readonly commit: string }[];
+  };
+  "projects.forkWorktreeCheckpoint": {
+    readonly params: { readonly cwd: string; readonly id: string; readonly checkpointId: string };
+    readonly result: { readonly worktreePath: string };
+  };
   "projects.createWorktree": {
     readonly params: { readonly cwd: string; readonly branchName?: string };
     readonly result: {
@@ -3101,6 +3156,7 @@ export interface DesktopRpcMap {
   };
   "plugins.installRemote": {
     readonly params: {
+      readonly catalogId?: string;
       readonly sourceKind: "auto" | "github" | "npm" | "dev-link";
       readonly spec: string;
       readonly kind?: "plugin" | "skill" | "mcp";

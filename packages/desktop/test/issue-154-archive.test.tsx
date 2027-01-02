@@ -28,7 +28,8 @@ it("#154 locks selection to a workspace, excludes drafts, open panes and busy ro
     isZh={false} onDelete={onDelete} close={vi.fn()} />);
   expect(html).toContain("Select all (1)");
   expect(html).toContain("Empty only");
-  expect(html).toContain("Delete (0)");
+  expect(html).not.toContain("conversation-bulk-delete");
+  expect(html).not.toContain("zenshi-danger");
   expect(html).toContain("Draft");
   expect(html).toContain(">chosen<");
   expect(html).not.toContain(">other<");

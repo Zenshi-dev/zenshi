@@ -90,7 +90,7 @@ import { enabledPluginUi, pluginDisabled } from "../shared/plugin-lifecycle.js";
 import { collapseBlankSessions, hasBlankContent } from "../shared/blank-session.js";
 import { conversationProject } from "../shared/session-directory.js";
 import { goalBusyMessage, goalCommandKind } from "../shared/goal-command.js";
-import { ChatCanvas } from "./components/chat/ChatCanvas.js";
+import { ChatCanvas, PendingApprovalBanner } from "./components/chat/ChatCanvas.js";
 import {
   ComputerUseApprovalCard,
   ComputerUsePipBadge,
@@ -136,7 +136,7 @@ import {
   type ThreadDraftMap,
 } from "./components/composer/Composer.js";
 import { TooltipLayer } from "./components/common/TooltipLayer.js";
-import { hasActivePeerTurn, peerSessionLabel, usePeerMailbox } from "./lib/peer-messages.js";
+import { approvalLocation, hasActivePeerTurn, peerSessionLabel, usePeerMailbox } from "./lib/peer-messages.js";
 import { ErrorBoundary, lazyWithRetry } from "./components/ErrorBoundary.js";
 import { OnboardingGate } from "./components/onboarding/OnboardingGate.js";
 import {
@@ -158,6 +158,7 @@ const LazyAuxPane = lazyWithRetry(async () => {
   const m = await import("./components/aux-pane/AuxPane.js");
   return { default: m.AuxPane };
 });
+const LazyWorktreeManager = lazyWithRetry(() => import("./components/composer/WorktreeManager.js"));
 const LazySettingsView = lazyWithRetry(async () => {
   const m = await import("./components/settings/SettingsView.js");
   return { default: m.SettingsView };
@@ -402,6 +403,7 @@ export function App({ client: injectedClient }: AppProps = {}) {
   const [selectedScheduledTaskId, setSelectedScheduledTaskId] = useState<string | null>(null);
   const [pluginsTopTab, setPluginsTopTab] = useState<PluginsTopTabId>("browse");
   const [selectedPluginId, setSelectedPluginId] = useState<string | null>(null);
+  const [worktreeManager, setWorktreeManager] = useState<ProjectWorkspace | null>(null);
   const [settingsModalOpen, setSettingsModalOpen] = useState(false);
   const settingsModalOpenRef = useRef(false);
   settingsModalOpenRef.current = settingsModalOpen;
@@ -500,6 +502,8 @@ export function App({ client: injectedClient }: AppProps = {}) {
   activeSessionIdRef.current = activeSessionId;
   const peers = usePeerMailbox(client, activeSessionId, sessions, projects);
   const peerTurnActive = hasActivePeerTurn(peers.mailbox?.snapshot, activeSessionId);
+  const approvalPane = (item: PendingToolApprovalItem) => approvalLocation(item, activeSessionId,
+    splitPane && splitSession ? splitSession.summary.id : undefined, peers.target && peers.owner ? peers.owner.id : undefined);
 
   const activeProject = useMemo(() => conversationProject(projects, activeSession?.summary, activeProjectId),
     [projects, activeProjectId, activeSession?.summary]);
@@ -520,15 +524,18 @@ export function App({ client: injectedClient }: AppProps = {}) {
     return () => { ++quickRequest.current; window.removeEventListener("focus", refresh); };
   }, [isQuickEntryWindow, refreshQuickTarget]);
 
+  const catalogCwd = useRef(activeProject?.path);
+  catalogCwd.current = activeProject?.path;
+  const refreshCatalog = useCallback(async () => {
+    const cwd = catalogCwd.current;
+    const epoch = ++catalogEpoch.current;
+    const items = await client.invoke("plugins.list", { cwd });
+    if (cwd === catalogCwd.current && epoch === catalogEpoch.current) setPlugins(items);
+  }, [client]);
   useEffect(() => {
     if (activeSection !== "plugins" || settingsModalOpen) return;
-    let current = true;
-    const epoch = catalogEpoch.current;
-    void client.invoke("plugins.list", { cwd: activeProject?.path }).then((items) => {
-      if (current && epoch === catalogEpoch.current) setPlugins(items);
-    }).catch(() => undefined);
-    return () => { current = false; };
-  }, [activeSection, activeProject?.path, client, settingsModalOpen]);
+    void refreshCatalog().catch(() => undefined);
+  }, [activeSection, activeProject?.path, refreshCatalog, settingsModalOpen]);
 
   const pushNavEntry = useCallback((entry: NavHistoryEntry) => {
     setNavHistory((prev) => {
@@ -650,22 +657,27 @@ export function App({ client: injectedClient }: AppProps = {}) {
 
   // All action surfaces share one session-scoped list, independent of draft updates.
   const disabledPlugins = useMemo(() => new Set([
-    ...plugins.filter((item) => !item.enabled).map((item) => item.id), ...pendingPluginIds,
+    ...plugins.filter((item) => item.installed && !item.enabled).map((item) => item.id), ...pendingPluginIds,
   ]), [plugins, pendingPluginIds]);
   const pluginUi = useMemo(() => pluginHostReady && pluginCatalog?.sessionId === activeSessionId
     ? enabledPluginUi(pluginCatalog.snapshot, disabledPlugins)
     : undefined, [activeSessionId, pluginHostReady, pluginCatalog, disabledPlugins]);
   const pluginUiRef = useRef(pluginUi);
   pluginUiRef.current = pluginUi;
+  const installedGenerations = useRef(new Map<string, string | undefined>());
   useEffect(() => {
-    if (pluginPanelModal && (!pluginHostReady || pluginDisabled(disabledPlugins, pluginPanelModal.pluginId))) {
+    const old = installedGenerations.current;
+    const next = new Map(plugins.filter((p) => p.installed).map((p) => [p.id, p.installationId]));
+    installedGenerations.current = next;
+    const replaced = new Set([...old.keys()].filter((id) => !next.has(id) || next.get(id) !== old.get(id)));
+    if (pluginPanelModal && (!pluginHostReady || pluginDisabled(disabledPlugins, pluginPanelModal.pluginId) || pluginDisabled(replaced, pluginPanelModal.pluginId))) {
       setPluginPanelModal(null);
     }
-    if (selectedAuxPluginId && pluginDisabled(disabledPlugins, selectedAuxPluginId)) {
+    if (selectedAuxPluginId && (pluginDisabled(disabledPlugins, selectedAuxPluginId) || pluginDisabled(replaced, selectedAuxPluginId))) {
       setSelectedAuxPluginId(null);
       if (auxPaneTab === "plugin-view" || auxPaneTab === "swarm") setAuxPaneTab("launcher");
     }
-  }, [disabledPlugins, pluginHostReady, pluginPanelModal, selectedAuxPluginId, auxPaneTab]);
+  }, [plugins, disabledPlugins, pluginHostReady, pluginPanelModal, selectedAuxPluginId, auxPaneTab]);
   const pluginSlots = pluginUi?.slots ?? [];
   const pluginProjectId = useMemo(() => projects.find((project) => project.id === activeSession?.summary.projectId &&
     project.path === activeSession?.summary.cwd)?.id, [projects, activeSession?.summary.projectId, activeSession?.summary.cwd]);
@@ -1489,10 +1501,11 @@ export function App({ client: injectedClient }: AppProps = {}) {
         );
       }),
       client.on("plugins:updated", (items) => {
-        catalogEpoch.current++;
         pluginEpoch.current++;
         setPluginCatalog(null);
-        setPlugins(items);
+        setGlobalCatalog(null);
+        if (!catalogCwd.current) { catalogEpoch.current++; setPlugins(items); }
+        else void refreshCatalog().catch(() => undefined);
       }),
       client.on("slashCommands:updated", (nextSlash) => {
         setSlashCommands(nextSlash);
@@ -3393,10 +3406,11 @@ export function App({ client: injectedClient }: AppProps = {}) {
 
   const handleRespondApproval = useCallback(
     (requestId: string, decision: ApprovalDecisionType) => {
-      setPendingApprovals((prev) => prev.filter((p) => p.requestId !== requestId));
-      void client.invoke("session.respondApproval", { requestId, decision }).catch(() => {});
+      void client.invoke("session.respondApproval", { requestId, decision }).then(({ ok }) => {
+        if (ok) setPendingApprovals((prev) => prev.filter((p) => p.requestId !== requestId));
+      }).catch(() => showNotice(activeLocale.startsWith("zh") ? "审批未送达，请重试" : "Couldn’t send the decision. Try again."));
     },
-    [client],
+    [client, activeLocale, showNotice],
   );
 
   const handleRespondQuestion = useCallback(
@@ -3729,7 +3743,7 @@ export function App({ client: injectedClient }: AppProps = {}) {
 
   const activeSessionNeedsDecision = useMemo(
     () =>
-      pendingApprovals.some((a) => !activeSessionId || a.sessionId === activeSessionId) ||
+      pendingApprovals.some((a) => activeSessionId === a.sessionId || a.peerTask?.senderId === activeSessionId) ||
       pendingQuestions.some((q) => !activeSessionId || q.sessionId === activeSessionId),
     [activeSessionId, pendingApprovals, pendingQuestions],
   );
@@ -4349,9 +4363,7 @@ export function App({ client: injectedClient }: AppProps = {}) {
                 appIcon={settings.appearance.appIcon ?? "portrait-light"}
                 hasLiveEndpoint={hasLiveEndpoint}
                 onConfigureEndpoints={() => handleOpenSettings("models-routing")}
-                pendingApprovals={pendingApprovals.filter(
-                  (a) => !activeSessionId || a.sessionId === activeSessionId,
-                )}
+                pendingApprovals={pendingApprovals.filter((a) => approvalPane(a) === "main")}
                 onRespondApproval={handleRespondApproval}
                 pendingQuestions={pendingQuestions.filter(
                   (q) => !activeSessionId || q.sessionId === activeSessionId,
@@ -4468,9 +4480,7 @@ export function App({ client: injectedClient }: AppProps = {}) {
                     appIcon={settings.appearance.appIcon ?? "portrait-light"}
                     hasLiveEndpoint={hasLiveEndpoint}
                     onConfigureEndpoints={() => handleOpenSettings("models-routing")}
-                    pendingApprovals={pendingApprovals.filter(
-                      (a) => a.sessionId === splitSession.summary.id,
-                    )}
+                    pendingApprovals={pendingApprovals.filter((a) => approvalPane(a) === "split")}
                     onRespondApproval={handleRespondApproval}
                     pendingQuestions={pendingQuestions.filter(
                       (q) => q.sessionId === splitSession.summary.id,
@@ -4831,6 +4841,7 @@ export function App({ client: injectedClient }: AppProps = {}) {
                 onInvokeComposerAction={invokeComposerAction}
                 onOpenProjectPath={handleOpenProjectPath}
                 onCreateWorktree={handleCreateWorktree}
+                onManageWorktrees={client.isElectron && activeProject ? () => setWorktreeManager(activeProject) : undefined}
                 onChangeExecutionPolicy={handleChangeExecutionPolicy}
                 onOpenExecutionSettings={() => handleOpenSettings("execution-permissions")}
                 onTranscribeVoice={(audioWavBase64, voiceLocale) =>
@@ -4945,7 +4956,7 @@ export function App({ client: injectedClient }: AppProps = {}) {
                 setSettingsModalOpen(true);
               }}
               onPluginUpserted={(saved) => {
-                setPlugins((prev) => [saved, ...prev.filter((p) => p.id !== saved.id)]);
+                void refreshCatalog().catch(() => undefined);
                 showNotice(tApp("notice.savedItem", { name: saved.name }));
               }}
               pendingPluginIds={pendingPluginIds}
@@ -4957,8 +4968,8 @@ export function App({ client: injectedClient }: AppProps = {}) {
                 setPendingPluginIds(new Set(toggling.current));
                 setPluginCatalog(null);
                 try {
-                  const updated = await client.invoke("plugins.toggle", { id, enabled, cwd: activeProject?.path });
-                  setPlugins((prev) => prev.map((p) => (p.id === id ? updated : p)));
+                  await client.invoke("plugins.toggle", { id, enabled, cwd: activeProject?.path });
+                  await refreshCatalog();
                 } catch {
                   showNotice(activeLocale === "zh-CN" ? "插件状态更新失败" : "Couldn’t update plugin status");
                 } finally {
@@ -4968,20 +4979,14 @@ export function App({ client: injectedClient }: AppProps = {}) {
               }}
               onUninstallPlugin={async (id) => {
                 const updated = await client.invoke("plugins.uninstall", { id, cwd: activeProject?.path });
-                if (updated === null) {
-                  setPlugins((prev) => prev.filter((p) => p.id !== id));
-                  setSelectedPluginId(null);
-                } else {
-                  setPlugins((prev) => prev.map((p) => (p.id === id ? updated : p)));
-                }
+                if (updated === null) setSelectedPluginId((selected) => selected === id ? null : selected);
+                await refreshCatalog();
               }}
               onSyncMarketplace={async () => {
                 const res = await client.invoke("plugins.syncMarketplace", {
                   includeCommunity: true,
                 });
-                const epoch = catalogEpoch.current;
-                const items = await client.invoke("plugins.list", { cwd: activeProject?.path });
-                if (epoch === catalogEpoch.current) setPlugins(items);
+                await refreshCatalog();
                 const extra =
                   res.discoveredCount && res.discoveredCount > 0
                     ? ` + ${res.discoveredCount} 个社区`
@@ -5008,10 +5013,7 @@ export function App({ client: injectedClient }: AppProps = {}) {
                     path,
                     ...(kind ? { kind } : {}),
                   });
-                  setPlugins((prev) => [
-                    installed,
-                    ...prev.filter((p) => p.id !== installed.id),
-                  ]);
+                  await refreshCatalog();
                   showNotice(tApp("notice.addedItem", { name: installed.name }));
                 } catch (err) {
                   showNotice(err instanceof Error ? err.message : tApp("notice.addExtensionFailed"));
@@ -5183,6 +5185,11 @@ export function App({ client: injectedClient }: AppProps = {}) {
         </div>
       </div>
 
+      {worktreeManager && <Suspense fallback={null}>
+        <LazyWorktreeManager client={client} project={worktreeManager} isZh={activeLocale.startsWith("zh")}
+          onClose={() => setWorktreeManager(null)} onProjects={setProjects} onOpen={handleOpenProjectPath} />
+      </Suspense>}
+
       {/* Centered Floating Settings Modal Overlay */}
       {settingsModalOpen ? (
         <ErrorBoundary
@@ -5316,6 +5323,9 @@ export function App({ client: injectedClient }: AppProps = {}) {
         <Suspense fallback={null}>
           <LazyPeerDialog
             key={`${peers.owner.id}:${peers.target.to ?? ""}:${peers.target.replyTo ?? ""}`}
+            approvals={pendingApprovals.filter((a) => approvalPane(a) === "inbox").map((item) => (
+              <PendingApprovalBanner key={item.requestId} item={item} onRespond={handleRespondApproval} />
+            ))}
             ownerLabel={peerSessionLabel(peers.owner, projects)}
             target={peers.target}
             mailbox={peers.mailbox}

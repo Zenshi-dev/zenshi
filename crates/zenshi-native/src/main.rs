@@ -2,6 +2,8 @@ mod sandbox;
 #[cfg(windows)]
 mod sandbox_win;
 mod search;
+#[cfg(windows)]
+mod windows_workspace;
 
 use std::io::{self, BufRead, Write};
 
@@ -167,6 +169,14 @@ fn main() {
         "rpc" => {
             std::process::exit(run_rpc_loop());
         }
+        #[cfg(windows)]
+        "workspace" => match windows_workspace::run(&args[2..]) {
+            Ok(result) => println!("{result}"),
+            Err(error) => {
+                eprintln!("Workspace operation failed: {error}");
+                std::process::exit(1);
+            }
+        },
         "call" => {
             let method = match args.get(2) {
                 Some(m) => m.as_str(),

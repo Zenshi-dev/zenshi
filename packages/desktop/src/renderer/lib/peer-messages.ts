@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { ChatMessageItem, ProjectWorkspace, SessionSummary } from "../../shared/contracts.js";
+import type { ChatMessageItem, PendingToolApprovalItem, ProjectWorkspace, SessionSummary } from "../../shared/contracts.js";
 import type { PeerCommand, PeerMessage, PeerSnapshot } from "../../shared/peer-messages.js";
 import type { ZenshiDesktopClient } from "./client.js";
 
@@ -60,7 +60,7 @@ type PeerSend = Extract<PeerCommand, { action: "send" }>;
 
 export function preparePeerSend(input: Omit<PeerSend, "action" | "requestId">, retry?: PeerSend): PeerSend {
   if (retry && retry.sessionId === input.sessionId && retry.to === input.to && retry.kind === input.kind
-      && retry.message === input.message && retry.replyTo === input.replyTo) return retry;
+      && retry.message === input.message && retry.replyTo === input.replyTo && retry.confirmTask === input.confirmTask) return retry;
   return { ...input, action: "send", requestId: crypto.randomUUID() };
 }
 
@@ -82,6 +82,16 @@ export function peerTimeline(
     rows.push(match && match.text !== item.content ? { ...match, text: item.content } : match ?? item);
   }
   return rows.concat(other.slice(i));
+}
+
+/** Pick a single visible surface for each host-owned approval, even with both sessions side by side. */
+export function approvalLocation(item: PendingToolApprovalItem, activeId: string | null, splitId?: string, inboxId?: string): "main" | "split" | "inbox" | undefined {
+  const sender = item.peerTask?.senderId;
+  if (sender && inboxId && (inboxId === sender || inboxId === item.sessionId)) return "inbox";
+  if (activeId === item.sessionId || (sender && sender === activeId)) return "main";
+  if (splitId === item.sessionId || (sender && splitId === sender)) return "split";
+  if (!sender && !activeId) return "main";
+  return undefined;
 }
 
 export function hasActivePeerTurn(snapshot: PeerSnapshot | undefined, sessionId: string | null): boolean {

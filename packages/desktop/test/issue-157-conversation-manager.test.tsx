@@ -90,7 +90,8 @@ describe("#157 empty conversation visibility and management", () => {
       activeProjectId="p" projects={[]} draftIds={new Set(["draft"])} splitSessionId="split" protectedIds={new Set(["approval"])}
       isZh={false} close={noop} onDelete={onDelete} />);
     expect(html).toContain("Select all (2)");
-    for (const text of ["Ordinary", "Draft", "Protected", "Empty only", "Archive (0)", "Delete (0)"]) expect(html).toContain(text);
+    for (const text of ["Ordinary", "Draft", "Protected", "Empty only"]) expect(html).toContain(text);
+    expect(html).not.toMatch(/conversation-bulk-(archive|delete)|Delete \(0\)|Archive \(0\)|zenshi-danger/);
     for (const text of ["Off scope", "Different project", "Old archive"]) expect(html).not.toContain(text);
     expect(onDelete).not.toHaveBeenCalled();
   });

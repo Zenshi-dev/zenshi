@@ -76,7 +76,13 @@ export {
   type WorkspaceBackendRequest,
   type WorkspaceBackendResult,
 } from "./worktree.js";
-export { reflinkWorkspaceBackend } from "./reflink-backend.js";
+export { reflinkWorkspaceBackend, availableWorkspaceMode, reusableWorkspaceBackend } from "./reflink-backend.js";
+export { getWorkspacePolicy, setWorkspacePolicy, workspaceInventoryOptions, reclaimIdleWorkspaces,
+  type WorkspaceStoragePolicy } from "./workspace-storage.js";
+export { cleanupWorkspaceStorage, listWorkspaceStorage, resolveRegisteredWorkspace, measureWorkspace,
+  type WorkspaceStorageEntry, type WorkspaceInventoryOptions } from "./workspace-inventory.js";
+export { createWorkspaceCheckpoint, listWorkspaceCheckpoints, resolveWorkspaceCheckpoint,
+  type WorkspaceCheckpoint } from "./workspace-checkpoints.js";
 
 export {
   StallMonitor,

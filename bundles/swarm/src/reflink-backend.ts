@@ -2,23 +2,24 @@ import { constants } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import type { WorkspaceBackend, WorkspaceBackendRequest } from "./worktree.js";
+import { seedWindowsDirectory, windowsWorkspaceMode } from "./windows-workspace.js";
 
 const CLONE_FLAGS = constants.COPYFILE_FICLONE_FORCE | constants.COPYFILE_EXCL;
 const SEED_DIRS = ["node_modules", "target", ".venv", ".cache"];
 const UNSUPPORTED = new Set(["EXDEV", "ENOSYS", "ENOTSUP", "EOPNOTSUPP", "ENOTTY", "EINVAL", "EPERM", "EACCES"]);
 
-async function supportsReflinks({ repoRoot, workspacePath }: WorkspaceBackendRequest) {
-  if (process.platform !== "linux" && process.platform !== "darwin") return false;
-  const parent = path.dirname(workspacePath);
-  if ((await fs.stat(repoRoot)).dev !== (await fs.stat(parent)).dev) return false;
+export async function availableWorkspaceMode(repoRoot: string, parent: string): Promise<"git" | "compact" | "reflink"> {
+  if (process.platform === "win32") return (await windowsWorkspaceMode(repoRoot, parent)) ?? "git";
+  if (process.platform !== "linux" && process.platform !== "darwin") return "git";
+  if ((await fs.stat(repoRoot)).dev !== (await fs.stat(parent)).dev) return "git";
   const probe = await fs.mkdtemp(path.join(parent, ".zenshi-clone-"));
   try {
     const source = path.join(probe, "source");
     await fs.writeFile(source, Buffer.alloc(4096, 1));
     await fs.copyFile(source, path.join(probe, "clone"), CLONE_FLAGS);
-    return true;
+    return "reflink";
   } catch (error) {
-    if (UNSUPPORTED.has((error as NodeJS.ErrnoException).code ?? "")) return false;
+    if (UNSUPPORTED.has((error as NodeJS.ErrnoException).code ?? "")) return "git";
     throw error;
   } finally {
     await fs.rm(probe, { recursive: true, force: true });
@@ -50,7 +51,7 @@ async function cloneTree(root: string, source: string, target: string): Promise<
   }
 }
 
-async function seedDirectory(request: WorkspaceBackendRequest, name: string): Promise<boolean> {
+async function seedDirectory(request: WorkspaceBackendRequest, name: string, mode: "compact" | "reflink", native: boolean): Promise<boolean> {
   const source = path.join(request.repoRoot, name);
   const dest = path.join(request.workspacePath, name);
   try {
@@ -68,7 +69,9 @@ async function seedDirectory(request: WorkspaceBackendRequest, name: string): Pr
     const stage = await fs.mkdtemp(path.join(request.workspacePath, ".zenshi-seed-"));
     try {
       const tree = path.join(stage, name);
-      await cloneTree(root, root, tree);
+      if (native) {
+        if (!await seedWindowsDirectory(root, tree, mode, dest)) return false;
+      } else await cloneTree(root, root, tree);
       await fs.rename(tree, dest);
       return true;
     } finally {
@@ -82,15 +85,19 @@ async function seedDirectory(request: WorkspaceBackendRequest, name: string): Pr
   }
 }
 
-export const reflinkWorkspaceBackend: WorkspaceBackend = {
-  id: "reflink",
-  supports: supportsReflinks,
-  async provision(request, provisionGit) {
-    const includes = await provisionGit({ cloneIncludes: true });
-    const dependencyDirectories: string[] = [];
-    for (const name of SEED_DIRS) {
-      if (await seedDirectory(request, name)) dependencyDirectories.push(name);
-    }
-    return { ...includes, dependencyDirectories };
-  },
-};
+export function reusableWorkspaceBackend(mode: "reflink" | "compact", native = process.platform === "win32"): WorkspaceBackend {
+  return {
+    id: mode,
+    supports: async ({ repoRoot, workspacePath }) => await availableWorkspaceMode(repoRoot, path.dirname(workspacePath)) === mode,
+    async provision(request, provisionGit) {
+      const includes = await provisionGit({ cloneIncludes: true, ...(native ? { windowsMode: mode } : {}) });
+      const dependencyDirectories: string[] = [];
+      for (const name of SEED_DIRS) {
+        if (await seedDirectory(request, name, mode, native)) dependencyDirectories.push(name);
+      }
+      return { ...includes, dependencyDirectories };
+    },
+  };
+}
+
+export const reflinkWorkspaceBackend = reusableWorkspaceBackend("reflink");

@@ -47,6 +47,14 @@ import { PluginSettingsPanel } from "./PluginSettingsPanel.js";
 
 export type PluginsTopTabId = "browse" | "installed" | "dev-links";
 
+export function pluginSettingsScope(plugin: PluginCatalogItem, cwd?: string) {
+  return JSON.stringify([cwd, plugin.id, plugin.path, plugin.version, plugin.installationId]);
+}
+
+export function pluginSettingsEditorKey(scope: string, page: PluginSettingsPageContract) {
+  return JSON.stringify([scope, page.pluginId, page.id, page.fields, page.html]);
+}
+
 export function PluginSourcePath({ plugin, client, cwd }: {
   readonly plugin: PluginCatalogItem;
   readonly client?: ZenshiDesktopClient;
@@ -218,17 +226,17 @@ export function PluginsView({
     "github" | "npm" | "local" | "dev-link"
   >("github");
   const [remoteSpec, setRemoteSpec] = useState("");
+  const [catalogId, setCatalogId] = useState<string>();
   const [trustConfirmed, setTrustConfirmed] = useState(false);
   const [localPath, setLocalPath] = useState("");
-  const [detailTab, setDetailTab] = useState<
+  const [requestedDetailTab, setDetailTab] = useState<
     "overview" | "settings" | "capabilities" | "permissions" | "source"
   >("overview");
-  const [pluginSettingsPages, setPluginSettingsPages] = useState<
-    readonly PluginSettingsPageContract[]
-  >([]);
-  const [pluginProviders, setPluginProviders] = useState<
-    readonly PluginProviderSummaryContract[]
-  >([]);
+  const [pluginSettings, setPluginSettings] = useState<{
+    scope: string;
+    pages: readonly PluginSettingsPageContract[];
+    providers: readonly PluginProviderSummaryContract[];
+  }>();
   const [settingsRefreshSeq, setSettingsRefreshSeq] = useState(0);
 
   // Visual Skill Creator state
@@ -388,7 +396,7 @@ export function PluginsView({
 
   const matchesSearch = (item: PluginCatalogItem, q: string) => {
     if (!q) return true;
-    const hay = `${item.name} ${item.id} ${item.description} ${item.descriptionZh ?? ""} ${(item.capabilities ?? []).join(" ")}`.toLowerCase();
+    const hay = `${item.name} ${item.id} ${item.repository ?? ""} ${item.installSpec?.spec ?? ""} ${item.description} ${item.descriptionZh ?? ""} ${(item.capabilities ?? []).join(" ")}`.toLowerCase();
     return hay.includes(q);
   };
 
@@ -397,7 +405,9 @@ export function PluginsView({
   // Marketplace items: show registry entries with review status & leaderboard sorting
   const marketplaceEntries = useMemo(() => {
     const list = plugins.filter((item) => {
-      if (item.source !== "registry" && item.shelf !== "featured") return false;
+      const linked = item.source === "local" && item.shelf &&
+        (item.installSource === "github-topic" || item.installSource === "curated");
+      if (item.source !== "registry" && item.shelf !== "featured" && !linked) return false;
       if (categoryFilter && item.shelf !== categoryFilter) return false;
       if (reviewFilter === "verified" && !item.verifiedSignature) return false;
       if (reviewFilter === "unverified" && item.verifiedSignature) return false;
@@ -442,6 +452,26 @@ export function PluginsView({
     [plugins, normalizedQuery, installedStateFilter],
   );
 
+  const resetInstallSource = () => {
+    setCatalogId(undefined);
+    setTrustConfirmed(false);
+  };
+
+  const startInstall = (item: PluginCatalogItem) => {
+    if (!item.installSpec) {
+      void onTogglePlugin(item.id, true);
+      return;
+    }
+    if (selectedPluginId) selectPlugin(null);
+    setStudioError(null);
+    setTrustConfirmed(false);
+    setCatalogId(item.id);
+    setStudioInputMode("path");
+    setInstallSourceKind(item.installSpec.sourceKind);
+    setRemoteSpec(item.installSpec.spec);
+    setAddModalMode(item.category === "skill" || item.category === "mcp" ? item.category : "plugin");
+  };
+
   const handleMultiSourceInstall = async (ev: React.FormEvent) => {
     ev.preventDefault();
     setStudioError(null);
@@ -470,6 +500,7 @@ export function PluginsView({
       const installed = await client.invoke("plugins.installRemote", {
         sourceKind: installSourceKind,
         spec,
+        ...(catalogId ? { catalogId } : {}),
         ...(addModalMode ? { kind: addModalMode } : {}),
         trusted: installSourceKind === "dev-link" ? true : trustConfirmed,
         developmentLink: installSourceKind === "dev-link",
@@ -477,7 +508,7 @@ export function PluginsView({
       onPluginUpserted?.(installed);
       setRemoteSpec("");
       setLocalPath("");
-      setTrustConfirmed(false);
+      resetInstallSource();
       setAddModalMode(null);
       setTopTab(installSourceKind === "dev-link" ? "dev-links" : "installed");
     } catch (err) {
@@ -492,18 +523,21 @@ export function PluginsView({
     [plugins, selectedPluginId],
   );
 
+  const settingsScope = selectedPlugin?.enabled && !pendingPluginIds?.has(selectedPlugin.id)
+    ? pluginSettingsScope(selectedPlugin, activeCwd) : undefined;
   const matchedSettingsPage = useMemo(() => {
-    if (!selectedPlugin?.enabled || pendingPluginIds?.has(selectedPlugin.id)) return null;
-    const exact = pluginSettingsPages.find((p) => p.pluginId === selectedPlugin.id);
+    if (!selectedPlugin || !settingsScope || pluginSettings?.scope !== settingsScope) return null;
+    const exact = pluginSettings.pages.find((p) => p.pluginId === selectedPlugin.id);
     if (exact) return exact;
     const stripPrefix = (id: string) => id.replace(/^(?:local\.(?:(?:plugin|extension|pkg)\.)?|dev\.plugin\.)/, "");
     const target = stripPrefix(selectedPlugin.id);
-    return pluginSettingsPages.find((p) => stripPrefix(p.pluginId) === target) ?? null;
-  }, [pluginSettingsPages, selectedPlugin, pendingPluginIds]);
+    return pluginSettings.pages.find((p) => stripPrefix(p.pluginId) === target) ?? null;
+  }, [pluginSettings, settingsScope, selectedPlugin]);
+  const detailTab = requestedDetailTab === "settings" && !matchedSettingsPage ? "overview" : requestedDetailTab;
 
   useEffect(() => {
-    if (!client || !selectedPlugin?.enabled || pendingPluginIds?.has(selectedPlugin.id)) {
-      setPluginSettingsPages([]);
+    if (!client || !settingsScope) {
+      setPluginSettings(undefined);
       return;
     }
     let cancelled = false;
@@ -513,19 +547,16 @@ export function PluginsView({
       })
       .then((res) => {
         if (!cancelled) {
-          setPluginSettingsPages(res.pages ?? []);
-          setPluginProviders(res.providers ?? []);
+          setPluginSettings({ scope: settingsScope, pages: res.pages ?? [], providers: res.providers ?? [] });
         }
       })
       .catch(() => {
-        if (!cancelled) {
-          setPluginSettingsPages([]);
-        }
+        if (!cancelled) setPluginSettings(undefined);
       });
     return () => {
       cancelled = true;
     };
-  }, [activeCwd, client, selectedPlugin, settingsRefreshSeq, pendingPluginIds]);
+  }, [activeCwd, client, selectedPlugin, settingsScope, settingsRefreshSeq]);
 
   useEffect(() => {
     setDetailMcpResult(null);
@@ -558,7 +589,7 @@ export function PluginsView({
       cancelled = true;
       if (sourceRequest.current === request) sourceRequest.current++;
     };
-  }, [activeCwd, client, selectedPlugin?.id, selectedPlugin?.path, sourceRefresh]);
+  }, [activeCwd, client, selectedPlugin?.id, selectedPlugin?.path, selectedPlugin?.version, selectedPlugin?.installationId, sourceRefresh]);
 
   const handleBrowsePath = async (kind: "plugin" | "skill" | "mcp") => {
     if (!client) return;
@@ -766,7 +797,7 @@ export function PluginsView({
                       type="button"
                       disabled={pendingPluginIds?.has(selectedPlugin.id)}
                       onClick={() => {
-                        void onUninstallPlugin(selectedPlugin.id);
+                        void onUninstallPlugin(selectedPlugin.id).then(() => selectPlugin(null));
                       }}
                       className="inline-flex h-8 items-center gap-1.5 rounded-md border border-zenshi-border px-3 text-xs font-medium text-zenshi-danger transition-colors duration-150 hover:bg-[var(--zenshi-danger-soft)] motion-reduce:transition-none"
                     >
@@ -780,9 +811,7 @@ export function PluginsView({
                   type="button"
                   data-testid="plugin-detail-install"
                   disabled={pendingPluginIds?.has(selectedPlugin.id)}
-                  onClick={() => {
-                    void onTogglePlugin(selectedPlugin.id, true);
-                  }}
+                  onClick={() => startInstall(selectedPlugin)}
                   className="inline-flex h-8 items-center gap-1.5 rounded-md bg-zenshi-primary px-4 text-xs font-medium text-zenshi-primary-fg transition-opacity duration-150 hover:opacity-90 motion-reduce:transition-none"
                 >
                   <Plus className="h-3.5 w-3.5" aria-hidden="true" />
@@ -835,10 +864,11 @@ export function PluginsView({
           </div>
 
           {/* Tab Body */}
-          {detailTab === "settings" && matchedSettingsPage && client ? (
+          {detailTab === "settings" && matchedSettingsPage && client && pluginSettings ? (
             <PluginSettingsPanel
+              key={pluginSettingsEditorKey(pluginSettings.scope, matchedSettingsPage)}
               page={matchedSettingsPage}
-              providers={pluginProviders}
+              providers={pluginSettings.providers}
               client={client}
               isZh={isZh}
               onRefreshProviders={() => setSettingsRefreshSeq((n) => n + 1)}
@@ -1015,10 +1045,10 @@ export function PluginsView({
     const showSwitch = mode !== "browse" || item.installed;
     const sourceBadge = item.developmentLink
       ? "Dev Link"
-      : item.repository
-        ? "GitHub"
-        : item.packageName
-          ? "npm"
+      : item.packageName || item.installSpec?.sourceKind === "npm"
+        ? "npm"
+        : item.repository
+          ? "GitHub"
           : item.source === "builtin"
             ? t("plugins.builtinBadge")
             : item.source === "registry"
@@ -1183,22 +1213,7 @@ export function PluginsView({
               type="button"
               disabled={pendingPluginIds?.has(item.id)}
               aria-label={`${t("plugins.install")} ${item.name}`}
-              onClick={() => {
-                if (item.installSpec) {
-                  setStudioError(null);
-                  setTrustConfirmed(false);
-                  setStudioInputMode("path");
-                  setInstallSourceKind(item.installSpec.sourceKind);
-                  setRemoteSpec(item.installSpec.spec);
-                  setAddModalMode(
-                    item.category === "skill" || item.category === "mcp"
-                      ? item.category
-                      : "plugin",
-                  );
-                  return;
-                }
-                void onTogglePlugin(item.id, true);
-              }}
+              onClick={() => startInstall(item)}
               className="inline-flex h-7 items-center gap-1 rounded-md border border-zenshi-border-strong bg-zenshi-card px-2.5 text-xs font-medium text-zenshi-fg transition-colors duration-150 hover:bg-zenshi-primary hover:text-zenshi-primary-fg motion-reduce:transition-none"
             >
               <Plus className="h-3.5 w-3.5" aria-hidden="true" />
@@ -1531,6 +1546,7 @@ export function PluginsView({
                     data-testid="customizations-add-skill-item"
                     onClick={() => {
                       setAddMenuOpen(false);
+                      resetInstallSource();
                       setStudioError(null);
                       setStudioInputMode(client ? "builder" : "path");
                       setAddModalMode("skill");
@@ -1546,6 +1562,7 @@ export function PluginsView({
                     data-testid="customizations-add-mcp-item"
                     onClick={() => {
                       setAddMenuOpen(false);
+                      resetInstallSource();
                       setStudioError(null);
                       setMcpTestResult(null);
                       setStudioInputMode(client ? "builder" : "path");
@@ -1563,6 +1580,7 @@ export function PluginsView({
                     data-testid="customizations-add-plugin-item"
                     onClick={() => {
                       setAddMenuOpen(false);
+                      resetInstallSource();
                       setStudioError(null);
                       setStudioInputMode("path");
                       setInstallSourceKind("github");
@@ -1579,6 +1597,7 @@ export function PluginsView({
                     data-testid="customizations-add-devlink-item"
                     onClick={() => {
                       setAddMenuOpen(false);
+                      resetInstallSource();
                       setStudioError(null);
                       setStudioInputMode("path");
                       setInstallSourceKind("dev-link");
@@ -1594,6 +1613,7 @@ export function PluginsView({
                     role="menuitem"
                     onClick={() => {
                       setAddMenuOpen(false);
+                      resetInstallSource();
                       setStudioError(null);
                       setStudioInputMode("path");
                       setInstallSourceKind("local");
@@ -1656,7 +1676,10 @@ export function PluginsView({
 
                 <button
                   type="button"
-                  onClick={() => setAddModalMode(null)}
+                  onClick={() => {
+                    resetInstallSource();
+                    setAddModalMode(null);
+                  }}
                   aria-label={t("common.cancel")}
                   className="inline-flex h-7 w-7 items-center justify-center rounded-md text-zenshi-muted hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg"
                 >
@@ -1908,6 +1931,7 @@ export function PluginsView({
                           key={src.id}
                           type="button"
                           onClick={() => {
+                            if (!active) resetInstallSource();
                             setInstallSourceKind(src.id);
                             setStudioError(null);
                           }}
@@ -1930,7 +1954,10 @@ export function PluginsView({
                         <input
                           type="text"
                           value={remoteSpec}
-                          onChange={(e) => setRemoteSpec(e.target.value)}
+                          onChange={(e) => {
+                            resetInstallSource();
+                            setRemoteSpec(e.target.value);
+                          }}
                           placeholder={
                             installSourceKind === "github"
                               ? "github:owner/repo  or  owner/repo  or  https://github.com/owner/repo"
@@ -2205,6 +2232,7 @@ export function PluginsView({
                 type="button"
                 onClick={() => {
                   setStudioError(null);
+                  resetInstallSource();
                   setStudioInputMode("path");
                   setInstallSourceKind("dev-link");
                   setAddModalMode("plugin");
@@ -2323,6 +2351,7 @@ export function PluginsView({
                     onClick={() => {
                       setStudioError(null);
                       setMcpTestResult(null);
+                      resetInstallSource();
                       setStudioInputMode(client ? "builder" : "path");
                       setAddModalMode("mcp");
                     }}

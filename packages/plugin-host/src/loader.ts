@@ -33,6 +33,7 @@ import {
 import {
   discoverLocalPlugins,
   loadLocalPluginModule,
+  prepareLocalPluginModule,
   type DiscoveredPluginCandidate,
   type LocalDiscoveryOptions,
   type LocalDiscoveryReport,
@@ -63,6 +64,7 @@ export interface LoadLocalSummary {
 interface TrackedFilePlugin {
   readonly pluginId: string;
   readonly entryPath: string;
+  readonly pluginRootDir?: string;
   readonly manifest?: ZenshiPluginManifest;
   reloadEpoch: number;
 }
@@ -246,12 +248,17 @@ export class ZenshiPluginHost {
           candidate.entryPath,
           candidate.id,
           candidate.manifest,
+          candidate.directory,
         );
         mounted.push(info);
         if (candidate.manifest) {
           this.declarativeManifests.set(candidate.manifest.id, candidate.manifest);
         }
       } catch (err: unknown) {
+        const previous = this.trackedFiles.get(candidate.id);
+        if (previous?.manifest && this.kernel.hasPlugin(candidate.id)) {
+          this.declarativeManifests.set(candidate.id, previous.manifest);
+        }
         errors.push({
           pluginId: candidate.id,
           error: err instanceof Error ? err.message : String(err),
@@ -275,27 +282,46 @@ export class ZenshiPluginHost {
     entryPath: string,
     pluginId: string,
     manifest?: ZenshiPluginManifest,
+    pluginRootDir?: string,
   ): Promise<MountedPluginInfo> {
     const existing = this.trackedFiles.get(pluginId);
     const nextEpoch = (existing?.reloadEpoch ?? 0) + 1;
-
-    const loaded = await loadLocalPluginModule(entryPath, nextEpoch);
-    const info = existing
-      ? await this.kernel.hotSwapPlugin(pluginId, loaded.plugin, {
-          ...(manifest ? { manifest } : {}),
-          entryPath: loaded.entryPath,
-          version: manifest?.version ?? `0.0.0-reload.${nextEpoch}`,
-        })
-      : await this.kernel.mountPlugin(loaded.plugin, {
-          pluginId,
-          ...(manifest ? { manifest } : {}),
-          entryPath: loaded.entryPath,
-          version: manifest?.version ?? `0.0.0-reload.${nextEpoch}`,
-        });
+    const { loaded, restore } = await prepareLocalPluginModule(entryPath, nextEpoch, pluginRootDir);
+    const options = {
+      ...(manifest ? { manifest } : {}),
+      entryPath: loaded.entryPath,
+      version: manifest?.version ?? `0.0.0-reload.${nextEpoch}`,
+    };
+    const previous = existing && this.kernel.hasPlugin(pluginId)
+      ? this.kernel.getPluginHealth(pluginId).lastKnownGood
+      : undefined;
+    let info: MountedPluginInfo;
+    try {
+      info = existing
+        ? await this.kernel.hotSwapPlugin(pluginId, loaded.plugin, options)
+        : await this.kernel.mountPlugin(loaded.plugin, { pluginId, ...options });
+    } catch (error) {
+      restore();
+      // Failed activation already disposed the candidate. Re-activate the known
+      // good export without reading the replacement from disk or releasing quarantine.
+      if (previous?.pluginExport && this.trackedFiles.get(pluginId) === existing &&
+          !this.kernel.hasPlugin(pluginId) && !this.kernel.quarantine.isBlocked(pluginId)) {
+        try {
+          await this.kernel.mountPlugin(previous.pluginExport, {
+            pluginId, version: previous.version, manifest: previous.manifest,
+            entryPath: previous.entryPath, recordKnownGood: false,
+          });
+        } catch (rollbackError) {
+          throw new AggregateError([error, rollbackError], `Plugin reload failed: ${String(error)}. Rollback failed: ${String(rollbackError)}`);
+        }
+      }
+      throw error;
+    }
 
     this.trackedFiles.set(pluginId, {
       pluginId,
       entryPath: loaded.entryPath,
+      pluginRootDir,
       ...(manifest ? { manifest } : {}),
       reloadEpoch: nextEpoch,
     });
@@ -312,7 +338,7 @@ export class ZenshiPluginHost {
     if (!tracked) {
       throw new Error(`Cannot reload plugin "${pluginId}": no tracked local entry file.`);
     }
-    return this.loadFromFile(tracked.entryPath, pluginId, tracked.manifest);
+    return this.loadFromFile(tracked.entryPath, pluginId, tracked.manifest, tracked.pluginRootDir);
   }
 
   /**
@@ -347,7 +373,10 @@ export class ZenshiPluginHost {
       if (snapshot.entryPath) {
         const tracked = this.trackedFiles.get(pluginId);
         const nextEpoch = (tracked?.reloadEpoch ?? 0) + 1;
-        const loaded = await loadLocalPluginModule(snapshot.entryPath, nextEpoch);
+        const loaded = await loadLocalPluginModule(
+          snapshot.entryPath, nextEpoch,
+          tracked?.entryPath === snapshot.entryPath ? tracked.pluginRootDir : undefined,
+        );
         return loaded.plugin;
       }
       throw new Error(`No entryPath or pluginExport on snapshot for "${pluginId}@${snapshot.version}".`);

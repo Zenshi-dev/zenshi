@@ -13,6 +13,9 @@ import { decodeWorkspaceText, encodeWorkspaceText, fileRevision, INLINE_IMAGE_LI
 import { SwarmBoardReader } from "./swarm-board-reader.js";
 import { findPluginBundleEntries, findPluginManifest, readPluginDirectory, type PluginDirectory } from "@zenshi/plugin-host";
 import { discoverSkillsAndRules } from "../../../skills/src/discovery.js";
+import {
+  marketplaceListings, matchMarketplaceInstalls, selectedListing, withListing, type InstalledPlugin,
+} from "./plugin-catalog-identity.js";
 import { newSkillSlug, type SkillSave } from "../shared/skill-editor.js";
 import { readEditableSkill, writeSkillSource } from "./skill-file.js";
 import { isRoutingPaused, keyAllowsModel, noEligibleKeyMessage, resolveWireModel } from "../shared/provider-defaults.js";
@@ -853,7 +856,7 @@ export class WorkspaceService {
   private scheduledTasks: ScheduledTaskItem[];
   private projects: ProjectWorkspace[];
   private pluginEnabledMap: Record<string, boolean>;
-  private customLocalPlugins: PluginCatalogItem[] = [];
+  private customLocalPlugins: InstalledPlugin[] = [];
   private modelsDevLimitsIndex: Record<string, DiscoveredModelLimit> | null = null;
   private modelsDevLastRefreshAt = 0;
   private modelsDevRetryAfter = 0;
@@ -890,14 +893,20 @@ export class WorkspaceService {
     this.accountsState = this.loadAccounts();
     this.scheduledTasks = this.loadScheduledTasks();
     this.pluginEnabledMap = readJsonSafe<Record<string, boolean>>(this.pluginsStateFile) ?? {};
-    this.customLocalPlugins = (readJsonSafe<PluginCatalogItem[]>(this.customPluginsFile) ?? []).map((item) => {
+    this.customLocalPlugins = (readJsonSafe<InstalledPlugin[]>(this.customPluginsFile) ?? []).map((item) => {
       if (item.category !== "plugin" || !item.path) return item;
       try {
         const info = readPluginDirectory(item.path);
         if (!info) return item;
         const enabled = this.pluginEnabledMap[info.id] ?? this.pluginEnabledMap[item.id] ?? this.directoryEnabled(info, item.enabled);
         this.pluginEnabledMap[info.id] = enabled;
-        return { ...item, ...this.directoryMetadata(info), enabled };
+        // A manifest's self-reported repository cannot replace the source recorded by the installer.
+        const metadata = this.directoryMetadata(info);
+        return {
+          ...item, ...metadata, enabled,
+          ...(!item.installSource && !item.repository ? { installSource: "local" } : {}),
+          ...(item.repository && (item.installSpec || !item.installSource) ? { repository: item.repository } : {}),
+        };
       } catch {
         return item;
       }
@@ -2343,6 +2352,16 @@ export class WorkspaceService {
     return project;
   }
 
+  forgetWorktrees(paths: readonly string[]): readonly ProjectWorkspace[] {
+    if (!paths.length) return this.listProjects();
+    const keep = (p: string) => !paths.some((removed) => !path.relative(removed, p));
+    this.projects = this.projects.filter((p) => keep(p.path)).map((p) => ({
+      ...p, worktrees: p.worktrees.filter((tree) => keep(tree.path)),
+    }));
+    writeJsonAtomic(this.projectsFile, this.projects);
+    return this.listProjects();
+  }
+
   removeProject(projectId: string): readonly ProjectWorkspace[] {
     this.projects = this.projects.filter((p) => p.id !== projectId);
     writeJsonAtomic(this.projectsFile, this.projects);
@@ -2924,7 +2943,7 @@ export class WorkspaceService {
   }
 
   getDisabledPluginIds(): readonly string[] {
-    const disabled = new Set(this.listPlugins().filter((p) => !p.enabled).map((p) => p.id));
+    const disabled = new Set(this.listPlugins().filter((p) => p.installed && !p.enabled).map((p) => p.id));
     for (const [id, enabled] of Object.entries(this.pluginEnabledMap)) {
       // The current catalog covers one project. Other projects can still have live sessions.
       if (!enabled) disabled.add(id);
@@ -4252,78 +4271,47 @@ export class WorkspaceService {
       },
     ];
 
-    const remoteById = new Map<string, PluginCatalogItem>();
-    for (const remoteItem of this.marketplacePlugins) {
-      remoteById.set(remoteItem.id, remoteItem);
-    }
-
+    const listings = marketplaceListings(this.marketplacePlugins, this.discoveredTopicPlugins);
+    const matches = matchMarketplaceInstalls(listings, this.customLocalPlugins);
+    const claimed = new Set([...matches.values()].map((entry) => entry.id));
     const discoveredOnDisk = this.discoverDiskExtensions(cwd);
     const hydratedBuiltins = builtins.map((b) => {
       if (b.category === "skill" && b.source === "builtin") {
         const skill = discoveredOnDisk.find((item) => item.id === b.id);
         if (skill) return { ...skill, ...b };
       }
-      const remote = remoteById.get(b.id);
-      if (!remote || b.source !== "registry") return b;
+      const remote = listings.get(b.id);
+      if (remote?.installSource !== "curated" || b.source !== "registry") return b;
       return {
         ...b,
         ...remote,
-        installed: isRegistryInstalled(b.id),
-        enabled: this.pluginEnabledMap[b.id] ?? b.enabled,
+        installed: !remote.installSpec && isRegistryInstalled(b.id),
+        enabled: !remote.installSpec && (this.pluginEnabledMap[b.id] ?? b.enabled),
         source: "registry" as const,
       };
     });
 
-    const localIds = new Set([...this.customLocalPlugins, ...discoveredOnDisk]
-      .filter((item) => item.category === "plugin").map((item) => item.id));
-    const merged = hydratedBuiltins.filter((item) => item.source !== "registry" || !localIds.has(item.id));
-    const seenIds = new Set(merged.map((item) => item.id));
-    const installedRepos = new Set<string>();
-    for (const lp of this.customLocalPlugins) {
-      if (lp.repository) installedRepos.add(lp.repository.toLowerCase().replace(/\/+$/, ""));
-    }
-    const curatedRepos = new Set<string>();
-    for (const remoteItem of this.marketplacePlugins) {
-      if (remoteItem.repository) {
-        curatedRepos.add(remoteItem.repository.toLowerCase().replace(/\/+$/, ""));
-      }
-      if (remoteItem.installSpec?.sourceKind === "github") {
-        curatedRepos.add(
-          `https://github.com/${remoteItem.installSpec.spec.replace(/^github:/i, "").toLowerCase()}`,
-        );
-      }
-      if (!seenIds.has(remoteItem.id) && !localIds.has(remoteItem.id)) {
-        seenIds.add(remoteItem.id);
-        merged.push({
-          ...remoteItem,
-          installed: isRegistryInstalled(remoteItem.id),
-          enabled: this.pluginEnabledMap[remoteItem.id] ?? false,
-          source: "registry",
-        });
-      }
-    }
-    for (const topicItem of this.discoveredTopicPlugins) {
-      const repoKey = (topicItem.repository ?? "").toLowerCase().replace(/\/+$/, "");
-      if (repoKey && curatedRepos.has(repoKey)) continue;
-      if (!seenIds.has(topicItem.id) && !localIds.has(topicItem.id)) {
-        seenIds.add(topicItem.id);
-        const alreadyInstalled = Boolean(repoKey && installedRepos.has(repoKey));
-        merged.push({
-          ...topicItem,
-          installed: alreadyInstalled || isRegistryInstalled(topicItem.id),
-          enabled: this.pluginEnabledMap[topicItem.id] ?? false,
-          source: "registry",
-        });
-      }
-    }
-    // The runtime resolves a workspace entry before a global entry of the same name.
     // Read MCP metadata from the current file, never an older cached endpoint.
     const localItems = this.customLocalPlugins.filter((item) => !item.id.startsWith("local.mcp."));
+    const localIds = new Set([...localItems, ...discoveredOnDisk].map((item) => item.id));
+    const merged = hydratedBuiltins.filter((item) =>
+      item.source !== "registry" || (!localIds.has(item.id) && !claimed.has(item.id)));
+    const seenIds = new Set(merged.map((item) => item.id));
+    for (const remote of listings.values()) {
+      if (seenIds.has(remote.id) || localIds.has(remote.id) || claimed.has(remote.id)) continue;
+      seenIds.add(remote.id);
+      // Downloadable entries need a real copy. Registry recipes without a download install by toggling.
+      const installed = !remote.installSpec && remote.installSource !== "github-topic" && isRegistryInstalled(remote.id);
+      merged.push({
+        ...remote, source: "registry", shelf: remote.shelf ?? "featured", installed,
+        enabled: installed && this.pluginEnabledMap[remote.id] === true,
+      });
+    }
     for (const item of [...localItems, ...discoveredOnDisk]) {
       if (!seenIds.has(item.id)) {
         seenIds.add(item.id);
         merged.push({
-          ...item,
+          ...withListing(item, matches.get(item.id)),
           enabled: this.pluginEnabledMap[item.id] ?? item.enabled,
         });
       }
@@ -4792,6 +4780,9 @@ export class WorkspaceService {
   togglePlugin(id: string, enabled: boolean, cwd?: string): PluginCatalogItem {
     const item = this.listPlugins(cwd).find((plugin) => plugin.id === id);
     if (!item) throw new Error(`Unknown plugin "${id}".`);
+    if (!item.installed && (item.installSpec || item.installSource === "github-topic")) {
+      throw new Error("Please install the plugin from its source before enabling it.");
+    }
     if (item.category === "plugin" && item.path) {
       const directory = fs.statSync(item.path, { throwIfNoEntry: false })?.isDirectory()
         ? readPluginDirectory(item.path) : undefined;
@@ -4872,10 +4863,38 @@ export class WorkspaceService {
     return resolveLocalPluginIconAsset(baseDir, manifest);
   }
 
-  installLocalPlugin(
+  installLocalPlugin(pluginPath: string, kind?: "plugin" | "skill" | "mcp"): PluginCatalogItem {
+    return this.installPluginCopy(pluginPath, kind);
+  }
+
+  private installPluginCopy(
     pluginPath: string,
     kind?: "plugin" | "skill" | "mcp",
+    origin?: { spec: NonNullable<PluginCatalogItem["installSpec"]>; listing?: PluginCatalogItem },
   ): PluginCatalogItem {
+    const save = (item: PluginCatalogItem) => {
+      const spec = origin?.spec;
+      const github = spec?.sourceKind === "github" ? spec.spec : undefined;
+      const saved: InstalledPlugin = {
+        ...item,
+        installationId: crypto.randomUUID(),
+        installSource: origin?.listing?.installSource ?? spec?.sourceKind ?? "local",
+        ...(origin?.listing ? { catalogId: origin.listing.id } : {}),
+        ...(spec ? { installSpec: spec } : {}),
+        ...(spec?.sourceKind === "npm" ? { packageName: spec.spec } : {}),
+        ...(github ? {
+          repository: `https://github.com/${github}`,
+          homepage: `https://github.com/${github}`,
+          author: item.author === "local" ? origin?.listing?.author || github.split("/")[0]! : item.author,
+        } : {}),
+      };
+      this.customLocalPlugins = [saved, ...this.customLocalPlugins.filter((p) => p.id !== saved.id)];
+      this.pluginEnabledMap[saved.id] = saved.enabled;
+      writeJsonAtomic(this.customPluginsFile, this.customLocalPlugins);
+      writeJsonAtomic(this.pluginsStateFile, this.pluginEnabledMap);
+      if (saved.category === "skill") this.syncManagedExtensions();
+      return withListing(saved, origin?.listing);
+    };
     const trimmed = pluginPath.trim();
     if (!trimmed) {
       throw new Error("Path is required.");
@@ -4925,12 +4944,7 @@ export class WorkspaceService {
         source: "local",
         path: path.join(destDir, "SKILL.md"),
       };
-      this.customLocalPlugins = [item, ...this.customLocalPlugins.filter((p) => p.id !== id)];
-      this.pluginEnabledMap[id] = true;
-      writeJsonAtomic(this.customPluginsFile, this.customLocalPlugins);
-      writeJsonAtomic(this.pluginsStateFile, this.pluginEnabledMap);
-      this.syncManagedExtensions();
-      return item;
+      return save(item);
     }
 
     if (inferredKind === "mcp") {
@@ -4975,11 +4989,7 @@ export class WorkspaceService {
         source: "local",
         path: mcpFile,
       };
-      this.customLocalPlugins = [item, ...this.customLocalPlugins.filter((p) => p.id !== id)];
-      this.pluginEnabledMap[id] = true;
-      writeJsonAtomic(this.customPluginsFile, this.customLocalPlugins);
-      writeJsonAtomic(this.pluginsStateFile, this.pluginEnabledMap);
-      return item;
+      return save(item);
     }
 
     const info = stat.isDirectory() ? readPluginDirectory(resolved) : undefined;
@@ -5021,20 +5031,23 @@ export class WorkspaceService {
       source: "local",
       path: destTarget,
     };
-    this.customLocalPlugins = [item, ...this.customLocalPlugins.filter((p) => p.id !== id)];
-    this.pluginEnabledMap[id] = item.enabled;
-    writeJsonAtomic(this.customPluginsFile, this.customLocalPlugins);
-    writeJsonAtomic(this.pluginsStateFile, this.pluginEnabledMap);
-    return item;
+    return save(item);
   }
 
-  async installRemotePlugin(input: {
-    readonly sourceKind: "auto" | "github" | "npm" | "dev-link";
-    readonly spec: string;
-    readonly kind?: "plugin" | "skill" | "mcp";
-    readonly trusted?: boolean;
-    readonly developmentLink?: boolean;
-  }): Promise<PluginCatalogItem> {
+  private remotePluginTarget(root: string, listing?: PluginCatalogItem): string {
+    const entries = findPluginBundleEntries(root);
+    if (entries.length <= 1 || listing?.category !== "plugin") return entries[0] ?? root;
+    const candidates = entries.flatMap((dir) => {
+      const info = readPluginDirectory(dir);
+      return info ? [{ dir, id: info.id }] : [];
+    });
+    if (candidates.length === 1) return candidates[0]!.dir;
+    const selected = candidates.filter((item) => item.id === listing.id);
+    if (selected.length === 1) return selected[0]!.dir;
+    throw new Error("This repository contains multiple plugins. Install the specific plugin directory instead.");
+  }
+
+  async installRemotePlugin(input: DesktopRpcMap["plugins.installRemote"]["params"]): Promise<PluginCatalogItem> {
     const rawSpec = input.spec.trim();
     if (!rawSpec) {
       throw new Error("Extension source specification is required.");
@@ -5107,6 +5120,7 @@ export class WorkspaceService {
         ...(info ? this.directoryMetadata(info) : {}),
         ...(info ? this.resolveLocalPluginIcon(baseDir, info.raw) : {}),
         developmentLink: true,
+        installationId: crypto.randomUUID(),
         installed: true,
         enabled: info ? this.directoryEnabled(info) : true,
         verifiedSignature: false,
@@ -5141,8 +5155,12 @@ export class WorkspaceService {
       return item;
     }
 
+    const listing = selectedListing(
+      marketplaceListings(this.marketplacePlugins, this.discoveredTopicPlugins), input.catalogId,
+      { sourceKind: resolvedKind, spec: cleanSpec }, input.kind,
+    );
     if (resolvedKind === "github") {
-      const ghMatch = /^(?:https?:\/\/github\.com\/)?([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?(?:\/.*)?$/.exec(
+      const ghMatch = /^(?:https?:\/\/github\.com\/)?([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?(?:\/.*)?$/i.exec(
         cleanSpec,
       );
       if (!ghMatch?.[1] || !ghMatch[2]) {
@@ -5163,20 +5181,10 @@ export class WorkspaceService {
         timeout: 45_000,
       });
 
-      const targetDir = findPluginBundleEntries(destDir)[0] ?? destDir;
-      const installed = this.installLocalPlugin(targetDir, input.kind);
-      const enriched: PluginCatalogItem = {
-        ...installed,
-        author: installed.author === "local" ? owner : installed.author,
-        repository: `https://github.com/${owner}/${repo}`,
-        homepage: `https://github.com/${owner}/${repo}`,
-      };
-      this.customLocalPlugins = [
-        enriched,
-        ...this.customLocalPlugins.filter((p) => p.id !== enriched.id),
-      ];
-      writeJsonAtomic(this.customPluginsFile, this.customLocalPlugins);
-      return enriched;
+      const targetDir = this.remotePluginTarget(destDir, listing);
+      return this.installPluginCopy(targetDir, input.kind, {
+        spec: { sourceKind: "github", spec: `${owner}/${repo}` }, listing,
+      });
     }
 
     // Exact npm package installation (`pkg@1.2.3` or `@scope/pkg@1.2.3`) with `--ignore-scripts`
@@ -5213,17 +5221,9 @@ export class WorkspaceService {
         ["-xzf", path.join(tmpPackDir, tgzName), "-C", extractDir, "--strip-components=1"],
         { timeout: 30_000 },
       );
-      const installed = this.installLocalPlugin(findPluginBundleEntries(extractDir)[0] ?? extractDir, input.kind);
-      const enriched: PluginCatalogItem = {
-        ...installed,
-        packageName: cleanSpec,
-      };
-      this.customLocalPlugins = [
-        enriched,
-        ...this.customLocalPlugins.filter((p) => p.id !== enriched.id),
-      ];
-      writeJsonAtomic(this.customPluginsFile, this.customLocalPlugins);
-      return enriched;
+      return this.installPluginCopy(this.remotePluginTarget(extractDir, listing), input.kind, {
+        spec: { sourceKind: "npm", spec: cleanSpec }, listing,
+      });
     } finally {
       try {
         fs.rmSync(tmpPackDir, { recursive: true, force: true });

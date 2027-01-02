@@ -23,6 +23,14 @@ import {
   type PluginModuleExport,
 } from "@zenshi/plugin-sdk";
 import { findPluginManifest, PluginDirectoryError, readPluginDirectory } from "./plugin-directory.js";
+import {
+  beginPluginLoad,
+  pluginGraphFor,
+  reloadCommonJs,
+  rememberSyncEsm,
+  resolvePluginDependency,
+  syncModuleSource,
+} from "./module-graph.js";
 
 export type LocalDiscoverySource =
   | "cli-dir"
@@ -226,27 +234,7 @@ export function scanForbiddenImports(
 
 // Optional Node 24 synchronous module hook so external `.ts`/`.mjs` plugins outside the workspace
 // resolve `@zenshi/plugin-sdk` cleanly to the single host SDK copy and are blocked from private packages.
-const activePluginRootUrls = new Set<string>();
 let moduleHookInstalled = false;
-
-interface NodeModuleResolveContext {
-  readonly parentURL?: string;
-}
-
-interface NodeModuleResolveResult {
-  readonly url: string;
-  readonly shortCircuit?: boolean;
-}
-
-type NodeResolveHook = (
-  specifier: string,
-  context: NodeModuleResolveContext,
-  nextResolve: (specifier: string, context?: NodeModuleResolveContext) => NodeModuleResolveResult,
-) => NodeModuleResolveResult;
-
-interface RegisterHooksHostApi {
-  registerHooks?: (hooks: { resolve: NodeResolveHook }) => unknown;
-}
 
 function resolveSdkEntryUrl(subpath: "" | "/test-kit"): string {
   // Resolve relative to this package's workspace sibling or installed node_modules.
@@ -264,60 +252,35 @@ function resolveSdkEntryUrl(subpath: "" | "/test-kit"): string {
   return subpath === "/test-kit" ? "@zenshi/plugin-sdk/test-kit" : "@zenshi/plugin-sdk";
 }
 
-function normalizeUrlForPrefixMatch(url: string): string {
-  const withoutQuery = url.split("?")[0] ?? url;
-  return process.platform === "win32" ? withoutQuery.toLowerCase() : withoutQuery;
-}
-
-function ensureScopedPluginModuleHook(pluginRootDir: string): void {
-  const normalizedRootUrl = normalizeUrlForPrefixMatch(
-    pathToFileURL(fs.realpathSync(pluginRootDir)).href.replace(/\/?$/, "/"),
-  );
-  activePluginRootUrls.add(normalizedRootUrl);
-
-  if (moduleHookInstalled) {
-    return;
-  }
-
-  const hostModuleApi = moduleApi as unknown as RegisterHooksHostApi;
-  if (typeof hostModuleApi.registerHooks !== "function") {
-    return;
-  }
-
-  moduleHookInstalled = true;
-  hostModuleApi.registerHooks({
+function ensureScopedPluginModuleHook(): void {
+  if (moduleHookInstalled || typeof moduleApi.registerHooks !== "function") return;
+  moduleApi.registerHooks({
     resolve(specifier, context, nextResolve) {
       const parentUrl = context.parentURL;
-      if (parentUrl) {
-        const cleanParent = normalizeUrlForPrefixMatch(parentUrl);
-        let insidePlugin = false;
-        for (const rootUrl of activePluginRootUrls) {
-          if (cleanParent.startsWith(rootUrl)) {
-            insidePlugin = true;
-            break;
-          }
-        }
-        if (insidePlugin) {
-          if (isForbiddenSpecifier(specifier, FORBIDDEN_INTERNAL_PACKAGES)) {
-            throw new ForbiddenImportError([{ specifier, filePath: parentUrl }]);
-          }
-          if (specifier === "@zenshi/plugin-sdk") {
-            const sdkUrl = resolveSdkEntryUrl("");
-            if (sdkUrl.startsWith("file:")) {
-              return { url: sdkUrl, shortCircuit: true };
-            }
-          }
-          if (specifier === "@zenshi/plugin-sdk/test-kit") {
-            const testKitUrl = resolveSdkEntryUrl("/test-kit");
-            if (testKitUrl.startsWith("file:")) {
-              return { url: testKitUrl, shortCircuit: true };
-            }
-          }
-        }
+      const graph = parentUrl && pluginGraphFor(parentUrl);
+      if (!parentUrl || !graph) return nextResolve(specifier, context);
+      if (isForbiddenSpecifier(specifier, FORBIDDEN_INTERNAL_PACKAGES)) {
+        throw new ForbiddenImportError([{ specifier, filePath: parentUrl }]);
       }
-      return nextResolve(specifier, context);
+      if (specifier === "@zenshi/plugin-sdk" || specifier === "@zenshi/plugin-sdk/test-kit") {
+        const sdkUrl = resolveSdkEntryUrl(specifier === "@zenshi/plugin-sdk" ? "" : "/test-kit");
+        if (sdkUrl.startsWith("file:")) return { url: sdkUrl, shortCircuit: true };
+        return nextResolve(specifier, context);
+      }
+      const resolved = nextResolve(specifier, context);
+      const url = resolvePluginDependency(graph, parentUrl, resolved.url, context.conditions.includes("require"));
+      return { ...resolved, url };
+    },
+    load(url, context, nextLoad) {
+      const sync = context.conditions.includes("require");
+      const sourceUrl = sync ? syncModuleSource(url) : url;
+      const result = nextLoad(sourceUrl, context);
+      if (sync && (result.format === "module" || result.format === "module-typescript")) rememberSyncEsm(sourceUrl);
+      if (result.format === "commonjs" || result.format === "commonjs-typescript") reloadCommonJs(url);
+      return result;
     },
   });
+  moduleHookInstalled = true;
 }
 
 function safeRealpath(targetPath: string): string {
@@ -587,7 +550,13 @@ export interface LoadedModuleResult {
 export async function loadLocalPluginModule(
   entryPath: string,
   reloadEpoch = 1,
+  pluginRootDir?: string,
 ): Promise<LoadedModuleResult> {
+  return (await prepareLocalPluginModule(entryPath, reloadEpoch, pluginRootDir)).loaded;
+}
+
+/** Keep the previous module cache available until the host has activated the candidate. */
+export async function prepareLocalPluginModule(entryPath: string, reloadEpoch: number, pluginRootDir?: string) {
   const absPath = path.resolve(entryPath);
   if (!fs.existsSync(absPath)) {
     throw new Error(`Plugin entry file does not exist: ${absPath}`);
@@ -601,23 +570,24 @@ export async function loadLocalPluginModule(
   }
 
   const realPath = safeRealpath(absPath);
-  ensureScopedPluginModuleHook(path.dirname(realPath));
-
-  const baseUrl = pathToFileURL(realPath).href;
-  const moduleUrl = `${baseUrl}?zenshi_reload=${reloadEpoch}_${Date.now()}`;
-
-  const mod = (await import(/* @vite-ignore */ moduleUrl)) as Record<string, unknown>;
-  const rawExport =
-    mod["default"] ??
-    mod["plugin"] ??
-    (typeof mod["activate"] === "function" ? { activate: mod["activate"] } : undefined);
-
-  const normalized = normalizePluginExport(rawExport);
-
-  return {
-    entryPath: absPath,
-    moduleUrl,
-    reloadEpoch,
-    plugin: normalized,
-  };
+  const root = pluginRootDir ? fs.realpathSync(pluginRootDir) : path.dirname(realPath);
+  ensureScopedPluginModuleHook();
+  const { moduleUrl, restore } = beginPluginLoad(realPath, root, source);
+  try {
+    const mod = (await import(/* @vite-ignore */ moduleUrl)) as Record<string, unknown>;
+    const rawExport =
+      mod["default"] ??
+      mod["plugin"] ??
+      (typeof mod["activate"] === "function" ? { activate: mod["activate"] } : undefined);
+    const loaded: LoadedModuleResult = {
+      entryPath: absPath,
+      moduleUrl,
+      reloadEpoch,
+      plugin: normalizePluginExport(rawExport),
+    };
+    return { loaded, restore };
+  } catch (error) {
+    restore();
+    throw error;
+  }
 }

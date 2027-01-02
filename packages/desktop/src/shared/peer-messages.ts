@@ -56,9 +56,9 @@ export interface PeerSnapshot {
 
 export type PeerCommand = { readonly sessionId: string } & (
   | { readonly action: "list" }
-  | { readonly action: "send"; readonly to: string; readonly message: string; readonly requestId: string; readonly kind?: PeerKind; readonly replyTo?: string }
+  | { readonly action: "send"; readonly to: string; readonly message: string; readonly requestId: string; readonly kind?: PeerKind; readonly replyTo?: string; readonly confirmTask?: boolean }
   | { readonly action: "accept" | "decline" | "cancel" | "read"; readonly id: string }
-  | { readonly action: "authorize"; readonly id: string; readonly scope: PeerAuthorization }
+  | { readonly action: "authorize"; readonly id: string; readonly scope: PeerAuthorization; readonly confirmTask?: boolean }
   | { readonly action: "revoke"; readonly grantId: string }
   | { readonly action: "autoAcceptTasks"; readonly enabled: boolean }
   | { readonly action: "policy"; readonly policy: PeerPolicy }

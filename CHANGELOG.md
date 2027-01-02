@@ -3,6 +3,20 @@
 All notable changes to Zenshi are documented in this file.
 Full release downloads and platform installers are published on [GitHub Releases](https://github.com/Zenshi-dev/zenshi/releases).
 
+## [0.1.50] - 2027-01-02
+
+### Added
+- Manage isolated worktrees from the project menu. Inspect disk use, set a creation limit, reclaim idle orphaned workers and open a checkpoint on a new branch. Optional dependency reuse uses independent compressed copies on NTFS or block cloning on supported volumes (#201).
+
+### Changed
+- Manage Conversations shows the selection count once and groups Archive and Delete after you select a conversation. Permanent deletion still requires confirmation (#157).
+
+### Fixed
+- Installing a community plugin shows one installed entry with its actual version and enabled state (#209).
+- Reinstalling a plugin refreshes its settings and local code without restarting the desktop app (#210).
+- Confirmed delegated tasks can proceed to tool review without asking you to repeat the request. Review the same operation from either conversation under the recipient’s permissions (#211).
+- File menus near the composer stay within the conversation. All actions remain reachable in short and split windows (#212).
+
 ## [0.1.49] - 2027-01-02
 
 ### Added

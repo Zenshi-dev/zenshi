@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { githubRepository } from "./plugin-catalog-identity.js";
 import type {
   PluginCatalogItem,
   PluginCategory,
@@ -378,10 +379,7 @@ export async function fetchPrebuiltTaggedCatalog(
         : `Community GitHub repository (${installSpec})`;
     const author =
       typeof r["author"] === "string" && r["author"].trim() ? r["author"].trim() : defaultOwner;
-    const repository =
-      typeof r["repository"] === "string" && r["repository"].startsWith("https://")
-        ? r["repository"]
-        : `https://github.com/${installSpec}`;
+    const repository = `https://github.com/${installSpec}`;
     const homepage =
       typeof r["homepage"] === "string" && r["homepage"].startsWith("https://")
         ? r["homepage"]
@@ -443,7 +441,7 @@ export async function fetchPrebuiltTaggedCatalog(
       installSource: "github-topic",
       installed: false,
       enabled: false,
-      verifiedSignature: Boolean(r["verifiedSignature"]),
+      verifiedSignature: false,
       source: "registry",
     });
   }
@@ -512,7 +510,8 @@ export async function fetchGitHubTopicPlugins(
     const r = raw as Record<string, unknown>;
     const fullName = typeof r["full_name"] === "string" ? r["full_name"].trim() : "";
     const htmlUrl = typeof r["html_url"] === "string" ? r["html_url"].trim() : "";
-    if (!fullName || !/^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(htmlUrl)) {
+    if (!OWNER_REPO_RE.test(fullName) || !/^https:\/\/github\.com\//i.test(htmlUrl) ||
+        !githubRepository(fullName) || githubRepository(htmlUrl) !== githubRepository(fullName)) {
       continue;
     }
     if (r["archived"] === true || r["disabled"] === true) continue;

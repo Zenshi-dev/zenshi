@@ -14,6 +14,8 @@ import type {
 import {
   clampMaxTokensToContextWindow,
   CLIENT_CLOCK_SLEEP_TOOL_NAME,
+  COMPACTION_DEADLINE_MS,
+  compactionFirstResponseMs,
   createTokenUsage,
   EMPTY_USAGE,
   inferModelCapabilities,
@@ -38,6 +40,7 @@ import {
   type TokenUsage as SessionTokenUsage,
   type ToolCallRecord,
 } from "@zenshi/session";
+import { McpFailureStreak } from "./mcp-failure-streak.js";
 import type { OutputBudgetOptions } from "./output-budget.js";
 import { createLocalTrustGuard, type ToolGuard } from "./policy.js";
 import { buildStablePromptPrefix, type StablePromptPrefix } from "./prompt.js";
@@ -54,7 +57,7 @@ import {
  */
 export type StreamGeneratorFn = (
   request: GenerationRequest,
-  options?: { readonly signal?: AbortSignal },
+  options?: { readonly signal?: AbortSignal; readonly onCompactionWatchdog?: () => void },
 ) => AsyncIterable<StreamEvent>;
 
 /**
@@ -705,7 +708,7 @@ function trimCompactionTranscriptHead(input: string, keepRatio: number): string 
  * evict the active session's hot KV prefix cache.
  *
  * Includes `<analysis>` scratchpad stripping and a 2-step retry ladder for
- * context-overflow head trimming and partial `max_tokens` preservation.
+ * context-overflow head trimming. Only completed drafts can replace history.
  */
 function createLoopAbortError(signal?: AbortSignal): Error {
   const reason: unknown = signal?.reason;
@@ -737,15 +740,13 @@ export function createLlmCompactionSummarizer(
       throw createLoopAbortError(signal);
     }
     const targetModel = typeof modelOrGetter === "function" ? modelOrGetter() : modelOrGetter;
+    const deadline = Date.now() + COMPACTION_DEADLINE_MS;
+    type Attempt = { kind: "ok"; summary: string } | { kind: "overflow" | "failed" };
 
     const runAttempt = async (
       promptText: string,
       maxOutputTokens: number,
-    ): Promise<
-      | { readonly kind: "ok"; readonly summary: string; readonly stopReason: StopReason }
-      | { readonly kind: "overflow" }
-      | { readonly kind: "failed" }
-    > => {
+    ): Promise<Attempt> => {
       if (signal?.aborted) {
         throw createLoopAbortError(signal);
       }
@@ -768,41 +769,56 @@ export function createLlmCompactionSummarizer(
         },
       };
 
-      const chunks: string[] = [];
-      let stopReason: StopReason = "end_turn";
-      try {
-        const iterable = streamFn(request, signal !== undefined ? { signal } : undefined);
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) return { kind: "failed" };
+      const child = new AbortController();
+      const cancel = () => child.abort(signal?.reason);
+      const timeout = () => child.abort(new Error("Compaction timed out"));
+      const totalTimer = setTimeout(timeout, remaining);
+      // Custom providers may never emit an event or honor cancellation. A router
+      // takes over the first-response timer when its endpoint watchdog starts.
+      let firstTimer: ReturnType<typeof setTimeout> | undefined = setTimeout(timeout, compactionFirstResponseMs(request));
+      const clearFirst = () => {
+        if (firstTimer !== undefined) clearTimeout(firstTimer);
+        firstTimer = undefined;
+      };
+      const interrupted = new Promise<Attempt>((resolve) => {
+        child.signal.addEventListener("abort", () => resolve({ kind: "failed" }), { once: true });
+      });
+      signal?.addEventListener("abort", cancel, { once: true });
+      const consume = async (): Promise<Attempt> => {
+        const chunks: string[] = [];
+        const iterable = streamFn(request, { signal: child.signal, onCompactionWatchdog: clearFirst });
         for await (const event of iterable) {
-          if (signal?.aborted) {
-            throw createLoopAbortError(signal);
+          if (child.signal.aborted) return { kind: "failed" };
+          if (event.type === "retry_reset") chunks.length = 0;
+          else if (event.type === "text_delta") {
+            if (firstTimer !== undefined && event.text.trim()) clearFirst();
+            chunks.push(event.text);
+          } else if (event.type === "thinking_delta" && firstTimer !== undefined && event.thinking.trim()) {
+            clearFirst();
+          } else if (event.type === "done") {
+            if (event.stopReason !== "end_turn" && event.stopReason !== "stop_sequence") return { kind: "failed" };
+            const summary = stripCompactionAnalysisScratchpad(chunks.join(""));
+            return summary ? { kind: "ok", summary } : { kind: "failed" };
+          } else if (event.type === "error") {
+            return isProviderContextOverflowError(`${event.error.code} ${event.error.message}`)
+              ? { kind: "overflow" } : { kind: "failed" };
           }
-          if (event.type === "text_delta") chunks.push(event.text);
-          else if (event.type === "done") stopReason = event.stopReason;
-          else if (event.type === "error") {
-            if (isProviderContextOverflowError(`${event.error.code} ${event.error.message}`)) {
-              return { kind: "overflow" };
-            }
-            return { kind: "failed" };
-          }
-        }
-        if (signal?.aborted) {
-          throw createLoopAbortError(signal);
-        }
-        const stripped = stripCompactionAnalysisScratchpad(chunks.join(""));
-        if (stripped.length === 0) return { kind: "failed" };
-        if (stopReason === "max_tokens" && stripped.length < 320) {
-          return { kind: "failed" };
-        }
-        return { kind: "ok", summary: stripped, stopReason };
-      } catch (err) {
-        if (signal?.aborted || isAbortError(err)) {
-          throw isAbortError(err) ? err : createLoopAbortError(signal);
-        }
-        const msg = err instanceof Error ? err.message : String(err);
-        if (isProviderContextOverflowError(msg)) {
-          return { kind: "overflow" };
         }
         return { kind: "failed" };
+      };
+      try {
+        return await Promise.race([consume(), interrupted]);
+      } catch (err) {
+        if (signal?.aborted) throw createLoopAbortError(signal);
+        if (isAbortError(err) && !child.signal.aborted) throw err;
+        const msg = err instanceof Error ? err.message : String(err);
+        return isProviderContextOverflowError(msg) ? { kind: "overflow" } : { kind: "failed" };
+      } finally {
+        clearFirst();
+        clearTimeout(totalTimer);
+        signal?.removeEventListener("abort", cancel);
       }
     };
 
@@ -989,6 +1005,7 @@ export async function* runAgentLoop(
   let totalUsage: AiTokenUsage = EMPTY_USAGE;
   let totalTurns = 0;
   let totalToolCalls = 0;
+  const mcpFailures = new McpFailureStreak();
   let lastStopReason: StopReason = "end_turn";
   let lastAssistantText = "";
   let lastTtftMs: number | undefined;
@@ -1451,6 +1468,7 @@ export async function* runAgentLoop(
       if (config.hasSteering?.() && config.drainSteering) {
         const steered = config.drainSteering();
         if (steered.length > 0) {
+          mcpFailures.reset();
           const merged = steered.join("\n\n");
           await session.appendMessage({
             role: "user",
@@ -1699,9 +1717,11 @@ export async function* runAgentLoop(
       refreshTools();
       const firstTc = pendingToolCalls[cursor]!;
 
-      if (steeredMidBatch || config.hasSteering?.()) {
-        steeredMidBatch = true;
-        const skipReason = "Skipped remaining queued tool call due to user steering instruction.";
+      if (config.hasSteering?.()) steeredMidBatch = true;
+      if (steeredMidBatch || (mcpFailures.stopReason && !config.signal?.aborted)) {
+        const skipReason = steeredMidBatch
+          ? "Skipped remaining queued tool call due to user steering instruction."
+          : "Skipped queued tool call after repeated MCP failures.";
         await session.appendMessage({
           role: "tool_result",
           toolCallId: firstTc.id,
@@ -2009,7 +2029,12 @@ export async function* runAgentLoop(
           }
         }
 
+        // Only count actual executions, never a policy denial, invalid call or interruption.
+        if (slot.immediateError || toolStepController.signal.aborted) mcpFailures.reset();
+        else mcpFailures.observe(slot.tc.name, result);
         const resultParts: SessionContentPart[] = [{ type: "text", text: result.content }];
+        const hint = mcpFailures.hint;
+        if (hint) resultParts.push({ type: "text", text: `\n\n${hint}` });
         if (result.images) {
           for (const img of result.images) {
             resultParts.push({
@@ -2061,6 +2086,7 @@ export async function* runAgentLoop(
     if (config.hasSteering?.() && config.drainSteering) {
       const steered = config.drainSteering();
       if (steered.length > 0) {
+        mcpFailures.reset();
         const merged = steered.join("\n\n");
         await session.appendMessage({
           role: "user",
@@ -2069,6 +2095,18 @@ export async function* runAgentLoop(
         yield { type: "steering_injected", text: merged, texts: [...steered] };
         continue outerLoop;
       }
+    }
+
+    // Settle after all tool calls have matching results, before any automatic Goal continuation.
+    const repeatedFailure = mcpFailures.stopReason;
+    if (repeatedFailure) {
+      lastStopReason = "error";
+      lastAssistantText = repeatedFailure;
+      yield {
+        type: "error",
+        error: { code: "MCP_REPEATED_FAILURE", message: repeatedFailure, retryable: false },
+      };
+      break outerLoop;
     }
 
     // If tools executed this turn, continue inner loop so model sees tool results
@@ -2103,6 +2141,7 @@ export async function* runAgentLoop(
     // Current turn settled with no tool calls — check follow-up queue
     const nextFollowUp = config.dequeueFollowUp?.();
     if (nextFollowUp !== undefined && nextFollowUp.length > 0) {
+      mcpFailures.reset();
       await session.appendMessage({
         role: "user",
         content: [{ type: "text", text: nextFollowUp }],
@@ -2145,6 +2184,7 @@ export async function* runAgentLoop(
     if (!config.signal?.aborted && config.hasSteering?.() && config.drainSteering) {
       const lateSteered = config.drainSteering();
       if (lateSteered.length > 0) {
+        mcpFailures.reset();
         const merged = lateSteered.join("\n\n");
         await session.appendMessage({
           role: "user",

@@ -5,7 +5,6 @@ import {
   Check,
   Lock,
   Monitor,
-  MousePointer2,
   RefreshCw,
   Shield,
   ShieldAlert,
@@ -21,7 +20,7 @@ import {
   type ComputerSoundMode,
   type ComputerUseSettings,
 } from "../../../shared/computer-types.js";
-import { computerPhaseLabel } from "../../../shared/computer-overlay.js";
+import { computerPhaseLabel, computerStatusText } from "../../../shared/computer-overlay.js";
 import { useI18n } from "../../lib/i18n.js";
 
 export interface ComputerUseSettingsTabProps {
@@ -328,7 +327,7 @@ export function ComputerUseSettingsTab({
   ];
 
   const previewUsingLabel =
-    settings.strings?.usingComputer || `Zenshi · ${computerPhaseLabel("operating", isZh)}`;
+    settings.strings?.usingComputer || computerStatusText("operating", isZh);
   const phase = snapshot?.overlay?.phase ?? (isActive ? "operating" : "idle");
   const escAvailable = isActive && snapshot?.overlay?.escapeRegistered === true;
 
@@ -346,8 +345,8 @@ export function ComputerUseSettingsTab({
             </div>
             <p className="mt-1 max-w-[65ch] text-xs text-zenshi-muted">
               {isZh
-                ? "桌面上的「立即停止」只会中止 Zenshi 管理的电脑操作。外部脚本可能继续运行。"
-                : "Stop now ends desktop actions managed by Zenshi. External scripts may keep running."}
+                ? "桌面上的「停止」只会中止 Zenshi 管理的电脑操作。外部脚本可能继续运行。"
+                : "Stop ends desktop actions managed by Zenshi. External scripts may keep running."}
             </p>
           </div>
           <div className="flex shrink-0 flex-col items-end gap-1">
@@ -503,11 +502,11 @@ export function ComputerUseSettingsTab({
         <div className="divide-y divide-zenshi-border rounded-xl border border-zenshi-border bg-zenshi-card">
           <ToggleRow
             testId="computer-always-hide-pip-toggle"
-            label={isZh ? "始终隐藏应用内画中画" : "Always hide PIP in Zenshi"}
+            label={isZh ? "在其他屏幕控制电脑时隐藏应用内提示" : "Always hide PIP on the secondary display"}
             description={
               isZh
-                ? "桌面状态和「立即停止」按钮仍会显示。"
-                : "The desktop status and Stop now button stay visible."
+                ? "桌面状态和「停止」按钮仍会显示。"
+                : "The desktop status and Stop button stay visible."
             }
             checked={settings.alwaysHidePip}
             onChange={(next) => patchSettings({ alwaysHidePip: next })}
@@ -573,19 +572,13 @@ export function ComputerUseSettingsTab({
             </span>
             <div
               data-testid="computer-pip-preview"
-              className="inline-flex min-w-0 max-w-full items-center gap-2 rounded-2xl border border-zenshi-border-strong bg-zenshi-card py-1.5 pr-4 pl-2.5 text-xs text-zenshi-fg shadow-sm"
+              className="inline-flex h-10 min-w-0 max-w-full items-center gap-2 rounded-full border border-zenshi-border-strong bg-zenshi-card pr-1 pl-4 text-[13px] font-medium text-zenshi-fg"
             >
-              <span
-                className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[var(--zenshi-accent-soft)] text-zenshi-primary"
-                style={/^#[0-9a-fA-F]{6}$/.test(settings.accentColor) ? { color: `color-mix(in srgb, ${settings.accentColor} 65%, var(--zenshi-fg))`, backgroundColor: `color-mix(in srgb, ${settings.accentColor} 12%, transparent)` } : undefined}
-                aria-hidden="true"
-              >
-                <MousePointer2 className="h-4 w-4" />
-              </span>
-              <span className="flex min-w-0 flex-col gap-0.5">
-                <span className="truncate text-[13px] font-medium">{previewUsingLabel}</span>
-                <span className="text-zenshi-muted">{isZh ? "点击 · 桌面" : "Click · Desktop"}</span>
-              </span>
+              <span aria-hidden="true" className="h-2 w-2 shrink-0 rounded-full bg-zenshi-primary"
+                style={/^#[0-9a-f]{6}$/i.test(settings.accentColor) ? { backgroundColor: `color-mix(in srgb, ${settings.accentColor} 80%, var(--zenshi-fg))` } : undefined} />
+              <span className="truncate">{previewUsingLabel}</span>
+              <span className="ml-1 h-3.5 w-px shrink-0 bg-zenshi-border-strong" aria-hidden="true" />
+              <span className="-ml-1 min-w-12 shrink-0 px-2.5 text-center font-semibold">{isZh ? "停止" : "Stop"}</span>
             </div>
           </div>
         </div>

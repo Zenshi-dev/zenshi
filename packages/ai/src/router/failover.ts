@@ -19,6 +19,7 @@ import {
   type StreamEvent,
   type TokenUsage,
 } from "../ir.js";
+import { COMPACTION_DEADLINE_MS, compactionFirstResponseMs } from "../compaction.js";
 import { parseSseStream } from "../sse.js";
 import type { RouteTelemetryBus } from "../telemetry.js";
 import { getTranslator } from "../translators/index.js";
@@ -234,6 +235,7 @@ export interface FailoverExecutionOptions {
   readonly fetchImpl: typeof globalThis.fetch;
   readonly hasCustomFetch?: boolean;
   readonly defaultTtftTimeoutMs: number;
+  readonly onCompactionWatchdog?: () => void;
   /** Scale pre-first-token timeout automatically for medium/high/max reasoningEffort when endpoint.ttftTimeoutMs is unset. */
   readonly adaptiveReasoningTtft?: boolean;
   /** Bounded pre-commit retries for transient 429/5xx/network/TTFT faults after distinct candidates are tried (default: 0 when unset). */
@@ -382,6 +384,16 @@ function waitWithAbort(delayMs: number, signal?: AbortSignal): Promise<boolean> 
       resolve(true);
     }, delayMs);
     signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+/** Also release dispatch slots when an injected transport ignores AbortSignal. */
+function abortable<T>(pending: Promise<T>, signal: AbortSignal): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason);
+    if (signal.aborted) onAbort();
+    else signal.addEventListener("abort", onAbort, { once: true });
+    pending.then(resolve, reject).finally(() => signal.removeEventListener("abort", onAbort));
   });
 }
 
@@ -680,8 +692,12 @@ export async function* executeWithFailover(
   } = options;
 
   const dispatchTime = pool.now();
+  const agentKind = request.routingRole;
+  const agentId = request.metadata?.[agentKind === "worker" ? "workerId" : "subagentId"];
   telemetry.emit("route:dispatch", {
     reqId,
+    ...((agentKind === "worker" || agentKind === "subagent") && agentId
+      ? { agentKind, agentId } : {}),
     groupId,
     strategy,
     ...(options.decisionSteps && options.decisionSteps.length > 0
@@ -705,7 +721,11 @@ export async function* executeWithFailover(
     candidates.length,
     Math.max(1, options.maxAttempts ?? candidates.length),
   );
-  const retryPolicy = options.retryPolicy;
+  // Summaries can fall back locally. Only visit candidates authorized by the
+  // planner, without replaying the chat retry policy or recursively compacting.
+  const compacting = request.metadata?.["isCompaction"] === "true" || request.metadata?.["purpose"] === "compaction";
+  const retryPolicy: RetryPolicyConfig | undefined = compacting ? { mode: "off" } : options.retryPolicy;
+  const compactTtftMs = compacting ? compactionFirstResponseMs(request) : 0;
   const isInfiniteRetry = retryPolicy?.mode === "infinite";
   const maxTransientRetries =
     retryPolicy?.mode === "off"
@@ -872,15 +892,21 @@ export async function* executeWithFailover(
     };
     callerSignal?.addEventListener("abort", onCallerAbort, { once: true });
 
-    const ttftTimeoutMs = resolveEffectiveTtftTimeoutMs(
+    const configuredTtft = resolveEffectiveTtftTimeoutMs(
       endpoint,
-      defaultTtftTimeoutMs,
+      compacting && options.adaptiveReasoningTtft ? compactTtftMs : defaultTtftTimeoutMs,
       options.adaptiveReasoningTtft,
       request,
     );
+    const ttftTimeoutMs = compacting
+      ? Math.min(COMPACTION_DEADLINE_MS, configuredTtft > 0 ? configuredTtft : compactTtftMs)
+      : configuredTtft;
     const hardPreCommitDeadlineMs =
       ttftTimeoutMs > 0 ? attemptStart + ttftTimeoutMs * 3 : Number.POSITIVE_INFINITY;
-    const reqTimeoutMs = endpoint.requestTimeoutMs ?? defaultRequestTimeoutMs;
+    const configuredTotal = endpoint.requestTimeoutMs ?? defaultRequestTimeoutMs;
+    const reqTimeoutMs = compacting
+      ? Math.min(COMPACTION_DEADLINE_MS, configuredTotal && configuredTotal > 0 ? configuredTotal : ttftTimeoutMs + 90_000)
+      : configuredTotal;
 
     let ttftTimer: ReturnType<typeof setTimeout> | undefined;
     let requestTimer: ReturnType<typeof setTimeout> | undefined;
@@ -926,6 +952,9 @@ export async function* executeWithFailover(
     };
 
     pool.markRequestStart(endpoint.id, attemptStart);
+    // Keep drafts attempt-local, including partial placeholders awaiting restoration.
+    // A failed summary can then use ordinary pre-commit failover without replaying text.
+    const draft = compacting ? [] as StreamEvent[] : undefined;
     let hasCommittedOutput = false;
     let hasEmittedToolCall = false;
     let emittedRouteSelected = false;
@@ -937,14 +966,16 @@ export async function* executeWithFailover(
       (mode === "client-clock" || clientClockUsed.has(endpoint.id));
 
     try {
+      if (compacting) options.onCompactionWatchdog?.();
       const translator = getTranslator(endpoint.dialect);
       const sanitizedReq = sanitizeRequestForDialect(ordinaryRequest ?? request, endpoint.dialect);
-      const runtimeAuth = await resolveEndpointRuntimeAuth(
+      const pendingAuth = resolveEndpointRuntimeAuth(
         endpointWithKey,
         endpointFetch,
         pool.now(),
         attemptController.signal,
       );
+      const runtimeAuth = await (compacting ? abortable(pendingAuth, attemptController.signal) : pendingAuth);
       const explicitAuthHeader =
         endpoint.authMode && endpoint.authMode !== "auto"
           ? { "x-zenshi-auth-mode": endpoint.authMode }
@@ -986,7 +1017,7 @@ export async function* executeWithFailover(
           typeof request.metadata?.["sessionId"] === "string"
             ? request.metadata["sessionId"]
             : undefined;
-        const hookOutcome = await options.onBeforeSendRequest({
+        const pendingHook = options.onBeforeSendRequest({
           providerId: endpoint.label || endpoint.id,
           endpointId: endpoint.id,
           groupId,
@@ -999,6 +1030,7 @@ export async function* executeWithFailover(
           attempt: attemptIdx + 1,
           signal: attemptController.signal,
         });
+        const hookOutcome = await (compacting ? abortable(Promise.resolve(pendingHook), attemptController.signal) : pendingHook);
         if (hookOutcome?.cancel) {
           const cancelInfo: StreamErrorInfo = {
             code: "BAD_REQUEST",
@@ -1046,13 +1078,14 @@ export async function* executeWithFailover(
         return wireReasoningLevel(ordinary.body) !== level ? "persistent_mode" : null;
       };
 
-      const response = await endpointFetch(finalUrl, {
+      const pendingResponse = endpointFetch(finalUrl, {
         method: outboundReq.method,
         headers: finalHeaders,
         body: JSON.stringify(finalBody),
         signal: attemptController.signal,
       });
 
+      const response = await (compacting ? abortable(pendingResponse, attemptController.signal) : pendingResponse);
       const responseNow = pool.now();
       pool.recordQuotaWindow(
         endpoint.id,
@@ -1060,7 +1093,8 @@ export async function* executeWithFailover(
       );
 
       if (!response.ok) {
-        const bodyText = await response.text().catch(() => "");
+        const body = response.text().catch(() => "");
+        const bodyText = await (compacting ? abortable(body, attemptController.signal) : body);
         attemptError = classifyHttpFailure(response.status, bodyText, response.headers, responseNow);
         persistentReject = classifyPersistentError(attemptError);
       } else {
@@ -1085,7 +1119,8 @@ export async function* executeWithFailover(
         let eventStream: AsyncIterable<StreamEvent>;
         const isBufferedJson = contentType.includes("application/json") || !response.body;
         if (isBufferedJson) {
-          const jsonBody: unknown = await response.json();
+          const body = response.json();
+          const jsonBody: unknown = await (compacting ? abortable(body, attemptController.signal) : body);
           const decodedEvents = translator.decodeJsonResponse(jsonBody, decodeCtx);
           eventStream = (async function* () {
             for (const ev of decodedEvents) {
@@ -1098,7 +1133,7 @@ export async function* executeWithFailover(
           });
           const livenessSseStream = (async function* () {
             for await (const frame of rawSseStream) {
-              if (ttftMs === undefined && pool.now() < hardPreCommitDeadlineMs) {
+              if (!compacting && ttftMs === undefined && pool.now() < hardPreCommitDeadlineMs) {
                 armTtftWatchdog();
               }
               yield frame;
@@ -1163,10 +1198,11 @@ export async function* executeWithFailover(
 
           if (
             ttftMs === undefined &&
-            (event.type === "text_delta" ||
-              event.type === "thinking_delta" ||
-              event.type === "tool_call_delta" ||
-              event.type === "tool_call_start")
+            (compacting
+              ? (event.type === "text_delta" && event.text.trim() !== "") ||
+                (event.type === "thinking_delta" && event.thinking.trim() !== "")
+              : event.type === "text_delta" || event.type === "thinking_delta" ||
+                event.type === "tool_call_delta" || event.type === "tool_call_start")
           ) {
             clearTtftTimer();
             ttftMs = Math.max(0, pool.now() - attemptStart);
@@ -1191,6 +1227,10 @@ export async function* executeWithFailover(
             };
           }
 
+          if (draft && (event.type === "text_delta" || event.type === "thinking_delta")) {
+            draft.push(event);
+            continue;
+          }
           if (isSubstantiveCommitEvent(event)) {
             hasCommittedOutput = true;
           }
@@ -1231,6 +1271,9 @@ export async function* executeWithFailover(
               usage: finalUsage,
               timestamp: completeTime,
             });
+            if (draft && (event.stopReason === "end_turn" || event.stopReason === "stop_sequence")) {
+              yield* draft;
+            }
             yield event;
             return;
           }
@@ -1256,7 +1299,7 @@ export async function* executeWithFailover(
       clearAllTimers();
       callerSignal?.removeEventListener("abort", onCallerAbort);
       reconcileOnce(
-        hasCommittedOutput
+        hasCommittedOutput || draft?.length
           ? finalUsage.estimatedCostUsd > 0
             ? finalUsage.estimatedCostUsd
             : estimateUsageCostUsd(finalUsage, endpoint.pricing)
@@ -1484,7 +1527,7 @@ export async function* executeWithFailover(
         attemptError.code === "RATE_LIMITED" || attemptError.statusCode === 429;
       const keywordMatched = matchesRetryKeywords(attemptError, retryPolicy?.matchKeywords);
       const canRetryPluginForced =
-        pluginAfterErrorAction === "retry" &&
+        !compacting && pluginAfterErrorAction === "retry" &&
         (isInfiniteRetry || pluginForcedRetriesUsed < MAX_PLUGIN_FORCED_RETRIES);
       const canRetryByPolicy =
         isInfiniteRetry

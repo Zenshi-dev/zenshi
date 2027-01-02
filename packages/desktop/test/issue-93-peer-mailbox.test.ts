@@ -86,6 +86,21 @@ describe("Peer collaboration: delivery, scope and receipts", () => {
     expect(() => send("refused", "hello")).toThrow();
   });
 
+  it("#149: validates historical reply IDs and recipient consent even outside a peer turn", async () => {
+    const { box, send, act, list } = inbox();
+    const original = send("original");
+    const response = { action: "send", to: "a", message: "Hello", kind: "reply", requestId: "response", replyTo: original.id };
+    expect(box.request("b", response).ok).toBe(false);
+    act(original.id, "accept"); await flush();
+    box.started("b", original.id);
+    box.settle("b", original.id, "success");
+    expect(box.request("b", { ...response, replyTo: "forged" }).ok).toBe(false);
+    expect(box.request("b", { ...response, to: "c" }).ok).toBe(false);
+    expect(box.request("c", response).ok).toBe(false);
+    expect(box.request("b", response)).toMatchObject({ ok: true, receipt: { status: "held", replyTo: original.id } });
+    expect(list("a").messages).toHaveLength(2);
+  });
+
   it("serializes busy turns and rejects repeats, wrong senders and spurious replies", async () => {
     const { box, sent, list, send, patch, act } = inbox();
     patch("b", { busy: true });

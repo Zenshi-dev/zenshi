@@ -41,6 +41,10 @@ import type {
   WorkspaceGitStatus,
 } from "../../shared/contracts.js";
 
+import { RouteActivity } from "../../shared/route-activity.js";
+import { findWorkspaceBlank } from "../../shared/blank-session.js";
+import { deleteArchived } from "../../shared/archive-deletion.js";
+
 declare global {
   interface Window {
     zenshiBridge?: ZenshiDesktopBridge;
@@ -1370,6 +1374,17 @@ function createBrowserPreviewBridge(): ZenshiDesktopBridge {
             if (!found) throw new Error(`Unknown session "${p.sessionId}".`);
             return found;
           }
+          case "session.openBlank": {
+            const { projectId, protectedIds, preferredId, ...defaults } = params as DesktopRpcMap["session.openBlank"]["params"];
+            const project = projects.find((p) => p.id === projectId);
+            if (projectId && !project) throw new Error("Workspace not found.");
+            const cwd = project?.path ?? "/workspace/scratch";
+            const existing = findWorkspaceBlank(sessions.values(), projectId ?? "", cwd,
+              preferredId ?? null, new Set(protectedIds));
+            return existing ? sessions.get(existing.id) : this.invoke("session.create", {
+              projectId: projectId ?? "", cwd, ...defaults,
+            });
+          }
           case "session.create": {
             const p = params as DesktopRpcMap["session.create"]["params"];
             const id = `sess-${Math.random().toString(36).slice(2, 8)}`;
@@ -1535,6 +1550,7 @@ function createBrowserPreviewBridge(): ZenshiDesktopBridge {
             if (!current) throw new Error(`Unknown session "${p.sessionId}".`);
             const queuedTurns = current.queuedTurns.filter((q) => q.id !== p.turnId);
             sessions.set(p.sessionId, { ...current, queuedTurns });
+            emit({ type: "session:queue", payload: { sessionId: p.sessionId, queuedTurns } });
             return { ok: true, queuedTurns };
           }
           case "session.reorderQueued": {
@@ -1552,8 +1568,10 @@ function createBrowserPreviewBridge(): ZenshiDesktopBridge {
             const p = params as DesktopRpcMap["session.abort"]["params"];
             const current = sessions.get(p.sessionId);
             if (current) {
+              emit({ type: "route:cancel", payload: { sessionId: p.sessionId } });
               const nextSummary: SessionSummary = { ...current.summary, status: "idle", updatedAt: Date.now() };
-              sessions.set(p.sessionId, { ...current, summary: nextSummary });
+              sessions.set(p.sessionId, { ...current, summary: nextSummary, queuedTurns: [] });
+              if (current.queuedTurns.length) emit({ type: "session:queue", payload: { sessionId: p.sessionId, queuedTurns: [] } });
               emit({ type: "session:updated", payload: { session: nextSummary } });
             }
             return { ok: true };
@@ -1740,6 +1758,10 @@ function createBrowserPreviewBridge(): ZenshiDesktopBridge {
             sessions.set(p.sessionId, { ...current, summary });
             emit({ type: "session:updated", payload: { session: summary } });
             return summary;
+          }
+          case "session.deleteArchived": {
+            const request = params as DesktopRpcMap["session.deleteArchived"]["params"];
+            return deleteArchived(request, sessions, new Set(), (id) => sessions.delete(id));
           }
           case "session.delete": {
             const p = params as DesktopRpcMap["session.delete"]["params"];
@@ -2289,6 +2311,8 @@ function createBrowserPreviewBridge(): ZenshiDesktopBridge {
           }
           case "plugins.list":
             return plugins;
+          case "plugins.openSourceDirectory":
+            return { ok: false };
           case "plugins.toggle": {
             const p = params as DesktopRpcMap["plugins.toggle"]["params"];
             let out: PluginCatalogItem | null = null;
@@ -2352,6 +2376,7 @@ function createBrowserPreviewBridge(): ZenshiDesktopBridge {
           case "plugins.listComposerActions": {
             return { actions: [] };
           }
+          case "plugins.invokeSidebarAction":
           case "plugins.invokeComposerAction": {
             return { action: "noop" };
           }
@@ -2644,6 +2669,7 @@ export class ZenshiDesktopClient {
   // Provider-scoped IDs are shared by models. Keep the latest aggregate even
   // while both routing views are closed, without persisting activity to disk.
   private readonly keyActivity = new Map<string, RouteKeyActivity>();
+  readonly routeActivity = new RouteActivity();
   private readonly activeKeyModels = new Map<string, Map<string, number>>();
   private readonly anyListeners = new Set<DesktopAnyEventListener>();
   private readonly unsubscribeBridge: () => void;
@@ -2661,6 +2687,7 @@ export class ZenshiDesktopClient {
     }
 
     this.unsubscribeBridge = this.bridge.onEvent((event) => {
+      this.routeActivity.accept(event);
       if (event.type === "route:key-activity") {
         const activity = event.payload;
         const previous = this.keyActivity.get(activity.keyId);

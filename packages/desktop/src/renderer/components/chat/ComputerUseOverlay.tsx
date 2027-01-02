@@ -1,5 +1,5 @@
 import React from "react";
-import { CirclePause, Ellipsis, Eye, EyeOff, MousePointer2, ShieldAlert, Square } from "lucide-react";
+import { EyeOff, ShieldAlert } from "lucide-react";
 import type {
   ComputerApprovalDecision,
   ComputerApprovalRequestEvent,
@@ -151,40 +151,22 @@ export function ComputerUsePipBadge({
 
   const labels = computerOverlayLabels(overlay, isZh);
   const phase = overlay.phase ?? "operating";
-  const Icon = phase === "observing" ? Eye : phase === "waiting" ? CirclePause : phase === "thinking" ? Ellipsis : MousePointer2;
-  const validAccent = phase === "waiting" ? "var(--zenshi-warning)"
-    : phase === "thinking" ? "var(--zenshi-fg-secondary)"
-    : /^#[0-9a-fA-F]{6}$/.test(overlay.accentColor) ? overlay.accentColor : "var(--zenshi-primary)";
-
+  const accent = /^#[0-9a-f]{6}$/i.test(overlay.accentColor) ? overlay.accentColor : "var(--zenshi-primary)";
   return (
     <div
       role="status"
       aria-live="polite"
       data-testid="computer-pip-badge"
       data-phase={phase}
-      className="fixed top-12 right-4 z-40 inline-flex max-w-[min(28rem,calc(100vw-2rem))] items-center gap-2 rounded-2xl border border-zenshi-border-strong bg-zenshi-card p-1.5 shadow-md"
+      className="fixed top-12 right-4 z-40 inline-flex h-10 max-w-[calc(100vw-2rem)] items-center gap-2 rounded-full border border-zenshi-border-strong bg-zenshi-card pr-1 pl-4 text-[13px] font-medium text-zenshi-fg shadow-sm"
     >
       <span
         aria-hidden="true"
-        className="ml-1 inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full"
-        style={{ color: `color-mix(in srgb, ${validAccent} 65%, var(--zenshi-fg))`, backgroundColor: `color-mix(in srgb, ${validAccent} 12%, transparent)` }}
-      >
-        <Icon className="h-4 w-4" />
-      </span>
-      <div className="flex min-w-0 flex-col gap-0.5 text-xs text-zenshi-fg">
-        <span className="truncate text-[13px] font-medium" title={labels.label}>{labels.label}</span>
-        <span data-testid="computer-pip-app-name" className="truncate text-zenshi-muted">
-          {labels.detail}
-        </span>
-      </div>
-      {labels.esc ? (
-        <kbd
-          data-testid="computer-pip-esc-label"
-          className="hidden shrink-0 rounded-md border border-zenshi-border bg-[var(--zenshi-fill-subtle)] px-1.5 py-0.5 font-mono text-[11px] text-zenshi-fg-secondary sm:inline-block"
-        >
-          {labels.esc}
-        </kbd>
-      ) : null}
+        className="h-2 w-2 shrink-0 rounded-full"
+        style={{ backgroundColor: phase === "waiting" ? "var(--zenshi-warning)"
+          : phase === "thinking" ? "var(--zenshi-muted)" : `color-mix(in srgb, ${accent} 80%, var(--zenshi-fg))` }}
+      />
+      <span className="truncate" title={`${labels.label} — ${labels.detail}`}>{labels.label}</span>
       {onHidePip ? (
         <button
           type="button"
@@ -192,24 +174,26 @@ export function ComputerUsePipBadge({
           aria-label={isZh ? "隐藏画中画指示器" : "Hide PIP indicator"}
           title={isZh ? "隐藏画中画指示器" : "Hide PIP indicator"}
           onClick={onHidePip}
-          className={`inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-zenshi-muted transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg motion-reduce:transition-none ${FOCUS_RING_CLASS}`}
+          className={`inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-zenshi-muted hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg ${FOCUS_RING_CLASS}`}
         >
           <EyeOff className="h-3.5 w-3.5" aria-hidden="true" />
         </button>
       ) : null}
       {onStop ? (
-        <button
-          type="button"
-          data-testid="computer-pip-stop-btn"
-          aria-label={labels.stopTitle}
-          aria-keyshortcuts={labels.esc ? "Escape" : undefined}
-          title={labels.stopTitle}
-          onClick={onStop}
-          className={`inline-flex h-10 shrink-0 items-center gap-1.5 rounded-lg border border-transparent bg-[var(--zenshi-danger-soft)] px-3 text-xs font-medium text-zenshi-danger transition-colors duration-150 hover:opacity-90 motion-reduce:transition-none ${FOCUS_RING_CLASS}`}
-        >
-          <Square className="h-3 w-3" fill="currentColor" aria-hidden="true" />
-          <span>{labels.stop}</span>
-        </button>
+        <>
+          <span aria-hidden="true" className="h-3.5 w-px shrink-0 bg-zenshi-border-strong" />
+          <button
+            type="button"
+            data-testid="computer-pip-stop-btn"
+            aria-label={labels.stopTitle}
+            aria-keyshortcuts={labels.esc ? "Escape" : undefined}
+            title={labels.stopTitle}
+            onClick={onStop}
+            className={`-ml-1 inline-flex h-8 min-w-12 shrink-0 items-center justify-center rounded-full px-2.5 font-semibold hover:bg-[var(--zenshi-hover)] ${FOCUS_RING_CLASS}`}
+          >
+            {labels.stop}
+          </button>
+        </>
       ) : null}
     </div>
   );

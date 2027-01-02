@@ -217,8 +217,11 @@ export const ReconnectingStatusLine = memo(function ReconnectingStatusLine({
     shortReason,
   ].filter((v): v is string => Boolean(v));
   const reasonPart = detailTokens.length > 0 ? detailTokens.join(" ") : null;
+  const headline = /\bTTFT_TIMEOUT\b/i.test(cleanedErrorCode || cleanedReason || "")
+    ? (isZh ? "等待首个响应超时" : "First response timed out")
+    : (isZh ? "服务繁忙" : "Service busy");
   const fullTooltip = [
-    isZh ? "服务繁忙" : "Service busy",
+    headline,
     notice.statusCode ? `HTTP ${notice.statusCode}` : null,
     cleanedErrorCode,
     cleanedReason,
@@ -250,7 +253,7 @@ export const ReconnectingStatusLine = memo(function ReconnectingStatusLine({
         aria-hidden="true"
       />
       <span className="truncate tabular-nums">
-        {isZh ? "服务繁忙" : "Service busy"}
+        {headline}
         {reasonPart ? ` · ${reasonPart}` : ""}
         {` · ${timingPart}`}
         {` · ${attemptLabel}`}
@@ -4239,14 +4242,63 @@ function toLocalFileUrl(filePath: string): string {
   return `file://${normalized.startsWith("/") ? "" : "/"}${encodeURI(normalized)}`;
 }
 
+type ArtifactChanges = { readonly adds: number; readonly dels: number };
+
+function artifactPathKey(path: string, cwd?: string) {
+  const full = cwd && !/^(?:[a-z]:)?[\\/]/i.test(path) ? `${cwd}/${path}` : path;
+  const normalized = full.replace(/\\/g, "/").replace(/\/\.\//g, "/").replace(/\/{2,}/g, "/");
+  return /^[a-z]:\//i.test(normalized) ? normalized.toLowerCase() : normalized;
+}
+
+// Match completed edits by path, never basename or line counts from source files.
+function artifactChanges(artifacts: readonly ArtifactSummary[], calls?: readonly ToolCallBlock[], cwd?: string) {
+  const byPath = new Map<string, ArtifactChanges>();
+  for (const call of calls ?? []) {
+    if (call.status !== "done" || !call.diff) continue;
+    const path = extractToolFilePath(call);
+    if (!path) continue;
+    const stats = countDiffChanges(call.diff);
+    if (!stats) continue;
+    const key = artifactPathKey(path, cwd);
+    const prev = byPath.get(key);
+    byPath.set(key, { adds: (prev?.adds ?? 0) + stats.adds, dels: (prev?.dels ?? 0) + stats.dels });
+  }
+  const rows = new Map<string, ArtifactChanges>();
+  let adds = 0;
+  let dels = 0;
+  for (const art of artifacts) {
+    const stats = (art.path ? byPath.get(artifactPathKey(art.path, cwd)) : undefined) ??
+      (art.kind === "diff" ? countDiffChanges(art.content) : null);
+    if (!stats) continue;
+    rows.set(art.id, stats);
+    adds += stats.adds;
+    dels += stats.dels;
+  }
+  return { rows, total: rows.size ? { adds, dels } : undefined };
+}
+
+function ArtifactStats({ stats }: { readonly stats?: ArtifactChanges }) {
+  if (!stats) return null;
+  return (
+    <span className="inline-flex shrink-0 gap-1.5 font-mono text-[11px] zenshi-tabular">
+      {stats.adds > 0 ? <span className="text-zenshi-success">+{stats.adds}</span> : null}
+      {stats.dels > 0 ? <span className="text-zenshi-danger">-{stats.dels}</span> : null}
+    </span>
+  );
+}
+
 const ResourceCard = memo(function ResourceCard({
   artifact,
+  stats,
+  streamerMode,
   stacked = false,
   onOpen,
   onOpenWorkspaceFile,
   onOpenExternalUrl,
 }: {
   readonly artifact: ArtifactSummary;
+  readonly stats?: ArtifactChanges;
+  readonly streamerMode?: boolean;
   readonly stacked?: boolean;
   readonly onOpen: (artifact: ArtifactSummary) => void;
   readonly onOpenWorkspaceFile?: (filePath: string, line?: number) => void;
@@ -4260,12 +4312,11 @@ const ResourceCard = memo(function ResourceCard({
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const meta = useMemo(() => getArtifactVisualMeta(artifact, isZh), [artifact, isZh]);
-  const metaLabel = meta.ext
-    ? `${meta.typeLabel} · .${meta.ext}`
-    : artifact.language
-      ? `${meta.typeLabel} · ${artifact.language}`
-      : meta.typeLabel;
   const { Icon } = meta;
+  const parts = streamerMode ? [] : (artifact.path || artifact.title).split(/[\\/]/);
+  const name = streamerMode ? (isZh ? "文件" : "File") : parts.pop() || artifact.title;
+  const parent = parts.pop();
+  const label = parent ? `${parent}/${name}` : name;
 
   useEffect(() => {
     if (!menuOpen) return;
@@ -4313,31 +4364,27 @@ const ResourceCard = memo(function ResourceCard({
   return (
     <div
       data-testid={stacked ? "file-card-stack-row" : "resource-card"}
-      className={
-        stacked
-          ? "group/row relative flex min-h-11 items-center gap-2.5 px-2.5 py-1.5 transition-colors duration-150 ease-out hover:bg-[var(--zenshi-hover)] motion-reduce:transition-none"
-          : "group/row relative flex min-h-11 max-w-[520px] items-center gap-2.5 rounded-xl border border-zenshi-border bg-zenshi-card px-2.5 py-1.5 transition-colors duration-150 ease-out hover:border-zenshi-border-strong hover:bg-[var(--zenshi-hover)] motion-reduce:transition-none"
-      }
+      className={`group/row relative flex min-h-9 w-full min-w-0 items-center gap-2 px-2.5 py-1 transition-colors duration-150 ease-out hover:bg-[var(--zenshi-hover)] motion-reduce:transition-none ${
+        stacked ? "last:rounded-xl last:rounded-t-none" : "rounded-xl border border-zenshi-border bg-zenshi-card hover:border-zenshi-border-strong"
+      }`}
     >
       <button
         type="button"
         onClick={() => onOpen(artifact)}
-        className="flex min-w-0 flex-1 items-center gap-2.5 rounded-md text-left outline-none focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--zenshi-focus-ring)]"
+        title={label}
+        className="flex min-h-7 min-w-0 flex-1 items-center gap-2 rounded-md text-left outline-none focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--zenshi-focus-ring)]"
       >
         <span
-          className={`inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md ${meta.iconBoxClass}`}
+          className={`inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md ${meta.iconBoxClass}`}
           aria-hidden="true"
         >
           <Icon className="h-4 w-4" />
         </span>
-        <span className="min-w-0 flex-1">
-          <span className="block truncate text-[13px] font-medium leading-4 text-zenshi-fg">
-            {artifact.title}
-          </span>
-          <span className="mt-0.5 block truncate text-[11px] leading-4 text-zenshi-muted">
-            {metaLabel}
-          </span>
+        <span className="flex min-w-0 flex-1 items-baseline whitespace-nowrap text-[13px] leading-5">
+          {parent ? <span className="max-w-[40%] truncate text-zenshi-muted">{parent}/</span> : null}
+          <span className="truncate font-medium text-zenshi-fg">{name}</span>
         </span>
+        <ArtifactStats stats={stats} />
       </button>
 
       <div
@@ -4347,8 +4394,8 @@ const ResourceCard = memo(function ResourceCard({
         <button
           type="button"
           onClick={() => onOpen(artifact)}
-          aria-label={isZh ? `打开 ${artifact.title}` : `Open ${artifact.title}`}
-          title={isZh ? "预览" : "Preview"}
+          aria-label={isZh ? `打开 ${label}` : `Open ${label}`}
+          title={`${isZh ? "预览" : "Preview"} · ${meta.typeLabel}`}
           className={`inline-flex h-7 w-7 items-center justify-center rounded-md text-zenshi-muted outline-none transition-all duration-150 ease-out hover:bg-[var(--zenshi-fill-muted)] hover:text-zenshi-fg focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none ${
             menuOpen ? "opacity-100" : "opacity-0 group-hover/row:opacity-100 group-focus-within/row:opacity-100"
           }`}
@@ -4360,7 +4407,7 @@ const ResourceCard = memo(function ResourceCard({
           type="button"
           aria-haspopup="menu"
           aria-expanded={menuOpen}
-          aria-label={isZh ? `${artifact.title} 更多操作` : `More actions for ${artifact.title}`}
+          aria-label={isZh ? `${label} 更多操作` : `More actions for ${label}`}
           data-testid="resource-card-menu-btn"
           onClick={(e) => {
             e.stopPropagation();
@@ -4472,11 +4519,17 @@ const ResourceCard = memo(function ResourceCard({
 
 export const ArtifactCardStack = memo(function ArtifactCardStack({
   artifacts,
+  toolCalls,
+  sessionCwd,
+  streamerMode = false,
   onOpen,
   onOpenWorkspaceFile,
   onOpenExternalUrl,
 }: {
   readonly artifacts: readonly ArtifactSummary[];
+  readonly toolCalls?: readonly ToolCallBlock[];
+  readonly sessionCwd?: string;
+  readonly streamerMode?: boolean;
   readonly onOpen: (artifact: ArtifactSummary) => void;
   readonly onOpenWorkspaceFile?: (filePath: string, line?: number) => void;
   readonly onOpenExternalUrl?: (url: string) => void;
@@ -4484,14 +4537,18 @@ export const ArtifactCardStack = memo(function ArtifactCardStack({
   const { locale } = useI18n();
   const isZh = locale.startsWith("zh");
   const [expanded, setExpanded] = useState(false);
+  const [collapsed, setCollapsed] = useState(false);
+  const changes = useMemo(() => artifactChanges(artifacts, toolCalls, sessionCwd), [artifacts, toolCalls, sessionCwd]);
 
   if (artifacts.length === 0) return null;
 
   if (artifacts.length === 1) {
     return (
-      <div className="pt-2">
+      <div className="w-full min-w-0 pt-2">
         <ResourceCard
           artifact={artifacts[0]!}
+          streamerMode={streamerMode}
+          stats={changes.total}
           onOpen={onOpen}
           {...(onOpenWorkspaceFile ? { onOpenWorkspaceFile } : {})}
           {...(onOpenExternalUrl ? { onOpenExternalUrl } : {})}
@@ -4507,30 +4564,42 @@ export const ArtifactCardStack = memo(function ArtifactCardStack({
       : artifacts.slice(0, ARTIFACT_STACK_DEFAULT_VISIBLE);
 
   return (
-    <div className="pt-2">
+    <div className="w-full min-w-0 pt-2">
       <div
         role="group"
         aria-label={isZh ? `文件 (${artifacts.length})` : `Files (${artifacts.length})`}
         data-testid="file-card-stack"
-        className="max-w-[520px] divide-y divide-zenshi-border rounded-xl border border-zenshi-border bg-zenshi-card"
+        className="w-full min-w-0 divide-y divide-zenshi-border rounded-xl border border-zenshi-border bg-zenshi-card"
       >
-        {visibleArtifacts.map((art) => (
+        <button
+          type="button"
+          aria-expanded={!collapsed}
+          onClick={() => setCollapsed((prev) => !prev)}
+          className="flex h-8 w-full items-center gap-2 rounded-xl rounded-b-none px-3 text-xs font-medium text-zenshi-fg-secondary outline-none last:rounded-b-xl hover:bg-[var(--zenshi-hover)] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--zenshi-focus-ring)]"
+        >
+          <ChevronRight className={`h-3.5 w-3.5 ${collapsed ? "" : "rotate-90"}`} aria-hidden="true" />
+          <span>{isZh ? `${artifacts.length} 个文件` : `${artifacts.length} files`}</span>
+          <ArtifactStats stats={changes.total} />
+        </button>
+        {!collapsed && visibleArtifacts.map((art) => (
           <ResourceCard
             key={art.id}
             artifact={art}
+            streamerMode={streamerMode}
+            stats={changes.rows.get(art.id)}
             stacked={true}
             onOpen={onOpen}
             {...(onOpenWorkspaceFile ? { onOpenWorkspaceFile } : {})}
             {...(onOpenExternalUrl ? { onOpenExternalUrl } : {})}
           />
         ))}
-        {overflowCount > 0 ? (
+        {!collapsed && overflowCount > 0 ? (
           <button
             type="button"
             data-testid="file-card-stack-toggle"
             aria-expanded={expanded}
             onClick={() => setExpanded((prev) => !prev)}
-            className="flex h-9 w-full items-center justify-center gap-1.5 rounded-b-xl px-3 text-xs font-medium text-zenshi-muted outline-none transition-colors duration-150 ease-out hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none"
+            className="flex h-9 w-full items-center justify-center gap-1.5 rounded-xl rounded-t-none px-3 text-xs font-medium text-zenshi-muted outline-none transition-colors duration-150 ease-out hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none"
           >
             {expanded ? (
               <>
@@ -4540,7 +4609,7 @@ export const ArtifactCardStack = memo(function ArtifactCardStack({
             ) : (
               <>
                 <span>
-                  {isZh ? `还有 ${overflowCount} 个文件` : `${overflowCount} more files`}
+                  {isZh ? `还有 ${overflowCount} 个文件` : `${overflowCount} more ${overflowCount === 1 ? "file" : "files"}`}
                 </span>
                 <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
               </>
@@ -5642,6 +5711,9 @@ const ChatMessageRow = memo(function ChatMessageRow({
           {!isActiveStreaming && msg.artifacts && msg.artifacts.length > 0 ? (
             <ArtifactCardStack
               artifacts={msg.artifacts}
+              toolCalls={msg.toolCalls}
+              sessionCwd={sessionCwd}
+              streamerMode={streamerMode}
               onOpen={onOpenArtifact}
               {...(onOpenWorkspaceFile ? { onOpenWorkspaceFile } : {})}
               {...(onOpenExternalUrl ? { onOpenExternalUrl } : {})}
@@ -6642,7 +6714,7 @@ export const ChatCanvas = memo(function ChatCanvas({
             <CompactionResult status={compactionResult} onDismiss={onDismissCompactionStatus} />
           ) : null}
 
-          {reconnectingNotice && session?.summary.status === "working" ? (
+          {reconnectingNotice && !compactionRunning && session?.summary.status === "working" ? (
             <ReconnectingStatusLine
               notice={reconnectingNotice}
               reducedMotion={reducedMotion}

@@ -374,6 +374,9 @@ export interface RouteKeyActivity {
 
 export interface RouteDispatchPayload {
   readonly reqId: string;
+  readonly agentKind?: "worker" | "subagent";
+  readonly agentId?: string;
+  readonly agentName?: string;
   readonly sessionId?: string;
   readonly sourceId?: string;
   readonly groupId: string;
@@ -1252,6 +1255,8 @@ export interface SessionSummary {
   readonly groupId: string;
   /** Older summaries lack provenance. Keep their recorded selection on restore. */
   readonly groupSource?: "session" | "inherited";
+  /** Includes peer mail, queued work and goals that may precede the first message. */
+  readonly hasSessionActivity?: boolean;
   readonly reasoningEffort: ReasoningEffort;
   readonly persistentReasoning?: boolean;
   readonly subagentModel?: string;
@@ -1841,7 +1846,13 @@ export type SurfacePaletteId =
 
 export type MascotCompanionStyle = "obsidian" | "cobalt" | "off" | `plugin:${string}`;
 
+export type PluginSidebarTarget =
+  | { readonly slot: "sidebar.navigation" | "sidebar.footer" }
+  | { readonly slot: "sidebar.project.actions"; readonly projectId: string }
+  | { readonly slot: "sidebar.session.actions"; readonly sessionId: string };
+
 export type PluginUiSlotLocation =
+  | PluginSidebarTarget["slot"]
   | "composer.above"
   | "composer.below"
   | "titlebar.right"
@@ -2158,6 +2169,10 @@ export interface DesktopBootstrapPayload {
   readonly artifacts: readonly ArtifactSummary[];
   readonly gitStatus: WorkspaceGitStatus;
   readonly routeTraces: readonly RouteTraceRecord[];
+  readonly routeActivity?: {
+    readonly requests: readonly (RouteDispatchPayload & { readonly targetNode?: string })[];
+    readonly queuedSessionIds: readonly string[];
+  };
   readonly usageLedger?: UsageLedgerSnapshot;
   readonly browser?: BrowserSnapshotState;
   readonly sidecar: SidecarStatusSnapshot;
@@ -2373,6 +2388,16 @@ export interface DesktopRpcMap {
     readonly params: { readonly sessionId: string };
     readonly result: SessionDetail;
   };
+  "session.openBlank": {
+    readonly params: {
+      readonly projectId?: string;
+      readonly protectedIds: readonly string[];
+      readonly preferredId?: string | null;
+      readonly reasoningEffort?: ReasoningEffort;
+      readonly persistentReasoning?: boolean;
+    };
+    readonly result: SessionDetail;
+  };
   "session.create": {
     readonly params: {
       readonly projectId?: string;
@@ -2564,6 +2589,10 @@ export interface DesktopRpcMap {
   "session.delete": {
     readonly params: { readonly sessionId: string };
     readonly result: { readonly ok: boolean };
+  };
+  "session.deleteArchived": {
+    readonly params: import("./archive-deletion.js").ArchiveDeletion;
+    readonly result: import("./archive-deletion.js").ArchiveDeletionResult;
   };
   "session.search": {
     readonly params: { readonly query: string; readonly projectId?: string };
@@ -2914,6 +2943,10 @@ export interface DesktopRpcMap {
     readonly params: { readonly cwd?: string };
     readonly result: readonly PluginCatalogItem[];
   };
+  "plugins.openSourceDirectory": {
+    readonly params: { readonly id: string; readonly cwd?: string };
+    readonly result: { readonly ok: boolean };
+  };
   "plugins.syncMarketplace": {
     readonly params: { readonly registryUrl?: string; readonly includeCommunity?: boolean };
     readonly result: {
@@ -2974,7 +3007,7 @@ export interface DesktopRpcMap {
     };
   };
   "plugins.listComposerActions": {
-    readonly params: { readonly sessionId?: string };
+    readonly params: { readonly sessionId?: string; readonly globalSidebar?: boolean };
     readonly result: {
       readonly revision?: number;
       readonly actions: readonly {
@@ -2984,7 +3017,7 @@ export interface DesktopRpcMap {
         readonly tooltip?: string;
         readonly panelHtml?: string;
         readonly icon?: string;
-        readonly placement?: "menu" | "toolbar-left" | "toolbar-right";
+        readonly placement?: "menu" | "toolbar-left" | "toolbar-right" | "sidebar";
         readonly defaultPinned?: boolean;
         readonly settingsActionId?: string;
         readonly hideMenuWhenPinned?: boolean;
@@ -2996,6 +3029,17 @@ export interface DesktopRpcMap {
       readonly slots?: readonly PluginUiSlotContract[];
       readonly mascots?: readonly PluginMascotContract[];
     };
+  };
+  "plugins.invokeSidebarAction": {
+    readonly params: {
+      readonly target: PluginSidebarTarget;
+      readonly slotId: string;
+      readonly actionId: string;
+      readonly revision: number;
+      /** Omitted for the isolated global host, never defaults to the active session. */
+      readonly sessionId?: string;
+    };
+    readonly result: DesktopRpcMap["plugins.invokeComposerAction"]["result"];
   };
   "plugins.invokeComposerAction": {
     readonly params: {
@@ -3037,6 +3081,7 @@ export interface DesktopRpcMap {
   };
   "plugin.rpcCall": {
     readonly params: {
+      readonly globalSidebar?: boolean;
       readonly pluginId: string;
       readonly method: string;
       readonly payload?: unknown;
@@ -3228,6 +3273,7 @@ export interface DesktopEventMap {
   };
   readonly "session:done": {
     readonly sessionId: string;
+    readonly newerTurnRunning?: boolean;
     readonly messageId: string;
     readonly usage?: DesktopTokenUsage;
   };
@@ -3250,6 +3296,7 @@ export interface DesktopEventMap {
   readonly "browser:updated": BrowserSnapshotState;
   readonly "route:key-activity": RouteKeyActivity;
   readonly "route:dispatch": RouteDispatchPayload;
+  readonly "route:cancel": { readonly sessionId: string };
   readonly "route:hop": RouteHopPayload;
   readonly "route:failover": RouteFailoverPayload;
   readonly "route:complete": RouteCompletePayload;

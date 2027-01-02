@@ -3,6 +3,12 @@ import { formatToolCallHeading } from "../src/renderer/components/chat/ChatCanva
 import { classifyTurnError } from "../src/shared/turn-error.js";
 
 describe("classifyTurnError", () => {
+  it("keeps repeated MCP failures separate from provider errors even for network tools", () => {
+    expect(classifyTurnError({
+      code: "MCP_REPEATED_FAILURE", message: "Stopped after mcp_network_check returned the same error.",
+    })).toMatchObject({ category: "execution", retryable: false, continuable: false, modelSwitchHelps: false });
+  });
+
   it("maps MAX_TURNS_EXCEEDED to continuable non-retryable max_turns notice", () => {
     const notice = classifyTurnError({
       code: "MAX_TURNS_EXCEEDED",

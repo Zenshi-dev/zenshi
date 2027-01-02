@@ -1,4 +1,5 @@
 import { execFile, spawn } from "node:child_process";
+import { openPluginDirectory } from "./plugin-directory-action.js";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -91,8 +92,10 @@ import {
 import { duplicateSessionTranscript } from "./session-transcript.js";
 import { engineKeyPool } from "./routing-connection.js";
 import { classifyTurnError } from "../shared/turn-error.js";
+import { deleteArchived } from "../shared/archive-deletion.js";
 import { enabledPluginUi, pluginDisabled } from "../shared/plugin-lifecycle.js";
 import { goalBusyMessage, goalCommandKind } from "../shared/goal-command.js";
+import { findWorkspaceBlank, isPristineBlank } from "../shared/blank-session.js";
 import { readRouteKeyActivity } from "./route-key-activity.js";
 
 const CANCELLED_TOOL_OUTPUT_RE =
@@ -114,6 +117,7 @@ import { ComputerController } from "./computer-controller.js";
 import { DevServerManager } from "./dev-server-detector.js";
 import { DesktopIpcBus, type RpcHandlerRegistry } from "./ipc-bus.js";
 import { PeerMailbox, type PeerSession } from "./peer-mailbox.js";
+import { localRouteDispatch, RouteActivity } from "../shared/route-activity.js";
 import type { PeerMessage } from "../shared/peer-messages.js";
 import { attachStartupLoadingOverlay } from "./loading-overlay.js";
 import {
@@ -507,6 +511,7 @@ interface MainSessionRecord {
   remoteSessionId?: string;
   peerMessaging?: boolean;
   hasPeerHistory?: boolean;
+  activeGoal?: boolean;
   compacting?: boolean;
   activeAssistantMsgId?: string;
   activeRunToken?: string;
@@ -627,6 +632,7 @@ export class DesktopMainRuntime {
   private readonly backgroundTasks: BackgroundTaskItem[] = [];
   private readonly artifacts: ArtifactSummary[] = [];
   private readonly routeTraces: RouteTraceRecord[] = [];
+  private readonly routeActivity = new RouteActivity();
   private usageLedger: UsageLedgerSnapshot = {
     updatedAt: Date.now(),
     totals: EMPTY_LEDGER_ROLLUP,
@@ -836,6 +842,8 @@ export class DesktopMainRuntime {
 
     this.computerController = new ComputerController({
       getAppearance: () => this.workspace.getSettings().appearance,
+      getAppDisplayId: () => this.mainWindow && !this.mainWindow.isDestroyed()
+        ? screen.getDisplayMatching(this.mainWindow.getBounds()).id : undefined,
       onOverlayChange: (overlay) => this.emitEvent({ type: "computer:overlay", payload: overlay }),
       onApprovalRequest: (event) =>
         this.emitEvent({ type: "computer:approval-request", payload: event }),
@@ -880,6 +888,7 @@ export class DesktopMainRuntime {
           const rec = this.sessions.get(id);
           if (rec && !rec.hasPeerHistory) {
             rec.hasPeerHistory = true;
+            this.markSessionActivity(id);
             retain = true;
           }
         }
@@ -914,7 +923,24 @@ export class DesktopMainRuntime {
     });
   }
 
+  private markSessionActivity(sessionId: string): void {
+    const rec = this.sessions.get(sessionId);
+    if (!rec || rec.summary.hasSessionActivity || rec.summary.lastPromptAt != null) return;
+    rec.summary = { ...rec.summary, hasSessionActivity: true };
+    this.schedulePersistSessions();
+    this.emitEvent({ type: "session:updated", payload: { session: rec.summary } });
+  }
+
   private emitEvent(event: DesktopEvent): void {
+    if (event.type === "goal:updated") {
+      const rec = this.sessions.get(event.payload.sessionId);
+      if (rec) rec.activeGoal = event.payload.status === "active";
+    }
+    if ((event.type === "session:queue" && event.payload.queuedTurns.length > 0) ||
+        (event.type === "goal:updated" && event.payload.status !== "idle")) {
+      this.markSessionActivity(event.payload.sessionId);
+    }
+    this.routeActivity.accept(event);
     this.captureRouteTrace(event);
     this.ipcBus.broadcast(event);
     if (event.type === "session:done" || (event.type === "session:queue" && !event.payload.queuedTurns.length)) {
@@ -1719,9 +1745,12 @@ export class DesktopMainRuntime {
 
     if (method === "route:dispatch") {
       const p = params as RouteDispatchPayload;
+      const owner = p.sessionId ? localSid ?? p.sessionId : p.sourceId &&
+        [...this.sessions.values()].find((rec) => rec.remoteSessionId === p.sourceId)?.summary.id;
+      const agent = p.agentId && this.subagents.find((item) => item.id === p.agentId && item.parentSessionId === owner);
       this.emitEvent({
         type: "route:dispatch",
-        payload: localSid ? { ...p, sourceId: localSid, sessionId: localSid } : p,
+        payload: localRouteDispatch(p, owner, agent ? agent.name : undefined),
       });
       return;
     }
@@ -2870,9 +2899,9 @@ export class DesktopMainRuntime {
       for (const item of raw.sessions.slice(0, 80)) {
         if (!item?.summary?.id) continue;
         const messages = Array.isArray(item.messages) ? item.messages : [];
-        // Drop legacy 0-message unpinned placeholder sessions unless user explicitly selected a project
-        if (messages.length === 0 && !item.hasPeerHistory && !item.summary.pinned && !item.summary.projectId &&
-            item.summary.groupSource !== "session" && !item.summary.groupId?.startsWith("model/")) {
+        // Scratch placeholders are transient. Keep zero-message records with user state.
+        if (messages.length === 0 && !item.hasPeerHistory && !item.queuedTurns?.length &&
+            !item.summary.projectId && isPristineBlank(item.summary) && !item.summary.groupId?.startsWith("model/")) {
           continue;
         }
         const restoredRouting = resolveSessionRouting(
@@ -2904,6 +2933,8 @@ export class DesktopMainRuntime {
         const normalizedSummary: SessionSummary = {
           ...item.summary,
           ...restoredRouting,
+          ...(item.hasPeerHistory || item.queuedTurns?.length || wasActiveAtShutdown ||
+            (item.summary.messageCount > 0 && !normalizedMessages.length) ? { hasSessionActivity: true } : {}),
           messageCount: normalizedMessages.length,
           status: wasActiveAtShutdown ? "idle" : item.summary.status,
         };
@@ -2966,7 +2997,7 @@ export class DesktopMainRuntime {
     }
   }
 
-  private flushSessionsIndexSync(): void {
+  private flushSessionsIndexSync(): boolean {
     if (this.persistSessionsTimer) {
       clearTimeout(this.persistSessionsTimer);
       this.persistSessionsTimer = null;
@@ -2977,8 +3008,7 @@ export class DesktopMainRuntime {
           (rec) =>
             rec.messages.length > 0 ||
             rec.hasPeerHistory ||
-            rec.summary.groupSource === "session" ||
-            Boolean(rec.summary.pinned) ||
+            !isPristineBlank(rec.summary) ||
             Boolean(rec.summary.projectId),
         )
         .slice(0, 80)
@@ -3000,8 +3030,9 @@ export class DesktopMainRuntime {
       const tmp = `${this.sessionsIndexFile}.${process.pid}.tmp`;
       fs.writeFileSync(tmp, `${JSON.stringify(payload, null, 2)}\n`, "utf8");
       fs.renameSync(tmp, this.sessionsIndexFile);
+      return true;
     } catch {
-      // Ignore shutdown write errors cleanly
+      return false;
     }
   }
 
@@ -3525,6 +3556,35 @@ export class DesktopMainRuntime {
     this.emitEvent({ type: "slashCommands:updated", payload: slashCommands });
   }
 
+  private removeSession(sessionId: string, batch: boolean): boolean {
+    const existing = this.sessions.get(sessionId);
+    if (!existing) return false;
+    try {
+      const jsonlPath = path.join(this.sessionsDir, `${sessionId}.jsonl`);
+      fs.rmSync(jsonlPath, { force: true });
+    } catch {
+      // Keep a failed batch item available for retry. Single deletion is best effort.
+      if (batch) return false;
+    }
+    this.computerController.endTurn(sessionId);
+    if (existing.remoteSessionId && this.sidecar.getStatus().state === "ready") {
+      void this.sidecar
+        .request("session.dispose", { sessionId: existing.remoteSessionId })
+        .catch(() => undefined);
+    }
+    this.dismissEngineRequests(sessionId);
+    this.peers.detach(sessionId, true);
+    this.emitEvent({ type: "route:cancel", payload: { sessionId } });
+    this.sessions.delete(sessionId);
+    this.sessionBrowserTabs.delete(sessionId);
+    if (this.sessions.size === 0) {
+      this.seedInitialSession();
+    } else if (this.activeSessionId === sessionId) {
+      this.activeSessionId = [...this.sessions.keys()][0] ?? null;
+    }
+    return true;
+  }
+
   private buildRpcHandlers(): DesktopHandlers {
     const requireInteractiveTurn = (sessionId: string) => {
       if (!this.peers.active(sessionId)) return;
@@ -3590,6 +3650,7 @@ export class DesktopMainRuntime {
           artifacts: [...this.artifacts],
           gitStatus,
           routeTraces: [...this.routeTraces],
+          routeActivity: this.routeActivity.getSnapshot(),
           usageLedger: this.usageLedger,
           browser: this.browserController.getState(),
           sidecar: this.sidecar.getStatus(),
@@ -3870,31 +3931,26 @@ export class DesktopMainRuntime {
       },
 
       "session.delete": ({ sessionId }) => {
-        const existing = this.sessions.get(sessionId);
-        if (!existing) return { ok: false };
-        this.computerController.endTurn(sessionId);
-        if (existing.remoteSessionId && this.sidecar.getStatus().state === "ready") {
-          void this.sidecar
-            .request("session.dispose", { sessionId: existing.remoteSessionId })
-            .catch(() => undefined);
+        const ok = this.removeSession(sessionId, false);
+        if (ok) this.flushSessionsIndexSync();
+        return { ok };
+      },
+
+      "session.deleteArchived": (request) => {
+        const protectedIds = new Set(this.pendingRemoteSessions.keys());
+        if (this.activeSessionId) protectedIds.add(this.activeSessionId);
+        for (const { item } of this.pendingApprovals.values()) protectedIds.add(item.sessionId);
+        for (const { item } of this.pendingQuestions.values()) protectedIds.add(item.sessionId);
+        for (const agent of this.subagents) {
+          if (agent.status === "running" || agent.status === "waiting") protectedIds.add(agent.parentSessionId);
         }
-        this.dismissEngineRequests(sessionId);
-        this.peers.detach(sessionId, true);
-        this.sessions.delete(sessionId);
-        this.sessionBrowserTabs.delete(sessionId);
-        try {
-          const jsonlPath = path.join(this.sessionsDir, `${sessionId}.jsonl`);
-          if (fs.existsSync(jsonlPath)) fs.unlinkSync(jsonlPath);
-        } catch {
-          // Ignore file removal errors
+        const result = deleteArchived(request, this.sessions, protectedIds,
+          (id) => !this.peers.active(id) && this.removeSession(id, true));
+        if (result.deleted.length && !this.flushSessionsIndexSync()) {
+          this.schedulePersistSessions();
+          return { ...result, persistenceFailed: true };
         }
-        if (this.sessions.size === 0) {
-          this.seedInitialSession();
-        } else if (this.activeSessionId === sessionId) {
-          this.activeSessionId = [...this.sessions.keys()][0] ?? null;
-        }
-        this.flushSessionsIndexSync();
-        return { ok: true };
+        return result;
       },
 
       "session.togglePin": ({ sessionId, pinned }) => {
@@ -4104,6 +4160,24 @@ export class DesktopMainRuntime {
           messageCount: rec.messages.length,
           prefixHash: "local-measured",
         };
+      },
+
+      "session.openBlank": ({ projectId, protectedIds, preferredId, ...defaults }) => {
+        const project = projectId ? this.workspace.listProjects().find((p) => p.id === projectId) : undefined;
+        if (projectId && !project) throw new Error("Workspace not found.");
+        const cwd = project?.path ?? this.resolveScratchDir();
+        const excluded = new Set(protectedIds);
+        for (const { item } of this.pendingApprovals.values()) excluded.add(item.sessionId);
+        for (const { item } of this.pendingQuestions.values()) excluded.add(item.sessionId);
+        for (const rec of this.sessions.values()) {
+          if (rec.activeAssistantMsgId || rec.activeRunToken || rec.compacting || rec.hasPeerHistory ||
+              this.peers.active(rec.summary.id)) excluded.add(rec.summary.id);
+        }
+        // Lookup and insertion both happen before any await, including during sidecar warmup.
+        const existing = findWorkspaceBlank(this.sessions.values(), project?.id ?? "", cwd,
+          preferredId ?? this.activeSessionId, excluded);
+        return existing ? handlers["session.get"]!({ sessionId: existing.id })
+          : handlers["session.create"]!({ projectId, cwd, ...defaults });
       },
 
       "session.create": async (params) => {
@@ -4318,6 +4392,7 @@ export class DesktopMainRuntime {
                 const curAssistant = rec.messages[mIdx]!;
                 const fallbackText =
                   !wasAborted &&
+                  curAssistant.turnError?.code !== "MCP_REPEATED_FAILURE" &&
                   curAssistant.content.trim().length === 0 &&
                   typeof runSummary?.finalText === "string" &&
                   runSummary.finalText.trim().length > 0
@@ -4458,7 +4533,7 @@ export class DesktopMainRuntime {
               this.schedulePersistSessions();
               this.emitEvent({
                 type: "session:done",
-                payload: { sessionId, messageId: assistantId, usage: usagePayload },
+                payload: { sessionId, messageId: assistantId, usage: usagePayload, newerTurnRunning },
               });
               this.emitEvent({ type: "session:updated", payload: { session: rec.summary } });
               if (!wasAborted) {
@@ -4536,7 +4611,7 @@ export class DesktopMainRuntime {
                   rec.summary = { ...rec.summary, status: "idle", updatedAt: Date.now() };
                 }
                 this.schedulePersistSessions();
-                this.emitEvent({ type: "session:done", payload: { sessionId, messageId: assistantId } });
+                this.emitEvent({ type: "session:done", payload: { sessionId, messageId: assistantId, newerTurnRunning } });
                 this.emitEvent({ type: "session:updated", payload: { session: rec.summary } });
                 return;
               }
@@ -4798,6 +4873,7 @@ export class DesktopMainRuntime {
         const rec = this.getSessionOrThrow(sessionId);
         const target = rec.queuedTurns.find((t) => t.id === turnId);
         rec.queuedTurns = rec.queuedTurns.filter((t) => t.id !== turnId);
+        if (target) this.emitEvent({ type: "session:queue", payload: { sessionId, queuedTurns: [...rec.queuedTurns] } });
         this.schedulePersistSessions();
         if (target && this.sidecar.getStatus().state === "ready" && rec.remoteSessionId) {
           await this.sidecar
@@ -4957,6 +5033,7 @@ export class DesktopMainRuntime {
 
       "session.abort": async ({ sessionId }) => {
         const rec = this.getSessionOrThrow(sessionId);
+        this.emitEvent({ type: "route:cancel", payload: { sessionId } });
         this.peers.stop(sessionId);
         this.computerController.endTurn(sessionId);
         rec.activeAttemptToolIds?.clear();
@@ -5998,6 +6075,7 @@ export class DesktopMainRuntime {
         if (patch.pluginsRegistry?.localPluginDirs !== undefined) {
           await this.reloadExtensionsAndBroadcast();
         }
+        if (patch.appearance) this.computerController?.refreshPresentation();
         if (patch.appearance?.theme) {
           this.windowState = { ...this.windowState, theme: resolveTheme(patch.appearance.theme) };
           saveWindowState(this.windowStatePath, this.windowState);
@@ -6099,6 +6177,10 @@ export class DesktopMainRuntime {
       "scheduled.delete": ({ id }) => ({ ok: this.workspace.deleteScheduledTask(id) }),
 
       "plugins.list": ({ cwd }) => this.workspace.listPlugins(cwd),
+      "plugins.openSourceDirectory": async ({ id, cwd }) => {
+        const plugin = this.workspace.listPlugins(cwd).find((entry) => entry.id === id);
+        return { ok: await openPluginDirectory(plugin, (dir) => shell.openPath(dir)) };
+      },
       "plugins.syncMarketplace": ({ registryUrl, includeCommunity }) =>
         this.workspace.syncMarketplaceRegistry(registryUrl, {
           ...(includeCommunity !== undefined ? { includeCommunity } : {}),
@@ -6185,12 +6267,25 @@ export class DesktopMainRuntime {
           return { pages: [], providers };
         }
       },
-      "plugins.listComposerActions": async ({ sessionId }) => {
+      "plugins.listComposerActions": async ({ sessionId, globalSidebar }) => {
         const revision = this.pluginRevision;
         if (this.pluginReloads || this.sidecar.getStatus().state !== "ready") {
           return { actions: [], slots: [], mascots: [] };
         }
         try {
+          if (globalSidebar) {
+            if (sessionId !== undefined) return { actions: [], slots: [], mascots: [] };
+            const disabled = new Set(this.workspace.getDisabledPluginIds());
+            const res = await this.sidecar.request<
+              import("../shared/contracts.js").DesktopRpcMap["plugins.listComposerActions"]["result"]
+            >("plugins.listComposerActions", {
+              globalSidebar: true, extensionsDir: this.workspace.getExtensionsDir(),
+              localPluginDirs: this.workspace.getSettings().pluginsRegistry.localPluginDirs,
+              disabledCapabilities: [...disabled],
+            });
+            return enabledPluginUi({ revision, actions: [], slots: revision === this.pluginRevision
+              ? res.slots?.filter((entry) => entry.slot?.startsWith("sidebar.")) ?? [] : [] }, disabled);
+          }
           const target = await this.resolvePluginSession(sessionId);
           if (!target) return { actions: [], slots: [], mascots: [] };
           const res = await this.sidecar.request<
@@ -6207,6 +6302,42 @@ export class DesktopMainRuntime {
           return revision ? { ...snapshot, revision } : snapshot;
         } catch {
           return { actions: [], slots: [], mascots: [] };
+        }
+      },
+      "plugins.invokeSidebarAction": async ({ sessionId, target, slotId, actionId, revision }) => {
+        const noop = { action: "noop" } as const;
+        if (this.pluginReloads || this.sidecar.getStatus().state !== "ready" || revision !== this.pluginRevision ||
+            pluginDisabled(new Set(this.workspace.getDisabledPluginIds()), actionId.split(":")[0]!)) return noop;
+        // Resolve only existing bindings. A menu click must never create or select a chat.
+        const remoteId = sessionId ? this.sessions.get(sessionId)?.remoteSessionId : undefined;
+        if (sessionId !== undefined && !remoteId) return noop;
+        const slot = target.slot;
+        const context = () => {
+          if (target.slot === "sidebar.session.actions") {
+            const rec = this.sessions.get(target.sessionId);
+            if (!rec || (sessionId !== undefined && sessionId !== target.sessionId)) return;
+            return { slot, slotId, sessionId: remoteId ?? target.sessionId, projectId: rec.summary.projectId, cwd: rec.summary.cwd };
+          }
+          if (target.slot === "sidebar.project.actions") {
+            const project = this.workspace.listProjects().find((item) => item.id === target.projectId);
+            if (!project) return;
+            const bound = sessionId ? this.sessions.get(sessionId)?.summary : undefined;
+            if (sessionId && (bound?.projectId !== project.id || bound.cwd !== project.path)) return;
+            return { slot, slotId, projectId: project.id, cwd: project.path };
+          }
+          if (slot === "sidebar.navigation" || slot === "sidebar.footer") return { slot, slotId };
+        };
+        const sidebar = context();
+        if (!sidebar) return noop;
+        try {
+          const result = await this.sidecar.request<
+            import("../shared/contracts.js").DesktopRpcMap["plugins.invokeSidebarAction"]["result"]
+          >("plugins.invokeSidebarAction", { actionId, sidebar, ...(remoteId ? { sessionId: remoteId } : {}) });
+          if (revision !== this.pluginRevision || (sessionId && this.sessions.get(sessionId)?.remoteSessionId !== remoteId) ||
+              !context()) return noop;
+          return result.action === "openPanel" || result.action === "closePanel" || result.action === "noop" ? result : noop;
+        } catch {
+          return noop;
         }
       },
       "plugins.invokeComposerAction": async ({ sessionId, actionId, draft, revision = 0 }) => {
@@ -6247,7 +6378,7 @@ export class DesktopMainRuntime {
           };
         }
       },
-      "plugin.rpcCall": async ({ pluginId, method, payload, sessionId }) => {
+      "plugin.rpcCall": async ({ pluginId, method, payload, sessionId, globalSidebar }) => {
         const revision = this.pluginRevision;
         if (this.pluginReloads || pluginDisabled(new Set(this.workspace.getDisabledPluginIds()), pluginId)) {
           return { ok: false };
@@ -6256,8 +6387,9 @@ export class DesktopMainRuntime {
           return { ok: false, error: "Sidecar is not ready." };
         }
         try {
-          const target = await this.resolvePluginSession(sessionId);
-          if (!target) return { ok: false, error: "No matching session." };
+          if (globalSidebar && sessionId !== undefined) return { ok: false };
+          const target = globalSidebar ? undefined : await this.resolvePluginSession(sessionId);
+          if (!globalSidebar && !target) return { ok: false, error: "No matching session." };
           if (revision !== this.pluginRevision) return { ok: false };
           const res = await this.sidecar.request<{
             readonly ok?: boolean;
@@ -6268,9 +6400,9 @@ export class DesktopMainRuntime {
             pluginId,
             method,
             ...(payload !== undefined ? { payload } : {}),
-            sessionId: target.remoteId,
+            ...(target ? { sessionId: target.remoteId } : { globalSidebar: true }),
           });
-          if (revision !== this.pluginRevision || this.sessions.get(target.localId)?.remoteSessionId !== target.remoteId) {
+          if (revision !== this.pluginRevision || (target && this.sessions.get(target.localId)?.remoteSessionId !== target.remoteId)) {
             return { ok: false };
           }
           const val = res?.result !== undefined ? res.result : res?.value;
@@ -7177,6 +7309,7 @@ export class DesktopMainRuntime {
 
     win.on("resize", persistBounds);
     win.on("move", persistBounds);
+    win.on("move", () => this.computerController.refreshAppDisplay());
     win.on("maximize", () => {
       persistBounds();
       this.emitEvent({ type: "window:state", payload: this.getWindowInfo() });

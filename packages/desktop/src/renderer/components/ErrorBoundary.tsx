@@ -242,7 +242,7 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
       variant === "page"
         ? "flex min-h-screen w-full items-center justify-center bg-zenshi-bg p-6 text-zenshi-fg"
         : variant === "modal"
-          ? "fixed inset-0 z-50 flex items-center justify-center bg-[var(--zenshi-scrim)] p-4 text-zenshi-fg"
+          ? "fixed inset-x-0 bottom-0 top-[var(--zenshi-titlebar-h)] z-50 flex items-center justify-center overflow-y-auto bg-[var(--zenshi-scrim)] p-4 text-zenshi-fg"
           : "flex h-full w-full items-center justify-center p-4 text-zenshi-fg";
 
     return (

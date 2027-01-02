@@ -39,8 +39,11 @@ import type {
   SettingsTabId,
   SidebarSectionId,
 } from "../../../shared/contracts.js";
+import { isPristineBlank } from "../../../shared/blank-session.js";
 import { useI18n } from "../../lib/i18n.js";
 import { useReleaseHint } from "../../lib/release-hint.js";
+import { SidebarPluginSlots, type SidebarPluginProps } from "./SidebarPluginSlots.js";
+import { ArchiveManager, type DeleteArchived } from "./ArchiveManager.js";
 import { formatShortcut } from "../../lib/shortcuts.js";
 import type { PeerTarget } from "../../lib/peer-messages.js";
 import { AgentPulseMatrix } from "../chrome/TitleBar.js";
@@ -67,7 +70,7 @@ export {
 export type SplitDirection = "horizontal" | "vertical";
 type SidebarSession = SessionSummary & { readonly pendingPeers?: number };
 
-export interface SidebarProps {
+export interface SidebarProps extends SidebarPluginProps {
   readonly open: boolean;
   readonly widthPx: number;
   readonly isDraggingSash?: boolean;
@@ -104,6 +107,7 @@ export interface SidebarProps {
   readonly onStopSession?: (sessionId: string) => void;
   readonly onExportSession?: (sessionId: string) => void;
   readonly onDeleteSession?: (sessionId: string) => void;
+  readonly onDeleteArchived?: DeleteArchived;
   readonly onRevealPath?: (targetPath: string) => void;
   readonly onArchiveProjectSessions?: (projectId: string) => void;
   readonly onRemoveProject?: (projectId: string) => void;
@@ -200,6 +204,11 @@ interface ContextMenuState {
 
 export const Sidebar = memo(function Sidebar({
   open,
+  pluginSlots,
+  globalPluginSlots,
+  pluginProjectId,
+  onGlobalMenuChange,
+  onPluginSlot,
   widthPx,
   isDraggingSash = false,
   projects,
@@ -227,6 +236,7 @@ export const Sidebar = memo(function Sidebar({
   onStopSession,
   onExportSession,
   onDeleteSession,
+  onDeleteArchived,
   onRevealPath,
   onArchiveProjectSessions,
   onRemoveProject,
@@ -432,14 +442,9 @@ export const Sidebar = memo(function Sidebar({
     const filtered = sessions.filter((s) => {
       if (viewPrefs.archivedOnly) {
         if (!s.archived) return false;
-      } else if (!viewPrefs.showEmpty) {
-        const keep =
-          s.messageCount > 0 ||
-          Boolean(s.pendingPeers) ||
-          Boolean(s.pinned) ||
-          Boolean(s.archived) ||
-          threadDraftIds?.has(s.id);
-        if (!keep) return false;
+      } else if (!viewPrefs.showEmpty && isPristineBlank(s) && !s.pendingPeers &&
+          !threadDraftIds?.has(s.id) && s.id !== splitSessionId) {
+        return false;
       }
       if (viewPrefs.filterMode === "project" && activeProjectId && s.projectId !== activeProjectId) {
         return false;
@@ -450,7 +455,7 @@ export const Sidebar = memo(function Sidebar({
       return true;
     });
     return sortSessions(filtered, viewPrefs.sortBy);
-  }, [sessions, viewPrefs, activeProjectId, threadDraftIds, manualOrder]);
+  }, [sessions, viewPrefs, activeProjectId, threadDraftIds, splitSessionId, manualOrder]);
 
   const { needsInputList, pinnedList, workingList, idleList, archivedList, projectGroups } =
     useMemo(() => {
@@ -507,6 +512,12 @@ export const Sidebar = memo(function Sidebar({
         projectGroups: groups,
       };
     }, [visibleSessions, projects, isZh, viewPrefs.pinnedSortBy, manualOrder]);
+
+  const archiveManager = open && onDeleteArchived && archivedList.length > 0 ? (
+    <ArchiveManager sessions={archivedList} projects={projects} activeProjectId={activeProjectId}
+      activeSessionId={activeSessionId} splitSessionId={splitSessionId} draftIds={threadDraftIds}
+      compaction={compactionStatusBySession} onDelete={onDeleteArchived} isZh={isZh} />
+  ) : null;
 
   const reorderManualSession = (
     sourceId: string,
@@ -577,6 +588,13 @@ export const Sidebar = memo(function Sidebar({
     ? sessions.find((s) => s.id === contextMenu.sessionId) ?? null
     : null;
 
+  const matchingProject = projectMenu && projectMenu.project.id === pluginProjectId;
+  const projectSlots = matchingProject ? pluginSlots : globalPluginSlots;
+  const needsGlobalMenu = open && Boolean((projectMenu && !matchingProject) || (contextTarget && contextTarget.id !== activeSessionId));
+  useEffect(() => {
+    onGlobalMenuChange?.(needsGlobalMenu);
+  }, [needsGlobalMenu, onGlobalMenuChange]);
+  const sessionSlots = contextTarget?.id === activeSessionId ? pluginSlots : globalPluginSlots;
   const peerSender = sessions.find((s) => s.id === activeSessionId && !s.archived);
   const renderSessionRow = (session: SidebarSession) => {
     const pending = session.pendingPeers ?? 0;
@@ -1336,6 +1354,9 @@ export const Sidebar = memo(function Sidebar({
               {formatShortcut("Mod+Shift+X")}
             </kbd>
           </button>
+          {open && pluginSlots?.length && onPluginSlot ? (
+            <SidebarPluginSlots slots={pluginSlots} target={{ slot: "sidebar.navigation" }} onInvoke={onPluginSlot} />
+          ) : null}
         </nav>
       </div>
 
@@ -1345,7 +1366,7 @@ export const Sidebar = memo(function Sidebar({
           <div className="space-y-0.5">
             <div className="group/sec flex h-8 items-center justify-between px-2 text-xs font-normal text-zenshi-muted">
               <span>{isZh ? "仅限已归档" : "Archived"}</span>
-              {renderFilterToggle()}
+              <div className="flex items-center gap-1">{archiveManager}{renderFilterToggle()}</div>
             </div>
             {archivedList.length > 0 ? (
               archivedList.map(renderSessionRow)
@@ -1664,6 +1685,7 @@ export const Sidebar = memo(function Sidebar({
                   <ChevronDown className="h-3.5 w-3.5 shrink-0 opacity-75" aria-hidden="true" />
                 )}
               </button>
+              {archiveManager}
             </div>
             {!collapsedBuckets["archived"] ? archivedList.map(renderSessionRow) : null}
           </div>
@@ -1682,10 +1704,15 @@ export const Sidebar = memo(function Sidebar({
           className="fixed z-50 min-w-[188px] rounded-lg border border-zenshi-border-strong bg-zenshi-card p-0.5 text-[13px]"
           style={{
             left: `${contextMenu.x}px`,
-            top: `${contextMenu.y}px`,
+            top: sessionSlots?.some((entry) => entry.slot === "sidebar.session.actions")
+              ? `max(8px, min(${contextMenu.y}px, 82vh - 420px))` : `${contextMenu.y}px`,
             boxShadow: "var(--zenshi-shadow-md)",
           }}
         >
+          {open && sessionSlots?.length && onPluginSlot ? (
+            <SidebarPluginSlots slots={sessionSlots} target={{ slot: "sidebar.session.actions", sessionId: contextTarget.id }}
+              onInvoke={(entry, target) => { setContextMenu(null); onPluginSlot(entry, target); }} />
+          ) : null}
           {contextTarget.archived ? (
             <>
               {onToggleArchiveSession ? (
@@ -2257,10 +2284,15 @@ export const Sidebar = memo(function Sidebar({
           className="fixed z-50 min-w-[188px] rounded-lg border border-zenshi-border-strong bg-zenshi-card p-0.5 text-[13px]"
           style={{
             left: `${projectMenu.x}px`,
-            top: `${projectMenu.y}px`,
+            top: projectSlots?.some((entry) => entry.slot === "sidebar.project.actions")
+              ? `max(8px, min(${projectMenu.y}px, 82vh - 180px))` : `${projectMenu.y}px`,
             boxShadow: "var(--zenshi-shadow-md)",
           }}
         >
+          {open && projectSlots?.length && onPluginSlot ? (
+            <SidebarPluginSlots slots={projectSlots} target={{ slot: "sidebar.project.actions", projectId: projectMenu.project.id }}
+              onInvoke={(entry, target) => { setProjectMenu(null); onPluginSlot(entry, target); }} />
+          ) : null}
           {onRevealPath ? (
             <button
               type="button"
@@ -2312,6 +2344,9 @@ export const Sidebar = memo(function Sidebar({
         </div>
       ) : null}
 
+      {open && pluginSlots?.some((entry) => entry.slot === "sidebar.footer") && onPluginSlot ? (
+        <div className="px-2.5"><SidebarPluginSlots slots={pluginSlots} target={{ slot: "sidebar.footer" }} onInvoke={onPluginSlot} /></div>
+      ) : null}
       {/* Bottom Footer: Settings Anchor + Subtle Version / Update Indicator (#23) */}
       <div className="flex items-center gap-1 px-2.5 py-2">
         <button

@@ -452,7 +452,7 @@ export function TitleBar({
 
   return (
     <header
-      className="zenshi-drag-region zenshi-titlebar-frosted relative z-30 flex h-10 shrink-0 select-none items-center justify-between px-2.5 text-xs text-zenshi-fg"
+      className="zenshi-drag-region zenshi-titlebar-frosted relative z-30 flex h-[var(--zenshi-titlebar-h)] shrink-0 select-none items-center justify-between px-2.5 text-xs text-zenshi-fg"
       style={isMac ? { paddingLeft: "80px" } : undefined}
       data-testid="workbench-titlebar"
     >

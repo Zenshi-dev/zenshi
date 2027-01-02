@@ -36,28 +36,40 @@ export function computerPhaseLabel(phase: ComputerOverlayPhase, isZh: boolean): 
   return phases[phase][isZh ? 1 : 0];
 }
 
+export function computerStatusText(phase: ComputerOverlayPhase, isZh: boolean): string {
+  switch (phase) {
+    case "operating": return isZh ? "Zenshi 正在使用电脑" : "Zenshi is using your computer";
+    case "observing": return isZh ? "Zenshi 正在查看屏幕" : "Zenshi is viewing your screen";
+    case "waiting": return isZh ? "等待你的确认" : "Waiting for your approval";
+    case "thinking": return isZh ? "Zenshi 正在思考" : "Zenshi is thinking";
+    default: return computerPhaseLabel(phase, isZh);
+  }
+}
+
 export function computerOverlayLabels(overlay: ComputerOverlayState, isZh: boolean) {
   const phase = overlay.phase ?? (overlay.active ? "operating" : "idle");
   const label = phase === "operating" && overlay.customUsingLabel
     ? overlay.customUsingLabel
-    : overlay.phase ? `Zenshi · ${computerPhaseLabel(phase, isZh)}` : overlay.usingLabel;
+    : overlay.phase ? computerStatusText(phase, isZh) : overlay.usingLabel;
   const action = phase === "thinking" ? "" : overlay.action
     ? computerActionLabel(overlay.action, isZh)
     : overlay.actionLabel;
   const app = overlay.appName || overlay.appId;
-  const stop = isZh ? "立即停止" : "Stop now";
+  const stop = isZh ? "停止" : "Stop";
+  const esc = overlay.escapeRegistered ? (overlay.escLabel || (isZh ? "按 Esc 停止" : "Esc to stop")) : "";
   return {
     label,
     detail: [action, app && app !== "desktop" ? app : isZh ? "桌面" : "Desktop"].filter(Boolean).join(" · "),
-    esc: overlay.escapeRegistered ? (overlay.escLabel || (isZh ? "按 Esc 停止" : "Esc to stop")) : "",
+    esc,
     stop,
-    stopTitle: isZh ? `${stop} Zenshi 管理的电脑操作` : `${stop} — desktop actions managed by Zenshi`,
+    stopTitle: [isZh ? "停止 Zenshi 的电脑操作" : "Stop desktop actions managed by Zenshi", esc].filter(Boolean).join(" · "),
   };
 }
 
 /** Only display text and presentation data cross into the sandboxed desktop layers. */
 export interface ComputerOverlayFrame extends ReturnType<typeof computerOverlayLabels> {
   readonly lang: "en" | "zh";
+  readonly theme: "light" | "dark" | "system";
   readonly phase: ComputerOverlayPhase;
   readonly animate: boolean;
   readonly accent: string;

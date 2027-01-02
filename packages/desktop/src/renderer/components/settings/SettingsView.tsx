@@ -126,6 +126,7 @@ import {
 import { ModelBrandIcon } from "../common/ModelBrandIcon.js";
 import { StudioSelect } from "../common/StudioSelect.js";
 import { RouteGraphCanvas } from "../route-graph/RouteGraphCanvas.js";
+import { routeGraphGroup } from "../route-graph/route-sources.js";
 import { RoutingGroupsCard } from "./RoutingGroupsCard.js";
 import { delegationDefault, delegationOptions, eligibleGroups } from "../../lib/delegation.js";
 import { SkillsSettingsTab } from "./SkillsSettingsTab.js";
@@ -140,7 +141,7 @@ import type {
 import { parseCurlProviderSnippet } from "../../lib/curl-import.js";
 import { buildOrderedProviderGroups } from "../../lib/model-grouping.js";
 import { providerModelRows, reorderRoutingRows } from "../../lib/routing-order.js";
-import { RoutingOrderHandle, routingRowFeedback } from "./RoutingOrderHandle.js";
+import { RoutingOrderHandle, RoutingOrderRow } from "./RoutingOrderHandle.js";
 
 export interface SettingsViewProps {
   readonly open?: boolean;
@@ -152,6 +153,7 @@ export interface SettingsViewProps {
   readonly projects?: readonly ProjectWorkspace[];
   readonly activeProjectId?: string | null;
   readonly sessions?: readonly SessionSummary[];
+  readonly activeSessionId?: string | null;
   readonly initialRouteTraces?: readonly RouteTraceRecord[];
   readonly routeTraces?: readonly RouteTraceRecord[];
   readonly plugins?: readonly PluginCatalogItem[];
@@ -746,6 +748,7 @@ export function SettingsView({
   projects = [],
   activeProjectId = null,
   sessions = [],
+  activeSessionId = null,
   initialRouteTraces,
   routeTraces,
   plugins = [],
@@ -2336,7 +2339,7 @@ export function SettingsView({
       onClick={(e) => e.stopPropagation()}
       className={`${modal ? "zenshi-dialog " : ""}flex flex-col overflow-hidden rounded-2xl border border-zenshi-border bg-zenshi-card text-zenshi-fg md:flex-row ${
         modal
-          ? "h-[min(708px,calc(100vh-32px))] w-[min(940px,calc(100vw-24px))]"
+          ? "h-full max-h-[708px] min-h-0 w-full max-w-[940px] min-w-0"
           : "h-full w-full"
       }`}
       style={{ boxShadow: modal ? "var(--zenshi-shadow-modal)" : "var(--zenshi-shadow-sm)" }}
@@ -4645,28 +4648,25 @@ export function SettingsView({
                               ).length;
 
                               return (
-                                <div
+                                <RoutingOrderRow
                                   key={grp.key}
                                   data-testid="provider-card"
-                                  data-routing-row
                                   data-expanded={isExpanded ? "true" : "false"}
-                                  className={`rounded-xl border border-zenshi-border bg-zenshi-card ${routingRowFeedback}`}
+                                  className="rounded-xl border border-zenshi-border bg-zenshi-card"
                                 >
                                   {/* Single-Row Header (Always Visible — Clean Default Collapsed Layout) */}
-                                  <div className="flex items-center justify-between gap-3 px-4 py-3">
-                                    {providerGroups.length > 1 ? (
-                                      <RoutingOrderHandle
-                                        kind="provider"
-                                        name={grp.title}
-                                        index={grpIdx}
-                                        onMove={(to) => moveRow(null, grpIdx, to)}
-                                      />
-                                    ) : null}
+                                  <RoutingOrderHandle
+                                    enabled={providerGroups.length > 1}
+                                    kind="provider"
+                                    name={grp.title}
+                                    index={grpIdx}
+                                    onMove={(to) => moveRow(null, grpIdx, to)}
+                                  >
                                     <button
                                       type="button"
                                       onClick={() => toggleProviderExpanded(grp.key)}
                                       aria-expanded={isExpanded}
-                                      className="flex min-w-0 flex-1 items-center gap-2.5 text-left"
+                                      className="mr-auto flex min-w-0 items-center gap-2.5 text-left"
                                     >
                                       <ModelBrandIcon
                                         model={grp.presetId ?? firstEp.model}
@@ -4794,7 +4794,7 @@ export function SettingsView({
                                         {t("common.delete")}
                                       </button>
                                     </div>
-                                  </div>
+                                  </RoutingOrderHandle>
 
                                   {/* Expanded Provider Detail Panel */}
                                   {isExpanded ? (
@@ -5210,6 +5210,7 @@ export function SettingsView({
                                             {newKeyFormOpen ? (
                                               <div className="flex flex-wrap items-center gap-2 pt-1">
                                                 <input
+                                                  data-routing-secret
                                                   type={keyVisible ? "text" : "password"}
                                                   aria-label={`${grp.title} ${t("settings.field.apiKey")}`}
                                                   value={keyDraft}
@@ -5567,16 +5568,14 @@ export function SettingsView({
                                           };
 
                                           return (
-                                            <div key={ep.id} data-routing-row className={`px-4 py-2.5 ${routingRowFeedback}`}>
-                                              <div className="flex flex-wrap items-center justify-between gap-2">
-                                                {grp.endpoints.length > 1 ? (
-                                                  <RoutingOrderHandle
-                                                    kind="provider-model"
-                                                    name={ep.model}
-                                                    index={epIdx}
-                                                    onMove={(to) => moveRow(grp, epIdx, to)}
-                                                  />
-                                                ) : null}
+                                            <RoutingOrderRow key={ep.id} className="px-4 py-2.5">
+                                              <RoutingOrderHandle
+                                                enabled={grp.endpoints.length > 1}
+                                                kind="provider-model"
+                                                name={ep.model}
+                                                index={epIdx}
+                                                onMove={(to) => moveRow(grp, epIdx, to)}
+                                              >
                                                 <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
                                                   <ModelBrandIcon
                                                     model={ep.model}
@@ -5734,7 +5733,7 @@ export function SettingsView({
                                                     <X className="h-3.5 w-3.5" aria-hidden="true" />
                                                   </button>
                                                 </div>
-                                              </div>
+                                              </RoutingOrderHandle>
 
                                               {/* Inline Context Window Editor */}
                                               {isEditingCtx ? (
@@ -5800,7 +5799,7 @@ export function SettingsView({
                                                   </button>
                                                 </div>
                                               ) : null}
-                                            </div>
+                                            </RoutingOrderRow>
                                           );
                                         })}
 
@@ -5841,7 +5840,7 @@ export function SettingsView({
                                       </div>
                                     </div>
                                   ) : null}
-                                </div>
+                                </RoutingOrderRow>
                               );
                             })}
                           </div>
@@ -6946,10 +6945,13 @@ export function SettingsView({
                           })()}
                           <RouteGraphCanvas
                             {...(client ? { client } : {})}
+                            mascotStyle={settings.appearance.mascotStyle ?? "obsidian"}
+                            pluginMascots={pluginMascots}
                             routing={settings.routing}
-                            activeGroup={activeGroup}
+                            activeGroup={routeGraphGroup(settings.routing)}
                             endpoints={settings.routing.endpoints}
                             sessions={sessions}
+                            activeSessionId={activeSessionId}
                             initialTraces={mergedTraces}
                             reducedMotion={settings.appearance.reducedMotion}
                             maskSecrets={settings.routing.secretMaskingEnabled}
@@ -9268,7 +9270,7 @@ export function SettingsView({
       onClick={() => onClose?.()}
       data-testid="settings-modal-backdrop"
       data-state={presence.state}
-      className="zenshi-scrim fixed inset-0 z-50 flex items-center justify-center px-3 py-4"
+      className="zenshi-scrim fixed inset-x-0 bottom-0 top-[var(--zenshi-titlebar-h)] z-50 flex items-center justify-center overflow-hidden px-3 py-4"
       style={{ backgroundColor: "var(--zenshi-scrim)" }}
     >
       {dialogInner}

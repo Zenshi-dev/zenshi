@@ -45,6 +45,45 @@ import { PluginSettingsPanel } from "./PluginSettingsPanel.js";
 
 export type PluginsTopTabId = "browse" | "installed" | "dev-links";
 
+export function PluginSourcePath({ plugin, client, cwd }: {
+  readonly plugin: PluginCatalogItem;
+  readonly client?: ZenshiDesktopClient;
+  readonly cwd?: string;
+}) {
+  const { isZh } = useI18n();
+  const [failed, setFailed] = useState(false);
+  const [opening, setOpening] = useState(false);
+  const label = isZh ? "打开所在文件夹" : "Open containing folder";
+  const available = client?.isElectron && plugin.installed && plugin.source === "local" && plugin.path;
+  return (
+    <div className="min-w-0">
+      <div className="flex min-w-0 items-center gap-1.5">
+        <span className="min-w-0 select-text font-mono text-zenshi-fg [overflow-wrap:anywhere]">{plugin.path ?? plugin.source}</span>
+        {available && client ? (
+          <button type="button" data-testid="plugin-open-folder" title={label} aria-label={label}
+            disabled={opening}
+            className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-zenshi-muted outline-none hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg focus-visible:ring-2 focus-visible:ring-zenshi-primary disabled:opacity-50"
+            onClick={async () => {
+              setOpening(true);
+              setFailed(false);
+              try {
+                const result = await client.invoke("plugins.openSourceDirectory", { id: plugin.id, ...(cwd ? { cwd } : {}) });
+                setFailed(!result.ok);
+              } catch {
+                setFailed(true);
+              } finally {
+                setOpening(false);
+              }
+            }}>
+            <FolderOpen className="h-4 w-4" aria-hidden="true" />
+          </button>
+        ) : null}
+      </div>
+      {failed && available ? <span role="alert" className="text-xs text-zenshi-danger">{isZh ? "无法打开该文件夹" : "Could not open this folder"}</span> : null}
+    </div>
+  );
+}
+
 export interface PluginsPanelProps {
   readonly plugins: readonly PluginCatalogItem[];
   readonly client?: ZenshiDesktopClient;
@@ -832,9 +871,7 @@ export function PluginsView({
                 <span className="text-zenshi-muted">ID</span>
                 <span className="font-mono text-zenshi-fg">{selectedPlugin.id}</span>
                 <span className="text-zenshi-muted">{t("plugins.sourceLabel")}</span>
-                <span className="font-mono text-zenshi-fg">
-                  {selectedPlugin.path ?? selectedPlugin.source}
-                </span>
+                <PluginSourcePath key={selectedPlugin.id} plugin={selectedPlugin} client={client} cwd={activeCwd} />
                 <span className="text-zenshi-muted">Ed25519</span>
                 <span className="text-zenshi-fg">
                   {selectedPlugin.verifiedSignature

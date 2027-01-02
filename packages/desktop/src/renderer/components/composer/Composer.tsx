@@ -1139,7 +1139,7 @@ function matchesActionShortcut(ev: KeyboardEvent, shortcut: string): boolean {
   return ev.key.toLowerCase() === key;
 }
 
-function PluginActionIcon({
+export function PluginActionIcon({
   name,
   className = "h-3.5 w-3.5 shrink-0",
 }: {

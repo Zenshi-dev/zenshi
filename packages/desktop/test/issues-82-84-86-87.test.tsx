@@ -133,7 +133,9 @@ describe("Issues #82, #83, #84, #86, #87 and Sidebar terminology regressions", (
     expect(singleHtml).toContain('data-testid="resource-card"');
     expect(singleHtml).not.toContain('data-testid="file-card-stack"');
     expect(singleHtml).toContain("dashboard.html");
-    expect(singleHtml).toContain("网页 · .html");
+    expect(singleHtml).toContain('title="预览 · 网页"');
+    expect(singleHtml).toContain('title="Work/dashboard.html"');
+    expect(singleHtml).not.toContain("网页 · .html");
     expect(singleHtml).toContain('data-testid="resource-card-menu-btn"');
 
     const twelve = Array.from({ length: 12 }, (_, idx) => makeArtifact(idx + 1));

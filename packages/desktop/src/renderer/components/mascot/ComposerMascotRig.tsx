@@ -222,7 +222,7 @@ interface PaletteVars {
   readonly blush: string;
 }
 
-function getCoatVars(styleMode: "obsidian" | "cobalt"): PaletteVars {
+export function getCoatVars(styleMode: "obsidian" | "cobalt"): PaletteVars {
   if (styleMode === "cobalt") {
     return {
       body: "var(--zenshi-spirit-cobalt-body)",
@@ -660,6 +660,22 @@ function buildHabitatPropRects(hour: number, tick: number): readonly MascotPixel
   return mergeCellsToRects(cells);
 }
 
+export function resolvePluginMascot(style: MascotCompanionStyle, mascots?: readonly PluginMascotContract[]) {
+  if (!style.startsWith("plugin:")) return undefined;
+  const id = style.slice("plugin:".length);
+  return mascots?.find((mascot) => mascot.id === id || mascot.id === style);
+}
+
+export function pluginFramePosition(frame: string | undefined, index: number) {
+  const [x, y] = frame?.split(",") ?? [];
+  const col = Number.parseInt(x ?? "", 10);
+  const row = Number.parseInt(y ?? "", 10);
+  return {
+    col: Number.isFinite(col) && (y !== undefined || /^\d+$/.test(x ?? "")) ? col : index,
+    row: Number.isFinite(row) ? row : 0,
+  };
+}
+
 function PluginSpriteSheetRenderer({
   mascot,
   pose,
@@ -718,17 +734,7 @@ function PluginSpriteSheetRenderer({
   const currentFrame = frames[Math.min(frameIdx, Math.max(0, frames.length - 1))];
 
   if (mascot.spriteSheet && mascot.frameWidth && mascot.frameHeight) {
-    let col = frameIdx;
-    let row = 0;
-    if (typeof currentFrame === "string" && currentFrame.includes(",")) {
-      const [cStr, rStr] = currentFrame.split(",");
-      const c = Number.parseInt(cStr ?? "0", 10);
-      const r = Number.parseInt(rStr ?? "0", 10);
-      if (Number.isFinite(c)) col = c;
-      if (Number.isFinite(r)) row = r;
-    } else if (typeof currentFrame === "string" && /^\d+$/.test(currentFrame)) {
-      col = Number.parseInt(currentFrame, 10);
-    }
+    const { col, row } = pluginFramePosition(currentFrame, frameIdx);
     return (
       <div
         role="img"
@@ -1042,13 +1048,10 @@ export const ComposerMascotRig = memo(function ComposerMascotRig({
     return "center";
   }, [activePose, reducedMotion, tick, isInputFocused, draftText.length, caretRatio, pointerGaze]);
 
-  const activePluginMascot = useMemo(() => {
-    if (!styleMode.startsWith("plugin:")) return null;
-    const key = styleMode.slice("plugin:".length);
-    return (
-      pluginMascots.find((m) => m.id === key || `plugin:${m.id}` === styleMode) ?? null
-    );
-  }, [pluginMascots, styleMode]);
+  const activePluginMascot = useMemo(
+    () => resolvePluginMascot(styleMode, pluginMascots),
+    [pluginMascots, styleMode],
+  );
 
   const builtinCoatMode: "obsidian" | "cobalt" =
     styleMode === "cobalt" ? "cobalt" : "obsidian";

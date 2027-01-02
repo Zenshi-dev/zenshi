@@ -141,7 +141,9 @@ describe("Issue #83 compaction AbortSignal propagation", () => {
     await expect(promise).rejects.toMatchObject({ name: "AbortError" });
     const elapsedMs = Date.now() - start;
     expect(streamCalls).toBe(1);
-    expect(receivedSignal).toBe(controller.signal);
+    // The linked child can time out without cancelling the parent chat.
+    expect(receivedSignal?.aborted).toBe(true);
+    expect(receivedSignal?.reason).toBe(controller.signal.reason);
     expect(elapsedMs).toBeLessThan(1_000);
   });
 

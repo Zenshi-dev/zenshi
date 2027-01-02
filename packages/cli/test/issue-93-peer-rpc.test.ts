@@ -98,6 +98,125 @@ function harness(
   return { cwd, call, create, sent, requests, results, review };
 }
 
+describe("#149: cross-window sends", () => {
+  it.each([
+    "你发个你好给我另一个窗口看看",
+    "我说的是跨窗口消息，你发个你好到另一个会话窗口",
+    "Send hello to my other window",
+  ])("routes %s to peers even after desktop discovery", async (prompt) => {
+    const h = harness((_, n) => {
+      if (n === 2) return [["computer", { action: "list_windows" }], ["tool_search", { query: "computer" }], ["list_sessions", {}]];
+      if (n === 3) return [["send_message", { to: peer.from, message: "你好", kind: null, replyTo: "  " }]];
+      if (n === 5) return [["computer", { action: "list_windows" }]];
+      return [];
+    }, (_, args) => args.action === "list" ? { ok: true, sessions: [{ id: peer.from }] } : { ok: true });
+    const { sessionId } = await h.create({ enableComputerTool: true, enableOrchestrationTools: true, autoMemory: false });
+    const submit = (text: string) => h.call("session.prompt", { sessionId, prompt: text });
+    await submit("List desktop windows with list_windows");
+    expect(h.requests[0]?.tools?.some((t) => t.name === "computer")).toBe(true);
+    expect((await submit(prompt)).error).toBeUndefined();
+    for (const req of h.requests.slice(1)) {
+      expect(req.tools?.map((t) => t.name)).toEqual(expect.arrayContaining(names));
+      expect(req.tools?.map((t) => t.name)).not.toContain("computer");
+      expect(JSON.stringify(req.system)).toMatch(/询问用户|Ask the user/);
+    }
+    expect(h.sent("computer.request")).toHaveLength(0);
+    expect(h.results()[1]?.result.content).not.toContain("- computer:");
+    expect(h.sent("peer.request")).toEqual([
+      { action: "list", sessionId },
+      { action: "send", sessionId, kind: "message", message: "你好", to: peer.from, requestId: expect.any(String) },
+    ]);
+    await submit("Use Computer Use to type and send hello in my other window");
+    expect(h.requests[4]?.tools?.map((t) => t.name)).toContain("computer");
+    expect(h.sent("computer.request")).toHaveLength(1);
+  });
+
+  it.each(["Use the mouse to click my other window", "用键盘在另一个窗口输入并发送你好", "查看窗口列表"])(
+    "keeps explicit desktop control available for %s", async (prompt) => {
+      const h = harness();
+      const { sessionId } = await h.create({ enableComputerTool: true, enableOrchestrationTools: true });
+      await h.call("session.prompt", { sessionId, prompt });
+      expect(h.requests[0]?.tools?.map((t) => t.name)).toContain("computer");
+      expect(JSON.stringify(h.requests[0]?.system)).not.toContain("send_message");
+    },
+  );
+
+  it("deduplicates equivalent sends across model steps and resets for the next prompt", async () => {
+    const send = { to: peer.from, message: "hello" };
+    const h = harness((_, n) => {
+      if (n === 1 || n === 4) return [["send_message", send]];
+      if (n === 2) return [["send_message", { ...send, kind: "", replyTo: null, requestId: "changed" }]];
+      return [];
+    });
+    const { sessionId } = await h.create();
+    const submit = () => h.call("session.prompt", { sessionId, prompt: "Say hello to another session" });
+    await submit();
+    expect(h.sent("peer.request")).toHaveLength(1);
+    expect(JSON.parse(h.results()[1]!.result.content)).toMatchObject({ ok: false, retryable: false });
+    expect(h.requests[2]?.tools?.map((t) => t.name)).not.toContain("send_message");
+    await submit();
+    expect(h.requests[3]?.tools?.map((t) => t.name)).toContain("send_message");
+    const calls = h.sent("peer.request");
+    expect(calls).toHaveLength(2);
+    expect(calls[0]?.requestId).not.toBe(calls[1]?.requestId);
+  });
+
+  it.each(["malformed reply", "lost receipt"])("stops repeated calls after a %s", async (failure) => {
+    const args = { to: peer.from, message: "hello", kind: failure === "malformed reply" ? "reply" : "message" };
+    const h = harness((_, n) => n <= 2 ? [["send_message", { ...args, replyTo: n === 1 ? null : "" }]] : [], () => ({}));
+    const { sessionId } = await h.create();
+    await h.call("session.prompt", { sessionId, prompt: "Send hello to another window" });
+    expect(h.sent("peer.request")).toHaveLength(failure === "malformed reply" ? 0 : 1);
+    expect(h.results()).toHaveLength(2);
+    for (const { result } of h.results()) {
+      expect(JSON.parse(result.content)).toMatchObject({ ok: false, retryable: false, hint: expect.stringContaining("Ask the user") });
+    }
+    expect(h.requests[1]?.tools?.map((t) => t.name)).toContain("send_message");
+    expect(h.requests[2]?.tools?.map((t) => t.name)).not.toContain("send_message");
+  });
+
+  it("rejects inconsistent IDs locally, stops identical failures and permits corrected sends", async () => {
+    const send = { to: peer.from, message: "hello" };
+    const h = harness((_, n) => n === 1 ? [
+      ["send_message", { ...send, to: "wrong id" }],
+      ["send_message", { ...send, kind: "message", replyTo: "forged" }],
+      ["send_message", { ...send, kind: "reply", replyTo: null }],
+      ["send_message", { ...send, kind: false }],
+      ["send_message", { ...send, replyTo: 0 }],
+      ["send_message", { ...send, to: "unknown" }],
+      ["send_message", { ...send, to: "unknown", kind: "message", replyTo: "" }],
+      ["send_message", { ...send, kind: "task", replyTo: null, taskConfirmed: true }],
+    ] : [], (_, args) => args.to === "unknown" ? { ok: false, error: "Conversation unavailable" } : { ok: true });
+    const { sessionId } = await h.create();
+    await h.call("session.prompt", { sessionId, prompt: "给另一个窗口发个消息" });
+    expect(h.sent("peer.request")).toEqual([
+      { action: "send", sessionId, ...send, to: "unknown", kind: "message", requestId: expect.any(String) },
+      { action: "send", sessionId, ...send, kind: "task", requestId: expect.any(String) },
+    ]);
+    expect(h.results()).toHaveLength(8);
+    for (const { result } of h.results().slice(0, 7)) {
+      expect(JSON.parse(result.content)).toMatchObject({ ok: false, retryable: false, hint: expect.stringContaining("询问用户") });
+    }
+  });
+
+  it("requires a real original and sender even with empty optional fields and preserves receiver approval", async () => {
+    const h = harness((_, n) => n === 1 ? [
+      ["write", { path: "unapproved.txt", content: "no" }],
+      ["send_message", { ...reply, kind: null, replyTo: "forged" }],
+      ["send_message", { ...reply, kind: "", to: "unrelated" }],
+      ["send_message", { ...reply, kind: null, replyTo: "" }],
+      ["send_message", { ...reply, kind: " " }],
+      ["send_message", { ...reply, message: "second reply" }],
+    ] : [], (method) => method === "approval.request" ? { decision: "decline" } : { ok: true });
+    const { sessionId } = await h.create({ executionPolicy: { policy: "always-proceed" } });
+    await h.call("session.prompt", { sessionId, peer: task, prompt: "Update file" });
+    expect(h.sent("approval.request")).toMatchObject([{ sessionId, peerMessageId: peer.id, toolName: "write" }]);
+    expect(fs.existsSync(path.join(h.cwd, "unapproved.txt"))).toBe(false);
+    expect(h.sent("peer.request")).toEqual([{ sessionId, action: "send", ...reply, requestId: expect.any(String) }]);
+    expect(h.requests[1]?.tools?.map((t) => t.name)).not.toContain("send_message");
+  });
+});
+
 describe("#93: desktop peer messaging", () => {
   it("discovers tools without changing the prefix and uses the invoking session even when another is active", async () => {
     const h = harness((_, n) => {

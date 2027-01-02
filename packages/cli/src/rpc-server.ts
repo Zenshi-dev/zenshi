@@ -13,6 +13,7 @@ import { buildSessionContext } from "@zenshi/session";
 import { PEER_BUSY, parsePeerMessage } from "./peer-messaging.js";
 import {
   createAgentSession,
+  loadGlobalSidebarPlugins,
   readPersistedPluginConfig,
   writePersistedPluginConfig,
   type AgentSessionHandle,
@@ -162,6 +163,14 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
     ...(sharedDisabled !== undefined ? { disabledCapabilities: sharedDisabled } : {}),
     ...(sharedLocalPluginDirs !== undefined ? { localPluginDirs: sharedLocalPluginDirs } : {}),
   });
+
+  // A sessionless catalog must never fall back to the last chat, or mount a workspace.
+  let sidebarHost: ReturnType<typeof loadGlobalSidebarPlugins> | undefined;
+  const disposeSidebar = async () => {
+    const host = sidebarHost;
+    sidebarHost = undefined;
+    await (await host)?.dispose();
+  };
 
   const inFlight = new Set<Promise<void>>();
   const pendingClientCalls = new Map<string, PendingClientCall>();
@@ -1625,6 +1634,7 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
           };
           pendingReloads++;
           try {
+            await disposeSidebar();
             const results = await Promise.allSettled(Array.from(sessions.values(), ({ handle }) =>
               handle.reloadSkills(update)));
             const failed = results.find((result) => result.status === "rejected");
@@ -1688,6 +1698,23 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
 
       case "plugins.listComposerActions": {
         if (pendingReloads) return { actions: [], slots: [], mascots: [] };
+        if (params["globalSidebar"] === true) {
+          const revision = pluginRevision;
+          const empty = { actions: [], slots: [], mascots: [] };
+          if (params["sessionId"] !== undefined) return empty;
+          const strings = (value: unknown) => Array.isArray(value)
+            ? value.filter((v): v is string => typeof v === "string") : [];
+          sidebarHost ??= loadGlobalSidebarPlugins({
+            ...options.defaultSessionOptions,
+            ...(typeof params["extensionsDir"] === "string" ? { extensionsDir: params["extensionsDir"] } : {}),
+            localPluginDirs: sharedLocalPluginDirs ?? strings(params["localPluginDirs"]),
+            disabledCapabilities: [...(sharedDisabled ?? []), ...strings(params["disabledCapabilities"])],
+          });
+          const host = await sidebarHost;
+          if (!host || revision !== pluginRevision) return empty;
+          const slots = host.listUiSlots().filter(({ slot }) => typeof slot === "string" && slot.startsWith("sidebar."));
+          return { ...empty, revision, slots };
+        }
         const handle = findPluginSession(params["sessionId"]);
         return {
           ...(pluginRevision ? { revision: pluginRevision } : {}),
@@ -1695,6 +1722,33 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
           slots: handle?.listPluginUiSlots() ?? [],
           mascots: handle?.listPluginMascots() ?? [],
         };
+      }
+
+      case "plugins.invokeSidebarAction": {
+        const revision = pluginRevision;
+        const noop = { action: "noop" };
+        if (pendingReloads) return noop;
+        const actionId = params["actionId"];
+        const sidebar = params["sidebar"] as Record<string, unknown> | undefined;
+        if (typeof actionId !== "string" || !sidebar || typeof sidebar["slotId"] !== "string") return noop;
+        const slot = sidebar["slot"];
+        const sid = params["sessionId"];
+        if (slot === "sidebar.project.actions" || slot === "sidebar.session.actions") {
+          if (typeof sidebar["projectId"] !== "string" || typeof sidebar["cwd"] !== "string") return noop;
+          if (slot === "sidebar.session.actions" && (typeof sidebar["sessionId"] !== "string" ||
+              (sid !== undefined && sidebar["sessionId"] !== sid))) return noop;
+        } else if (slot !== "sidebar.navigation" && slot !== "sidebar.footer") return noop;
+        const draft = { text: "", selectionStart: 0, selectionEnd: 0, selectedText: "", sidebar };
+        const handle = typeof sid === "string" ? findPluginSession(sid) : undefined;
+        if (handle && (slot === "sidebar.project.actions" || slot === "sidebar.session.actions") &&
+            sidebar["cwd"] !== handle.cwd) return noop;
+        const global = sid === undefined ? await sidebarHost : undefined;
+        if (revision !== pluginRevision || (!handle && !global)) return noop;
+        const result = handle ? await handle.invokePluginComposerAction(actionId, draft)
+          : await global!.invokeComposerAction(actionId, draft);
+        if (revision !== pluginRevision || (handle && findPluginSession(sid) !== handle)) return noop;
+        return result.action === "openPanel" || result.action === "closePanel" || result.action === "noop"
+          ? result : noop;
       }
 
       case "plugins.invokeComposerAction": {
@@ -1747,6 +1801,16 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
             { rpcCode: ERR_INVALID_PARAMS },
           );
         }
+        if (params["globalSidebar"] === true) {
+          const revision = pluginRevision;
+          const host = await sidebarHost;
+          if (!host || pendingReloads || revision !== pluginRevision || params["sessionId"] !== undefined ||
+              !host.listUiSlots().some((slot) => slot.pluginId === pluginId && String(slot.slot).startsWith("sidebar."))) {
+            return { ok: false };
+          }
+          const result = await host.callPluginRpc(pluginId, rpcMethod, params["payload"]);
+          return revision === pluginRevision ? result : { ok: false };
+        }
         const handle = findPluginSession(params["sessionId"]);
         if (!handle) return { ok: false, error: "No matching session." };
         const revision = pluginRevision;
@@ -1791,6 +1855,8 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
           patch,
           options.defaultSessionOptions?.homeDir,
         );
+        const global = await sidebarHost;
+        if (global) nextConfig = await global.setPluginConfig(pluginId, patch);
         for (const managed of sessions.values()) {
           nextConfig = await managed.handle.setPluginConfig(pluginId, patch);
         }
@@ -1925,6 +1991,7 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
 
   const cleanupSessions = async (): Promise<void> => {
     rejectPendingClientCalls("RPC server shutting down.");
+    await disposeSidebar();
     for (const managed of sessions.values()) {
       managed.unsubscribeEvents();
       managed.unsubscribeTelemetry?.();

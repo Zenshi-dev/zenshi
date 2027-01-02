@@ -55,6 +55,8 @@ export {
   type UsageEvent,
 } from "./ir.js";
 
+export { COMPACTION_DEADLINE_MS, compactionFirstResponseMs } from "./compaction.js";
+
 // Zero-dep SSE Parser & Encoder
 export {
   formatSseEvent,

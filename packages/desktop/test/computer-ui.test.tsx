@@ -316,15 +316,29 @@ describe("Computer Use UI (Settings, Approval Card, PIP Badge)", () => {
       })),
     );
     const html = render(makeOverlay({ phase: "operating", action: "type_text", escapeRegistered: false }));
-    expect(html).toContain("正在操作");
+    expect(html).toContain("Zenshi 正在使用电脑");
+    expect(html).not.toContain("<kbd");
+    expect(html).not.toContain("computer-pip-app-name");
     expect(html).toContain("输入文字 · Notes");
-    expect(html).toContain("立即停止");
+    expect(html).toContain(">停止</button>");
     expect(html).not.toContain("Esc");
     expect(html).not.toContain("aria-keyshortcuts");
     const thinking = render(makeOverlay({ phase: "thinking", action: "click" }));
     expect(thinking).toContain("正在思考");
     expect(thinking).not.toContain("点击");
     expect(thinking).toContain('aria-keyshortcuts="Escape"');
+  });
+
+  it("#153 keeps the settings dialog within the workbench below the system controls", () => {
+    const render = (modal: boolean) => renderToStaticMarkup(createElement(I18nProvider, { mode: "en-US" },
+      createElement(SettingsView, { open: true, modal, settings: makeDesktopSettings(), activeTab: "computer-use" })));
+    const modal = render(true);
+    expect(modal).toContain('data-testid="settings-modal-backdrop"');
+    expect(modal).toContain("top-[var(--zenshi-titlebar-h)]");
+    expect(modal).toContain("h-full max-h-[708px] min-h-0 w-full max-w-[940px] min-w-0");
+    expect(modal).not.toContain("calc(100vh-32px)");
+    expect(modal).toContain("min-h-0 flex-1 overflow-y-auto");
+    expect(render(false)).not.toContain('data-testid="settings-modal-backdrop"');
   });
 
   it("includes computer-use nav entry in SettingsView and renders ComputerUseSettingsTab", () => {

@@ -387,10 +387,17 @@ export interface PluginUiToastFacade {
   dismiss(id?: string): boolean;
 }
 
-export type PluginComposerActionPlacement = "menu" | "toolbar-left" | "toolbar-right";
+export type PluginComposerActionPlacement = "menu" | "toolbar-left" | "toolbar-right" | "sidebar";
 export type PluginPanelPlacement = "modal" | "popover" | "drawer-right" | "composer-above";
 
+export type PluginSidebarContext =
+  | { readonly slot: "sidebar.navigation" | "sidebar.footer"; readonly slotId: string }
+  | { readonly slot: "sidebar.project.actions"; readonly slotId: string; readonly projectId: string; readonly cwd: string }
+  | { readonly slot: "sidebar.session.actions"; readonly slotId: string; readonly projectId: string; readonly cwd: string; readonly sessionId: string };
+
 export interface PluginComposerDraftSnapshot {
+  /** Present only for a sidebar trigger. Its empty, unsynced snapshot never replaces the editor draft. */
+  readonly sidebar?: PluginSidebarContext;
   /** False on the host's initial placeholder. A synchronized empty draft has `synced: true`. */
   readonly synced?: boolean;
   readonly text: string;
@@ -506,7 +513,8 @@ export type PluginUiSlotLocation =
   | "statusbar.left"
   | "statusbar.right"
   | "contextMenu.message"
-  | "contextMenu.composer";
+  | "contextMenu.composer"
+  | PluginSidebarContext["slot"];
 
 export interface PluginUiSlotDefinition {
   readonly id: string;

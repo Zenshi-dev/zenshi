@@ -3,6 +3,25 @@
 All notable changes to Zenshi are documented in this file.
 Full release downloads and platform installers are published on [GitHub Releases](https://github.com/Zenshi-dev/zenshi/releases).
 
+## [0.1.46] - 2027-01-02
+
+### Added
+- Plugins can add actions to the sidebar, its footer, and the project and conversation menus (#147).
+- New conversations reuse an unused blank in the same workspace. You can select archived conversations for deletion and review the count before confirming (#154).
+- Open a local plugin’s folder from its source details (#155).
+
+### Changed
+- Computer Use: a single line shows what Zenshi is doing. Stop stays visible. Hover for the current action or the available shortcut.
+- Dragging a provider or model moves the card with the pointer and shows where it will land (#150).
+- File lists use the conversation width and keep filenames on one line. The routing hub follows your mascot preference (#151).
+
+### Fixed
+- Long conversations can finish compacting when a summary request stalls. Ordinary chat retry settings are unchanged (#146).
+- Live routing shows the conversations making requests and updates their names as they change (#148).
+- Sending a message to another conversation recognizes more ways of naming the other window and ignores empty reply references (#149).
+- Repeated failures from the same MCP tool now prompt a correction and pause the task if the error persists (#152).
+- Settings leave the window controls accessible even at the smallest supported window size (#153).
+
 ## [0.1.45] - 2027-01-02
 
 ### Added

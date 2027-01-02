@@ -227,7 +227,7 @@ export class ZenshiAgent {
     this.#model = options.model;
     this.#streamFn =
       options.streamFn ??
-      ((req, opts) => options.router!.stream(req, opts?.signal ? { signal: opts.signal } : undefined));
+      ((req, opts) => options.router!.stream(req, opts));
     this.#basePrompt = options.basePrompt;
     this.#staticInstructions = options.staticInstructions;
     this.#extraTools = options.extraTools ? [...options.extraTools] : [];

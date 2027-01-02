@@ -27,6 +27,12 @@ export function classifyTurnError(input: {
 }): TurnErrorNotice {
   const rawMessage = input.message.trim() || "Upstream model error";
   const code = input.code?.trim() || undefined;
+  if (code === "MCP_REPEATED_FAILURE") {
+    return {
+      category: "execution", code, rawMessage, retryable: false, continuable: false,
+      modelSwitchHelps: false, timestamp: input.timestamp ?? Date.now(),
+    };
+  }
   const httpStatus = extractHttpStatus(rawMessage, input.httpStatus);
   const hay = `${code ?? ""} ${rawMessage}`.toLowerCase();
 

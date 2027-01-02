@@ -129,6 +129,19 @@ describe("desktop goal turns", () => {
     ]);
   });
 
+  it("shows a single actionable pause notice for repeated MCP errors without replaying the goal", async () => {
+    const { call, detail } = await launch();
+    await call("session.prompt", { prompt: "/goal check" });
+    const message = "Stopped after mcp_demo_check returned the same error 5 times in a row.";
+    notify({ type: "error", error: { code: "MCP_REPEATED_FAILURE", message, retryable: false } });
+    finish({ stopReason: "error", finalText: message });
+    await vi.waitFor(async () => expect((await detail()).summary.status).toBe("error"));
+    expect((await detail()).messages[1]).toMatchObject({
+      content: "", turnError: { code: "MCP_REPEATED_FAILURE", rawMessage: message, retryable: false, modelSwitchHelps: false },
+    });
+    expect(calls("session.prompt")).toHaveLength(1);
+  });
+
   it("routes a direct goal RPC through the same abortable turn", async () => {
     const { call, detail } = await launch();
     await call("session.goalCommand", { command: "resume", attachments });

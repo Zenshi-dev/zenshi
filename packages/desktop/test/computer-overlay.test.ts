@@ -68,7 +68,7 @@ function setup(autoAcknowledge = true) {
     screenToDipPoint: vi.fn(({ x, y }: Electron.Point) => ({ x: x / 2, y: y / 2 })),
     getDisplayNearestPoint: vi.fn(({ x }: Electron.Point) => {
       const bounds = { x: x < 0 ? -1440 : 0, y: 0, width: 1440, height: 900 };
-      return { bounds, workArea: { ...bounds, y: 20, height: 840 } };
+      return { id: x < 0 ? 2 : 1, bounds, workArea: { ...bounds, y: 20, height: 840 } };
     }),
   });
   const globalShortcut = {
@@ -102,7 +102,7 @@ describe("Desktop control overlay", () => {
     lifecycle.updateOverlay(initial);
     expect(await lifecycle.waitForOverlay()).toBe(true);
     expect(globalShortcut.register).not.toHaveBeenCalled();
-    expect(windows[1]!.frames[0]).toMatchObject({ esc: "", stop: "Stop now" });
+    expect(windows[1]!.frames[0]).toMatchObject({ esc: "", stop: "Stop" });
     controller.dispose();
   });
   it("keeps a click-through rim and an independent stop button on the target display", async () => {
@@ -126,10 +126,10 @@ describe("Desktop control overlay", () => {
     }
     expect(rim!.setIgnoreMouseEvents).toHaveBeenCalledWith(true);
     expect(control!.setIgnoreMouseEvents).not.toHaveBeenCalled();
-    expect(control!.bounds).toMatchObject({ width: 384, height: 60 });
+    expect(control!.bounds).toMatchObject({ width: 280, height: 40 });
     expect(control!.bounds.width).toBeLessThan(rim!.bounds.width);
     expect(rim!.frames[0]?.cursor).toEqual({ x: 840, y: 150 });
-    expect(control!.frames[0]).toMatchObject({ stop: "Stop now", detail: "Click · Notes" });
+    expect(control!.frames[0]).toMatchObject({ stop: "Stop", detail: "Click · Notes" });
     const html = decodeURIComponent(rim!.loadURL.mock.calls[0]![0]);
     expect(html).toContain("prefers-reduced-motion: no-preference");
     expect(html).toContain('[data-phase="operating"][data-animate="true"]');
@@ -142,7 +142,7 @@ describe("Desktop control overlay", () => {
     expect(await hud.waitUntilVisible()).toBe(true);
     expect(rim!.bounds.x).toBe(0);
     expect(control!.bounds.y).toBeGreaterThan(700);
-    expect(control!.frames.at(-1)).toMatchObject({ detail: "点击 · Notes", stop: "立即停止" });
+    expect(control!.frames.at(-1)).toMatchObject({ detail: "点击 · Notes", stop: "停止" });
     for (const win of windows) expect(win.loadURL).toHaveBeenCalledOnce();
     rim!.webContents.ipc.emit("computer-hud:stop", rim!.event);
     control!.webContents.ipc.emit("computer-hud:stop", { ...control!.event, senderFrame: {} });
@@ -182,6 +182,38 @@ describe("Desktop control overlay", () => {
     expect(windows.at(-1)!.showInactive).not.toHaveBeenCalled();
   });
 
+  it("sizes only from a current control measurement, retaining the anchored stop target", async () => {
+    const { windows, hud } = setup(false);
+    hud.update(initial, false, "dark");
+    await Promise.resolve();
+    const [rim, control] = windows;
+    const end = control!.bounds.x + control!.bounds.width;
+    const report = (revision: number, width: number) => control!.webContents.ipc.emit("computer-hud:rendered", control!.event, revision, width);
+    report(0, 182);
+    rim!.webContents.ipc.emit("computer-hud:rendered", rim!.event, 1, 999);
+    expect(control!.bounds.width).toBe(280);
+    report(1, 219.5);
+    expect(await hud.waitUntilVisible()).toBe(true);
+    expect(control!.bounds.width).toBe(220);
+    expect(control!.bounds.x + control!.bounds.width).toBe(end);
+    expect(control!.frames[0]?.theme).toBe("dark");
+    hud.destroy();
+  });
+
+  it("suppresses the extra app badge only while the native control is on that display", async () => {
+    setup();
+    let display = 2;
+    const controller = new ComputerController({ configPath: "unused-test-config.json", platform: "win32", getAppDisplayId: () => display });
+    (controller as unknown as { updateOverlay(patch: ComputerOverlayState): void }).updateOverlay({ ...initial, pipHidden: false });
+    expect(controller.getSnapshot().overlay.pipHidden).toBe(true);
+    display = 1;
+    controller.refreshAppDisplay();
+    expect(controller.getSnapshot().overlay.pipHidden).toBe(false);
+    controller.setOverlayVisibility(true);
+    expect(controller.getSnapshot().overlay.pipHidden).toBe(true);
+    controller.dispose();
+  });
+
   it("fails closed if the control renderer disappears", async () => {
     const { hud, windows, onStop } = setup();
     hud.update(initial, false);
@@ -212,7 +244,7 @@ describe("Desktop control overlay", () => {
     const control = windows[1]!;
     expect(control.setVisibleOnAllWorkspaces).toHaveBeenCalled();
     expect(control.frames[0]).toMatchObject({
-      animate: false, label: "Zenshi · 等待确认", esc: registered ? "按 Esc 停止" : "",
+      animate: false, label: "等待你的确认", esc: registered ? "按 Esc 停止" : "",
     });
     expect(controller.getSnapshot().overlay.escapeRegistered).toBe(registered);
     if (registered) globalShortcut.register.mock.calls[0]![1]();

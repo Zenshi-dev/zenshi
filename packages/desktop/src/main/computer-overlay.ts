@@ -18,11 +18,12 @@ interface OverlayRuntime {
   readonly screen: Electron.Screen;
 }
 
-export function controlBounds(area: Electron.Rectangle, point: Electron.Point): Electron.Rectangle {
+export function controlBounds(area: Electron.Rectangle, point: Electron.Point, measured = 280): Electron.Rectangle {
   // Work areas and BrowserWindow geometry use device-independent pixels, even on mixed-DPI desktops.
-  const margin = Math.max(0, Math.min(20, Math.round(Math.min(area.width, area.height) / 70), Math.floor((area.height - 60) / 2)));
-  const width = Math.max(1, Math.min(384, area.width - margin * 2));
-  const height = Math.max(1, Math.min(60, area.height));
+  const margin = Math.max(0, Math.min(20, Math.round(Math.min(area.width, area.height) / 70), Math.floor((area.height - 40) / 2)));
+  const preferred = Number.isFinite(measured) ? Math.max(152, Math.min(420, Math.ceil(measured))) : 280;
+  const width = Math.max(1, Math.min(preferred, area.width - margin * 2));
+  const height = Math.max(1, Math.min(40, area.height));
   const x = area.x + area.width - width - margin;
   const y = area.y + margin;
   // Move away from the action before injecting input, including on negative-origin displays.
@@ -38,6 +39,14 @@ export class ComputerDesktopOverlay {
   private point?: Electron.Point;
   private frame?: ComputerOverlayFrame;
   private revision = 0;
+  private theme: ComputerOverlayFrame["theme"] = "system";
+  private measuredWidth?: number;
+  private area?: Electron.Rectangle;
+  private displayId?: number;
+
+  isOnDisplay(id: number): boolean {
+    return id === this.displayId && this.layers.length === 2;
+  }
   private ready = Promise.resolve(false);
   private resolve?: (visible: boolean) => void;
   private timeout?: ReturnType<typeof setTimeout>;
@@ -52,7 +61,8 @@ export class ComputerDesktopOverlay {
     return this.ready;
   }
 
-  update(state: ComputerOverlayState, isZh: boolean): void {
+  update(state: ComputerOverlayState, isZh: boolean, theme: ComputerOverlayFrame["theme"] = "system"): void {
+    this.theme = theme;
     if (!state.active) return this.destroy();
     this.state = state;
     this.isZh = isZh;
@@ -83,11 +93,14 @@ export class ComputerDesktopOverlay {
           this.point = { x: primary.x, y: primary.y };
         }
       }
-      const { bounds, workArea } = screen.getDisplayNearestPoint(this.point);
-      const control = controlBounds(workArea, this.point);
+      const { bounds, workArea, id } = screen.getDisplayNearestPoint(this.point);
+      this.area = workArea;
+      this.displayId = id;
+      const control = controlBounds(workArea, this.point, this.measuredWidth);
       this.frame = {
         ...computerOverlayLabels(this.state, this.isZh),
         lang: this.isZh ? "zh" : "en",
+        theme: this.theme,
         phase: phase ?? "operating",
         animate: animate !== false,
         accent: /^#[\da-f]{6}$/i.test(accentColor) ? accentColor : "#3a83f7",
@@ -146,8 +159,21 @@ export class ComputerDesktopOverlay {
     if (control) contents.ipc.on("computer-hud:stop", (event) => {
       if (ownsFrame(event)) this.onStop();
     });
-    contents.ipc.on("computer-hud:rendered", (event, revision: number) => {
+    contents.ipc.on("computer-hud:rendered", (event, revision: number, measured?: number) => {
       if (!ownsFrame(event) || revision !== this.revision) return;
+      if (control && typeof measured === "number" && Number.isFinite(measured) && measured > 0 && this.area && this.point) {
+        this.measuredWidth = measured;
+        const next = controlBounds(this.area, this.point, measured);
+        if (layer.bounds.width !== next.width || layer.bounds.y !== next.y || layer.bounds.x !== next.x) {
+          try {
+            win.setBounds(next);
+            layer.bounds = next;
+          } catch {
+            this.fail();
+            return;
+          }
+        }
+      }
       layer.rendered = revision;
       if (this.layers.length !== 2 || !this.layers.every((item) => item.rendered === revision)) return;
       try {
@@ -197,7 +223,8 @@ export class ComputerDesktopOverlay {
   };
 
   destroy(): void {
-    this.state = this.frame = this.point = undefined;
+    this.state = this.frame = this.point = this.area = undefined;
+    this.measuredWidth = this.displayId = undefined;
     this.finish(false);
     this.ready = Promise.resolve(false);
     this.runtime.screen.off("display-metrics-changed", this.refresh);

@@ -116,14 +116,32 @@ function normalizeParameterSchema(
     }
   }
 
-  return {
-    type: "object",
-    properties: props,
-    ...(Array.isArray(raw?.required) ? { required: raw.required } : {}),
-    ...(typeof raw?.additionalProperties === "boolean"
-      ? { additionalProperties: raw.additionalProperties }
-      : {}),
-  };
+  // Keep root constraints such as oneOf branches with their own required keys.
+  const constraints = Object.fromEntries(
+    Object.entries(raw).filter(([key]) => !MCP_SCHEMA_META_KEYS.has(key)),
+  );
+  return { ...constraints, type: "object", properties: props };
+}
+
+/** Consult the original server schema, before nullable unions are flattened for providers. */
+function omitOptionalNulls(args: Record<string, unknown>, schema: McpToolDescriptor["inputSchema"]) {
+  // Conditional requirements and references need a full validator. Leave them to the server.
+  const conditional = [
+    "$ref", "$dynamicRef", "if", "not", "allOf", "oneOf", "anyOf", "minProperties",
+    "dependentRequired", "dependentSchemas", "dependencies",
+  ];
+  if (conditional.some(key => key in schema)) return args;
+  let cleaned: Record<string, unknown> | undefined;
+  for (const [key, value] of Object.entries(args)) {
+    if (value !== null || schema.required?.includes(key)) continue;
+    const prop = schema.properties?.[key];
+    if (!isRecord(prop) || prop["nullable"] === true || prop["default"] === null) continue;
+    const type = prop["type"];
+    if (typeof type !== "string" || !["string", "number", "integer", "boolean", "object", "array"].includes(type)) continue;
+    cleaned ??= { ...args };
+    delete cleaned[key];
+  }
+  return cleaned ?? args;
 }
 
 /**
@@ -317,26 +335,21 @@ export class McpClient {
 
       for (const entry of raw["tools"]) {
         if (!isRecord(entry) || typeof entry["name"] !== "string") continue;
-        const inputSchemaRaw = isRecord(entry["inputSchema"])
+        const inputSchemaRaw: Record<string, unknown> = isRecord(entry["inputSchema"])
           ? entry["inputSchema"]
           : { type: "object", properties: {} };
+        const { required, properties, ...constraints } = inputSchemaRaw;
         all.push({
           name: entry["name"],
           ...(typeof entry["description"] === "string"
             ? { description: entry["description"] }
             : {}),
           inputSchema: {
+            ...constraints,
             type: "object",
-            ...(isRecord(inputSchemaRaw["properties"])
-              ? {
-                  properties: inputSchemaRaw["properties"] as Record<
-                    string,
-                    Record<string, unknown>
-                  >,
-                }
-              : { properties: {} }),
-            ...(Array.isArray(inputSchemaRaw["required"])
-              ? { required: inputSchemaRaw["required"].filter((s): s is string => typeof s === "string") }
+            properties: isRecord(properties) ? properties as Record<string, Record<string, unknown>> : {},
+            ...(Array.isArray(required)
+              ? { required: required.filter((s): s is string => typeof s === "string") }
               : {}),
           },
         });
@@ -493,7 +506,7 @@ export class McpClient {
         },
         execute: async (args, ctx) => {
           try {
-            const callResult = await this.callTool(desc.name, args, ctx.signal);
+            const callResult = await this.callTool(desc.name, omitOptionalNulls(args, desc.inputSchema), ctx.signal);
             return formatMcpCallResult(this.serverName, desc.name, callResult);
           } catch (err) {
             const msg = err instanceof Error ? err.message : String(err);

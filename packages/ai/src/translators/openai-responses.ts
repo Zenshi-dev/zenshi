@@ -630,8 +630,10 @@ export const openaiResponsesTranslator: ProtocolTranslator = {
         parameters: sanitizeToolParameterSchema(tool.parameters, {
           compatMode: useCompatFallback,
         }),
-        ...(!useCompatFallback && tool.strict !== undefined
-          ? { strict: tool.strict }
+        // Responses can infer strict mode and require every property, including mutually
+        // exclusive optional MCP inputs. Keep explicitly requested strictness intact.
+        ...(!useCompatFallback && (tool.strict !== undefined || tool.name.startsWith("mcp_"))
+          ? { strict: tool.strict ?? false }
           : {}),
       }));
     }

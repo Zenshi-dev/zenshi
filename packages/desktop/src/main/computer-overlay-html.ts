@@ -60,56 +60,41 @@ export const COMPUTER_RIM_HTML = `${head}
 <i class="edge"></i><i class="edge right"></i><i class="edge bottom"></i><i class="edge left"></i>
 <div id="cursor" hidden></div></body></html>`;
 
-// The stop target has a fixed minimum size and never competes with app names.
-// No backdrop filters: the native surface must be legible over any desktop.
+// Intrinsic width is measured in the isolated preload, never from the app name.
 export const COMPUTER_CONTROL_HTML = `${head}
+  :root { color-scheme: light dark; }
+  :root[data-theme="light"] { color-scheme: light; }
+  :root[data-theme="dark"] { color-scheme: dark; }
   main {
-    --outer: 18px; --inset: 7px;
-    width: 100%; height: 100%; color-scheme: dark;
-    display: flex; align-items: center; gap: 8px; padding: calc(var(--inset) - 1px); padding-left: 11px;
-    border: 1px solid #ffffff42; border-radius: var(--outer); corner-shape: superellipse(1.5);
-    background: radial-gradient(ellipse 120px 82px at 2% 0%, color-mix(in srgb, var(--signal) 17%, transparent), transparent), #15171dfc;
-    box-shadow: inset 0 1px 0 #ffffff08, inset 0 -1px 0 #0004;
-    color: #f9fafc; font: 13px/1.35 system-ui, sans-serif;
+    display: flex; align-items: center; gap: 8px; padding: 0 4px 0 15px; height: 100%; width: 100%;
+    color: light-dark(#242529, #f3f3f4); background: light-dark(#fcfcfd, #222327);
+    border: 1px solid light-dark(#17181b30, #ffffff38); border-radius: 999px;
+    font: 500 13px/18px system-ui, sans-serif; white-space: nowrap;
   }
   #signal {
-    flex: none; display: grid; place-items: center; width: 32px; height: 32px; color: var(--signal);
-    border-radius: 50%; background: color-mix(in srgb, currentColor 12%, transparent);
-    box-shadow: inset 0 0 0 1px color-mix(in srgb, currentColor 22%, transparent);
+    flex: none; width: 8px; height: 8px; border-radius: 50%;
+    background: color-mix(in srgb, var(--accent, #3a83f7) 80%, currentColor);
   }
-  svg { display: none; width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
-  [data-phase="operating"] .pointer, [data-phase="waiting"] .pause,
-  [data-phase="observing"] .eye, [data-phase="thinking"] .dots { display: block; }
-  #status { flex: 1; min-width: 0; }
-  #label, #detail { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  #label { font-weight: 600; }
-  #detail { color: #bec4d1; font-size: 12px; margin-top: 2px; }
+  [data-phase="waiting"] #signal { background: light-dark(#b86b0a, #f6b652); }
+  [data-phase="thinking"] #signal { background: light-dark(#747781, #acaeb9); }
+  #label { min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; }
+  main::after { content: ""; flex: none; width: 1px; height: 14px; background: currentColor; opacity: .18; margin-left: 4px; }
   button {
-    flex: none; display: flex; align-items: center; justify-content: center; gap: 7px; height: 100%; padding: 0 9px;
-    border-radius: calc(var(--outer) - var(--inset)); corner-shape: superellipse(1.5);
-    border: 1px solid #ffada92e; background: #47272e; color: #ffcfcd;
-    font: inherit; font-weight: 600; white-space: nowrap; cursor: pointer; outline: none;
+    order: 1; flex: none; min-width: 48px; height: 30px; padding: 0 10px; margin-left: -4px;
+    color: inherit; font: inherit; font-weight: 600; background: transparent; border: 0;
+    border-radius: 999px; cursor: pointer; outline: none;
   }
-  button::before { content: ""; background: #ffa09c; width: 10px; height: 10px; border-radius: 2px; corner-shape: inherit; }
-  button:hover { background: #682e38; }
-  button:active { background: #812e3a; }
-  button:focus-visible { outline: 2px solid white; outline-offset: 1px; }
-  kbd { font: 11px/1.5 system-ui, sans-serif; padding: 0 4px; border-radius: 4px; corner-shape: inherit; border: 1px solid #ffc4c14d; }
-  @media (max-width: 375px) { #signal { display: none; } main { gap: 6px; } button { padding: 0 8px; } }
-  @media (max-width: 344px) { kbd { display: none; } button { gap: 5px; } }
-  @media (max-width: 300px) { main { font-size: 12px; padding-left: 8px; } button { padding: 0 6px; } button::before { display: none; } }
+  button:hover { background: light-dark(#11131a0d, #ffffff14); }
+  button:active { background: light-dark(#11131a19, #ffffff24); }
+  button:focus-visible { outline: 2px solid currentColor; outline-offset: -2px; }
   @media (prefers-reduced-motion: no-preference) {
-    [data-animate="true"] .dots circle { animation: breathe 1.5s ease-in-out infinite; }
-    .dots circle:nth-child(2) { animation-delay: .18s; }
-    .dots circle:nth-child(3) { animation-delay: .36s; }
-    @keyframes breathe { 50% { opacity: .35; } }
+    body[data-animate="true"] main { animation: appear 140ms ease-out; }
+    [data-phase="operating"][data-animate="true"] #signal { animation: breathe 1.8s ease-in-out infinite; }
+    @keyframes appear { from { opacity: .72; } }
+    @keyframes breathe { 50% { opacity: .55; transform: scale(.78); } }
   }
+  @media (forced-colors: active) { #signal { background: CanvasText; } button { border: 1px solid ButtonText; } }
 </style></head><body><main>
-<span id="signal" aria-hidden="true">
-  <svg class="pointer" viewBox="0 0 24 24"><path d="m4 3 16 7-7 2.5L10 20Z" fill="currentColor" fill-opacity=".15"/><path d="m13 13 7 7"/></svg>
-  <svg class="eye" viewBox="0 0 24 24"><path d="M2 12Q12 -3 22 12Q12 27 2 12Z"/><circle cx="12" cy="12" r="3"/></svg>
-  <svg class="pause" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M10 9v6m4-6v6"/></svg>
-  <svg class="dots" viewBox="0 0 24 24" fill="currentColor"><circle cx="5" cy="12" r="1.3"/><circle cx="12" cy="12" r="1.3"/><circle cx="19" cy="12" r="1.3"/></svg>
-</span>
-<div id="status" role="status" aria-live="polite" aria-atomic="true"><strong id="label"></strong><span id="detail" dir="auto"></span></div>
-<button type="button" id="stop"><span id="stop-label"></span><kbd id="esc" hidden>Esc</kbd></button></main></body></html>`;
+<span id="signal" aria-hidden="true"></span>
+<span id="label" role="status" aria-live="polite" aria-atomic="true" dir="auto"></span>
+<button type="button" id="stop"></button></main></body></html>`;

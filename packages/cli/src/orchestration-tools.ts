@@ -1236,7 +1236,9 @@ export function createOrchestrationToolset(
               model: workerModel,
               ...(workerEffort !== undefined ? { reasoningEffort: workerEffort } : {}),
               session: workerSession,
-              streamFn: (req, opts) => options.streamFn({ ...req, routingRole: "worker" }, opts),
+              streamFn: (req, opts) => options.streamFn({
+                ...req, routingRole: "worker", metadata: { ...req.metadata, workerId: workerSubId },
+              }, opts),
               extraTools: options.searchTools,
               toolGuard: options.baseGuard ?? createLocalTrustGuard(),
               staticInstructions: `You are Swarm worker "@${wctx.name}" operating inside workspace "${wctx.workspacePath}". Complete your assigned brief cleanly and verify your changes.`,

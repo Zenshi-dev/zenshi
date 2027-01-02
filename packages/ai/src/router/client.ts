@@ -88,6 +88,8 @@ export class UnrecognizedModelError extends Error {
 
 export interface RouterStreamOptions {
   readonly signal?: AbortSignal;
+  /** Hand the caller's first-response watchdog over to the selected endpoints. */
+  readonly onCompactionWatchdog?: () => void;
   /** Optional per-call secret masker override (pass `null` to explicitly disable). */
   readonly secretMasker?: SecretMasker | null;
   /**
@@ -235,6 +237,7 @@ export class SmartRouter {
         : undefined;
 
     const rawStream = executeWithFailover({
+      ...(options?.onCompactionWatchdog ? { onCompactionWatchdog: options.onCompactionWatchdog } : {}),
       reqId,
       groupId: resolution.groupId,
       strategy: resolution.strategy,

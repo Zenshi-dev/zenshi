@@ -276,6 +276,28 @@ describe("Plugin SDK v2 capabilities (Issue #65)", () => {
     );
   });
 
+  it("#147 binds a sidebar trigger to its owner and leaves the live draft untouched", async () => {
+    const kernel = new MicroSeamKernel();
+    const saved = kernel.updateDraftSnapshot({ text: "private", sessionId: "s", version: 7 });
+    for (const id of ["one", "two"]) {
+      await kernel.mountPlugin(definePlugin({ id, activate(ctx) {
+        ctx.ui!.registerSlot({ id: "row", slot: "sidebar.session.actions", actionId: "show", kind: "menuItem", label: "Show" });
+        ctx.ui!.registerComposerAction({ id: "show", label: "Show", placement: "sidebar", onTrigger: (draft) => ({
+          action: "noop", notice: JSON.stringify(draft),
+        }) });
+      } }));
+    }
+    const sidebar = { slot: "sidebar.session.actions", slotId: "one:row", projectId: "p", sessionId: "s", cwd: "/p" } as const;
+    const draft = { ...saved, sidebar };
+    expect(await kernel.invokeComposerAction("two:show", draft)).toEqual({ action: "noop" });
+    expect(await kernel.invokeComposerAction("one:show", saved)).toEqual({ action: "noop" });
+    const res = await kernel.invokeComposerAction("one:show", draft);
+    expect(JSON.parse(res.notice!)).toMatchObject({ sidebar, synced: false, text: "", sessionId: "s" });
+    expect(kernel.getDraftSnapshot()).toBe(saved);
+    await kernel.unmountPlugin("one");
+    expect(kernel.listUiSlots("sidebar.session.actions").map((s) => s.id)).toEqual(["two:row"]);
+  });
+
   it("Item 6: registers and disposes declarative UI slots cleanly", async () => {
     const kernel = new MicroSeamKernel();
 

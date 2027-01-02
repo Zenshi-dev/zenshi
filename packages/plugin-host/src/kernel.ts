@@ -1017,10 +1017,27 @@ export class MicroSeamKernel {
     if (!entry || !this.mounted.has(entry.pluginId)) {
       return { action: "noop", notice: `Composer action "${qualifiedId}" not found.` };
     }
+    const sidebar = draft.sidebar;
+    const slot = sidebar && this.uiSlots.get(sidebar.slotId);
+    if (sidebar) {
+      const id = slot?.actionId?.trim();
+      const actionId = id?.startsWith(`${entry.pluginId}:`) ? id : `${entry.pluginId}:${id}`;
+      if (!slot || slot.pluginId !== entry.pluginId || slot.slot !== sidebar.slot || !id ||
+          !slot.slot.startsWith("sidebar.") || qualifiedId !== actionId) return { action: "noop" };
+    } else if (entry.action.placement === "sidebar") {
+      return { action: "noop" };
+    }
     const guarded = await executeGuarded(
       entry.pluginId,
       `ui.composerAction:${entry.action.id}`,
       async () => {
+        if (sidebar) {
+          return await entry.action.onTrigger(Object.freeze({
+            synced: false, text: "", selectionStart: 0, selectionEnd: 0, selectedText: "",
+            sidebar: Object.freeze({ ...sidebar }),
+            ...(sidebar.slot === "sidebar.session.actions" ? { sessionId: sidebar.sessionId } : {}),
+          }));
+        }
         const snapshot = this.acceptDraftSnapshot(draft);
         if (!snapshot) return { action: "noop" as const, notice: "Stale or invalid draft version." };
         return await entry.action.onTrigger(snapshot);
@@ -1031,7 +1048,8 @@ export class MicroSeamKernel {
         quarantine: this.quarantine,
       },
     );
-    if (this.composerActions.get(qualifiedId) !== entry || !this.mounted.has(entry.pluginId)) {
+    if (this.composerActions.get(qualifiedId) !== entry || !this.mounted.has(entry.pluginId) ||
+        (sidebar && this.uiSlots.get(sidebar.slotId) !== slot)) {
       return { action: "noop" };
     }
     if (!guarded.ok) {

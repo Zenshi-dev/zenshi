@@ -507,7 +507,7 @@ interface LoadedPluginHostAdapter {
     readonly tooltip?: string;
     readonly panelHtml?: string;
     readonly icon?: string;
-    readonly placement?: "menu" | "toolbar-left" | "toolbar-right";
+    readonly placement?: "menu" | "toolbar-left" | "toolbar-right" | "sidebar";
     readonly defaultPinned?: boolean;
     readonly settingsActionId?: string;
     readonly hideMenuWhenPinned?: boolean;
@@ -1017,8 +1017,15 @@ function hasAnyFilesInDirs(dirs: readonly string[]): boolean {
   return false;
 }
 
+/** A UI-only host without an agent, session bindings, workspace trust or model calls. */
+export function loadGlobalSidebarPlugins(options: Pick<CreateAgentSessionOptions,
+  "homeDir" | "extensionsDir" | "localPluginDirs" | "disabledCapabilities">) {
+  return loadOptionalLocalPlugins(undefined, options.homeDir, options.extensionsDir,
+    options.localPluginDirs?.filter((dir) => path.isAbsolute(dir.trim())), new Set(options.disabledCapabilities));
+}
+
 async function loadOptionalLocalPlugins(
-  cwd: string,
+  cwd: string | undefined,
   homeDir = os.homedir(),
   extensionsDir?: string,
   localPluginDirs?: readonly string[],
@@ -1040,10 +1047,9 @@ async function loadOptionalLocalPlugins(
   const extraDirs = (localPluginDirs ?? [])
     .map((d) => d.trim())
     .filter((d) => d.length > 0)
-    .map((d) => (path.isAbsolute(d) ? d : path.resolve(cwd, d)));
+    .map((d) => (path.isAbsolute(d) ? d : path.resolve(cwd ?? homeDir, d)));
   const pluginDirs = [
-    path.join(cwd, ".zenshi", "plugins"),
-    path.join(cwd, ".zenshi", "extensions"),
+    ...(cwd ? [path.join(cwd, ".zenshi", "plugins"), path.join(cwd, ".zenshi", "extensions")] : []),
     path.join(homeDir, ".zenshi", "plugins"),
     path.join(homeDir, ".zenshi", "extensions"),
     ...(extensionsDir ? [path.join(extensionsDir, "plugins")] : []),
@@ -1064,7 +1070,7 @@ async function loadOptionalLocalPlugins(
             initialProviders?: readonly Record<string, unknown>[];
             initialGroups?: readonly Record<string, unknown>[];
             discovery: {
-              workspaceDir: string;
+              workspaceDir?: string;
               homeDir: string;
               cliPluginDirs?: readonly string[];
               workspaceTrusted: boolean;
@@ -1199,7 +1205,7 @@ async function loadOptionalLocalPlugins(
                 readonly tooltip?: string;
                 readonly panelHtml?: string;
                 readonly icon?: string;
-                readonly placement?: "menu" | "toolbar-left" | "toolbar-right";
+                readonly placement?: "menu" | "toolbar-left" | "toolbar-right" | "sidebar";
                 readonly defaultPinned?: boolean;
                 readonly settingsActionId?: string;
                 readonly hideMenuWhenPinned?: boolean;
@@ -1275,10 +1281,10 @@ async function loadOptionalLocalPlugins(
             initialProviders: initialSnap.providers,
             initialGroups: initialSnap.groups,
             discovery: {
-              workspaceDir: cwd,
+              ...(cwd ? { workspaceDir: cwd } : {}),
               homeDir,
               ...(cliPluginDirs.length > 0 ? { cliPluginDirs } : {}),
-              workspaceTrusted: true,
+              workspaceTrusted: Boolean(cwd),
             },
           });
           await host.loadLocalPlugins({ cliPluginDirs }, { disabled, preserveMounted: true });
@@ -1527,7 +1533,7 @@ async function loadOptionalLocalPlugins(
             reload: async (dirs, preserveMounted) => {
               const roots = [
                 ...(extensionsDir ? [path.join(extensionsDir, "plugins")] : []),
-                ...dirs.map((dir) => dir.trim()).filter(Boolean).map((dir) => path.resolve(cwd, dir)),
+                ...dirs.map((dir) => dir.trim()).filter(Boolean).map((dir) => path.resolve(cwd ?? homeDir, dir)),
                 ...installedDirs(),
               ];
               await host.loadLocalPlugins({ cliPluginDirs: roots }, { disabled, preserveMounted });
@@ -1863,7 +1869,7 @@ export interface AgentSessionHandle {
     readonly tooltip?: string;
     readonly panelHtml?: string;
     readonly icon?: string;
-    readonly placement?: "menu" | "toolbar-left" | "toolbar-right";
+    readonly placement?: "menu" | "toolbar-left" | "toolbar-right" | "sidebar";
     readonly defaultPinned?: boolean;
     readonly settingsActionId?: string;
     readonly hideMenuWhenPinned?: boolean;
@@ -2959,6 +2965,7 @@ export async function createAgentSession(
         }
         return activeRouter.stream(req, {
           ...(opts?.signal ? { signal: opts.signal } : {}),
+          ...(opts?.onCompactionWatchdog ? { onCompactionWatchdog: opts.onCompactionWatchdog } : {}),
           // Preserve group strategies and their failover, but don't silently
           // replace an explicitly selected group after it has been removed.
           strictModelMatch: Boolean(req.routingRole && req.routingRole !== "main") ||
@@ -3212,7 +3219,12 @@ export async function createAgentSession(
     checkpoints.createToolGuard(), createPostMutationDiagnosticsGuard(),
   );
   const effectiveGuard: ToolGuard = peerGuard ? {
-    beforeToolCall: (ctx) => (peers.current ? peerGuard : normalGuard).beforeToolCall?.(ctx),
+    beforeToolCall: (ctx) => {
+      if (ctx.toolName === "computer" && peerMessaging?.preferPeers) {
+        return { action: "deny", reason: peerMessaging.routingHint };
+      }
+      return (peers.current ? peerGuard : normalGuard).beforeToolCall?.(ctx);
+    },
     afterToolCall: (ctx) => (peers.current ? peerGuard : normalGuard).afterToolCall?.(ctx),
   } : normalGuard;
 
@@ -4056,7 +4068,7 @@ export async function createAgentSession(
           .sort((a, bItem) => bItem.score - a.score)
           .slice(0, 16);
 
-        const matchedTools = scored.map((s) => s.tool);
+        const matchedTools = scored.map((s) => s.tool).filter((t) => t.schema.name !== "computer" || !peerMessaging?.preferPeers);
         if (matchedTools.length > 0 && agentRef) {
           agentRef.activateTools(matchedTools.map((t) => t.schema.name));
         }
@@ -4532,6 +4544,11 @@ export async function createAgentSession(
     session,
     ...(activeRouter !== undefined ? { router: activeRouter } : {}),
     streamFn: async function* (req, opts) {
+      // Manual summaries use the same session selection and tool-free request as auto-compaction.
+      if (req.metadata?.["isCompaction"] === "true") {
+        yield* dynamicStreamFn(req, opts);
+        return;
+      }
       const main = peers ? peers.modelRequest(req) : req;
       const coordinator = await orchestrationHandle?.coordinatorRoute();
       yield* dynamicStreamFn(coordinator
@@ -4679,6 +4696,12 @@ export async function createAgentSession(
   });
   agentRef = agent;
   agentCompactorRef = (opts) => agent.compact(opts);
+  agent.subscribe(async (event) => {
+    if (event.type === "error" && event.error.code === "MCP_REPEATED_FAILURE" &&
+        goalManager.getSnapshot().status === "active") {
+      await goalManager.handleSlashCommand("/goal pause");
+    }
+  });
   const bindPluginSession = (pluginHostHandle: LoadedPluginHostAdapter) => {
     pluginHostHandle.setSessionCompactor(async (opts) => {
       const entry = await agent.compact({
@@ -4923,11 +4946,18 @@ export async function createAgentSession(
   const MEMORY_CUE_RE =
     /(?:我叫|叫我|称呼我|我是|记住|记一下|我的偏好|我的习惯|以后都|默认用|上次对话|之前对话|\bmy name is\b|\bcall me\b|\bi prefer\b|\bremember that\b|\bremember my\b|\bsave to memory\b|\buser\.md\b|\bmemory\.md\b)/i;
 
+  const interactionTools = (text: string): string[] => {
+    const desktopCue = Boolean(options.onComputerRequest) && (
+      /\b(?:computer(?: use)?|control (?:my |the )?desktop|desktop (?:app|window|automation)|(?:inspect|see|look at|capture) (?:my |the )?screen|mouse|keyboard|list_windows|get_window_state|type_text|press_key)\b|电脑操作|操作电脑|电脑控制|控制电脑|桌面(?:应用|操作|窗口|自动化)|(?:查看|看下|看看|截取|点击)(?:我的|当前)?(?:屏幕|窗口)|鼠标|键盘/i.test(text) ||
+      /\b(?:click|type|paste|switch to|screenshot)\b.{0,32}\bwindow\b|(?:点击|切换到|截取).{0,10}窗口|窗口.{0,10}(?:输入|粘贴|截图)/i.test(text)
+    );
+    const tools = peerMessaging?.routePrompt(text, desktopCue) ? peerMessaging.tools.map((tool) => tool.schema.name) : [];
+    if (desktopCue) tools.push("computer");
+    return tools;
+  };
+
   const preActivateDeferredForPrompt = (promptText: string, forceMemory = false): void => {
-    const toActivate: string[] = [];
-    if (peerMessaging?.matchesIntent(promptText)) {
-      toActivate.push(...peerMessaging.tools.map((tool) => tool.schema.name));
-    }
+    const toActivate = interactionTools(promptText);
     if (forceMemory || MEMORY_CUE_RE.test(promptText)) {
       toActivate.push("memory", "session_search");
     }
@@ -4944,12 +4974,6 @@ export async function createAgentSession(
     }
     if (/\bbrowser\b|内置浏览器|set-of-mark|@e\d+|https?:\/\/(?:localhost|127\.0\.0\.1)/i.test(promptText)) {
       toActivate.push("browser");
-    }
-    if (
-      options.onComputerRequest &&
-      /\b(?:computer(?: use)?|control (?:my |the )?desktop|desktop (?:app|window|automation)|(?:inspect|see|look at|capture) (?:my |the )?screen|mouse|keyboard|list_windows|get_window_state|type_text|press_key)\b|电脑操作|操作电脑|电脑控制|控制电脑|桌面(?:应用|操作|窗口|自动化)|(?:查看|看下|看看|截取|点击)(?:我的|当前)?(?:屏幕|窗口)|鼠标|键盘/i.test(promptText)
-    ) {
-      toActivate.push("computer");
     }
     if (/\.ipynb\b|\bnotebook\b|\bjupyter\b/i.test(promptText)) {
       toActivate.push("notebook_edit");
@@ -4976,6 +5000,15 @@ export async function createAgentSession(
       agent.activateTools(toActivate);
     }
   };
+
+  // Steering can change the requested tools without starting a new model loop.
+  if (peerMessaging) agent.subscribe((event) => {
+    if (event.type === "agent_end") peerMessaging.resetPrompt();
+    if (event.type === "steering_injected" || event.type === "followup_started") {
+      const tools = interactionTools(event.text);
+      if (tools.length) agent.activateTools(tools);
+    }
+  });
 
   const proactiveLoop = new SessionProactiveLoopManager({
     isBusy: () => Boolean(peerMessaging?.blocksInput) || agent.isRunning || goalManager.getSnapshot().status === "active",
@@ -5226,6 +5259,7 @@ export async function createAgentSession(
     if (cmd === "/compact") {
       const entry = await agent.compact({
         useLlm: true,
+        ...(signal ? { signal } : {}),
         ...(rest.length > 0 ? { customInstructions: rest } : {}),
       });
       if (!entry) {
@@ -5678,7 +5712,10 @@ export async function createAgentSession(
       abortedSinceLastPrompt = false;
       activeRouter?.pool.resetTransientCooldowns();
     }
-    preActivateDeferredForPrompt(text, duePeriodicMemoryCheck);
+    if (!agent.isRunning) {
+      peerMessaging?.resetPrompt();
+      preActivateDeferredForPrompt(text, duePeriodicMemoryCheck);
+    }
     goalManager.resetPerPromptCounters();
     checkpoints.beginTurn(text, session.getLeafId());
     let turnCompletedCleanly = false;

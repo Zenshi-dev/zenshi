@@ -76,7 +76,114 @@ async function send() {
   return { ...ctx, to, id: response.messages[0]!.id };
 }
 
+describe("#154 desktop blank conversations", () => {
+  it("reuses startup and workspace blanks atomically without changing explicit creation", async () => {
+    const { call } = launch();
+    const open = async (projectId?: string, protectedIds: string[] = []) =>
+      (await call("session.openBlank", { projectId, protectedIds }) as { summary: { id: string } }).summary.id;
+    expect(await open()).toBe("sess-main");
+    const project = await call("projects.open", { path: fixture.dir }) as { id: string };
+    const burst = await Promise.all(Array.from({ length: 8 }, () => open(project.id)));
+    expect(new Set(burst).size).toBe(1);
+    expect(burst[0]).not.toBe("sess-main");
+    expect(await open()).toBe("sess-main");
+    const draft = burst[0]!;
+    const other = await open(project.id, [draft]);
+    expect(other).not.toBe(draft);
+    expect(await open(project.id, [draft])).toBe(other);
+    expect(await call("session.list", { projectId: project.id })).toHaveLength(2);
+    expect(await call("session.create", { projectId: project.id })).not.toMatchObject({ summary: { id: other } });
+    expect(await call("session.list", { projectId: project.id })).toHaveLength(3);
+  });
+
+  it("reopens the selected workspace blank after restart while keeping renamed scratch records", async () => {
+    const { call, runtime } = launch();
+    await call("session.rename", { sessionId: "sess-main", title: "Research" });
+    const project = await call("projects.open", { path: fixture.dir }) as { id: string };
+    const { summary } = await call("session.create", { projectId: project.id }) as { summary: { id: string } };
+    await call("session.create", { projectId: project.id });
+    await call("session.get", { sessionId: summary.id });
+    runtime.shutdownSyncCleanup();
+    runtimes.pop();
+    const restored = launch();
+    expect(await restored.call("session.openBlank", { projectId: project.id, protectedIds: [] }))
+      .toMatchObject({ summary: { id: summary.id } });
+    expect(await restored.call("session.list", { projectId: project.id })).toHaveLength(2);
+    expect(await restored.call("session.get", { sessionId: "sess-main" }))
+      .toMatchObject({ summary: { title: "Research" } });
+  });
+
+  it("preserves pending peer conversations and queues before the first message", async () => {
+    const { call } = await send();
+    const next = await call("session.openBlank", { protectedIds: [] }) as { summary: { id: string } };
+    expect(next.summary.id).not.toBe("sess-main");
+    await call("session.steer", { sessionId: next.summary.id, instruction: "keep queued" });
+    const blank = await call("session.openBlank", { protectedIds: [] }) as { summary: { id: string } };
+    expect(["sess-main", next.summary.id]).not.toContain(blank.summary.id);
+    expect(await call("session.get", { sessionId: next.summary.id })).toMatchObject({ queuedTurns: [{ text: "keep queued" }] });
+  });
+});
+
 describe("desktop session creation and plugin IPC", () => {
+  it("#147 resolves sidebar targets from desktop records without creating a remote chat", async () => {
+    const { call } = launch();
+    const project = await call("projects.open", { path: fixture.dir }) as { id: string };
+    const { summary } = await call("session.create", { title: "Other", projectId: project.id }) as { summary: { id: string; projectId: string; cwd: string } };
+    expect(summary.projectId).toBe(project.id);
+    fixture.ready = true;
+    fixture.request.mockReset().mockImplementation(async (method: string) => method === "plugins.listComposerActions"
+      ? { actions: [{ id: "private" }], slots: [{ slot: "composer.above" }, { slot: "sidebar.footer", pluginId: "example" }] }
+      : { action: "replaceAll", text: "unwanted" });
+    expect(await call("plugins.listComposerActions", { globalSidebar: true })).toMatchObject({
+      actions: [], slots: [{ slot: "sidebar.footer" }],
+    });
+    const invoke = (target: object, sessionId?: string) => call("plugins.invokeSidebarAction", {
+      revision: 0, slotId: "example:row", actionId: "example:run", target, sessionId,
+    });
+    const target = { slot: "sidebar.session.actions", sessionId: summary.id, cwd: "forged" };
+    expect(await invoke(target)).toEqual({ action: "noop" });
+    expect(fixture.request).toHaveBeenLastCalledWith("plugins.invokeSidebarAction", {
+      actionId: "example:run", sidebar: { ...target, slotId: "example:row", cwd: summary.cwd, projectId: summary.projectId },
+    });
+    await invoke({ slot: "sidebar.project.actions", projectId: summary.projectId });
+    expect(fixture.request).toHaveBeenLastCalledWith("plugins.invokeSidebarAction", {
+      actionId: "example:run", sidebar: { slot: "sidebar.project.actions", slotId: "example:row", projectId: summary.projectId, cwd: summary.cwd },
+    });
+    await invoke(target, "sess-main");
+    await invoke({ ...target, sessionId: "gone" });
+    expect(fixture.request.mock.calls.map(([method]) => method)).toEqual([
+      "plugins.listComposerActions", "plugins.invokeSidebarAction", "plugins.invokeSidebarAction",
+    ]);
+  });
+
+  it("#147 validates the workspace binding and translates only the clicked session ID", async () => {
+    const { call } = launch();
+    const project = await call("projects.open", { path: fixture.dir }) as { id: string; path: string };
+    const other = await call("projects.open", { path: path.join(fixture.dir, "zenshi-state") }) as { id: string };
+    const { summary } = await call("session.create", { projectId: project.id }) as { summary: { id: string } };
+    fixture.ready = true;
+    fixture.request.mockImplementation(async (method: string) => method === "session.create"
+      ? { sessionId: "bound", model: "group/demo" } : { action: "noop" });
+    await call("plugins.listComposerActions", { sessionId: summary.id });
+    fixture.request.mockClear();
+    const invoke = (target: object) => call("plugins.invokeSidebarAction", {
+      revision: 0, slotId: "example:row", actionId: "example:run", target, sessionId: summary.id,
+    });
+    await invoke({ slot: "sidebar.project.actions", projectId: other.id });
+    await invoke({ slot: "sidebar.session.actions", sessionId: "sess-main" });
+    expect(fixture.request).not.toHaveBeenCalled();
+    await invoke({ slot: "sidebar.project.actions", projectId: project.id });
+    expect(fixture.request).toHaveBeenLastCalledWith("plugins.invokeSidebarAction", {
+      sessionId: "bound", actionId: "example:run",
+      sidebar: { slotId: "example:row", slot: "sidebar.project.actions", projectId: project.id, cwd: project.path },
+    });
+    await invoke({ slot: "sidebar.session.actions", sessionId: summary.id });
+    expect(fixture.request).toHaveBeenLastCalledWith("plugins.invokeSidebarAction", {
+      sessionId: "bound", actionId: "example:run",
+      sidebar: { slotId: "example:row", slot: "sidebar.session.actions", projectId: project.id, cwd: project.path, sessionId: "bound" },
+    });
+  });
+
   it("#130 retains disabled manifest IDs when another project is active", () => {
     const cwd = path.join(fixture.dir, "second");
     const dir = path.join(cwd, ".zenshi", "plugins", "folder");

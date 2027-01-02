@@ -905,6 +905,7 @@ export interface PluginDockModalProps {
   readonly placement?: "modal" | "popover" | "drawer-right" | "composer-above";
   readonly closable?: boolean;
   readonly sessionId?: string | null;
+  readonly globalSidebar?: boolean;
   readonly providers: readonly PluginProviderSummaryContract[];
   readonly client: ZenshiDesktopClient;
   readonly onGetDraft?: () => PluginDockModalDraftSnapshot;
@@ -930,6 +931,7 @@ function PluginDockContent({
   placement = "modal",
   closable = true,
   sessionId,
+  globalSidebar,
   providers,
   client,
   onGetDraft,
@@ -1027,7 +1029,7 @@ function PluginDockContent({
             pluginId,
             method: msg.method,
             ...(msg.payload !== undefined ? { payload: msg.payload } : {}),
-            ...(sessionId ? { sessionId } : {}),
+            ...(globalSidebar ? { globalSidebar: true } : sessionId ? { sessionId } : {}),
           })
           .then((res) => {
             iframeRef.current?.contentWindow?.postMessage(
@@ -1060,7 +1062,7 @@ function PluginDockContent({
       window.removeEventListener("keydown", onKey);
       window.removeEventListener("message", onMessage);
     };
-  }, [client, closable, onClose, pluginId, sessionId]);
+  }, [client, closable, onClose, pluginId, sessionId, globalSidebar]);
 
   const sandboxedHtml = useMemo(
     () =>

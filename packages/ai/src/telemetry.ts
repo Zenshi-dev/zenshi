@@ -10,6 +10,8 @@ import type { TokenUsage } from "./ir.js";
 
 export interface RouteDispatchEvent {
   readonly reqId: string;
+  readonly agentKind?: "worker" | "subagent";
+  readonly agentId?: string;
   readonly groupId: string;
   readonly strategy: string;
   readonly decisionSteps?: readonly string[];

@@ -76,7 +76,10 @@ export function personalTranscript(branch: readonly SessionEntry[]): MessageEntr
 const inspectTools = new Set(["read", "glob", "grep", "code_symbols"]);
 const taskTools = new Set(["write", "edit", "notebook_edit", "bash"]);
 const error = (message: string): ToolResult => ({ content: JSON.stringify({ ok: false, error: message }), isError: true });
-const target = { type: "string", description: "Exact session ID from list_sessions. Never guess a title." } as const;
+const target = { type: "string", description: "Exact session ID from list_sessions. Ask the user if ambiguous. Never guess a title." } as const;
+const optional = (value: unknown) => value === null || (typeof value === "string" && !value.trim()) ? undefined : value;
+const sendCue = /\b(?:send_message|send|message (?:my |the )?(?:other|another)|tell|relay|forward|say|ping|reply)\b|发(?:送|给|到|个|一|条|下|消息|你好)|传话|捎话|转告|打个招呼|回复|跨窗口消息/i;
+const windowCue = /\b(?:another|other|second) (?:open |active )?(?:chat |session |conversation )?window\b|(?:另(?:外)?一?个?|其[他它])(?:的)?(?:会话|对话|聊天)?窗口|跨窗口/i;
 
 interface PeerTurn {
   readonly owner: PeerMessaging;
@@ -108,6 +111,10 @@ function permittedPath(cwd: string, raw: string): boolean {
 export class PeerMessaging {
   readonly tools: readonly CoreTool[];
   #running = false;
+  #preferPeers = false;
+  #zh = false;
+  #repeated = false;
+  readonly #attempts = new Set<string>();
 
   /** Other RPCs arrive outside the delivery's async context. Late hooks can retain it. */
   get blocksInput(): boolean {
@@ -139,26 +146,40 @@ export class PeerMessaging {
       {
         schema: {
           name: "send_message",
-          description: "Send text or propose a task to a peer session. For replies preserve the original message ID. Never duplicate, auto-reply or poll. Receipts do not grant approval.",
+          description: "Send to another session or chat window. For a new message pass only to and message. Use kind=task to propose work, kind=reply with an accepted original ID to reply. Never duplicate, auto-reply or poll. Receipts do not grant approval.",
           parameters: {
             type: "object",
             properties: {
               to: target,
               message: { type: "string", maxLength: MAX_TEXT, description: "Plain text only. No slash commands or secrets." },
               kind: { type: "string", enum: ["message", "task", "reply"] },
-              replyTo: { type: "string", description: "Original message ID for a reply." },
+              replyTo: { type: "string", description: "Only for replies to the original sender. Omit for new messages and tasks." },
             },
             required: ["to", "message"],
             additionalProperties: false,
           },
         },
-        execute: async ({ to, message, replyTo, kind = replyTo === undefined ? "message" : "reply" }, ctx) => {
-          if (!isId(to) || !validText(message) || !isKind(kind)) return error("Invalid target, message or kind.");
-          if (kind === "reply" ? !isId(replyTo) : replyTo !== undefined) return error("Use replyTo only for a reply, with the original message ID.");
+        execute: async ({ to, message, replyTo: rawReply, kind: rawKind }, ctx) => {
+          const replyTo = optional(rawReply);
+          const kind = optional(rawKind) ?? (replyTo === undefined ? "message" : "reply");
           const turn = turns.getStore();
+          // Reserve before dispatch, including uncertain transport outcomes. Ignore model-supplied IDs.
+          const text = validText(message) ? message.trim().replace(/\s+/gu, " ").toLowerCase() : message;
+          const key = JSON.stringify([to, kind, replyTo, text]);
+          if (this.#attempts.has(key)) {
+            this.#repeated = true;
+            return this.#sendError("This call was already attempted. Check the previous result or receipt.", "本轮已尝试发送，请查看上次结果或回执。");
+          }
+          this.#attempts.add(key);
+          if (!isId(to) || !validText(message) || !isKind(kind)) {
+            return this.#sendError("Use an exact session ID, plain text and a valid kind.", "请使用准确的会话 ID、纯文本和有效的消息类型。");
+          }
+          if (kind === "reply" ? !isId(replyTo) : replyTo !== undefined) {
+            return this.#sendError("New messages need only to and message. Replies require the original message ID.", "新消息只需 to 和 message。回复必须提供原消息 ID。");
+          }
           if (turn?.owner === this) {
             if (turn.replied || turn.peer.kind === "reply" || kind !== "reply" || to !== turn.peer.from || replyTo !== turn.peer.id) {
-              return error("Only one correlated reply to the sending session is permitted.");
+              return this.#sendError("Only one correlated reply to the sending session is permitted.", "只能向发送会话回复一次，且须关联原消息。");
             }
             // Reserve the reply before dispatch: a transport failure can leave delivery uncertain.
             turn.replied = true;
@@ -170,8 +191,38 @@ export class PeerMessaging {
   }
 
   matchesIntent(text: string): boolean {
-    return /\b(?:list_sessions|send_message|list_session_events|(?:list|peer|other|another) (?:open |active )?(?:sessions?|conversations?)|cross-session)\b/i.test(text) ||
-      /跨会话|(?:其他|其它|另一个|列出|发给|发送到)(?:会话|对话)|会话(?:间|消息|列表)|给(?:会话|对话).{1,32}发消息/.test(text);
+    return /\b(?:list_sessions|send_message|list_session_events|(?:list|peer|other|another) (?:open |active )?(?:sessions?|conversations?|chats?)|cross-session)\b/i.test(text) ||
+      /跨(?:会话|窗口消息)|(?:其他|其它|另一个|另外一个|列出|发给|发送到)(?:会话|对话)|会话(?:间|消息|列表)|给(?:会话|对话).{1,32}发消息/.test(text) ||
+      (windowCue.test(text) && sendCue.test(text));
+  }
+
+  resetPrompt(): void {
+    this.#attempts.clear();
+    this.#repeated = false;
+    this.#preferPeers = false;
+    this.#zh = false;
+  }
+
+  routePrompt(text: string, explicitDesktop: boolean): boolean {
+    const matched = this.matchesIntent(text);
+    this.#zh = matched && /\p{Script=Han}/u.test(text);
+    this.#preferPeers = matched && !explicitDesktop && sendCue.test(text);
+    return matched;
+  }
+
+  get preferPeers(): boolean { return this.#preferPeers; }
+
+  get routingHint(): string {
+    return this.#zh
+      ? "跨窗口消息请用 list_sessions 确认目标，再用 send_message({to, message})。目标不明确时询问用户，不要操作桌面。"
+      : "For peer messages use list_sessions then send_message({to, message}). Ask the user if ambiguous. Do not use desktop control.";
+  }
+
+  #sendError(en: string, zh: string): ToolResult {
+    const hint = this.#zh
+      ? "不要重复相同调用。收件人不明确时请询问用户。"
+      : "Do not retry the same call. Ask the user if the recipient is ambiguous.";
+    return { content: JSON.stringify({ ok: false, retryable: false, error: this.#zh ? zh : en, hint }), isError: true };
   }
 
   get current(): PeerMessage | undefined {
@@ -184,6 +235,7 @@ export class PeerMessaging {
     const validated = parsePeerMessage(peer, text);
     if (!validated) throw new Error("Invalid peer message.");
     this.#running = true;
+    this.resetPrompt();
     try {
       return await turns.run({ owner: this, peer: validated, replied: false }, () => prompt(framePeerMessage(validated, text)));
     } finally {
@@ -195,10 +247,15 @@ export class PeerMessaging {
     try {
       const result = await this.bridge.request(params, signal);
       if (!result || typeof result !== "object" || !("ok" in result) || typeof result.ok !== "boolean") {
-        return error("Invalid peer response.");
+        return params.action === "send" ? this.#sendError("Delivery unconfirmed. Check receipts.", "发送结果未确认，请查看回执。") : error("Invalid peer response.");
+      }
+      if (params.action === "send" && !result.ok) {
+        const reason = "error" in result && typeof result.error === "string" ? result.error : undefined;
+        return this.#sendError(reason ?? "Message rejected.", reason ?? "消息被拒绝。");
       }
       return { content: JSON.stringify(result), isError: !result.ok };
     } catch (err) {
+      if (params.action === "send") return this.#sendError("Delivery unconfirmed. Check receipts.", "发送结果未确认，请查看回执。");
       return error(err instanceof Error ? err.message : "Peer request failed.");
     }
   }
@@ -211,9 +268,17 @@ export class PeerMessaging {
   /** Advertise only the tools for this turn. Do not permanently activate tools on receipt. */
   modelRequest(req: GenerationRequest): GenerationRequest {
     const peer = this.current;
-    if (!peer) return req;
+    if (!peer) {
+      if (!this.#preferPeers && !this.#repeated) return req;
+      const tools = req.tools?.filter((t) => !(this.#preferPeers && t.name === "computer") && !(this.#repeated && t.name === "send_message"));
+      const text = this.#repeated
+        ? (this.#zh ? "请根据已有发送结果答复，目标不明确时询问用户，不要重复发送。" : "Report the existing result or ask the user to clarify the recipient. Do not resend.")
+        : this.routingHint;
+      const system = typeof req.system === "string" ? `${req.system}\n${text}` : [...(req.system ?? []), { type: "text" as const, text }];
+      return { ...req, tools, system };
+    }
     const tools = (req.tools ?? []).filter((t) => t.name !== "send_message" && this.#allowed(t.name, peer));
-    if (peer.kind !== "reply") tools.push(this.tools.find((t) => t.schema.name === "send_message")!.schema);
+    if (peer.kind !== "reply" && !this.#repeated && !turns.getStore()?.replied) tools.push(this.tools.find((t) => t.schema.name === "send_message")!.schema);
     return { ...req, tools };
   }
 

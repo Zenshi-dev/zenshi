@@ -16,14 +16,21 @@ window.addEventListener("DOMContentLoaded", () => {
     document.body.dataset.animate = String(frame.animate);
     document.body.style.setProperty("--accent", frame.accent);
     if (stop) {
-      document.getElementById("label")!.textContent = frame.label;
-      document.getElementById("detail")!.textContent = frame.detail;
-      document.getElementById("stop-label")!.textContent = frame.stop;
-      document.getElementById("esc")!.hidden = !frame.esc;
+      document.documentElement.dataset.theme = frame.theme;
+      const label = document.getElementById("label")!;
+      label.textContent = frame.label;
+      label.title = `${frame.label} — ${frame.detail}`;
+      stop.textContent = frame.stop;
       stop.title = frame.stopTitle;
       stop.setAttribute("aria-label", frame.stopTitle);
       if (frame.esc) stop.setAttribute("aria-keyshortcuts", "Escape");
       else stop.removeAttribute("aria-keyshortcuts");
+      const capsule = stop.parentElement!;
+      capsule.style.width = "max-content";
+      const measured = Math.ceil(capsule.getBoundingClientRect().width);
+      capsule.style.removeProperty("width");
+      ipcRenderer.send("computer-hud:rendered", revision, measured);
+      return;
     } else if (cursor) {
       cursor.hidden = !frame.cursor;
       if (frame.cursor) {

@@ -11,7 +11,7 @@ import { execFile, spawn } from "node:child_process";
 import crypto from "node:crypto";
 import { createRequire } from "node:module";
 import { ComputerDesktopOverlay } from "./computer-overlay.js";
-import { computerActionLabel, computerPhaseLabel } from "../shared/computer-overlay.js";
+import { computerActionLabel, computerStatusText } from "../shared/computer-overlay.js";
 import {
   COMPUTER_APPROVAL_TIMEOUT_MS,
   COMPUTER_ERROR_CODES,
@@ -422,7 +422,8 @@ export interface ComputerControllerOptions {
   readonly platform?: ComputerPlatform;
   readonly approvalTimeoutMs?: number;
   readonly onCancelApprovals?: (sessionId?: string) => void;
-  readonly getAppearance?: () => { locale?: string; reducedMotion?: boolean };
+  readonly getAppearance?: () => { locale?: string; reducedMotion?: boolean; theme?: "dark" | "light" | "system" };
+  readonly getAppDisplayId?: () => number | undefined;
   readonly onOverlayChange?: (overlay: ComputerOverlayState) => void;
   readonly onApprovalRequest?: (event: ComputerApprovalRequestEvent) => void;
   readonly onStateChange?: (snapshot: ComputerRuntimeSnapshot) => void;
@@ -469,6 +470,7 @@ export class ComputerController {
   private inputDrained: Promise<void> = Promise.resolve();
   private escapeRegistered = false;
   private readonly getAppearance: ComputerControllerOptions["getAppearance"];
+  private readonly getAppDisplayId: ComputerControllerOptions["getAppDisplayId"];
   private desktopOverlay?: ComputerDesktopOverlay;
   private overlayState: ComputerOverlayState;
   private audioRecording = false;
@@ -485,6 +487,7 @@ export class ComputerController {
     this.approvalTimeoutMs = options.approvalTimeoutMs ?? COMPUTER_APPROVAL_TIMEOUT_MS;
     this.onCancelApprovals = options.onCancelApprovals;
     this.getAppearance = options.getAppearance;
+    this.getAppDisplayId = options.getAppDisplayId;
     this.onOverlayChange = options.onOverlayChange;
     this.onApprovalRequest = options.onApprovalRequest;
     this.onStateChange = options.onStateChange;
@@ -590,10 +593,7 @@ export class ComputerController {
       messagesSupported: this.platform === "darwin",
       nativePipeAvailable: true,
       settings: this.getSettings(),
-      overlay: {
-        ...this.overlayState,
-        cursor: { ...this.overlayState.cursor },
-      },
+      overlay: this.overlayForApp(),
       pendingApprovals: [...this.pendingApprovals.values()].map((p) => p.event),
     };
   }
@@ -767,7 +767,7 @@ export class ComputerController {
       animate: this.settings.animateOverlay && !appearance?.reducedMotion,
       escapeRegistered,
       usingLabel: phase === "operating" && this.settings.strings?.usingComputer
-        ? this.settings.strings.usingComputer : `Zenshi · ${computerPhaseLabel(phase, isZh)}`,
+        ? this.settings.strings.usingComputer : computerStatusText(phase, isZh),
       customUsingLabel: this.settings.strings?.usingComputer,
       escLabel: escapeRegistered
         ? this.settings.strings?.escToCancel ?? (isZh ? "按 Esc 停止" : "Esc to stop") : "",
@@ -786,16 +786,37 @@ export class ComputerController {
         this.platform,
         () => this.stop(),
       );
-      this.desktopOverlay.update(this.overlayState, isZh);
+      this.desktopOverlay.update(this.overlayState, isZh, appearance?.theme);
     }
     this.emitOverlayChanged();
   }
 
-  private emitOverlayChanged(): void {
-    this.onOverlayChange?.({
+  private lastAppPipHidden?: boolean;
+
+  refreshAppDisplay(): void {
+    if (this.overlayState.active && !this.disposed && this.lastAppPipHidden !== this.overlayForApp().pipHidden) {
+      this.emitOverlayChanged();
+    }
+  }
+
+  refreshPresentation(): void {
+    if (this.overlayState.active && !this.disposed) this.updateOverlay({});
+  }
+
+  private overlayForApp(): ComputerOverlayState {
+    // Suppress the duplicate only on the display carrying the native stop control.
+    const display = this.desktopOverlay && this.getAppDisplayId?.();
+    return {
       ...this.overlayState,
+      pipHidden: this.overlayState.pipHidden || (display !== undefined && this.desktopOverlay?.isOnDisplay(display) === true),
       cursor: { ...this.overlayState.cursor },
-    });
+    };
+  }
+
+  private emitOverlayChanged(): void {
+    const overlay = this.overlayForApp();
+    this.lastAppPipHidden = overlay.pipHidden;
+    this.onOverlayChange?.(overlay);
   }
 
   private emitStateChanged(): void {

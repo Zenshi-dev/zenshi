@@ -1146,6 +1146,12 @@ export class RouteFlightEngine {
 
   setLayout(layout: RouteStageLayout): void {
     this.layout = layout;
+    // A dispatch can precede React mounting the source card. Re-anchor without restarting the flight.
+    for (const flight of this.flights.values()) {
+      if (flight.state !== "takeoff" || !layout.sources[flight.fromNode]) continue;
+      const path = this.buildFlightPath(flight.fromNode, flight.toNode, false);
+      flight.lut = this.lutCache.getForPath(path.d);
+    }
     this.emitSnapshot(this.nowFn());
   }
 
@@ -1317,6 +1323,31 @@ export class RouteFlightEngine {
   // -------------------------------------------------------------------------
   // Telemetry Event Ingestion (`@zenshi/ai` / Desktop Event Stream)
   // -------------------------------------------------------------------------
+
+  /** Restore streaming state when a graph opens without replaying the original takeoff. */
+  restoreRequest(payload: RouteDispatchPayload & { readonly targetNode?: string }, nowMs = this.nowFn()): void {
+    const req = this.ensureRequest(payload.reqId, payload.sourceId ?? payload.sessionId, nowMs);
+    const target = payload.targetNode;
+    if (!target || !this.layout.endpoints[target]) return;
+    req.targetEndpointId = target;
+    if (!this.reducedMotion) {
+      const pt = this.getNodeAnchor(target);
+      this.heldPackets.set(payload.reqId, {
+        reqId: payload.reqId, endpointId: target, x: pt.x - EDGE_INSET_MAX_PX, y: pt.y,
+        kind: "request", startedAt: nowMs,
+      });
+      this.syncLoops(nowMs);
+      this.emitSnapshot(nowMs);
+    }
+  }
+
+  cancelRequest(reqId: string, nowMs = this.nowFn()): void {
+    this.requests.delete(reqId);
+    this.heldPackets.delete(reqId);
+    this.removeRequestFlights(reqId);
+    this.syncLoops(nowMs);
+    this.emitSnapshot(nowMs);
+  }
 
   onDispatch(payload: RouteDispatchPayload, nowMs = this.nowFn()): void {
     const sourceId = this.resolveSourceId(payload.sourceId ?? payload.sessionId);

@@ -23,6 +23,15 @@ function resolveTurnErrorCopy(
   notice: TurnErrorNotice,
   isZh: boolean,
 ): ResolvedTurnErrorCopy {
+  if (notice.code === "MCP_REPEATED_FAILURE") {
+    return {
+      headline: isZh ? "MCP 工具连续返回相同错误，已暂停" : "Paused after repeated MCP tool errors",
+      hint: isZh
+        ? "请查看上次工具调用的错误，解决后再继续。"
+        : "Check the last tool result and correct the problem before continuing.",
+      iconKind: "warning",
+    };
+  }
   const cat: TurnErrorCategory = notice.category;
   switch (cat) {
     case "max_turns":

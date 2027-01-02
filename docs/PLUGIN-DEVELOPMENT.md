@@ -123,6 +123,32 @@ All registrations created on `ctx` are automatically tracked in the plugin's `Ef
 - `ctx.ui.draft.watch(listener)` observes the first sync, subsequent version or selection changes, and successful host draft edits and undo. It does not replay on subscription or stream keystrokes. Repeating the same snapshot does not notify again. Older versions and conflicting text at the same version are ignored. Dispose the subscription to stop listening.
 - For asynchronous edits, return `expectedSessionId: draft.sessionId` and `expectedVersion: draft.version` with the edit directive. `ctx.session.getInfo()` and `ctx.session.getMessages()` read only the current session. A supplied ID must match `getInfo()`'s `id`, otherwise the results are `undefined` and `[]`, respectively.
 
+#### Declarative sidebar actions
+
+Use `ctx.ui.registerSlot` with `sidebar.navigation` (primary destinations), `sidebar.footer` (above Settings), `sidebar.project.actions` (project menu), or `sidebar.session.actions` (conversation menu). Give every slot a distinct ID. The host renders plain labels, tooltips, and built-in icons such as `book`, `search`, `terminal`, or `sparkles`. Unknown icons use a plug. Entries sort by ascending `order` (falling back to `priority`, then zero). Users can collapse each group, hide or restore entries, and change their order locally.
+
+```ts
+const ui = ctx.ui;
+if (!ui) return;
+ui.registerComposerAction({
+  id: "inspect", label: "Inspect", placement: "sidebar",
+  onTrigger({ sidebar }) {
+    if (!sidebar) return;
+    const notice = sidebar.slot === "sidebar.session.actions" ? sidebar.sessionId
+      : sidebar.slot === "sidebar.project.actions" ? sidebar.projectId : "Ready";
+    return { action: "noop", notice };
+  },
+});
+for (const slot of ["sidebar.navigation", "sidebar.footer", "sidebar.project.actions", "sidebar.session.actions"] as const) {
+  ui.registerSlot({ id: `inspect-${slot}`, slot, kind: "button", label: "Inspect",
+    tooltip: "Inspect selection", icon: "search", order: 10, actionId: "inspect" });
+}
+```
+
+`placement: "sidebar"` keeps the action out of the composer. A slot may also reuse a regular action from the same plugin. Sidebar triggers carry an empty, unsynchronized draft with `sidebar.slot` and the qualified `sidebar.slotId`. Project and session menus include the clicked row's `projectId` and `cwd`. Session menus add `sessionId` (the bound session ID for the active chat, the desktop row ID otherwise). Use this explicit context. Sidebar actions support notices, toasts, and sandboxed panels. They do not apply draft edits or send prompts. Panels use the existing sandbox bridge and have no editor access. Sidebar entries cannot supply DOM or HTML.
+
+With no active chat, discovery uses global installs and explicitly configured absolute plugin directories. Other conversations and projects outside the active workspace use this isolated host, with no session bindings. Workspace-only registrations stay with the active chat and its matching project root. Disabling the plugin removes its entries and invalidates pending actions.
+
 ### 4. Local Discovery Precedence, Trust Gate & Hot `/reload`
 
 `discoverLocalPlugins()` scans in deterministic priority order (higher priority wins on ID collision):

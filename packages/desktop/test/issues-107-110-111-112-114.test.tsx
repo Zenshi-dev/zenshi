@@ -331,7 +331,7 @@ describe("Issue #112: shared draft snapshot, selection replacement, and version 
   });
 
   it("wires App.tsx panel bridge to shared getLatestComposerDraftSnapshot and applyComposerDraftDirective", () => {
-    expect(APP_SRC).toContain("onGetDraft={() => getLatestComposerDraftSnapshot()}");
+    expect(APP_SRC).toMatch(/!pluginPanelModal\?\.sidebar\s*\?\s*\{\s*onGetDraft:\s*getLatestComposerDraftSnapshot,\s*onApplyDraft:\s*applyPluginDraft\s*\}\s*:\s*\{\}/);
     expect(APP_SRC).toContain("const outcome = applyComposerDraftDirective(snapshot, directive);");
     expect(APP_SRC).toContain("onDraftSnapshotChange={handleDraftSnapshotChange}");
   });

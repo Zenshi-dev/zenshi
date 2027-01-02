@@ -114,6 +114,7 @@ export {
   type PluginUiDraftChangeListener,
   type PluginUiDraftFacade,
   type PluginUiFacade,
+  type PluginSidebarContext,
   type PluginUiSlotDefinition,
   type PluginUiSlotLocation,
   type PluginUiSlotSnapshot,

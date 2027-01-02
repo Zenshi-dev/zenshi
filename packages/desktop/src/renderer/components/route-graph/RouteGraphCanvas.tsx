@@ -1,4 +1,6 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { RouteActivity, routeSourceId } from "../../../shared/route-activity.js";
+import { routeSources } from "./route-sources.js";
 import {
   Activity,
   Cpu,
@@ -10,6 +12,8 @@ import {
   ShieldCheck,
 } from "lucide-react";
 import {
+  type MascotCompanionStyle,
+  type PluginMascotContract,
   type ModelEndpointConfig,
   type RouteTraceRecord,
   type RoutingGroupConfig,
@@ -21,7 +25,6 @@ import { RouteKeyRows } from "./RouteKeyRows.js";
 import { useI18n } from "../../lib/i18n.js";
 import {
   createDefaultStageLayout,
-  FAR_WING_OPACITY,
   MAX_ALOFT,
   RouteFlightEngine,
   splitCubicSCurve,
@@ -31,12 +34,7 @@ import {
   type RouteStageLayout,
   type ViewportBand,
 } from "./flight-engine.js";
-import {
-  computeWingFlapTransform,
-  ZENSHI_SPRITE_GEOMETRY,
-  ZENSHI_VIEWBOX,
-  type ZenshiPixelToken,
-} from "./zenshi-sprite.js";
+import { createRouteFlier, resolveRouteMascot, RouteMascot } from "./RouteMascot.js";
 
 export interface RouteGraphCanvasProps {
   readonly client?: ZenshiDesktopClient;
@@ -44,8 +42,11 @@ export interface RouteGraphCanvasProps {
   readonly activeGroup: RoutingGroupConfig;
   readonly endpoints: readonly ModelEndpointConfig[];
   readonly sessions?: readonly SessionSummary[];
+  readonly activeSessionId?: string | null;
   readonly initialTraces?: readonly RouteTraceRecord[];
   readonly reducedMotion?: boolean;
+  readonly mascotStyle?: MascotCompanionStyle;
+  readonly pluginMascots?: readonly PluginMascotContract[];
   readonly maskSecrets?: boolean;
   readonly compact?: boolean;
   readonly isFloatingHudOpen?: boolean;
@@ -53,12 +54,9 @@ export interface RouteGraphCanvasProps {
   readonly onSelectEndpoint?: (endpointId: string) => void;
 }
 
-interface SourceNodeDescriptor {
-  readonly id: string;
-  readonly label: string;
-  readonly subtitle: string;
-  readonly kind: "session" | "swarm" | "gateway";
-}
+const emptyActivity = new RouteActivity();
+const emptySessions: readonly SessionSummary[] = [];
+const emptyTraces: readonly RouteTraceRecord[] = [];
 
 function formatUsd(val: number | undefined): string {
   if (val === undefined || Number.isNaN(val)) return "$0.0000";
@@ -68,92 +66,6 @@ function formatUsd(val: number | undefined): string {
 
 function maskEndpointLabel(label: string, _enabled: boolean): string {
   return label;
-}
-
-interface ZenshiSpriteSvgProps {
-  readonly size?: number;
-  readonly wingNearAngleDeg: number;
-  readonly wingFarAngleDeg: number;
-  readonly wingFarOpacity?: number;
-  readonly blinking?: boolean;
-  readonly showTrail?: boolean;
-  readonly label?: string;
-  readonly wingFarRef?: React.Ref<SVGGElement>;
-  readonly wingNearRef?: React.Ref<SVGGElement>;
-}
-
-/**
- * Perched Hub SVG rendering of Zenshi (16x16 pixel mascot) using semantic `--zenshi-mascot-*`
- * variables with direct wing group refs for zero-React-rerender hover flutter.
- */
-export function ZenshiSpriteSvg({
-  size = 24,
-  wingNearAngleDeg,
-  wingFarAngleDeg,
-  wingFarOpacity = FAR_WING_OPACITY,
-  blinking = false,
-  showTrail = false,
-  label,
-  wingFarRef,
-  wingNearRef,
-}: ZenshiSpriteSvgProps): React.ReactElement {
-  const geom = ZENSHI_SPRITE_GEOMETRY;
-  const farTransform = computeWingFlapTransform(geom.wingFarPivot, wingFarAngleDeg);
-  const nearTransform = computeWingFlapTransform(geom.wingNearPivot, wingNearAngleDeg);
-  const eyes = blinking ? geom.eyesClosed : geom.eyesOpen;
-
-  return (
-    <svg
-      width={size}
-      height={size}
-      viewBox={ZENSHI_VIEWBOX}
-      shapeRendering="crispEdges"
-      role={label ? "img" : undefined}
-      aria-label={label}
-      aria-hidden={label ? undefined : true}
-      className="zenshi-sprite-svg shrink-0 overflow-visible"
-    >
-      {showTrail ? (
-        <g className="zenshi-sprite-trail" opacity={0.78}>
-          {geom.trail.map((r, i) => (
-            <rect key={`tr-${i}`} x={r.x} y={r.y} width={r.width} height={r.height} fill={r.fill} />
-          ))}
-        </g>
-      ) : null}
-
-      <g
-        ref={wingFarRef}
-        className="zenshi-sprite-wing-far"
-        opacity={wingFarOpacity}
-        transform={farTransform}
-      >
-        {geom.wingFar.map((r, i) => (
-          <rect key={`wf-${i}`} x={r.x} y={r.y} width={r.width} height={r.height} fill={r.fill} />
-        ))}
-      </g>
-
-      <g className="zenshi-sprite-body">
-        {geom.body.map((r, i) => (
-          <rect key={`bd-${i}`} x={r.x} y={r.y} width={r.width} height={r.height} fill={r.fill} />
-        ))}
-        {geom.antenna.map((r, i) => (
-          <rect key={`an-${i}`} x={r.x} y={r.y} width={r.width} height={r.height} fill={r.fill} />
-        ))}
-      </g>
-
-      <g className="zenshi-sprite-eyes">
-        {eyes.map((r, i) => (
-          <rect key={`ey-${i}`} x={r.x} y={r.y} width={r.width} height={r.height} fill={r.fill} />
-        ))}
-      </g>
-
-      <g ref={wingNearRef} className="zenshi-sprite-wing-near" transform={nearTransform}>
-        {geom.wingNear.map((r, i) => (
-          <rect key={`wn-${i}`} x={r.x} y={r.y} width={r.width} height={r.height} fill={r.fill} />
-        ))}
-      </g>
-    </svg>
-  );
 }
 
 interface ResolvedRoutePalette {
@@ -166,7 +78,6 @@ interface ResolvedRoutePalette {
   readonly borderStrong: string;
   readonly card: string;
   readonly fontMono: string;
-  readonly mascot: Readonly<Record<ZenshiPixelToken, string>>;
 }
 
 function readRoutePaletteFromDom(): ResolvedRoutePalette {
@@ -181,14 +92,6 @@ function readRoutePaletteFromDom(): ResolvedRoutePalette {
       borderStrong: "#CBD5E1",
       card: "#FFFFFF",
       fontMono: "monospace",
-      mascot: {
-        H: "#7DD3FC",
-        C: "#1E293B",
-        D: "#0F172A",
-        E: "#F8FAFC",
-        S: "#38BDF8",
-        W: "#334155",
-      },
     };
   }
   const cs = window.getComputedStyle(document.documentElement);
@@ -206,14 +109,6 @@ function readRoutePaletteFromDom(): ResolvedRoutePalette {
     borderStrong: pick("--zenshi-border-strong", "#CBD5E1"),
     card: pick("--zenshi-card", "#FFFFFF"),
     fontMono: pick("--zenshi-font-mono", "ui-monospace, SFMono-Regular, Consolas, monospace"),
-    mascot: {
-      H: pick("--zenshi-mascot-highlight", "#7DD3FC"),
-      C: pick("--zenshi-mascot-body", "#1E293B"),
-      D: pick("--zenshi-mascot-shade", "#0F172A"),
-      E: pick("--zenshi-mascot-eye", "#F8FAFC"),
-      S: pick("--zenshi-mascot-glow", "#38BDF8"),
-      W: pick("--zenshi-mascot-wing", "#334155"),
-    },
   };
 }
 
@@ -260,14 +155,21 @@ interface HudTelemetrySummary {
  *   articulated pixel-crisp Zenshi fliers, landing pulse rings, held dots, and floating savings pills
  *   with ZERO React VDOM re-renders, ZERO SVG `<use>` shadow DOM, and ZERO `querySelector` calls per frame!
  */
-export const RouteGraphCanvas = React.memo(function RouteGraphCanvas({
+export const RouteGraphCanvas = React.memo(function RouteGraphCanvas(props: RouteGraphCanvasProps) {
+  return <RouteStage key={props.activeGroup.id} {...props} />;
+});
+
+const RouteStage = React.memo(function RouteStage({
   client,
   routing,
   activeGroup,
   endpoints,
-  sessions = [],
-  initialTraces = [],
+  sessions = emptySessions,
+  activeSessionId = null,
+  initialTraces = emptyTraces,
   reducedMotion = false,
+  mascotStyle = "obsidian",
+  pluginMascots,
   maskSecrets = false,
   compact = false,
   isFloatingHudOpen = false,
@@ -283,13 +185,15 @@ export const RouteGraphCanvas = React.memo(function RouteGraphCanvas({
   const skyCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const hubRef = useRef<HTMLDivElement | null>(null);
   const hubBobRef = useRef<HTMLDivElement | null>(null);
-  const hubWingFarRef = useRef<SVGGElement | null>(null);
-  const hubWingNearRef = useRef<SVGGElement | null>(null);
+  const pluginImageRef = useRef<HTMLImageElement | null>(null);
+  const flierRef = useRef<ReturnType<typeof createRouteFlier>>(null);
   const endpointScrollRef = useRef<HTMLDivElement | null>(null);
+  const sourceScrollRef = useRef<HTMLDivElement | null>(null);
   const sourceNodeRefs = useRef(new Map<string, HTMLDivElement>());
   const endpointNodeRefs = useRef(new Map<string, HTMLButtonElement>());
   const endpointBadgeRefs = useRef(new Map<string, HTMLSpanElement>());
-  const paletteRef = useRef<ResolvedRoutePalette>(readRoutePaletteFromDom());
+  const [initialPalette] = useState(readRoutePaletteFromDom);
+  const paletteRef = useRef(initialPalette);
   const layoutRef = useRef<RouteStageLayout | null>(null);
 
   const [systemReducedMotion, setSystemReducedMotion] = useState<boolean>(() => {
@@ -300,6 +204,9 @@ export const RouteGraphCanvas = React.memo(function RouteGraphCanvas({
   });
 
   const effectiveReducedMotion = reducedMotion || systemReducedMotion;
+  const selectedPlugins = mascotStyle.startsWith("plugin:") ? pluginMascots : undefined;
+  const art = useMemo(() => resolveRouteMascot(mascotStyle, selectedPlugins, effectiveReducedMotion),
+    [mascotStyle, selectedPlugins, effectiveReducedMotion]);
 
   const groupEndpoints = useMemo(() => {
     const idSet = new Set(activeGroup.endpointIds);
@@ -307,27 +214,15 @@ export const RouteGraphCanvas = React.memo(function RouteGraphCanvas({
     return matched.length > 0 ? matched : endpoints;
   }, [activeGroup.endpointIds, endpoints]);
 
-  const sourceNodes = useMemo<readonly SourceNodeDescriptor[]>(() => {
-    const isZhLocale = locale.startsWith("zh");
-    const list: SourceNodeDescriptor[] = [];
-    for (const s of sessions.slice(0, 3)) {
-      list.push({
-        id: s.id,
-        label: s.title.length > 22 ? `${s.title.slice(0, 21)}…` : s.title,
-        subtitle: isZhLocale ? "工作台会话" : "Workbench Session",
-        kind: "session",
-      });
-    }
-    if (list.length === 0) {
-      list.push({
-        id: "sess-preview-1",
-        label: isZhLocale ? "新对话" : "New Conversation",
-        subtitle: isZhLocale ? "当前工作台" : "Active Workbench",
-        kind: "session",
-      });
-    }
-    return list;
-  }, [sessions, locale]);
+  const store = client?.routeActivity ?? emptyActivity;
+  const live = useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot);
+  const activity = useMemo(() => client?.routeActivity ? live : {
+    requests: initialTraces.filter((trace) => trace.status === "inflight" && !trace.reqId.startsWith("sim-")),
+    queuedSessionIds: [],
+  }, [client, live, initialTraces]);
+  const sourceNodes = useMemo(() => routeSources(activity, sessions, activeSessionId, activeGroup.id, isZh),
+    [activity, sessions, activeSessionId, activeGroup.id, isZh]);
+  const trackedRequests = useRef(new Set<string>());
 
   const initialLayout = useMemo(
     () =>
@@ -342,7 +237,8 @@ export const RouteGraphCanvas = React.memo(function RouteGraphCanvas({
     layoutRef.current = initialLayout;
   }
 
-  const [traces, setTraces] = useState<readonly RouteTraceRecord[]>(initialTraces);
+  const [traces, setTraces] = useState<readonly RouteTraceRecord[]>(() => initialTraces.filter((trace) =>
+    trace.groupId === activeGroup.id && (trace.status !== "inflight" || activity.requests.some((r) => r.reqId === trace.reqId))));
   const [pinnedReqId, setPinnedReqId] = useState<string | null>(null);
   const [showTraceDrawer, setShowTraceDrawer] = useState(!compact);
 
@@ -449,7 +345,6 @@ export const RouteGraphCanvas = React.memo(function RouteGraphCanvas({
     ctx.clearRect(0, 0, layout.width, layout.height);
 
     const pal = paletteRef.current;
-    const geom = ZENSHI_SPRITE_GEOMETRY;
     const nowPerf = typeof performance !== "undefined" ? performance.now() : Date.now();
     // Smooth 60/120fps continuous sub-pixel dash motion (zero 15Hz step judder!)
     const smoothDashOffset = -(((nowPerf % 700) / 700) * 8);
@@ -522,11 +417,8 @@ export const RouteGraphCanvas = React.memo(function RouteGraphCanvas({
       ctx.restore();
     }
 
-    // 4. Articulated pixel-crisp Zenshi flights
-    const spritePx = 22;
-    const half = spritePx * 0.5;
-    const cellScale = spritePx / 16;
-
+    // 4. Keep packet indicators and batch counts independent of the companion.
+    const drawFlier = flierRef.current;
     for (const fl of snap.flights) {
       const tx = fl.x + fl.releaseOffsetX;
       const ty = fl.y + fl.releaseOffsetY;
@@ -550,62 +442,15 @@ export const RouteGraphCanvas = React.memo(function RouteGraphCanvas({
         ctx.stroke();
       }
 
-      // Pose transform (hover above packet dot, horizontal facing, banking angle)
-      ctx.save();
-      ctx.translate(0, -15);
-      ctx.scale(fl.facing * fl.scale, fl.scale);
-      ctx.rotate((fl.bankAngleDeg * Math.PI) / 180);
-      ctx.translate(-half, -half);
-      ctx.scale(cellScale, cellScale);
-
-      if (fl.showTrail) {
+      if (drawFlier) {
         ctx.save();
-        ctx.globalAlpha = fl.opacity * 0.75;
-        for (const r of geom.trail) {
-          ctx.fillStyle = pal.mascot[r.token];
-          ctx.fillRect(r.x, r.y, r.width, r.height);
-        }
+        ctx.translate(0, -15);
+        ctx.scale(fl.facing * fl.scale, fl.scale);
+        ctx.rotate((fl.bankAngleDeg * Math.PI) / 180);
+        ctx.imageSmoothingEnabled = false;
+        drawFlier(ctx, fl.wingNearAngleDeg, nowPerf);
         ctx.restore();
       }
-
-      // Far wing rotated around shoulder pivot
-      ctx.save();
-      ctx.globalAlpha = fl.opacity * fl.wingFarOpacity;
-      ctx.translate(geom.wingFarPivot.x, geom.wingFarPivot.y);
-      ctx.rotate((fl.wingFarAngleDeg * Math.PI) / 180);
-      ctx.translate(-geom.wingFarPivot.x, -geom.wingFarPivot.y);
-      for (const r of geom.wingFar) {
-        ctx.fillStyle = pal.mascot[r.token];
-        ctx.fillRect(r.x, r.y, r.width, r.height);
-      }
-      ctx.restore();
-
-      // Body + Antenna + Eyes
-      for (const r of geom.body) {
-        ctx.fillStyle = pal.mascot[r.token];
-        ctx.fillRect(r.x, r.y, r.width, r.height);
-      }
-      for (const r of geom.antenna) {
-        ctx.fillStyle = pal.mascot[r.token];
-        ctx.fillRect(r.x, r.y, r.width, r.height);
-      }
-      for (const r of geom.eyesOpen) {
-        ctx.fillStyle = pal.mascot[r.token];
-        ctx.fillRect(r.x, r.y, r.width, r.height);
-      }
-
-      // Near wing rotated around shoulder pivot
-      ctx.save();
-      ctx.translate(geom.wingNearPivot.x, geom.wingNearPivot.y);
-      ctx.rotate((fl.wingNearAngleDeg * Math.PI) / 180);
-      ctx.translate(-geom.wingNearPivot.x, -geom.wingNearPivot.y);
-      for (const r of geom.wingNear) {
-        ctx.fillStyle = pal.mascot[r.token];
-        ctx.fillRect(r.x, r.y, r.width, r.height);
-      }
-      ctx.restore();
-
-      ctx.restore(); // end pose
 
       if (fl.batchMultiplier > 1) {
         ctx.save();
@@ -641,24 +486,30 @@ export const RouteGraphCanvas = React.memo(function RouteGraphCanvas({
     }
   }, []);
 
-  // Watch theme attribute mutations once (zero per-frame getComputedStyle)
+  // Source/endpoint updates already redraw in measureStage. Keep them out of the sprite cache.
+  const redrawWiresRef = useRef(rebuildWireCacheAndDrawStatic);
   useEffect(() => {
-    paletteRef.current = readRoutePaletteFromDom();
-    rebuildWireCacheAndDrawStatic();
-    if (typeof MutationObserver === "undefined" || typeof document === "undefined") return;
-    const mo = new MutationObserver(() => {
+    redrawWiresRef.current = rebuildWireCacheAndDrawStatic;
+  }, [rebuildWireCacheAndDrawStatic]);
+
+  useEffect(() => {
+    if (typeof document === "undefined") return;
+    const refresh = () => {
       paletteRef.current = readRoutePaletteFromDom();
-      rebuildWireCacheAndDrawStatic();
-      if (engineRef.current) {
-        paintSkyFrame(engineRef.current.getSnapshot());
-      }
-    });
+      flierRef.current = effectiveReducedMotion || art.kind === "off" ? null
+        : createRouteFlier(art, window.getComputedStyle(document.documentElement), pluginImageRef);
+      redrawWiresRef.current();
+      if (engineRef.current) paintSkyFrame(engineRef.current.getSnapshot());
+    };
+    refresh();
+    if (typeof MutationObserver === "undefined") return;
+    const mo = new MutationObserver(refresh);
     mo.observe(document.documentElement, {
       attributes: true,
       attributeFilter: ["class", "data-theme", "data-palette", "style"],
     });
     return () => mo.disconnect();
-  }, [rebuildWireCacheAndDrawStatic, paintSkyFrame]);
+  }, [art, effectiveReducedMotion, paintSkyFrame]);
 
   useEffect(() => {
     if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
@@ -677,7 +528,6 @@ export const RouteGraphCanvas = React.memo(function RouteGraphCanvas({
   // Subscribe to flight engine: 100% imperative Canvas2D + CSS transform updates (0 React re-renders per frame!)
   useEffect(() => {
     const engine = engineRef.current!;
-    const geom = ZENSHI_SPRITE_GEOMETRY;
     const shookIds = new Set<string>();
     const highlightedIds = new Set<string>();
 
@@ -697,7 +547,7 @@ export const RouteGraphCanvas = React.memo(function RouteGraphCanvas({
       // 1. Paint entire dynamic flight & flow stage onto GPU Canvas2D
       paintSkyFrame(next);
 
-      // 2. Imperative GPU transforms on Hub card & perched mascot wings
+      // 2. Imperative GPU transforms on the hub and perched companion
       if (hubRef.current) {
         const s = next.hubMascot.pulseScale;
         hubRef.current.style.transform =
@@ -709,20 +559,9 @@ export const RouteGraphCanvas = React.memo(function RouteGraphCanvas({
       }
       if (hubBobRef.current) {
         const dy = next.hubMascot.bobOffsetY;
+        const tilt = next.hubMascot.wingNearAngleDeg * 0.12;
         hubBobRef.current.style.transform =
-          Math.abs(dy) > 0.02 ? `translate3d(0, ${dy.toFixed(2)}px, 0)` : "";
-      }
-      if (hubWingFarRef.current) {
-        hubWingFarRef.current.setAttribute(
-          "transform",
-          computeWingFlapTransform(geom.wingFarPivot, next.hubMascot.wingFarAngleDeg),
-        );
-      }
-      if (hubWingNearRef.current) {
-        hubWingNearRef.current.setAttribute(
-          "transform",
-          computeWingFlapTransform(geom.wingNearPivot, next.hubMascot.wingNearAngleDeg),
-        );
+          Math.abs(dy) > 0.02 || tilt ? `translate3d(0, ${dy.toFixed(2)}px, 0) rotate(${tilt.toFixed(2)}deg)` : "";
       }
 
       // 3. Imperative endpoint card shake + 429 badge + node border highlights
@@ -857,10 +696,12 @@ export const RouteGraphCanvas = React.memo(function RouteGraphCanvas({
     const hubTopY = hubCenter.y - hubH / 2;
 
     const measuredSources: Record<string, Point2D> = {};
+    const sourceBand = sourceScrollRef.current?.getBoundingClientRect();
     for (const src of sourceNodes) {
       const el = sourceNodeRefs.current.get(src.id);
       if (el) {
         const r = el.getBoundingClientRect();
+        if (sourceBand && (r.bottom <= sourceBand.top || r.top >= sourceBand.bottom)) continue;
         measuredSources[src.id] = {
           x: r.right - stageRect.left,
           y: r.top - stageRect.top + r.height / 2,
@@ -933,12 +774,15 @@ export const RouteGraphCanvas = React.memo(function RouteGraphCanvas({
     if (!client) return;
     const engine = engineRef.current!;
 
+    const tracked = trackedRequests.current;
     const unsubDispatch = client.on("route:dispatch", (payload) => {
-      engine.onDispatch(payload);
+      if (payload.groupId !== activeGroup.id) return;
+      tracked.add(payload.reqId);
+      engine.onDispatch({ ...payload, sourceId: routeSourceId(payload) });
       setTraces((prev) => {
         const entry: RouteTraceRecord = {
           reqId: payload.reqId,
-          sourceId: payload.sourceId ?? payload.sessionId ?? "sess-preview-1",
+          sourceId: routeSourceId(payload),
           groupId: payload.groupId,
           strategy: payload.strategy,
           status: "inflight",
@@ -950,6 +794,7 @@ export const RouteGraphCanvas = React.memo(function RouteGraphCanvas({
     });
 
     const unsubHop = client.on("route:hop", (payload) => {
+      if (!tracked.has(payload.reqId)) return;
       engine.onHop(payload);
       setTraces((prev) =>
         prev.map((tr) =>
@@ -961,6 +806,7 @@ export const RouteGraphCanvas = React.memo(function RouteGraphCanvas({
     });
 
     const unsubFailover = client.on("route:failover", (payload) => {
+      if (!tracked.has(payload.reqId)) return;
       engine.onFailover(payload);
       setTraces((prev) =>
         prev.map((tr) =>
@@ -977,6 +823,7 @@ export const RouteGraphCanvas = React.memo(function RouteGraphCanvas({
     });
 
     const unsubComplete = client.on("route:complete", (payload) => {
+      if (!tracked.delete(payload.reqId)) return;
       engine.onComplete(payload);
       setTraces((prev) =>
         prev.map((tr) =>
@@ -996,6 +843,7 @@ export const RouteGraphCanvas = React.memo(function RouteGraphCanvas({
     });
 
     const unsubError = client.on("route:error", (payload) => {
+      if (!tracked.delete(payload.reqId)) return;
       engine.onError(payload);
       setTraces((prev) =>
         prev.map((tr) =>
@@ -1013,14 +861,34 @@ export const RouteGraphCanvas = React.memo(function RouteGraphCanvas({
       unsubComplete();
       unsubError();
     };
-  }, [client]);
+  }, [client, activeGroup.id]);
+
+  useEffect(() => {
+    const engine = engineRef.current!;
+    const tracked = trackedRequests.current;
+    const current = new Set<string>();
+    for (const request of (client?.routeActivity?.getSnapshot() ?? activity).requests) {
+      if (request.groupId !== activeGroup.id) continue;
+      current.add(request.reqId);
+      if (!tracked.has(request.reqId)) {
+        tracked.add(request.reqId);
+        engine.restoreRequest({ ...request, sourceId: routeSourceId(request) });
+      }
+    }
+    for (const id of tracked) {
+      if (current.has(id) || id.startsWith("sim-")) continue;
+      tracked.delete(id);
+      engine.cancelRequest(id);
+      setTraces((prev) => prev.filter((tr) => tr.reqId !== id));
+    }
+  }, [activity, activeGroup.id, client]);
 
   const pinnedTrace = useMemo(
     () => traces.find((tr) => tr.reqId === pinnedReqId) ?? null,
     [traces, pinnedReqId],
   );
 
-  const onEndpointListScroll = (): void => {
+  const onNodeListScroll = (): void => {
     engineRef.current?.notifyScroll();
     measureStage();
   };
@@ -1092,19 +960,27 @@ export const RouteGraphCanvas = React.memo(function RouteGraphCanvas({
           aria-hidden="true"
         />
 
-        {/* LEFT COLUMN: Active Clients / Sessions / Loopback Gateway */}
-        <div className="relative z-[1] flex min-w-0 flex-col gap-3">
+        {/* LEFT COLUMN: Request sources */}
+        <div
+          ref={sourceScrollRef}
+          data-testid="route-sources"
+          onScroll={onNodeListScroll}
+          className={`relative z-[1] flex min-h-0 min-w-0 flex-col gap-3 overflow-y-auto overscroll-contain pr-1 ${compact ? "max-h-full" : "max-h-[300px]"}`}
+        >
           <div className="text-[11px] font-medium uppercase tracking-wider text-[var(--zenshi-muted)]">
             {t("route.sources")}
           </div>
+          {!sourceNodes.length && <span className="text-xs text-zenshi-muted">{t("route.readyIdle")}</span>}
           {sourceNodes.map((src, index) => (
             <div
               key={src.id}
+              data-state={src.state}
+              title={`${src.label} · ${src.subtitle}`}
               ref={(el) => {
                 if (el) sourceNodeRefs.current.set(src.id, el);
                 else sourceNodeRefs.current.delete(src.id);
               }}
-              className="rounded-md border border-[var(--zenshi-border-strong)] bg-[var(--zenshi-card)] px-3 py-2 transition-colors duration-150"
+              className="shrink-0 rounded-md border border-[var(--zenshi-border-strong)] bg-[var(--zenshi-card)] px-3 py-2 transition-colors duration-150"
             >
               <div className="flex items-center gap-1.5">
                 {sourceNodes.length > 1 ? (
@@ -1125,30 +1001,22 @@ export const RouteGraphCanvas = React.memo(function RouteGraphCanvas({
           ))}
         </div>
 
-        {/* CENTER COLUMN: Smart Router Hub + Perched 16x16 Pixel Mascot Zenshi */}
+        {/* CENTER COLUMN: Smart Router Hub */}
         <div className="relative z-[1] flex min-w-0 flex-col items-center justify-center">
           <div
             ref={hubRef}
-            onMouseEnter={() => engineRef.current?.triggerHubHover()}
+            onMouseEnter={art.kind === "off" || effectiveReducedMotion ? undefined : () => engineRef.current?.triggerHubHover()}
             style={{ willChange: "transform" }}
             className="relative flex w-full min-w-0 max-w-[192px] flex-col items-center rounded-lg border border-[var(--zenshi-border-strong)] bg-[var(--zenshi-card)] px-3 py-3 text-center transition-colors duration-150"
           >
             <div
-              ref={hubBobRef}
-              className="mb-1.5 flex items-center justify-center"
-              style={{ willChange: "transform" }}
+              key={art.kind}
+              ref={art.kind === "off" ? undefined : hubBobRef}
+              aria-hidden="true"
+              data-route-mascot={art.kind}
+              className="mb-1.5 flex h-7 items-center justify-center"
             >
-              <ZenshiSpriteSvg
-                size={28}
-                wingNearAngleDeg={0}
-                wingFarAngleDeg={0}
-                wingFarOpacity={FAR_WING_OPACITY}
-                blinking={hud.blinking}
-                showTrail={false}
-                label="Zenshi smart router mascot"
-                wingFarRef={hubWingFarRef}
-                wingNearRef={hubWingNearRef}
-              />
+              <RouteMascot art={art} blinking={!effectiveReducedMotion && hud.blinking} imageRef={pluginImageRef} />
             </div>
 
             <div className="text-[12px] font-semibold text-[var(--zenshi-fg)]">
@@ -1172,7 +1040,7 @@ export const RouteGraphCanvas = React.memo(function RouteGraphCanvas({
         {/* RIGHT COLUMN: Model / Account Endpoint Cards */}
         <div
           ref={endpointScrollRef}
-          onScroll={onEndpointListScroll}
+          onScroll={onNodeListScroll}
           className={`relative z-[1] flex min-h-0 min-w-0 flex-col gap-2 overflow-y-auto overscroll-contain pr-1 ${compact ? "max-h-full" : "max-h-[300px]"}`}
         >
           <div className="flex items-center justify-between gap-3 text-[11px] font-medium uppercase tracking-wider text-[var(--zenshi-muted)]">

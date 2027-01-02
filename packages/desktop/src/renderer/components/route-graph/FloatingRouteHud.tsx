@@ -10,17 +10,18 @@ import type {
 import type { ZenshiDesktopClient } from "../../lib/client.js";
 import { useI18n } from "../../lib/i18n.js";
 import { changeHud, fitHud, type HudBounds } from "./hud-bounds.js";
-import { RouteGraphCanvas } from "./RouteGraphCanvas.js";
+import { RouteGraphCanvas, type RouteGraphCanvasProps } from "./RouteGraphCanvas.js";
 
 const STORAGE_POS_KEY = "zenshi.floatingRouteHud.pos.v1";
 
-export interface FloatingRouteHudProps {
+export interface FloatingRouteHudProps extends Pick<RouteGraphCanvasProps, "mascotStyle" | "pluginMascots"> {
   readonly open: boolean;
   readonly client?: ZenshiDesktopClient;
   readonly routing: RoutingPoolConfig;
   readonly activeGroup: RoutingGroupConfig;
   readonly endpoints: readonly ModelEndpointConfig[];
   readonly sessions?: readonly SessionSummary[];
+  readonly activeSessionId?: string | null;
   readonly initialTraces?: readonly RouteTraceRecord[];
   readonly reducedMotion?: boolean;
   readonly maskSecrets?: boolean;

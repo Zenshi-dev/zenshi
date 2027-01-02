@@ -4610,6 +4610,7 @@ export function App({ client: injectedClient }: AppProps = {}) {
                 slashCommands={slashCommands}
                 contextCandidates={contextCandidates}
                 endpoints={settings.routing.endpoints}
+                providerOrder={settings.routing.providerOrder}
                 routingGroups={eligibleGroups(settings.routing.groups, settings.routing.endpoints, "main")}
                 activeGroupId={activeGroupId}
                 reasoningEffort={activeSession?.summary.reasoningEffort ?? idleReasoningEffort}

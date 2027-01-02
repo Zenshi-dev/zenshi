@@ -723,7 +723,14 @@ export async function* executeWithFailover(
     return;
   }
 
-  const candidates = planned.filter(hasModelAccess);
+  const paused = (): StreamEvent => {
+    const code = "ROUTING_PAUSED";
+    const message = `Routing is paused for "${groupId}". Resume the provider or API keys in Settings > Models > Providers.`;
+    telemetry.emit("route:error", { reqId, code, error: message, timestamp: pool.now() });
+    // The local gateway otherwise reports an upstream 502, inviting automatic retries.
+    return { type: "error", error: { code, message, statusCode: 422, retryable: false } };
+  };
+  const candidates = planned.filter((ep) => hasModelAccess(ep, dispatchTime) && pool.isRoutable(ep.id, dispatchTime));
   // Direct callers may supply a candidate list without a SmartRouter plan.
   // Constrain the shared list used for admission, compaction and retry rounds.
   const distinctAttempts = pool.findGroupByReference(groupId)?.enableFailover === false
@@ -753,9 +760,15 @@ export async function* executeWithFailover(
       : undefined;
 
   if (candidates.length === 0) {
-    const members = planned.length ? planned : pool.resolveGroupEndpoints(groupId, new Set(), { request, unranked: true })
+    const direct = strategy === "direct" ? pool.getEndpoint(groupId.replace(/^model\//, "")) : undefined;
+    const members = (planned.length ? planned.map((ep) => pool.getEndpoint(ep.id) ?? ep) : direct ? [direct]
+      : pool.resolveGroupEndpoints(groupId, new Set(), { request, unranked: true, now: dispatchTime }))
       .filter((ep) => ep.enabled !== false);
-    const blocked = members.length > 0 && members.every((ep) => !hasModelAccess(ep));
+    const blocked = members.length > 0 && members.every((ep) => !hasModelAccess(ep, dispatchTime));
+    if (blocked && members.some((ep) => pool.getHealth(ep.id, dispatchTime)?.status === "paused")) {
+      yield paused();
+      return;
+    }
     const message = blocked ? noEligibleKeyMessage(resolveWireModel(members[0]!))
       : `No available endpoints for route "${groupId}"`;
     telemetry.emit("route:error", { reqId, error: message, timestamp: pool.now() });
@@ -766,7 +779,21 @@ export async function* executeWithFailover(
     return;
   }
 
-  const orderedCandidates = candidates.slice(0, distinctAttempts);
+  // Count only admitted endpoints against the group's limit. A pause while queued
+  // can change the next selection without consuming an attempt or a retry.
+  const admitted = new Set<string>();
+  let candidate = candidates[0]!;
+  const nextCandidate = (retry = false): ModelEndpoint | undefined => {
+    const start = candidates.indexOf(candidate) + 1;
+    const end = retry ? start + candidates.length : candidates.length;
+    const now = pool.now();
+    for (let i = start; i < end; i++) {
+      const next = candidates[i % candidates.length]!;
+      if (admitted.has(next.id) ? !retry : admitted.size >= distinctAttempts) continue;
+      if (pool.isRoutable(next.id, now)) return next;
+    }
+    return undefined;
+  };
   let transientRetriesUsed = 0;
   let rateRetriesUsed = 0;
   let pluginForcedRetriesUsed = 0;
@@ -842,17 +869,33 @@ export async function* executeWithFailover(
   };
 
   for (let attemptIdx = 0; ; attemptIdx += 1) {
-    const endpoint = orderedCandidates[attemptIdx % orderedCandidates.length]!;
-    let triedKeys = triedKeysByEndpoint.get(endpoint.id);
+    let triedKeys = triedKeysByEndpoint.get(candidate.id);
     if (!triedKeys) {
       triedKeys = new Set<string>();
-      triedKeysByEndpoint.set(endpoint.id, triedKeys);
+      triedKeysByEndpoint.set(candidate.id, triedKeys);
     }
-    const dispatch = await pool.acquireDispatch(endpoint.id, callerSignal, triedKeys, compatRetryKey);
+    const pinned = compatRetryKey;
     compatRetryKey = undefined;
+    const dispatch = await pool.acquireDispatch(candidate.id, callerSignal, triedKeys, pinned);
     if (!dispatch || callerSignal?.aborted) {
       dispatch?.release();
-      if (!callerSignal?.aborted && attemptIdx + 1 < orderedCandidates.length) continue;
+      if (!callerSignal?.aborted) {
+        if (pinned && pool.hasHealthyUntriedKey(candidate.id, triedKeys)) {
+          attemptIdx -= 1;
+          continue;
+        }
+        const unavailable = !pool.isRoutable(candidate.id);
+        const next = nextCandidate(unavailable && admitted.has(candidate.id));
+        if (next) {
+          candidate = next;
+          attemptIdx -= 1;
+          continue;
+        }
+        if (unavailable && pool.getHealth(candidate.id)?.status === "paused") {
+          yield paused();
+          return;
+        }
+      }
       const error = callerSignal?.aborted ? classifyThrownFailure(callerSignal.reason, callerSignal) : lastError;
       telemetry.emit("route:error", { reqId, error: error.message, timestamp: pool.now() });
       yield { type: "error", error };
@@ -860,7 +903,8 @@ export async function* executeWithFailover(
     }
     // Admission can wait much longer than TTFT. Start billing and watchdogs only after it succeeds.
     const attemptStart = pool.now();
-    const { apiKey: acquiredApiKey, entry } = dispatch;
+    const { endpoint, apiKey: acquiredApiKey, entry } = dispatch;
+    admitted.add(endpoint.id);
     if (acquiredApiKey) triedKeys.add(acquiredApiKey);
     const endpointWithKey: ModelEndpoint = {
       ...endpoint,
@@ -1440,13 +1484,10 @@ export async function* executeWithFailover(
         continue;
       }
 
-      const hasUnusedDistinctCandidate = attemptIdx + 1 < orderedCandidates.length;
-      if (
-        !hasCommittedOutput &&
-        (attemptError.retryable || isCompatFallbackFailure(attemptError)) &&
-        hasUnusedDistinctCandidate
-      ) {
-        const nextEndpoint = orderedCandidates[attemptIdx + 1]!;
+      const nextEndpoint = !hasCommittedOutput && (attemptError.retryable || isCompatFallbackFailure(attemptError))
+        ? nextCandidate() : undefined;
+      if (nextEndpoint) {
+        candidate = nextEndpoint;
         const failoverTime = pool.now();
         telemetry.emit("route:failover", {
           reqId,
@@ -1597,11 +1638,21 @@ export async function* executeWithFailover(
           } else {
             transientRetriesUsed += 1;
           }
-          const nextEndpoint = orderedCandidates[(attemptIdx + 1) % orderedCandidates.length]!;
+          const retryTarget = nextCandidate(true);
+          if (!retryTarget) {
+            if (candidates.some((ep) => pool.getHealth(ep.id)?.status === "paused")) {
+              yield paused();
+            } else {
+              telemetry.emit("route:error", { reqId, error: attemptError.message, timestamp: pool.now() });
+              yield { type: "error", error: attemptError };
+            }
+            return;
+          }
+          candidate = retryTarget;
           const hopPayload = {
             reqId,
             fromNode: endpoint.id,
-            toNode: nextEndpoint.id,
+            toNode: retryTarget.id,
             reason: `transient_retry_${retryNumber}:${formatConciseRetryReason(attemptError)}`,
             errorCode: attemptError.code,
             attempt: retryNumber,

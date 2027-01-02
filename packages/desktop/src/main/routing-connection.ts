@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
-import { keyAllowsModel, positiveLimit, providerDefaults, resolveWireModel, type ProviderDefaults } from "../shared/provider-defaults.js";
+import { providerGroupKey } from "../shared/routing-membership.js";
+import { isRoutingPaused, keyAllowsModel, positiveLimit, providerDefaults, resolveWireModel, type ProviderDefaults } from "../shared/provider-defaults.js";
 import type {
   ModelEndpointConfig,
   ProviderConnectionSettings as Connection,
@@ -42,11 +43,16 @@ export function connectionOverrides(source: Connection, saved?: Connection): Con
   };
 }
 
-type KeyOverrides = Connection & Pick<ProviderKeyEntry, "allowedModels">;
+function pauseValue(value: number | undefined): number | undefined {
+  return value === -1 || value === 0 ? value : positiveLimit(value);
+}
+
+type KeyOverrides = Connection & Pick<ProviderKeyEntry, "allowedModels" | "pausedUntil">;
 
 /** Never widen a malformed or empty explicit list into unrestricted access. */
-export function keyOverrides(source: KeyOverrides, saved?: Connection): KeyOverrides {
-  const fields = connectionOverrides(source, saved);
+export function keyOverrides(source: KeyOverrides, saved?: KeyOverrides): KeyOverrides {
+  const pausedUntil = pauseValue(source.pausedUntil) ?? pauseValue(saved?.pausedUntil);
+  const fields = { ...connectionOverrides(source, saved), ...(pausedUntil ? { pausedUntil } : {}) };
   if (source.allowedModels === undefined) return fields;
   const models = Array.isArray(source.allowedModels) ? source.allowedModels : [];
   const allowedModels = [...new Set(models.flatMap((id) =>
@@ -76,8 +82,23 @@ export function publicConnection(source: ProviderKeyEntry): Connection {
   });
 }
 
-export function providerGroupKey(dialect: string, baseUrl: string): string {
-  return `${dialect}::${baseUrl.trim().replace(/\/+$/, "").toLowerCase()}`;
+export { providerGroupKey };
+
+/** New models and older clients can omit the field. A current explicit zero clears the saved pause. */
+export function providerPauses(
+  endpoints: readonly ModelEndpointConfig[],
+  previous: readonly ModelEndpointConfig[] = [],
+): Map<string, number> {
+  const pauses = new Map<string, number>();
+  for (const source of [endpoints, previous]) {
+    for (const ep of source) {
+      const pause = pauseValue(ep.pausedUntil);
+      if (pause === undefined) continue;
+      const group = providerGroupKey(ep.dialect, ep.baseUrl);
+      if (!pauses.has(group)) pauses.set(group, pause);
+    }
+  }
+  return pauses;
 }
 
 export function defaultsByProvider(endpoints: readonly ModelEndpointConfig[]): Map<string, ProviderDefaults> {
@@ -146,14 +167,14 @@ export function portableConnection(options: Record<string, unknown>, model: unkn
   };
 }
 
-/** Keep the compatibility pool in exactly the same order as the engine metadata. */
+/** Paused keys stay in primary order so the engine can reuse them at expiry without a reload. */
 export function engineKeyPool(ep: ModelEndpointConfig) {
   const seen = new Set<string>();
   const model = resolveWireModel(ep);
-  const active = (ep.apiKeyEntries ?? []).filter((e) => e.enabled !== false && keyAllowsModel(e, model));
+  const eligible = (ep.apiKeyEntries ?? []).filter((e) => e.enabled !== false && keyAllowsModel(e, model));
   const apiKeyEntries = [
-    ...active.filter((e) => e.isPrimary),
-    ...active.filter((e) => !e.isPrimary),
+    ...eligible.filter((e) => e.isPrimary),
+    ...eligible.filter((e) => !e.isPrimary),
   ].flatMap((entry) => {
     const key = entry.key?.trim();
     if (!key || key.includes("••••") || key.startsWith("enc:") || seen.has(key)) return [];
@@ -167,4 +188,12 @@ export function engineKeyPool(ep: ModelEndpointConfig) {
     }
   }
   return { apiKeyEntries, apiKeys: [...seen] };
+}
+
+/** Model exclusions and missing credentials have their own diagnostics. */
+export function isEndpointPaused(ep: ModelEndpointConfig, now = Date.now()): boolean {
+  if (isRoutingPaused(ep.pausedUntil, now)) return true;
+  if (!ep.apiKeyEntries?.some((entry) => isRoutingPaused(entry.pausedUntil, now))) return false;
+  const { apiKeyEntries } = engineKeyPool(ep);
+  return apiKeyEntries.length > 0 && apiKeyEntries.every((entry) => isRoutingPaused(entry.pausedUntil, now));
 }

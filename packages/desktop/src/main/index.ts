@@ -96,6 +96,7 @@ import { duplicateSessionTranscript } from "./session-transcript.js";
 import { copyConversationSwarm, locateSwarm, swarmScope } from "./swarm-snapshot.js";
 import { forkOffline, forkTarget, legacyForkSelection, type ForkResult } from "./session-fork.js";
 import { engineKeyPool } from "./routing-connection.js";
+import { isRoutingPaused } from "../shared/provider-defaults.js";
 import { classifyTurnError } from "../shared/turn-error.js";
 import { canDeleteConfirmed, deleteArchived, manageConversations } from "../shared/archive-deletion.js";
 import { enabledPluginUi, pluginDisabled } from "../shared/plugin-lifecycle.js";
@@ -252,8 +253,11 @@ function buildEngineRouterPayload(routing: RoutingPoolConfig): {
   readonly endpoints: Record<string, unknown>[];
   readonly groups: Record<string, unknown>[];
   readonly activeGroupId: string;
+  readonly hasConfiguredEndpoint: boolean;
   readonly hasLiveEndpoint: boolean;
 } {
+  const now = Date.now();
+  let hasConfiguredEndpoint = false;
   let hasLiveEndpoint = false;
   const endpoints = routing.endpoints.map((ep) => {
     const { apiKeyEntries, apiKeys: cleanPoolKeys } = engineKeyPool(ep);
@@ -262,9 +266,13 @@ function buildEngineRouterPayload(routing: RoutingPoolConfig): {
       : resolveEndpointApiKey(ep.dialect, ep.apiKey);
     const maxConcurrency = ep.modelMaxConcurrency ?? ep.providerMaxConcurrency ?? ep.maxConcurrency;
     const isLocal = ep.billing === "local" || ep.baseUrl.includes("127.0.0.1") || ep.baseUrl.includes("localhost");
-    // Let the router explain a configured pool with no access to this model.
+    // Keep configured pools in the engine for automatic expiry and precise access diagnostics.
     if (ep.enabled && (apiKey || cleanPoolKeys.length > 0 || isLocal || ep.apiKeyEntries?.some((e) => e.enabled !== false && e.key))) {
-      hasLiveEndpoint = true;
+      hasConfiguredEndpoint = true;
+      if (!isRoutingPaused(ep.pausedUntil, now) &&
+          (!ep.apiKeyEntries?.length || apiKeyEntries.some((e) => !isRoutingPaused(e.pausedUntil, now)))) {
+        hasLiveEndpoint = true;
+      }
     }
     return {
       id: ep.id,
@@ -296,6 +304,7 @@ function buildEngineRouterPayload(routing: RoutingPoolConfig): {
       priority: ep.priority,
       weight: ep.weight,
       enabled: ep.enabled,
+      ...(ep.pausedUntil !== undefined ? { pausedUntil: ep.pausedUntil } : {}),
       ...(ep.contextWindow !== undefined ? { contextWindow: ep.contextWindow } : {}),
       ...(ep.maxOutputTokens !== undefined ? { maxOutputTokens: ep.maxOutputTokens } : {}),
     };
@@ -334,6 +343,7 @@ function buildEngineRouterPayload(routing: RoutingPoolConfig): {
     endpoints,
     groups,
     activeGroupId: routing.activeGroupId,
+    hasConfiguredEndpoint,
     hasLiveEndpoint,
   };
 }
@@ -1615,16 +1625,17 @@ export class DesktopMainRuntime {
           timestamp: event.payload.timestamp,
         });
       } else if (event.type === "route:error") {
-        this.routeTraces[idx] = {
-          ...prev,
-          status: "error",
-          error: event.payload.error,
-        };
-        this.recordUsageLedgerEvent({
-          targetNode: prev.targetNode ?? prev.groupId,
-          isError: true,
-          timestamp: event.payload.timestamp,
-        });
+        // A user pause settles the trace without an upstream request or failure.
+        if (event.payload.code === "ROUTING_PAUSED") {
+          this.routeTraces[idx] = { ...prev, status: "paused", reason: event.payload.error };
+        } else {
+          this.routeTraces[idx] = { ...prev, status: "error", error: event.payload.error };
+          this.recordUsageLedgerEvent({
+            targetNode: prev.targetNode ?? prev.groupId,
+            isError: true,
+            timestamp: event.payload.timestamp,
+          });
+        }
       }
       this.schedulePersistTraces();
     }
@@ -4448,7 +4459,7 @@ export class DesktopMainRuntime {
           this.emitEvent({ type: "session:updated", payload: { session: rec.summary } });
           return { ok: false, messageId: userMsg.id };
         };
-        const canRun = routerState.hasLiveEndpoint || goalKind === "control";
+        const canRun = routerState.hasConfiguredEndpoint || goalKind === "control";
         let remoteSid: string | undefined;
         let effectivePrompt = prompt;
         let images: ReturnType<typeof extractMultimodalAttachments>["images"] = [];
@@ -4900,7 +4911,7 @@ export class DesktopMainRuntime {
               app.getLocale().toLowerCase().startsWith("zh"));
           const sidecarStatus = this.sidecar.getStatus();
           let reply: string;
-          if (!routerState.hasLiveEndpoint) {
+          if (!routerState.hasConfiguredEndpoint) {
             reply = preferZh
               ? "尚未配置可用的模型 API 密钥。请点击输入框左下角「配置模型」或前往「设置 -> 模型」添加您的供应商接口与密钥以开启真实流式对话。"
               : "No active upstream API key configured yet. Click Configure Model in the composer or open Settings -> Models to connect an API key or local model server.";
@@ -5242,11 +5253,11 @@ export class DesktopMainRuntime {
           return { sessionId, answer: "" };
         }
         const routerState = buildEngineRouterPayload(this.workspace.getSettings().routing);
-        const remoteSid = routerState.hasLiveEndpoint
+        const remoteSid = routerState.hasConfiguredEndpoint
           ? await this.ensureRemoteSession(rec)
           : undefined;
 
-        if (this.sidecar.getStatus().state === "ready" && remoteSid && routerState.hasLiveEndpoint) {
+        if (this.sidecar.getStatus().state === "ready" && remoteSid && routerState.hasConfiguredEndpoint) {
           const res = await this.sidecar.request<{
             readonly sessionId: string;
             readonly answer: string;
@@ -7365,7 +7376,7 @@ export class DesktopMainRuntime {
     this.emitEvent({ type: "task:updated", payload: bgItem });
     try {
       const routerState = buildEngineRouterPayload(this.workspace.getSettings().routing);
-      if (this.sidecar.getStatus().state !== "ready" || !routerState.hasLiveEndpoint) {
+      if (this.sidecar.getStatus().state !== "ready" || !routerState.hasConfiguredEndpoint) {
         throw new Error(
           "No active model provider configured. Add a model API key in Settings -> Models.",
         );

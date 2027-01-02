@@ -1555,6 +1555,10 @@ export class RouteFlightEngine {
   }
 
   onError(payload: RouteErrorPayload, nowMs = this.nowFn()): void {
+    if (payload.code === "ROUTING_PAUSED") {
+      this.cancelRequest(payload.reqId, nowMs);
+      return;
+    }
     const req = this.ensureRequest(payload.reqId, payload.sessionId, nowMs);
     req.status = "error";
     req.updatedAt = nowMs;

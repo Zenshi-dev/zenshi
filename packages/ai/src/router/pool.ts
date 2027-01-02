@@ -7,7 +7,7 @@
 
 import type { GenerationRequest } from "../ir.js";
 import { DispatchScheduler } from "./dispatch.js";
-import { keyAllowsModel, resolveWireModel } from "./key-model-access.js";
+import { isRoutingPaused, keyAllowsModel, resolveWireModel } from "./key-model-access.js";
 import { StrategyPlanner } from "./strategies.js";
 import type { QuotaWindowTelemetry } from "./subscription-auth.js";
 import type {
@@ -109,10 +109,8 @@ interface MutableEndpointState {
   reservedSpendUsd: number;
 }
 
-/**
- * Return eligible keys in account order. Legacy strings are only used without a structured pool.
- */
-export function getEndpointApiKeys(endpoint: ModelEndpoint): readonly string[] {
+/** Health and persistence need stable account order even while keys are paused. */
+function modelApiKeys(endpoint: ModelEndpoint, now?: number): readonly string[] {
   const result: string[] = [];
   const seen = new Set<string>();
   const model = resolveWireModel(endpoint);
@@ -121,7 +119,8 @@ export function getEndpointApiKeys(endpoint: ModelEndpoint): readonly string[] {
     const trimmed = raw.trim();
     if (!trimmed || seen.has(trimmed)) return;
     seen.add(trimmed);
-    if (!entry || keyAllowsModel(entry, model)) result.push(trimmed);
+    if (entry && (!keyAllowsModel(entry, model) || (now !== undefined && isRoutingPaused(entry.pausedUntil, now)))) return;
+    result.push(trimmed);
   };
 
   if (endpoint.apiKeyEntries) {
@@ -137,9 +136,15 @@ export function getEndpointApiKeys(endpoint: ModelEndpoint): readonly string[] {
   return result;
 }
 
-/** Keyless transports are valid only when no account pool was configured. */
-export function hasModelAccess(endpoint: ModelEndpoint): boolean {
-  return !endpoint.apiKeyEntries || getEndpointApiKeys(endpoint).length > 0;
+/** Legacy strings are only used without a structured pool, including during a pause. */
+export function getEndpointApiKeys(endpoint: ModelEndpoint, now = Date.now()): readonly string[] {
+  return endpoint.enabled === false || isRoutingPaused(endpoint.pausedUntil, now) ? [] : modelApiKeys(endpoint, now);
+}
+
+/** Only endpoints without an account pool can dispatch without a key. */
+export function hasModelAccess(endpoint: ModelEndpoint, now = Date.now()): boolean {
+  return endpoint.enabled !== false && !isRoutingPaused(endpoint.pausedUntil, now) &&
+    (!endpoint.apiKeyEntries || modelApiKeys(endpoint, now).length > 0);
 }
 
 /**
@@ -269,6 +274,19 @@ export class AccountPool {
         reservedSpendUsd: 0,
       });
     } else {
+      // Drop state for removed or newly disallowed accounts, but retain paused accounts.
+      if (existing.keyStates.size) {
+        const configured = new Set(modelApiKeys(endpoint));
+        for (const [key, state] of existing.keyStates) {
+          if (configured.has(key)) continue;
+          if (state.cooldownUntil === existing.cooldownUntil) {
+            existing.cooldownUntil = 0;
+            existing.quotaExhaustedUntil = 0;
+          }
+          existing.keyStates.delete(key);
+        }
+      }
+      this.scheduler.wakeEndpoint(endpoint.id);
       if (existing.quota5hUsedPct === undefined && endpoint.quotaUsedPct !== undefined) {
         existing.quota5hUsedPct = endpoint.quotaUsedPct;
       }
@@ -281,8 +299,21 @@ export class AccountPool {
     }
   }
 
+  /** Replace the catalog without detaching queued work, live counters or budget reservations. */
+  reconfigure(endpoints: readonly ModelEndpoint[], groups: readonly RoutingGroup[]): void {
+    const ids = new Set(endpoints.map((ep) => ep.id));
+    for (const id of this.endpoints.keys()) {
+      if (!ids.has(id)) this.removeEndpoint(id);
+    }
+    this.endpoints.clear();
+    this.groups.clear();
+    for (const endpoint of endpoints) this.addEndpoint(endpoint);
+    for (const group of groups) this.addGroup(group);
+  }
+
   /** Remove an endpoint from the pool and detach its state. */
   removeEndpoint(endpointId: string): boolean {
+    this.scheduler.wakeEndpoint(endpointId);
     this.states.delete(endpointId);
     return this.endpoints.delete(endpointId);
   }
@@ -339,7 +370,8 @@ export class AccountPool {
    * Expand `auto/<modelName>` to all enabled endpoints whose canonical `model`
    * matches `<modelName>` case-insensitively, ordered by ascending priority.
    */
-  resolveAutoModelEndpoints(modelNameOrAutoId: string): readonly ModelEndpoint[] {
+  resolveAutoModelEndpoints(modelNameOrAutoId: string, context?: ResolveGroupContext): readonly ModelEndpoint[] {
+    const now = context?.now ?? this.clock();
     const raw = modelNameOrAutoId.trim();
     const targetLower = (raw.toLowerCase().startsWith("auto/") ? raw.slice(5) : raw)
       .trim()
@@ -353,7 +385,7 @@ export class AccountPool {
       if (ep.enabled === false) {
         continue;
       }
-      if (ep.model.trim().toLowerCase() === targetLower) {
+      if (ep.model.trim().toLowerCase() === targetLower && (context?.unranked || hasModelAccess(ep, now))) {
         matched.push(ep);
       }
     }
@@ -395,11 +427,11 @@ export class AccountPool {
     }
 
     if (refId.trim().toLowerCase().startsWith("auto/")) {
-      return this.resolveAutoModelEndpoints(refId);
+      return this.resolveAutoModelEndpoints(refId, context);
     }
 
     const ep = this.endpoints.get(refId);
-    return ep ? [ep] : [];
+    return ep && (context?.unranked || hasModelAccess(ep, context?.now ?? this.clock())) ? [ep] : [];
   }
 
   /**
@@ -414,7 +446,7 @@ export class AccountPool {
     context?: ResolveGroupContext,
   ): readonly ModelEndpoint[] {
     if (groupId.trim().toLowerCase().startsWith("auto/") && !this.groups.has(groupId)) {
-      return this.resolveAutoModelEndpoints(groupId);
+      return this.resolveAutoModelEndpoints(groupId, context);
     }
 
     const group = this.findGroupByReference(groupId);
@@ -469,7 +501,7 @@ export class AccountPool {
     });
 
     for (const ep of resolved) {
-      if (ep.enabled === false || !hasModelAccess(ep)) {
+      if (!hasModelAccess(ep, now)) {
         continue;
       }
       if (this.isEndpointCoolingDown(ep, now)) {
@@ -485,13 +517,16 @@ export class AccountPool {
     return { healthy, coolingDown };
   }
 
-  /** Check whether an endpoint is enabled and has at least one non-cooling-down key (or no cooldown). */
+  /** Eligible for routing, including last-resort cooldown fallback. */
+  isRoutable(endpointId: string, now: number = this.clock()): boolean {
+    const ep = this.endpoints.get(endpointId);
+    return !!ep && hasModelAccess(ep, now);
+  }
+
+  /** Check eligibility and cooldown separately so a pause can never be a fallback. */
   isHealthy(endpointId: string, now: number = this.clock()): boolean {
     const ep = this.endpoints.get(endpointId);
-    if (!ep || ep.enabled === false) {
-      return false;
-    }
-    return hasModelAccess(ep) && !this.isEndpointCoolingDown(ep, now);
+    return !!ep && hasModelAccess(ep, now) && !this.isEndpointCoolingDown(ep, now);
   }
 
   private keyCooldown(ep: ModelEndpoint, key: string, state: MutableEndpointState): number {
@@ -506,7 +541,8 @@ export class AccountPool {
     excluded?: ReadonlySet<string>,
     pinned?: string,
   ): Array<{ apiKey?: string; entry?: ApiKeyEntry; availableAt?: number }> {
-    const keys = getEndpointApiKeys(ep);
+    if (ep.enabled === false || isRoutingPaused(ep.pausedUntil, now)) return [];
+    const keys = modelApiKeys(ep, now);
     if (!keys.length) return ep.apiKeyEntries || pinned ? [] : [{}];
     const state = this.getOrCreateState(ep.id, now);
     const start = ep.keySelectionMode === "sticky-primary" ? 0 : state.nextKeySlot % keys.length;
@@ -535,17 +571,17 @@ export class AccountPool {
     return [{ ...first, availableAt: 0 }];
   }
 
-  private advanceKey(ep: ModelEndpoint, apiKey?: string): void {
+  private advanceKey(ep: ModelEndpoint, now: number, apiKey?: string): void {
     if (!apiKey || ep.keySelectionMode === "sticky-primary") return;
-    const keys = getEndpointApiKeys(ep);
-    this.getOrCreateState(ep.id).nextKeySlot = (keys.indexOf(apiKey) + 1) % keys.length;
+    const keys = getEndpointApiKeys(ep, now);
+    this.getOrCreateState(ep.id, now).nextKeySlot = (keys.indexOf(apiKey) + 1) % keys.length;
   }
 
   acquireApiKey(endpointId: string, now: number = this.clock(), excludedKeys?: ReadonlySet<string>): string | undefined {
     const ep = this.endpoints.get(endpointId);
     if (!ep) return undefined;
     const key = this.keyChoices(ep, now, excludedKeys)[0]?.apiKey;
-    this.advanceKey(ep, key);
+    this.advanceKey(ep, now, key);
     return key;
   }
 
@@ -557,9 +593,11 @@ export class AccountPool {
 
   hasHealthyUntriedKey(endpointId: string, triedKeys: ReadonlySet<string>, now: number = this.clock()): boolean {
     const ep = this.endpoints.get(endpointId);
-    if (!ep || ep.enabled === false || getEndpointApiKeys(ep).length <= 1) return false;
+    if (!ep) return false;
+    const keys = getEndpointApiKeys(ep, now);
+    if (!keys.length) return false;
     const state = this.getOrCreateState(endpointId, now);
-    return now >= this.effectiveCooldownUntil(ep, now) && getEndpointApiKeys(ep).some((key) =>
+    return now >= this.effectiveCooldownUntil(ep, now) && keys.some((key) =>
       !triedKeys.has(key) && now >= this.keyCooldown(ep, key, state));
   }
 
@@ -586,7 +624,7 @@ export class AccountPool {
   ): void {
     const state = this.getOrCreateState(endpointId, now);
     const ep = this.endpoints.get(endpointId);
-    const keys = ep ? getEndpointApiKeys(ep) : [];
+    const keys = ep ? modelApiKeys(ep) : [];
     const alpha = 0.35;
 
     state.totalSuccesses += 1;
@@ -646,7 +684,7 @@ export class AccountPool {
     const now = input.now ?? this.clock();
     const state = this.getOrCreateState(endpointId, now);
     const ep = this.endpoints.get(endpointId);
-    const keys = ep ? getEndpointApiKeys(ep) : [];
+    const keys = ep ? modelApiKeys(ep) : [];
 
     state.totalFailures += 1;
     state.lastErrorCode = input.statusCode ?? input.code;
@@ -1031,7 +1069,7 @@ export class AccountPool {
       const state = this.getOrCreateState(endpointId, now);
       this.rolloverBudgetWindows(state, now);
 
-      const keys = getEndpointApiKeys(ep);
+      const keys = modelApiKeys(ep);
       const keyStatesByIndex: Record<string, PersistedKeyHealthState> = {};
       for (let idx = 0; idx < keys.length; idx += 1) {
         const key = keys[idx]!;
@@ -1201,7 +1239,7 @@ export class AccountPool {
 
       const ep = this.endpoints.get(item.endpointId);
       if (ep && item.keyStatesByIndex) {
-        const keys = getEndpointApiKeys(ep);
+        const keys = modelApiKeys(ep);
         for (const [idxStr, persistedKs] of Object.entries(item.keyStatesByIndex)) {
           const idx = Number.parseInt(idxStr, 10);
           const rawKey = persistedKs.keyId
@@ -1246,7 +1284,8 @@ export class AccountPool {
     const state = this.getOrCreateState(endpointId, now);
     this.rolloverBudgetWindows(state, now);
 
-    const keys = getEndpointApiKeys(ep);
+    const configured = modelApiKeys(ep);
+    const keys = getEndpointApiKeys(ep, now);
     let healthyKeyCount = 0;
     for (const k of keys) {
       if (now >= this.keyCooldown(ep, k, state)) {
@@ -1256,8 +1295,10 @@ export class AccountPool {
 
     const effectiveCooldown = this.effectiveCooldownUntil(ep, now);
     let status: EndpointHealthStatus;
-    if (ep.enabled === false || (ep.apiKeyEntries && !keys.length)) {
+    if (ep.enabled === false || (ep.apiKeyEntries && !configured.length)) {
       status = "disabled";
+    } else if (isRoutingPaused(ep.pausedUntil, now) || (ep.apiKeyEntries && !keys.length)) {
+      status = "paused";
     } else if (now < effectiveCooldown) {
       status = "cooldown";
     } else {
@@ -1296,8 +1337,8 @@ export class AccountPool {
       ...(ep.dailyBudgetUsd !== undefined || ep.monthlyBudgetUsd !== undefined
         ? { budgetExhausted }
         : {}),
-      ...(keys.length > 0 || ep.apiKeyEntries
-        ? { healthyKeyCount: status === "cooldown" ? 0 : healthyKeyCount, totalKeyCount: keys.length }
+      ...(configured.length > 0 || ep.apiKeyEntries
+        ? { healthyKeyCount: status === "cooldown" ? 0 : healthyKeyCount, totalKeyCount: configured.length }
         : {}),
       ...(state.lastErrorCode !== undefined ? { lastErrorCode: state.lastErrorCode } : {}),
       ...(state.lastErrorMessage !== undefined ? { lastErrorMessage: state.lastErrorMessage } : {}),
@@ -1328,7 +1369,7 @@ export class AccountPool {
     if (now < state.cooldownUntil && !(ep.apiKeyEntries?.length && state.keyStates.size)) {
       return state.cooldownUntil;
     }
-    const keys = getEndpointApiKeys(ep);
+    const keys = getEndpointApiKeys(ep, now);
     if (keys.length === 0) {
       return state.cooldownUntil;
     }
@@ -1378,22 +1419,22 @@ export class AccountPool {
     signal?: AbortSignal,
     excluded?: ReadonlySet<string>,
     pinned?: string,
-  ): Promise<{ apiKey?: string; entry?: ApiKeyEntry; release: () => void } | null> {
-    const ep = this.endpoints.get(endpointId);
-    if (!ep || !hasModelAccess(ep)) return null;
+  ): Promise<{ endpoint: ModelEndpoint; apiKey?: string; entry?: ApiKeyEntry; release: () => void } | null> {
+    if (!this.isRoutable(endpointId)) return null;
     const lease = await this.scheduler.acquire(
-      ep,
-      (now) => this.keyChoices(ep, now, excluded, pinned),
+      () => this.endpoints.get(endpointId),
+      (now, ep) => this.keyChoices(ep, now, excluded, pinned),
       this.clock,
       signal,
-      (choice) => {
-        if (!pinned) this.advanceKey(ep, choice.apiKey);
+      (choice, ep, now) => {
+        if (!pinned) this.advanceKey(ep, now, choice.apiKey);
         this.emitKeyActivity(endpointId, choice.entry);
       },
     );
     if (!lease) return null;
     let released = false;
     return {
+      endpoint: lease.endpoint,
       apiKey: lease.choice.apiKey,
       entry: lease.choice.entry,
       release: () => {

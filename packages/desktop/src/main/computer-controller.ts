@@ -435,6 +435,14 @@ interface PendingApprovalEntry {
   readonly resolve: (decision: ComputerApprovalDecision) => void;
 }
 
+// Some tools populate every optional field. A zero handle is a placeholder, but an
+// element index or coordinate of zero on an input action is meaningful.
+function observationTarget(req: ComputerActionRequest) {
+  const app = req.window?.app?.trim() || req.app?.trim() || "";
+  const id = req.window?.id || req.id || 0;
+  return { app, id };
+}
+
 const MUTATING_ACTIONS = new Set<ComputerActionName>([
   "launch_app",
   "activate_window",
@@ -949,6 +957,7 @@ export class ComputerController {
       req.action === "list_windows" ||
       req.action === "list_apps" ||
       req.action === "get_window";
+    const observing = isReadOnlyDiscovery || req.action === "get_window_state";
 
     // Only user-initiated discovery in Settings is allowed before opt-in.
     const managed = Boolean(req.sessionId || req.turnId);
@@ -1034,7 +1043,7 @@ export class ComputerController {
     }
 
     // Gate 6: Target app / lock screen / blocked app check
-    const targetApp = req.window?.app ?? req.app ?? "";
+    const targetApp = observing ? observationTarget(req).app : req.window?.app ?? req.app ?? "";
     const targetTitle = req.window?.title;
     if (!isReadOnlyDiscovery && targetApp) {
       if (isLockScreenWindow(targetApp, targetTitle)) {
@@ -1059,9 +1068,10 @@ export class ComputerController {
       }
     }
 
-    // Gate 7: Observation freshness check
+    // Discovery and refresh produce observations. Only consumers can require a prior one.
     const targetWinId = req.window?.id ?? req.id;
     if (
+      !observing &&
       typeof targetWinId === "number" &&
       (req.screenshotId !== undefined || req.element_index !== undefined)
     ) {
@@ -1098,13 +1108,13 @@ export class ComputerController {
     this.activeAbortController = abortCtrl;
     this.activeSessionId = req.sessionId;
     const needsApproval = riskTier === "always_confirm" || riskTier === "pre_approvable";
-    const phase = isReadOnlyDiscovery || req.action === "get_window_state" ? "observing" : "operating";
+    const phase = observing ? "observing" : "operating";
     try {
       if (needsAccess) {
         this.active = true;
         this.registerEscapeHotkey();
-        const x = req.x ?? req.to_x;
-        const y = req.y ?? req.to_y;
+        const x = observing ? undefined : req.x ?? req.to_x;
+        const y = observing ? undefined : req.y ?? req.to_y;
         this.updateOverlay({
           active: true,
           phase: needsApproval ? "waiting" : phase,
@@ -1211,13 +1221,12 @@ export class ComputerController {
     signal: AbortSignal,
   ): Promise<ComputerActionResult> {
     switch (req.action) {
-      case "list_windows": {
-        const windows = await this.backendListWindows(signal);
-        return { ok: true, action: req.action, data: windows };
-      }
-
+      case "list_windows":
       case "list_apps": {
-        const windows = await this.backendListWindows(signal);
+        const query = observationTarget(req).app.toLowerCase();
+        const all = await this.backendListWindows(signal);
+        const windows = query ? all.filter((win) => win.app.toLowerCase().includes(query)) : all;
+        if (req.action === "list_windows") return { ok: true, action: req.action, data: windows };
         const byApp = new Map<string, ComputerWindow[]>();
         for (const win of windows) {
           const key = win.app || "unknown";
@@ -1236,11 +1245,8 @@ export class ComputerController {
 
       case "get_window": {
         const windows = await this.backendListWindows(signal);
-        const found = windows.find((w) => {
-          if (typeof req.id === "number" && w.id === req.id) return true;
-          if (req.app && w.app.toLowerCase().includes(req.app.toLowerCase())) return true;
-          return false;
-        });
+        const { id, app } = observationTarget(req);
+        const found = windows.find((w) => id ? w.id === id : app && w.app.toLowerCase().includes(app.toLowerCase()));
         if (!found) {
           return {
             ok: false,
@@ -1273,10 +1279,33 @@ export class ComputerController {
       }
 
       case "get_window_state": {
-        const targetWin: ComputerWindow = req.window ?? {
-          app: req.app ?? "desktop",
-          id: req.id ?? 0,
-        };
+        const { id, app } = observationTarget(req);
+        let targetWin: ComputerWindow = { app: "desktop", id: 0 };
+        const desktop = !id && (app.toLowerCase() === "desktop" || (!app && !req.window && req.id === undefined));
+        if (!desktop) {
+          // Resolve after approval, using live window identity rather than a model-supplied title.
+          const windows = await this.backendListWindows(signal);
+          signal.throwIfAborted();
+          const candidates = windows.filter((win) => win.id > 0 && (id ? win.id === id : !!app) &&
+            (!app || win.app.toLowerCase() === app.toLowerCase()));
+          const matches = candidates.length > 1 && req.window?.title
+            ? candidates.filter((win) => win.title === req.window?.title) : candidates;
+          if (matches.length !== 1 || !matches[0]) {
+            return { ok: false, action: req.action, error: candidates.length
+              ? "Multiple matching windows. Pass a window handle from list_windows."
+              : "No matching window found. Refresh with list_windows." };
+          }
+          const found = matches[0];
+          targetWin = found;
+          const extension = this.platform === "win32" ? ".exe" : this.platform === "darwin" ? ".app" : "";
+          const identity = `${found.app}${extension}`;
+          const locked = isLockScreenWindow(identity, found.title);
+          if (locked || isBlockedAppOrWindow(identity, found.title)) {
+            return { ok: false, action: req.action, requiresHandoff: true, riskTier: "handoff",
+              errorCode: locked ? COMPUTER_ERROR_CODES.LOCKED : COMPUTER_ERROR_CODES.BLOCKED_APP,
+              error: locked ? "Screen is locked" : "Observation is blocked for this window." };
+          }
+        }
         const includeScreenshot = req.include_screenshot !== false;
         const includeText = req.include_text !== false;
 
@@ -1290,11 +1319,11 @@ export class ComputerController {
 
         signal.throwIfAborted();
         const primaryScreenshot = screenshots[0];
-        if (primaryScreenshot) {
-          const elementCount = accessibility?.tree
-            ? accessibility.tree.split("\n").filter((l) => l.trim().length > 0).length
-            : 0;
-          this.observationTracker.recordObservation(targetWin.id, primaryScreenshot.id, elementCount);
+        if (primaryScreenshot || accessibility?.tree) {
+          const elementCount = accessibility?.tree.split("\n").filter((l) => l.trim().length > 0).length ?? 0;
+          this.observationTracker.recordObservation(targetWin.id, primaryScreenshot?.id, elementCount);
+        } else {
+          this.observationTracker.invalidate(targetWin.id);
         }
 
         const state: ComputerWindowState = {
@@ -1459,7 +1488,7 @@ export class ComputerController {
             const id = typeof rec["Id"] === "number" ? rec["Id"] : Number(rec["Id"]);
             const app = typeof rec["App"] === "string" ? rec["App"] : "unknown";
             const title = typeof rec["Title"] === "string" ? rec["Title"] : undefined;
-            if (!Number.isFinite(id)) continue;
+            if (!Number.isSafeInteger(id) || id <= 0) continue;
             results.push({ app, id, ...(title ? { title } : {}) });
           }
           if (results.length > 0) return results;
@@ -1541,16 +1570,13 @@ export class ComputerController {
     if (!dc) return [];
     try {
       const sources = await dc.getSources({
-        types: ["window", "screen"],
+        types: targetWin.id ? ["window"] : ["screen"],
         thumbnailSize: { width: 1280, height: 800 },
       });
-      const targetTitle = (targetWin.title ?? "").toLowerCase();
-      const targetApp = targetWin.app.toLowerCase();
-      const matched =
-        sources.find((s) => targetTitle && s.name.toLowerCase().includes(targetTitle)) ??
-        sources.find((s) => targetApp && s.name.toLowerCase().includes(targetApp)) ??
-        sources.find((s) => s.id.startsWith("screen:")) ??
-        sources[0];
+      // A vanished window must not fall back to a different app or the entire desktop.
+      const matched = sources.find((source) => targetWin.id
+        ? source.id.startsWith(`window:${targetWin.id}:`)
+        : source.id.startsWith("screen:"));
       if (!matched || matched.thumbnail.isEmpty()) return [];
       const size = matched.thumbnail.getSize();
       const screenshotId = `cu_shot_${crypto.randomBytes(6).toString("hex")}`;

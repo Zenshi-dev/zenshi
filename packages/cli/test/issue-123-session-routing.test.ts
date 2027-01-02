@@ -62,6 +62,38 @@ function openRpc(cwd: string) {
 }
 
 describe("session-owned main model routing", () => {
+  it("#204 keeps live and newly created sessions on the current pause policy and forwards the local error code", async () => {
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "zenshi-pause-"));
+    const { call, configure, requests, notices, server } = openRpc(cwd);
+    try {
+      await configure("group/pair");
+      const { sessionId } = await call("session.create", { model: "model/a" });
+      await call("session.prompt", { sessionId, prompt: "before pause" });
+      const paused = [
+        { ...endpoints[0]!, pausedUntil: -1 },
+        { ...endpoints[1]!, apiKey: "stale", apiKeyEntries: [{ id: "test-id", key: "private-key", pausedUntil: -1 }] },
+      ];
+      await configure("group/pair", { endpoints: paused });
+      const other = await call("session.create", { model: "model/b" });
+      for (const id of [sessionId, other.sessionId]) {
+        const reply = await call("session.prompt", { sessionId: id, prompt: "during pause" });
+        expect(reply.stopReason).toBe("error");
+        expect(notices.some(({ method, params }) => method === "route:error" && params.sessionId === id &&
+          params.code === "ROUTING_PAUSED")).toBe(true);
+      }
+      expect(requests).toEqual(["model-alpha"]);
+      expect((await call("router.listGroups", { sessionId })).endpoints).toContainEqual(
+        expect.objectContaining({ id: "a", enabled: true, pausedUntil: -1 }));
+      expect((await call("router.health")).endpoints).toContainEqual(
+        expect.objectContaining({ endpointId: "b", status: "paused", totalFailures: 0, totalRequests: 0 }));
+      await configure("group/pair", { endpoints: [{ ...paused[0]!, pausedUntil: 0 }, paused[1]!] });
+      await call("session.prompt", { sessionId, prompt: "after resume" });
+      expect(requests).toEqual(["model-alpha", "model-alpha"]);
+    } finally {
+      await server.stop();
+      fs.rmSync(cwd, { recursive: true, force: true });
+    }
+  });
   it("#142 forwards per-key lease and cooldown snapshots through RPC after a live router update", async () => {
     const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "zenshi-key-events-"));
     const { call, configure, failFirst, notices, server } = openRpc(cwd);

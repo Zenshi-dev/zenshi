@@ -99,12 +99,15 @@ import {
 import { APP_ICON_CATALOG } from "../../lib/app-icons.js";
 import type { ZenshiDesktopClient } from "../../lib/client.js";
 import { ModelConcurrencyInput, ProviderConnectionEditor } from "./ProviderConnectionEditor.js";
-import { keyAllowsModel, resolveWireModel } from "../../../shared/provider-defaults.js";
+import { isRoutingPaused, keyAllowsModel, resolveWireModel } from "../../../shared/provider-defaults.js";
+import { ProviderHeading, ProviderKeyRows } from "./ProviderPauseControls.js";
+import { newModelAvailability, setProviderEnabled, setRoutingPause, toggleModelEnabled } from "./provider-pause.js";
 import {
   maskApiKey,
   patchConnection,
   patchProvider,
   providerDefaults,
+  providerKeyEdits,
   providerKeyPool,
   withConcurrency,
   type ProviderDefaults,
@@ -342,7 +345,8 @@ interface ProviderGroupView {
   readonly keySelectionMode: "round-robin" | "sticky-primary";
   readonly hasApiKey: boolean;
   readonly apiKeyMasked?: string;
-  readonly allEnabled: boolean;
+  readonly anyEnabled: boolean;
+  readonly pausedUntil?: number;
   readonly isLocal: boolean;
 }
 
@@ -431,7 +435,8 @@ function buildProviderGroups(
       keySelectionMode: defaults.keySelectionMode ?? "round-robin",
       hasApiKey,
       ...(masked ? { apiKeyMasked: masked } : {}),
-      allEnabled: entry.list.every((e) => e.enabled),
+      anyEnabled: entry.list.some((e) => e.enabled),
+      pausedUntil: entry.list.find((ep) => isRoutingPaused(ep.pausedUntil))?.pausedUntil,
       isLocal,
     });
   }
@@ -1171,14 +1176,15 @@ export function SettingsView({
   );
 
   const commitRouting = useCallback(
-    async (nextRouting: RoutingPoolConfig): Promise<void> => {
+    async (nextRouting: RoutingPoolConfig, pauseChange = false): Promise<void> => {
+      const previous = latestSettingsRef.current.routing;
       const nextSettings: DesktopSettings = {
         ...latestSettingsRef.current,
         routing: nextRouting,
       };
       latestSettingsRef.current = nextSettings;
       onSettingsChange?.(nextSettings);
-      setSaveFeedback(t("settings.modelsUpdated"));
+      setSaveFeedback(pauseChange ? null : t("settings.modelsUpdated"));
       if (client) {
         try {
           const persisted = await client.updateRouting(nextRouting);
@@ -1187,11 +1193,17 @@ export function SettingsView({
           latestSettingsRef.current = synced;
           onSettingsChange?.(synced);
         } catch {
-          // Keep optimistic routing state
+          if (!pauseChange || latestSettingsRef.current.routing !== nextRouting) return;
+          const actual = await client.invoke("router.getConfig", {}).catch(() => previous);
+          if (latestSettingsRef.current.routing !== nextRouting) return;
+          const restored = { ...latestSettingsRef.current, routing: actual };
+          latestSettingsRef.current = restored;
+          onSettingsChange?.(restored);
+          setSaveFeedback(locale.startsWith("zh") ? "暂停设置未保存" : "Pause settings weren’t saved");
         }
       }
     },
-    [client, onSettingsChange, t],
+    [client, locale, onSettingsChange, t],
   );
 
   const updateAppearance = useCallback(
@@ -1544,6 +1556,7 @@ export function SettingsView({
       undefined;
 
     const nextEntries = providerKeyPool(existingGroupEps, cleanKey);
+    const keysForModel = providerKeyEdits(providerKeyPool(existingGroupEps), nextEntries);
     const defaults = providerDefaults(existingGroupEps);
     const discoveredLimits = draftProbeNotice?.discoveredModelLimits;
     const updatedExisting = settings.routing.endpoints.map((ep) => {
@@ -1561,9 +1574,8 @@ export function SettingsView({
           ...(preservedLabel ? { providerLabel: preservedLabel } : {}),
           ...(nextEntries.length > 0
             ? {
-                apiKeyEntries: nextEntries,
+                apiKeyEntries: keysForModel(ep),
                 hasApiKey: nextEntries.some((e) => e.enabled !== false),
-                enabled: true,
                 health: "healthy" as const,
               }
             : {}),
@@ -1611,7 +1623,7 @@ export function SettingsView({
         billing: draftEndpoint.billing,
         priority: updatedExisting.length + createdList.length + 1,
         weight: draftEndpoint.weight,
-        enabled: true,
+        ...newModelAvailability(existingGroupEps),
         health: cleanKey || isLocal || nextEntries.length > 0 ? "healthy" : "disabled",
         quotaUsedPct: 0,
         ...(ctxVal !== undefined ? { contextWindow: ctxVal } : {}),
@@ -1669,6 +1681,7 @@ export function SettingsView({
       undefined;
 
     const mergedPool = providerKeyPool(existingGroupEps, cleanKey);
+    const keysForModel = providerKeyEdits(providerKeyPool(existingGroupEps), mergedPool);
     const defaults = providerDefaults(existingGroupEps);
 
     let nextEndpoints: ModelEndpointConfig[];
@@ -1684,10 +1697,9 @@ export function SettingsView({
           ...(preservedLabel ? { providerLabel: preservedLabel } : {}),
           ...(mergedPool.length > 0
             ? {
-                apiKeyEntries: mergedPool,
+                apiKeyEntries: keysForModel(ep),
                 hasApiKey: mergedPool.some((k) => k.enabled !== false),
                 health: "healthy" as const,
-                enabled: true,
               }
             : {}),
           ...(isTargetModel && ctxVal !== undefined ? { contextWindow: ctxVal } : {}),
@@ -1718,7 +1730,7 @@ export function SettingsView({
         billing: draftEndpoint.billing,
         priority: settings.routing.endpoints.length + 1,
         weight: draftEndpoint.weight,
-        enabled: true,
+        ...newModelAvailability(existingGroupEps),
         health: cleanKey || isLocal || mergedPool.length > 0 ? "healthy" : "disabled",
         quotaUsedPct: 0,
         ...(ctxVal !== undefined ? { contextWindow: ctxVal } : {}),
@@ -1734,7 +1746,7 @@ export function SettingsView({
                 ...(preservedLabel ? { providerLabel: preservedLabel } : {}),
                 ...(mergedPool.length > 0
                   ? {
-                      apiKeyEntries: mergedPool,
+                      apiKeyEntries: keysForModel(ep),
                       hasApiKey: mergedPool.some((k) => k.enabled !== false),
                     }
                   : {}),
@@ -3841,15 +3853,16 @@ export function SettingsView({
                   grp: ProviderGroupView,
                   nextEntries: readonly ProviderKeyEntry[],
                 ) => {
-                  const hasEnabled = nextEntries.some((k) => k.enabled !== false);
-                  const primaryMask =
-                    nextEntries.find((k) => k.isPrimary)?.keyMasked || nextEntries[0]?.keyMasked;
+                  const keysForModel = providerKeyEdits(grp.keyEntries, nextEntries);
                   const nextEndpoints = latestSettingsRef.current.routing.endpoints.map((ep) => {
                     const epKey = `${ep.dialect}::${normalizeProviderUrl(ep.baseUrl)}`;
                     if (epKey !== grp.key) return ep;
+                    const apiKeyEntries = keysForModel(ep);
+                    const hasEnabled = apiKeyEntries.some((k) => k.enabled !== false);
+                    const primaryMask = apiKeyEntries.find((k) => k.isPrimary)?.keyMasked || apiKeyEntries[0]?.keyMasked;
                     return {
                       ...ep,
-                      apiKeyEntries: nextEntries,
+                      apiKeyEntries,
                       ...(primaryMask ? { apiKeyMasked: primaryMask } : {}),
                       hasApiKey: hasEnabled,
                       health: hasEnabled || grp.isLocal ? ("healthy" as const) : ("disabled" as const),
@@ -3956,6 +3969,7 @@ export function SettingsView({
                             },
                           ]
                       : [...grp.keyEntries];
+                    const keysForModel = providerKeyEdits(grp.keyEntries, nextEntries);
                     const nextEndpoints = latestSettingsRef.current.routing.endpoints.map((ep) => {
                       const epKey = `${ep.dialect}::${normalizeProviderUrl(ep.baseUrl)}`;
                       if (epKey !== grp.key) return ep;
@@ -3964,9 +3978,8 @@ export function SettingsView({
                         baseUrl: effectiveUrl,
                         ...(nextEntries.length > 0
                           ? {
-                              apiKeyEntries: nextEntries,
+                              apiKeyEntries: keysForModel(ep),
                               hasApiKey: nextEntries.some((e) => e.enabled !== false),
-                              enabled: true,
                               health: "healthy" as const,
                             }
                           : {}),
@@ -3989,7 +4002,7 @@ export function SettingsView({
                   setProviderDiscoveredFilter("");
                   try {
                     const eligible = grp.endpoints.find((ep) => grp.keyEntries.some((entry) =>
-                      entry.enabled !== false && keyAllowsModel(entry, resolveWireModel(ep))));
+                      entry.enabled !== false && !isRoutingPaused(entry.pausedUntil) && keyAllowsModel(entry, resolveWireModel(ep))));
                     const firstEp = eligible ?? grp.endpoints[0]!;
                     const apiKeyToTest = cleanKey || (firstEp.apiKey?.includes("••••") ? undefined : firstEp.apiKey);
                     const res = await client.invoke("router.testEndpoint", {
@@ -4054,7 +4067,7 @@ export function SettingsView({
                       billing: donor.billing,
                       priority: settings.routing.endpoints.length + created.length + 1,
                       weight: donor.weight,
-                      enabled: true,
+                      ...newModelAvailability(grp.endpoints),
                       health: grp.hasApiKey ? "healthy" : "disabled",
                       quotaUsedPct: 0,
                       ...(lim?.contextWindow !== undefined
@@ -4099,7 +4112,7 @@ export function SettingsView({
                     billing: donor.billing,
                     priority: settings.routing.endpoints.length + 1,
                     weight: donor.weight,
-                    enabled: true,
+                    ...newModelAvailability(grp.endpoints),
                     health: grp.hasApiKey ? "healthy" : "disabled",
                     quotaUsedPct: 0,
                   };
@@ -4583,16 +4596,16 @@ export function SettingsView({
                                 providerDiscovery?.groupKey === grp.key
                                   ? providerDiscovery
                                   : null;
-                              const activeKeyCount = grp.keyEntries.filter(
-                                (k) => k.enabled !== false,
-                              ).length;
+                              const changePause = (until: number, ids?: readonly string[]) => {
+                                void commitRouting(setRoutingPause(latestSettingsRef.current.routing, grp.key, until, ids), true);
+                              };
 
                               return (
                                 <RoutingOrderRow
                                   key={grp.key}
                                   data-testid="provider-card"
                                   data-expanded={isExpanded ? "true" : "false"}
-                                  className="rounded-xl border border-zenshi-border bg-zenshi-card"
+                                  className="@container/provider rounded-xl border border-zenshi-border bg-zenshi-card"
                                 >
                                   {/* Single-Row Header (Always Visible — Clean Default Collapsed Layout) */}
                                   <RoutingOrderHandle
@@ -4602,11 +4615,15 @@ export function SettingsView({
                                     index={grpIdx}
                                     onMove={(to) => moveRow(null, grpIdx, to)}
                                   >
-                                    <button
-                                      type="button"
-                                      onClick={() => toggleProviderExpanded(grp.key)}
-                                      aria-expanded={isExpanded}
-                                      className="mr-auto flex min-w-0 items-center gap-2.5 text-left"
+                                    <ProviderHeading
+                                      name={grp.title}
+                                      expanded={isExpanded}
+                                      enabled={grp.anyEnabled}
+                                      hasApiKey={grp.hasApiKey}
+                                      entries={grp.keyEntries}
+                                      pausedUntil={grp.pausedUntil}
+                                      onToggle={() => toggleProviderExpanded(grp.key)}
+                                      onPause={changePause}
                                     >
                                       <ModelBrandIcon
                                         model={grp.presetId ?? firstEp.model}
@@ -4614,7 +4631,7 @@ export function SettingsView({
                                         baseUrl={grp.baseUrl}
                                         className="h-4 w-4 shrink-0"
                                       />
-                                      <span className="truncate text-[13px] font-medium text-zenshi-fg">
+                                      <span className="min-w-0 truncate text-[13px] font-medium text-zenshi-fg" title={grp.title}>
                                         {grp.title}
                                       </span>
                                       <span className="shrink-0 rounded-full bg-[var(--zenshi-fill-subtle)] px-2 py-0.5 text-[11px] font-medium text-zenshi-muted">
@@ -4622,46 +4639,7 @@ export function SettingsView({
                                           ? t("settings.models.builtinBadge")
                                           : t("settings.models.customBadge")}
                                       </span>
-                                      <span
-                                        title={
-                                          grp.hasApiKey
-                                            ? t("settings.models.connectedBadge")
-                                            : t("settings.models.missingKeyBadge")
-                                        }
-                                        className={`h-2 w-2 shrink-0 rounded-full ${
-                                          !grp.allEnabled
-                                            ? "bg-zenshi-muted"
-                                            : grp.hasApiKey
-                                              ? "bg-zenshi-success"
-                                              : "bg-zenshi-warning"
-                                        }`}
-                                        aria-label={
-                                          grp.hasApiKey
-                                            ? t("settings.models.connectedBadge")
-                                            : t("settings.models.missingKeyBadge")
-                                        }
-                                      />
-                                      {isExpanded ? (
-                                        <span
-                                          className={`shrink-0 text-[11px] ${
-                                            grp.hasApiKey
-                                              ? "text-zenshi-success"
-                                              : "text-zenshi-warning"
-                                          }`}
-                                        >
-                                          {grp.hasApiKey
-                                            ? t("settings.models.connectedBadge")
-                                            : t("settings.models.missingKeyBadge")}
-                                        </span>
-                                      ) : null}
-                                      {grp.keyEntries.length > 1 ? (
-                                        <span className="shrink-0 rounded-full bg-[var(--zenshi-fill-subtle)] px-2 py-0.5 text-[11px] tabular-nums text-zenshi-muted">
-                                          {t("settings.models.keysCount", {
-                                            count: grp.keyEntries.length,
-                                          })}
-                                        </span>
-                                      ) : null}
-                                    </button>
+                                    </ProviderHeading>
 
                                     <div className="flex shrink-0 items-center gap-1.5">
                                       <div className="flex items-center gap-0.5">
@@ -4774,33 +4752,22 @@ export function SettingsView({
                                             <button
                                               type="button"
                                               role="switch"
-                                              aria-checked={grp.allEnabled}
+                                              aria-checked={grp.anyEnabled}
                                               aria-label={`${t("settings.enabled")} ${grp.title}`}
                                               onClick={() => {
-                                                const targetEnabled = !grp.allEnabled;
-                                                const nextEndpoints =
-                                                  latestSettingsRef.current.routing.endpoints.map(
-                                                    (ep) => {
-                                                      const k = `${ep.dialect}::${normalizeProviderUrl(ep.baseUrl)}`;
-                                                      return k === grp.key
-                                                        ? { ...ep, enabled: targetEnabled }
-                                                        : ep;
-                                                    },
-                                                  );
-                                                void commitRouting({
-                                                  ...latestSettingsRef.current.routing,
-                                                  endpoints: nextEndpoints,
-                                                });
+                                                void commitRouting(setProviderEnabled(
+                                                  latestSettingsRef.current.routing, grp.key, !grp.anyEnabled,
+                                                ));
                                               }}
                                               className={`relative inline-flex h-6 w-10 shrink-0 items-center rounded-full px-0.5 transition-colors duration-150 motion-reduce:transition-none ${
-                                                grp.allEnabled
+                                                grp.anyEnabled
                                                   ? "bg-zenshi-fg"
                                                   : "bg-[var(--zenshi-switch-off-bg)]"
                                               }`}
                                             >
                                               <span
                                                 className={`inline-block h-4 w-4 rounded-full bg-zenshi-bg transition-transform duration-150 motion-reduce:transition-none ${
-                                                  grp.allEnabled
+                                                  grp.anyEnabled
                                                     ? "translate-x-4"
                                                     : "translate-x-0.5"
                                                 }`}
@@ -4835,10 +4802,7 @@ export function SettingsView({
                                                 );
                                                 return next;
                                               });
-                                              void commitRouting({
-                                                ...latestSettingsRef.current.routing,
-                                                endpoints: nextEndpoints,
-                                              });
+                                              void commitRouting(withRoutingEndpoints(latestSettingsRef.current.routing, nextEndpoints));
                                             }}
                                             align="left"
                                             mono={true}
@@ -4874,10 +4838,7 @@ export function SettingsView({
                                                 );
                                                 return next;
                                               });
-                                              void commitRouting({
-                                                ...latestSettingsRef.current.routing,
-                                                endpoints: nextEndpoints,
-                                              });
+                                              void commitRouting(withRoutingEndpoints(latestSettingsRef.current.routing, nextEndpoints));
                                             }}
                                             className="h-8 min-w-52 flex-1 rounded-md border border-zenshi-border-strong bg-zenshi-bg px-2.5 font-mono text-xs text-zenshi-fg"
                                           />
@@ -4908,14 +4869,11 @@ export function SettingsView({
                                             data-testid="provider-key-pool"
                                             className="space-y-1.5 pt-1"
                                           >
-                                            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-medium text-zenshi-muted">
-                                              <span>
-                                                {t("settings.models.keyPoolLabel")}
-                                                {grp.keyEntries.length > 0
-                                                  ? ` (${activeKeyCount}/${grp.keyEntries.length})`
-                                                  : ""}
-                                              </span>
-                                              {grp.keyEntries.length > 1 ? (
+                                            <ProviderKeyRows
+                                              entries={grp.keyEntries}
+                                              pausedUntil={grp.pausedUntil}
+                                              onPause={(ids, until) => changePause(until, ids)}
+                                              modeToggle={grp.keyEntries.length > 1 ? (
                                                 <div
                                                   data-testid="provider-key-mode-toggle"
                                                   className="inline-flex items-center rounded-md border border-zenshi-border bg-zenshi-bg p-0.5 text-[11px]"
@@ -4958,9 +4916,8 @@ export function SettingsView({
                                                   )}
                                                 </div>
                                               ) : null}
-                                            </div>
-
-                                            {grp.keyEntries.map((entry) => {
+                                            >
+                                            {(entry, pauseActions) => {
                                               const noteKey = `${grp.key}::${entry.id}`;
                                               const noteVal =
                                                 providerKeyInlineNotes[noteKey] ??
@@ -4969,30 +4926,7 @@ export function SettingsView({
                                               const copyTok = `${grp.key}::copy::${entry.id}`;
                                               const isEntryEnabled = entry.enabled !== false;
                                               return (
-                                                <div
-                                                  key={entry.id}
-                                                  data-testid="provider-key-row"
-                                                  className="flex flex-wrap items-center gap-2 rounded-md border border-zenshi-border bg-zenshi-bg px-3 py-1.5 text-xs"
-                                                >
-                                                  <span
-                                                    className={`inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full ${
-                                                      isEntryEnabled
-                                                        ? "bg-[var(--zenshi-success-soft)] text-zenshi-success"
-                                                        : "bg-[var(--zenshi-fill-subtle)] text-zenshi-muted"
-                                                    }`}
-                                                    aria-hidden="true"
-                                                  >
-                                                    <Check className="h-2.5 w-2.5" />
-                                                  </span>
-                                                  <span
-                                                    className={`font-mono text-xs tabular-nums ${
-                                                      isEntryEnabled
-                                                        ? "text-zenshi-fg"
-                                                        : "text-zenshi-muted line-through"
-                                                    }`}
-                                                  >
-                                                    {entry.keyMasked || maskApiKey(entry.key ?? "")}
-                                                  </span>
+                                                <>
                                                   <input
                                                     type="text"
                                                     value={noteVal}
@@ -5053,6 +4987,7 @@ export function SettingsView({
                                                     )}
                                                   </button>
                                                   <span className="flex-1" />
+                                                  {pauseActions}
                                                   <button
                                                     type="button"
                                                     onClick={() => {
@@ -5136,9 +5071,10 @@ export function SettingsView({
                                                       void commitRouting({ ...routing, endpoints });
                                                     }}
                                                   />
-                                                </div>
+                                                </>
                                               );
-                                            })}
+                                            }}
+                                            </ProviderKeyRows>
 
                                             {/* Inline Add Another Key Form */}
                                             {newKeyFormOpen ? (
@@ -5643,7 +5579,7 @@ export function SettingsView({
                                                         latestSettingsRef.current.routing.endpoints.map(
                                                           (item) =>
                                                             item.id === ep.id
-                                                              ? { ...item, enabled: !item.enabled }
+                                                              ? toggleModelEnabled(item)
                                                               : item,
                                                         );
                                                       void commitRouting({
@@ -7066,8 +7002,7 @@ export function SettingsView({
                                                     (item) =>
                                                       item.id === ep.id
                                                         ? {
-                                                            ...item,
-                                                            enabled: nextEnabled,
+                                                            ...toggleModelEnabled(item),
                                                             health: nextEnabled
                                                               ? ("healthy" as const)
                                                               : ("disabled" as const),

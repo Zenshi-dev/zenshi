@@ -2017,7 +2017,9 @@ function inferDefaultRouter(
 } {
   if (options.router) {
     const firstGroup = options.router.listGroups()[0]?.id;
-    const firstEp = options.router.listEndpoints()[0]?.id;
+    // Keep a known target when all endpoints are paused so the session can resume.
+    const firstEp = options.router.listValidModelReferences().endpointIds[0] ??
+      options.router.listEndpoints().find((ep) => ep.enabled !== false)?.id;
     return {
       router: options.router,
       telemetry: options.router.telemetry,
@@ -4550,7 +4552,8 @@ export async function createAgentSession(
       return options.contextWindow;
     }
     if (activeRouter) {
-      const endpoints = activeRouter.listEndpoints().filter((e) => e.enabled !== false);
+      const { pool } = activeRouter;
+      const endpoints = activeRouter.listEndpoints().filter((e) => pool.isRoutable(e.id));
       const groups = activeRouter.listGroups();
       if (groupOrModelId.startsWith("model/")) {
         const pinned = activeRouter.pool.getEndpoint(groupOrModelId.slice("model/".length));
@@ -6122,16 +6125,13 @@ export async function createAgentSession(
       if (secretMasker !== undefined) {
         activeSecretMasker = secretMasker ?? undefined;
       }
-      const prevHealth = activeRouter ? activeRouter.pool.exportHealthSnapshot() : undefined;
       const telemetry = sharedTelemetry ?? new RouteTelemetryBus();
       sharedTelemetry = telemetry;
-      const pool = new AccountPool({
-        endpoints, groups, scheduler: engineDispatch,
-        onApiKeyActivity: options.onApiKeyActivity,
+      // Existing dispatch queues and in-flight accounting must see the same catalog.
+      const pool = activeRouter?.pool ?? new AccountPool({
+        scheduler: engineDispatch, onApiKeyActivity: options.onApiKeyActivity,
       });
-      if (prevHealth) {
-        pool.importHealthSnapshot(prevHealth);
-      }
+      pool.reconfigure(endpoints, groups);
       const targetGroup = activeGroupId ?? groups[0]?.id ?? agent.model;
       activeRouter = new SmartRouter({
         pool,

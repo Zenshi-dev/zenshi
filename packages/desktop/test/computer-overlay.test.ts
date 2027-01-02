@@ -89,6 +89,28 @@ function setup(autoAcknowledge = true) {
 afterEach(() => vi.unstubAllEnvs());
 
 describe("Desktop control overlay", () => {
+  it("matches capture by handle even with duplicate titles and never falls back to a screen (#208)", async () => {
+    const source = (id: string) => ({
+      id, name: "Editor", thumbnail: { isEmpty: () => false, getSize: () => ({ width: 1, height: 1 }), toDataURL: () => id },
+    });
+    const getSources = vi.fn(async () => [source("screen:0:0"), source("window:420:0"), source("window:42:0")]);
+    Object.assign(runtime.electron, { desktopCapturer: { getSources } });
+    const controller = new ComputerController({ configPath: "unused-test-config.json", platform: "win32" });
+    const capture = controller as unknown as {
+      backendCaptureScreenshots(win: { app: string; id: number; title: string }): Promise<{ url: string }[]>;
+    };
+    try {
+      const win = { app: "Editor", title: "Editor", id: 42 };
+      expect(await capture.backendCaptureScreenshots(win)).toMatchObject([{ url: "window:42:0" }]);
+      expect(getSources).toHaveBeenCalledWith(expect.objectContaining({ types: ["window"] }));
+      expect(await capture.backendCaptureScreenshots({ ...win, id: 43 })).toEqual([]);
+      expect(await capture.backendCaptureScreenshots({ app: "desktop", title: "", id: 0 })).toMatchObject([{ url: "screen:0:0" }]);
+    } finally {
+      controller.dispose();
+      Reflect.deleteProperty(runtime.electron, "desktopCapturer");
+    }
+  });
+
   it("leaves a usable desktop control when global shortcuts are disabled", async () => {
     vi.stubEnv("ZENSHI_DISABLE_GLOBAL_SHORTCUTS", "1");
     const { globalShortcut, windows } = setup();

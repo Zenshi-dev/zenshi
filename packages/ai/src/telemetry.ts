@@ -52,6 +52,8 @@ export interface RouteCompleteEvent {
 
 export interface RouteErrorEvent {
   readonly reqId: string;
+  /** Local routing outcomes can be distinguished from provider failures. */
+  readonly code?: string;
   readonly error: string;
   readonly timestamp: number;
 }

@@ -22,6 +22,7 @@ import {
 } from "../../../shared/contracts.js";
 import type { ZenshiDesktopClient } from "../../lib/client.js";
 import { RouteKeyRows } from "./RouteKeyRows.js";
+import { useRoutePauses } from "./route-pauses.js";
 import { useI18n } from "../../lib/i18n.js";
 import {
   createDefaultStageLayout,
@@ -214,6 +215,7 @@ const RouteStage = React.memo(function RouteStage({
     return matched.length > 0 ? matched : endpoints;
   }, [activeGroup.endpointIds, endpoints]);
 
+  const pausedEndpoints = useRoutePauses(groupEndpoints);
   const store = client?.routeActivity ?? emptyActivity;
   const live = useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot);
   const activity = useMemo(() => client?.routeActivity ? live : {
@@ -300,7 +302,7 @@ const RouteStage = React.memo(function RouteStage({
     for (const ep of groupEndpoints) {
       const pt = layout.endpoints[ep.id];
       if (!pt) continue;
-      const isCooldown = ep.health === "cooldown" || !ep.enabled;
+      const isCooldown = ep.health === "cooldown" || !ep.enabled || pausedEndpoints.has(ep.id);
       map.set(`hub->${ep.id}`, {
         segs: splitCubicSCurve(layout.hubRight, pt),
         isCooldown,
@@ -330,7 +332,7 @@ const RouteStage = React.memo(function RouteStage({
       strokeCubicSegments(ctx, entry.segs);
       ctx.restore();
     }
-  }, [sourceNodes, groupEndpoints]);
+  }, [sourceNodes, groupEndpoints, pausedEndpoints]);
 
   const paintSkyFrame = useCallback((snap: RouteEngineSnapshot) => {
     const layout = layoutRef.current;
@@ -848,7 +850,7 @@ const RouteStage = React.memo(function RouteStage({
       setTraces((prev) =>
         prev.map((tr) =>
           tr.reqId === payload.reqId
-            ? { ...tr, status: "error", error: payload.error }
+            ? payload.code === "ROUTING_PAUSED" ? { ...tr, status: "paused" } : { ...tr, status: "error", error: payload.error }
             : tr,
         ),
       );
@@ -1050,8 +1052,9 @@ const RouteStage = React.memo(function RouteStage({
 
           {groupEndpoints.map((ep) => {
             const isCooldown = ep.health === "cooldown";
+            const pause = pausedEndpoints.get(ep.id);
             const isDisabled = !ep.enabled || ep.health === "disabled";
-            const healthColor = isDisabled
+            const healthColor = isDisabled || pause
               ? "var(--zenshi-muted)"
               : isCooldown
                 ? "var(--zenshi-warning)"
@@ -1094,6 +1097,9 @@ const RouteStage = React.memo(function RouteStage({
                           {maskEndpointLabel(ep.providerLabel?.trim() || ep.label, maskSecrets)}
                         </span>
                       </div>
+                      {pause && <span data-testid="route-endpoint-pause" className="shrink-0 text-[11px] text-zenshi-muted">
+                        {pause === "keys" ? (isZh ? "密钥已暂停" : "Keys paused") : (isZh ? "已暂停" : "Paused")}
+                      </span>}
                     </div>
                     <div className="truncate pl-3.5 font-mono text-[11px] text-[var(--zenshi-fg-secondary)]">
                       {ep.model}
@@ -1215,7 +1221,7 @@ const RouteStage = React.memo(function RouteStage({
               {traces.slice(0, 12).map((tr) => {
                 const isPinned = tr.reqId === pinnedReqId;
                 const statusColor =
-                  tr.status === "error"
+                  tr.status === "paused" ? "text-zenshi-muted" : tr.status === "error"
                     ? "text-[var(--zenshi-danger)]"
                     : tr.status === "complete"
                       ? "text-[var(--zenshi-success)]"
@@ -1231,7 +1237,7 @@ const RouteStage = React.memo(function RouteStage({
                   >
                     <div className="flex min-w-0 items-center gap-2">
                       <span className={`font-mono text-[11px] font-medium ${statusColor}`}>
-                        {tr.status}
+                        {tr.status === "paused" ? (isZh ? "已暂停" : "Paused") : tr.status}
                       </span>
                       <span className="font-mono text-[11px] text-[var(--zenshi-muted)]">
                         {tr.reqId}

@@ -594,7 +594,7 @@ export function classifyComputerActionRisk(
 // ---------------------------------------------------------------------------
 
 export interface ComputerObservationEntry {
-  readonly screenshotId: string;
+  readonly screenshotId: string | undefined;
   readonly elementCount: number;
   readonly observedAt: number;
 }
@@ -606,7 +606,7 @@ export type ObservationValidationResult =
 export class ComputerObservationTracker {
   private readonly entries = new Map<number, ComputerObservationEntry>();
 
-  recordObservation(windowId: number, screenshotId: string, elementCount: number): void {
+  recordObservation(windowId: number, screenshotId: string | undefined, elementCount: number): void {
     this.entries.set(windowId, {
       screenshotId,
       elementCount: Math.max(0, Math.floor(elementCount)),
@@ -639,7 +639,9 @@ export class ComputerObservationTracker {
       return {
         ok: false,
         errorCode: COMPUTER_ERROR_CODES.STALE_STATE,
-        error: `Stale screenshotId "${screenshotId}"; latest observation is "${latest.screenshotId}". Refresh with get_window_state.`,
+        error: latest.screenshotId === undefined
+          ? "The latest observation has no screenshot. Refresh with get_window_state."
+          : `Stale screenshotId "${screenshotId}"; latest observation is "${latest.screenshotId}". Refresh with get_window_state.`,
       };
     }
     if (elementIndex !== undefined) {

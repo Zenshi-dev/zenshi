@@ -1,5 +1,10 @@
 import type { ApiKeyEntry, ModelEndpoint } from "./types.js";
 
+/** -1 is a manual pause. A deadline becomes eligible at the exact expiry instant. */
+export function isRoutingPaused(pausedUntil: number | undefined, now = Date.now()): boolean {
+  return pausedUntil === -1 || (typeof pausedUntil === "number" && Number.isFinite(pausedUntil) && pausedUntil > 0 && pausedUntil > now);
+}
+
 /** Use the same upstream ID in the settings picker, route monitor and request body. */
 export function resolveWireModel(endpoint: Pick<ModelEndpoint, "model" | "wireModel">): string {
   const raw = endpoint.wireModel?.trim();

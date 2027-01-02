@@ -1120,6 +1120,11 @@ samp,
   outline-offset: 2px;
 }
 
+/* The inset focus ring stays inside the compact menu's clipped scroll area. */
+[data-routing-pause] > button[type="button"]:focus-visible {
+  outline: none;
+}
+
 input:focus-visible:not(.zenshi-bare-input),
 select:focus-visible,
 textarea:focus-visible:not(.zenshi-bare-input) {

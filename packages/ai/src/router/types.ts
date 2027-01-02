@@ -94,6 +94,8 @@ export interface RoutingConditionRule {
 export interface ApiKeyEntry {
   readonly id: string;
   readonly key: string;
+  /** User pause: -1 until resumed, positive Unix ms until expiry, 0/absent to resume. */
+  readonly pausedUntil?: number;
   /** Exact upstream model IDs. Omitted allows all current and future models, [] allows none. */
   readonly allowedModels?: readonly string[];
   readonly headers?: Readonly<Record<string, string>>;
@@ -177,6 +179,8 @@ export interface ModelEndpoint {
   readonly quotaResetAt?: number;
   /** Whether the endpoint is active in routing. Default: true. */
   readonly enabled?: boolean;
+  /** Provider pause, independent of enabled and key pauses. Same convention as ApiKeyEntry. */
+  readonly pausedUntil?: number;
 }
 
 export interface RoutingGroup {
@@ -207,7 +211,7 @@ export interface RoutingGroup {
   readonly cacheAffinityTtlMs?: number;
 }
 
-export type EndpointHealthStatus = "healthy" | "cooldown" | "disabled";
+export type EndpointHealthStatus = "healthy" | "cooldown" | "paused" | "disabled";
 
 export interface EndpointHealthSnapshot {
   readonly endpointId: string;

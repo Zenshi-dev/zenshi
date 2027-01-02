@@ -15,14 +15,17 @@ import { findPluginBundleEntries, findPluginManifest, readPluginDirectory, type 
 import { discoverSkillsAndRules } from "../../../skills/src/discovery.js";
 import { newSkillSlug, type SkillSave } from "../shared/skill-editor.js";
 import { readEditableSkill, writeSkillSource } from "./skill-file.js";
-import { keyAllowsModel, noEligibleKeyMessage, resolveWireModel } from "../shared/provider-defaults.js";
+import { isRoutingPaused, keyAllowsModel, noEligibleKeyMessage, resolveWireModel } from "../shared/provider-defaults.js";
 import {
+  engineKeyPool,
+  isEndpointPaused,
   keyOverrides,
   mapConnectionValues,
   normalizeProviderModels,
   portableConnection,
   defaultsByProvider,
   providerGroupKey as normalizeProviderGroupKey,
+  providerPauses,
   publicConnection,
 } from "./routing-connection.js";
 import {
@@ -597,7 +600,7 @@ function syncEndpointKeyFields(
     isPrimary: idx === primaryIdx,
   }));
 
-  // Keep provider metadata intact. Only the compatibility credentials are model-specific.
+  // Keep the configured primary and model access stable across pauses. Check deadlines at dispatch.
   const model = resolveWireModel(ep);
   const eligible = finalizedEntries.filter((e) => e.enabled && keyAllowsModel(e, model));
   const primary = eligible.find((e) => e.isPrimary) ?? eligible[0];
@@ -618,6 +621,8 @@ function syncEndpointKeyFields(
 
   return {
     ...rest,
+    // A live health snapshot must never turn a temporary pause into a saved status.
+    ...(ep.health === "paused" ? { health: (ep.cooldownUntil ?? 0) > Date.now() ? "cooldown" : "healthy" } : {}),
     ...(primaryEnabledKey ? { apiKey: primaryEnabledKey } : {}),
     ...(orderedEnabledKeys.length > 0 ? { apiKeys: orderedEnabledKeys } : {}),
     ...(finalizedEntries.length > 0 ? { apiKeyEntries: finalizedEntries } : {}),
@@ -626,7 +631,7 @@ function syncEndpointKeyFields(
   };
 }
 
-function consolidateRoutingDuplicates(routing: RoutingPoolConfig): {
+function consolidateRoutingDuplicates(routing: RoutingPoolConfig, previous?: readonly ModelEndpointConfig[]): {
   readonly routing: RoutingPoolConfig;
   readonly changed: boolean;
 } {
@@ -692,14 +697,17 @@ function consolidateRoutingDuplicates(routing: RoutingPoolConfig): {
       labelByProvider.set(pKey, ep.providerLabel.trim());
     }
   }
-  const finalized = ordered.map((ep) => {
+  const pauses = providerPauses(routing.endpoints, previous);
+  const finalized = ordered.map(({ pausedUntil, ...ep }) => {
     const pKey = normalizeProviderGroupKey(ep.dialect, ep.baseUrl);
-    const sharedLabel = labelByProvider.get(pKey);
-    if (sharedLabel && !ep.providerLabel?.trim()) {
-      changed = true;
-      return { ...ep, providerLabel: sharedLabel };
-    }
-    return ep;
+    const sharedLabel = !ep.providerLabel?.trim() && labelByProvider.get(pKey);
+    const pause = pauses.get(pKey) || undefined;
+    if (sharedLabel || pausedUntil !== pause) changed = true;
+    return {
+      ...ep,
+      ...(sharedLabel ? { providerLabel: sharedLabel } : {}),
+      ...(pause ? { pausedUntil: pause } : {}),
+    };
   });
 
   const endpoints = normalizeProviderModels(finalized);
@@ -1372,8 +1380,9 @@ export class WorkspaceService {
     // 1. Try configured OpenAI-compatible /v1/audio/transcriptions Whisper endpoint when engine !== "local"
     const effectiveEngine = input.engine ?? this.settings.appearance.voiceEngine ?? "auto";
     if (effectiveEngine !== "local") {
+      let apiKey: string | undefined;
       const sttEndpoint = this.settings.routing.endpoints.find((ep) => {
-        if (!ep.enabled) return false;
+        if (!ep.enabled || isRoutingPaused(ep.pausedUntil)) return false;
         if (ep.dialect !== "openai-chat" && ep.dialect !== "openai-responses") return false;
         const host = ep.baseUrl.toLowerCase();
         const whisperCapableHost =
@@ -1382,48 +1391,39 @@ export class WorkspaceService {
           host.includes("127.0.0.1") ||
           host.includes("localhost");
         if (!whisperCapableHost) return false;
-        return Boolean(
-          (ep.apiKey && !ep.apiKey.includes("••••")) ||
-            process.env["OPENAI_API_KEY"] ||
-            process.env["ZENSHI_API_KEY"],
-        );
+        apiKey = ep.apiKeyEntries?.length
+          ? engineKeyPool({ ...ep, wireModel: "whisper-1" }).apiKeyEntries.find((e) => !isRoutingPaused(e.pausedUntil))?.key
+          : (isRealSecretValue(ep.apiKey) ? ep.apiKey : process.env["OPENAI_API_KEY"] || process.env["ZENSHI_API_KEY"]);
+        return Boolean(apiKey);
       });
-      if (sttEndpoint) {
-        const apiKey =
-          (sttEndpoint.apiKey && !sttEndpoint.apiKey.includes("••••")
-            ? sttEndpoint.apiKey
-            : undefined) ??
-          process.env["OPENAI_API_KEY"] ??
-          process.env["ZENSHI_API_KEY"];
-        if (apiKey) {
-          try {
-            const base = sttEndpoint.baseUrl.replace(/\/+$/, "");
-            const sttUrl = base.endsWith("/v1")
-              ? `${base}/audio/transcriptions`
-              : `${base}/v1/audio/transcriptions`;
-            const form = new FormData();
-            form.append("file", new Blob([wavBuf], { type: "audio/wav" }), "dictation.wav");
-            form.append("model", "whisper-1");
-            if (input.locale) {
-              const langPrefix = input.locale.split("-")[0]?.toLowerCase();
-              if (langPrefix) form.append("language", langPrefix);
-            }
-            const resp = await fetch(sttUrl, {
-              method: "POST",
-              headers: { Authorization: `Bearer ${apiKey}` },
-              body: form,
-              signal: AbortSignal.timeout(15_000),
-            });
-            if (resp.ok) {
-              const json = (await resp.json()) as { text?: string };
-              const recognized = (json.text ?? "").trim();
-              if (recognized) {
-                return { ok: true, text: recognized, provider: "whisper-api" };
-              }
-            }
-          } catch {
-            // Fall through cleanly to local offline OS speech recognizer
+      if (sttEndpoint && apiKey) {
+        try {
+          const base = sttEndpoint.baseUrl.replace(/\/+$/, "");
+          const sttUrl = base.endsWith("/v1")
+            ? `${base}/audio/transcriptions`
+            : `${base}/v1/audio/transcriptions`;
+          const form = new FormData();
+          form.append("file", new Blob([wavBuf], { type: "audio/wav" }), "dictation.wav");
+          form.append("model", "whisper-1");
+          if (input.locale) {
+            const langPrefix = input.locale.split("-")[0]?.toLowerCase();
+            if (langPrefix) form.append("language", langPrefix);
           }
+          const resp = await fetch(sttUrl, {
+            method: "POST",
+            headers: { Authorization: `Bearer ${apiKey}` },
+            body: form,
+            signal: AbortSignal.timeout(15_000),
+          });
+          if (resp.ok) {
+            const json = (await resp.json()) as { text?: string };
+            const recognized = (json.text ?? "").trim();
+            if (recognized) {
+              return { ok: true, text: recognized, provider: "whisper-api" };
+            }
+          }
+        } catch {
+          // Fall through cleanly to local offline OS speech recognizer
         }
       }
     }
@@ -1726,7 +1726,7 @@ export class WorkspaceService {
         },
         decryptedEntries,
       );
-      if (Boolean(ep.hasApiKey) !== Boolean(synced.hasApiKey)) {
+      if (ep.health === "paused" || Boolean(ep.hasApiKey) !== Boolean(synced.hasApiKey)) {
         migratedPlaintext = true;
       }
       return synced;
@@ -2234,6 +2234,7 @@ export class WorkspaceService {
         {
           ...template,
           ...ep,
+          ...(ep.health === "paused" && prev ? { health: prev.health } : {}),
           ...(providerLabel ? { providerLabel } : {}),
         },
         resolvedEntries,
@@ -2242,7 +2243,7 @@ export class WorkspaceService {
 
     return consolidateRoutingDuplicates(withRoutingEndpoints(
       { ...routing, endpoints: this.settings.routing.endpoints }, mergedEndpoints,
-    )).routing;
+    ), this.settings.routing.endpoints).routing;
   }
 
   getEndpointKeysForCopy(params: {
@@ -2612,36 +2613,41 @@ export class WorkspaceService {
       };
     }
 
-    const providerModels = this.settings.routing.endpoints.filter(
-      (ep) => ep.dialect === params.dialect &&
-        ep.baseUrl.trim().replace(/\/+$/, "").toLowerCase() === cleanBase.toLowerCase() &&
-        (ep.hasApiKey || ep.apiKeyEntries?.length),
-    );
+    const matchingProvider = (url: string) => {
+      const group = normalizeProviderGroupKey(params.dialect, url);
+      return this.settings.routing.endpoints.filter((ep) => normalizeProviderGroupKey(ep.dialect, ep.baseUrl) === group);
+    };
+    const original = matchingProvider(rawBase);
+    const peers = original.length || rawBase === cleanBase ? original : matchingProvider(cleanBase);
+    const pausedResult: EndpointTestResult = {
+      ok: false, status: 0, latencyMs: 0,
+      message: this.settings.appearance.locale?.startsWith("zh")
+        ? "供应商或 API 密钥已暂停。请恢复后再试。"
+        : "The provider or API key is paused. Resume it before testing.",
+    };
+    if (peers.some((ep) => isRoutingPaused(ep.pausedUntil, startedAt))) return pausedResult;
+    const providerModels = peers.filter((ep) => ep.hasApiKey || ep.apiKeyEntries?.length);
     const exact = providerModels.find((ep) => ep.model === params.model);
     const storedMatch = exact ?? providerModels[0];
     const cleanModel = exact ? resolveWireModel(exact) : params.model?.trim() ?? "";
     const entries = storedMatch ? extractRealKeyEntries(storedMatch) : [];
-    const active = entries.filter((e) => e.enabled !== false && (!cleanModel || keyAllowsModel(e, cleanModel)));
     const explicit = isRealSecretValue(params.apiKey) ? params.apiKey.trim() : undefined;
-    const selected = explicit ? active.find((entry) => entry.key === explicit)
-      : active.find((entry) => entry.isPrimary) ?? active[0];
+    const eligible = entries.filter((e) => e.enabled !== false && (!explicit || e.key === explicit) &&
+      (cleanModel ? keyAllowsModel(e, cleanModel) : e.allowedModels?.length !== 0));
+    const active = eligible.filter((e) => !isRoutingPaused(e.pausedUntil, startedAt));
+    if (eligible.length && !active.length) return pausedResult;
+    const selected = active.find((entry) => entry.isPrimary) ?? active[0];
     if (!selected && entries.length && (!explicit || entries.some((entry) => entry.key === explicit))) {
       const message = this.settings.appearance.locale?.startsWith("zh")
         ? `没有已启用的密钥允许使用模型「${cleanModel}」。请检查供应商的「允许的模型」设置。`
         : noEligibleKeyMessage(cleanModel);
       return { ok: false, status: 0, latencyMs: 0, message };
     }
-    const storedKey = selected?.key;
-    const key =
-      params.apiKey && params.apiKey.trim() && !params.apiKey.includes("••••")
-        ? params.apiKey.trim()
-        : storedKey?.trim()
-          ? storedKey.trim()
-          : params.dialect === "anthropic-messages"
-            ? process.env["ANTHROPIC_API_KEY"]
-            : params.dialect === "gemini"
-              ? process.env["GEMINI_API_KEY"]
-              : process.env["OPENAI_API_KEY"];
+    const key = explicit ?? selected?.key ?? (params.dialect === "anthropic-messages"
+      ? process.env["ANTHROPIC_API_KEY"]
+      : params.dialect === "gemini"
+        ? process.env["GEMINI_API_KEY"]
+        : process.env["OPENAI_API_KEY"]);
 
     const effectiveAuthMode = params.authMode ?? storedMatch?.authMode ?? "auto";
     const effectiveBilling = params.billing ?? storedMatch?.billing;
@@ -5689,7 +5695,8 @@ export class WorkspaceService {
     }
 
     // If only updating the scheduled daily warm-up time (e.g. "08:00" or clearing with null)
-    if (input.warmupDailyAt !== undefined && !ep.apiKey) {
+    const paused = isEndpointPaused(ep);
+    if (input.warmupDailyAt !== undefined && (!ep.apiKey || paused)) {
       const nextEps = this.settings.routing.endpoints.map((item) => {
         if (item.id !== ep.id) return item;
         const { warmupDailyAt: _omit, ...rest } = item;
@@ -5707,12 +5714,14 @@ export class WorkspaceService {
       };
     }
 
-    const probe = await this.testEndpoint({
-      dialect: ep.dialect,
-      baseUrl: ep.baseUrl,
-      model: ep.model,
-      ...(ep.apiKey ? { apiKey: ep.apiKey } : {}),
-    });
+    if (paused) {
+      return {
+        ok: false, message: "Routing is paused. Resume the provider or API key before warming up.", latencyMs: 0,
+        routing: this.getPublicSettings().routing,
+        subscriptions: this.detectSubscriptions(),
+      };
+    }
+    const probe = await this.testEndpoint({ dialect: ep.dialect, baseUrl: ep.baseUrl, model: ep.model });
     const now = Date.now();
     const quotaResetAt = ep.quotaResetAt && ep.quotaResetAt > now ? ep.quotaResetAt : now + 5 * 3_600_000;
     const nextEps = this.settings.routing.endpoints.map((item) => {
@@ -6237,12 +6246,13 @@ export class WorkspaceService {
     const strategy = group?.strategy ?? "smart";
     const sourceId = options.sourceId ?? "route-simulator";
 
-    const enabledEndpoints = routing.endpoints.filter(
-      (ep) => ep.enabled && (!group || group.endpointIds.includes(ep.id)),
+    const configured = routing.endpoints.filter(
+      (ep) => ep.enabled && (!group?.endpointIds.length || group.endpointIds.includes(ep.id)),
     );
-    const primary = enabledEndpoints[0]?.id ?? "ep-flagship-primary";
-    const backup =
-      enabledEndpoints[1]?.id ?? (options.triggerFailover ? "ep-reasoning-backup" : primary);
+    const available = configured.filter((ep) => !isEndpointPaused(ep));
+    if (configured.length && !available.length) return { reqId, ok: false };
+    const primary = available[0]?.id ?? "ep-flagship-primary";
+    const backup = available[1]?.id ?? (!configured.length && options.triggerFailover ? "ep-reasoning-backup" : primary);
     const triggerFailover = group?.enableFailover !== false && options.triggerFailover === true && backup !== primary;
     const statusCode = options.statusCode ?? 429;
 

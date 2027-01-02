@@ -939,6 +939,7 @@ export interface ComposerProps {
   readonly contextCandidates: readonly ContextMentionCandidate[];
   readonly onOpenPeer?: (target: PeerTarget) => void;
   readonly endpoints?: readonly ModelEndpointConfig[];
+  readonly providerOrder?: readonly string[];
   readonly routingGroups: readonly RoutingGroupConfig[];
   readonly activeGroupId: string;
   readonly reasoningEffort: ReasoningEffort;
@@ -1243,6 +1244,7 @@ export function Composer({
   contextCandidates,
   onOpenPeer,
   endpoints = [],
+  providerOrder,
   routingGroups,
   activeGroupId,
   reasoningEffort,
@@ -1710,6 +1712,7 @@ export function Composer({
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const composerRootRef = useRef<HTMLDivElement | null>(null);
+  const modelTriggerRef = useRef<HTMLButtonElement | null>(null);
   const audioSessionRef = useRef<{
     stream: MediaStream;
     ctx: AudioContext;
@@ -3935,11 +3938,13 @@ export function Composer({
                 <div className="relative">
                   <button
                     type="button"
+                    ref={modelTriggerRef}
                     data-testid="model-selector-trigger"
                     onClick={() => {
                       setOpenMenu((m) => (m === "model" ? null : "model"));
                     }}
-                    aria-label="Routing group or model"
+                    aria-label={`${t("composer.modelsHeader")} · ${activeGroupLabel}`}
+                    aria-haspopup="dialog"
                     aria-expanded={openMenu === "model"}
                     className="inline-flex h-7 items-center gap-1.5 rounded-full px-2.5 text-xs font-medium text-zenshi-fg-secondary transition-colors duration-150 ease-out hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg motion-reduce:transition-none"
                   >
@@ -3986,6 +3991,7 @@ export function Composer({
                   {openMenu === "model" ? (
                     <PeriodicModelConsole
                       enabledEndpoints={enabledEndpoints}
+                      providerOrder={providerOrder}
                       routingGroups={routingGroups}
                       activeGroupId={activeGroupId}
                       reasoningEffort={reasoningEffort}
@@ -3998,7 +4004,10 @@ export function Composer({
                       {...(onRefreshModels ? { onRefreshModels } : {})}
                       {...(onOpenUsageSettings ? { onOpenUsageSettings } : {})}
                       onOpenRoutingSettings={onOpenRoutingSettings}
-                      onClose={() => setOpenMenu(null)}
+                      onClose={() => {
+                        setOpenMenu(null);
+                        modelTriggerRef.current?.focus({ preventScroll: true });
+                      }}
                       effortLabelFor={effortBadgeFor}
                     />
                   ) : null}

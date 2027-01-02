@@ -117,7 +117,7 @@ describe("Issues #21–#39 regressions", () => {
     expect(css).toContain("outline: none;");
   });
 
-  it("#27: PeriodicModelConsole displays provider badges when providerLabel or duplicate model labels exist", () => {
+  it("#27: PeriodicModelConsole distinguishes duplicate models by provider name or host", () => {
     const endpoints: ModelEndpointConfig[] = [
       {
         id: "ep-1",
@@ -158,7 +158,8 @@ describe("Issues #21–#39 regressions", () => {
 
     expect(html).toContain("Relay Alpha");
     expect(html).toContain("beta.example.test");
-    expect(html).toContain("model-selector-provider-badge");
+    expect(html.match(/data-testid="model-selector-provider-header"/g)).toHaveLength(2);
+    expect(html).not.toContain("model-selector-provider-badge");
   });
 
   it("#28, #34, #35: SessionProgressBar shows unambiguous round counts, unlimited mode, edit trigger, and resume CTA", () => {

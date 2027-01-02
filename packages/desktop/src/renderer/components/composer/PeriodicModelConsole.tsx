@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import {
   BarChart3,
   Check,
@@ -23,7 +23,9 @@ import {
   detectCurrentLiquidVariant,
   spawnLiquidWave,
 } from "../../lib/liquid-fx.js";
+import { buildOrderedProviderGroups, filterProviderGroups } from "../../lib/model-grouping.js";
 import { ModelBrandIcon } from "../common/ModelBrandIcon.js";
+import { useRoutePauses } from "../route-graph/route-pauses.js";
 
 export type ModelPickerViewMode = "list";
 
@@ -119,6 +121,7 @@ function applyGentleDetentGravity(ptrPct: number, count: number): number {
 
 export interface PeriodicModelConsoleProps {
   readonly enabledEndpoints: readonly ModelEndpointConfig[];
+  readonly providerOrder?: readonly string[];
   readonly routingGroups: readonly RoutingGroupConfig[];
   readonly activeGroupId: string;
   readonly reasoningEffort: ReasoningEffort;
@@ -137,6 +140,7 @@ export interface PeriodicModelConsoleProps {
 
 export function PeriodicModelConsole({
   enabledEndpoints,
+  providerOrder,
   routingGroups,
   activeGroupId,
   reasoningEffort,
@@ -153,6 +157,12 @@ export function PeriodicModelConsole({
   const { t, locale } = useI18n();
   const isZh = locale.startsWith("zh");
   const [filterQuery, setFilterQuery] = useState("");
+  const [collapsedProviders, setCollapsedProviders] = useState<ReadonlySet<string>>(() => new Set());
+  const [collapsedMatches, setCollapsedMatches] = useState<ReadonlySet<string>>(() => new Set());
+  const popoverRef = useRef<HTMLDivElement>(null);
+  const searchRef = useRef<HTMLInputElement>(null);
+  const listRef = useRef<HTMLDivElement>(null);
+  const pausedEndpoints = useRoutePauses(enabledEndpoints);
   const [hoveredGroupId, setHoveredGroupId] = useState<string | null>(null);
   const sliderTrackRef = useRef<HTMLDivElement | null>(null);
   const isDraggingSliderRef = useRef(false);
@@ -226,44 +236,96 @@ export function PeriodicModelConsole({
   }, [targetPct]);
 
   const q = filterQuery.trim().toLowerCase();
-  const filteredEndpoints = useMemo(
-    () =>
-      q
-        ? enabledEndpoints.filter((ep) =>
-            `${ep.label} ${ep.model} ${ep.providerLabel ?? ""} ${ep.baseUrl}`
-              .toLowerCase()
-              .includes(q),
-          )
-        : enabledEndpoints,
-    [enabledEndpoints, q],
+  const providers = useMemo(
+    () => buildOrderedProviderGroups(enabledEndpoints, providerOrder),
+    [enabledEndpoints, providerOrder],
   );
+  const visibleProviders = useMemo(() => filterProviderGroups(providers, q), [providers, q]);
+  const collapsed = q ? collapsedMatches : collapsedProviders;
+  const toggleProvider = (key: string) => {
+    const next = new Set(collapsed);
+    if (!next.delete(key)) next.add(key);
+    (q ? setCollapsedMatches : setCollapsedProviders)(next);
+  };
 
-  // Detect duplicate model labels across providers so users can always distinguish providers (#27)
-  const duplicateModelLabels = useMemo(() => {
-    const counts = new Map<string, number>();
-    for (const ep of enabledEndpoints) {
-      const key = (ep.label?.trim() || ep.model).toLowerCase();
-      counts.set(key, (counts.get(key) ?? 0) + 1);
-    }
-    const dupes = new Set<string>();
-    for (const [k, c] of counts) {
-      if (c > 1) dupes.add(k);
-    }
-    return dupes;
-  }, [enabledEndpoints]);
+  useLayoutEffect(() => {
+    const popover = popoverRef.current;
+    const anchor = popover?.parentElement;
+    if (!popover || !anchor) return;
+    const titlebar = document.querySelector('[data-testid="workbench-titlebar"]');
+    // Keep the width stable when filtering. Reserve the draggable title bar above the menu.
+    const preferredWidth = popover.offsetWidth;
+    const place = () => {
+      const { left, top } = anchor.getBoundingClientRect();
+      const width = Math.min(preferredWidth, window.innerWidth - 16);
+      const height = Math.max(0, Math.min(420, top - (titlebar?.getBoundingClientRect().bottom ?? 0) - 14));
+      popover.style.width = width + "px";
+      popover.style.left = Math.max(8 - left, Math.min(0, window.innerWidth - left - width - 8)) + "px";
+      popover.style.maxHeight = height + "px";
+      popover.dataset.compact = String(height < 350);
+    };
+    place();
+    const observer = new ResizeObserver(place);
+    observer.observe(popover);
+    observer.observe(anchor);
+    if (titlebar) observer.observe(titlebar);
+    window.addEventListener("resize", place);
+    const target = window.matchMedia("(pointer: coarse)").matches ? popover : searchRef.current ?? popover;
+    target.focus({ preventScroll: true });
+    return () => {
+      observer.disconnect();
+      window.removeEventListener("resize", place);
+    };
+  }, []);
 
-  const resolveProviderBadge = (ep: ModelEndpointConfig): string | null => {
-    const explicit = ep.providerLabel?.trim();
-    if (explicit) return explicit;
-    const key = (ep.label?.trim() || ep.model).toLowerCase();
-    if (duplicateModelLabels.has(key) && ep.baseUrl) {
-      try {
-        return new URL(ep.baseUrl).hostname.replace(/^www\./, "");
-      } catch {
-        return null;
+  useLayoutEffect(() => {
+    const list = listRef.current;
+    if (!list) return;
+    if (q) {
+      list.scrollTop = 0;
+      if (list.parentElement) list.parentElement.scrollTop = 0;
+    } else list.querySelector('[aria-current="true"]')?.scrollIntoView({ block: "nearest" });
+  }, [activeGroupId, q]);
+
+  const handlePickerKey = (event: KeyboardEvent<HTMLDivElement>) => {
+    if (event.nativeEvent.isComposing) return;
+    if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      onClose();
+      return;
+    }
+    const list = listRef.current;
+    const target = event.target as HTMLElement;
+    const searching = target === searchRef.current || target === popoverRef.current;
+    if (!list || (!searching && !list.contains(target))) return;
+    if (searching && event.key === "Enter") {
+      event.preventDefault();
+      list.querySelector<HTMLButtonElement>("button:not(:disabled):not([aria-expanded])")?.click();
+      return;
+    }
+    if (!searching && (event.key === "ArrowLeft" || event.key === "ArrowRight")) {
+      const header = target.closest('[role="group"]')?.querySelector<HTMLButtonElement>("[aria-expanded]");
+      if (!header) return;
+      event.preventDefault();
+      if (target !== header) {
+        if (event.key === "ArrowLeft") header.focus();
+      } else if ((event.key === "ArrowRight") !== (header.getAttribute("aria-expanded") === "true")) {
+        header.click();
       }
+      return;
     }
-    return null;
+    const down = event.key === "ArrowDown" || (event.ctrlKey && event.key === "n");
+    const up = event.key === "ArrowUp" || (event.ctrlKey && event.key === "p");
+    if (!up && !down && (searching || (event.key !== "Home" && event.key !== "End"))) return;
+    event.preventDefault();
+    const rows = Array.from(list.querySelectorAll<HTMLButtonElement>("button:not(:disabled)"));
+    const index = rows.findIndex((row) => row === target);
+    const next = searching || event.key === "Home" || event.key === "End"
+      ? up || event.key === "End" ? rows.at(-1) : rows[0]
+      : rows[(index + (down ? 1 : -1) + rows.length) % rows.length];
+    next?.focus({ preventScroll: true });
+    next?.scrollIntoView({ block: "nearest" });
   };
 
   const visibleGroups = useMemo(
@@ -416,478 +478,499 @@ export function PeriodicModelConsole({
 
   return (
     <div
-      role="menu"
-      aria-label="Routing group or model"
+      ref={popoverRef}
+      role="dialog"
+      tabIndex={-1}
+      aria-label={t("composer.modelsHeader")}
       data-testid="composer-model-popover"
-      className="absolute bottom-full left-0 z-30 mb-1.5 w-[264px] max-w-[min(18.5rem,calc(100vw-1rem))] rounded-xl border border-zenshi-border-strong bg-zenshi-card p-1 text-xs"
+      onKeyDown={handlePickerKey}
+      className="group/picker absolute bottom-full left-0 z-30 mb-1.5 flex max-h-[420px] w-max min-w-[min(16rem,calc(100vw-16px))] max-w-[min(24rem,calc(100vw-16px))] flex-col overflow-hidden rounded-xl border border-zenshi-border-strong bg-zenshi-card p-1 text-xs focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-[var(--zenshi-focus-ring)]"
       style={{ boxShadow: "var(--zenshi-shadow-md)" }}
     >
-      <div data-testid="model-selector-panel" className="flex flex-col">
-        {/* Header */}
+      <div data-testid="model-selector-panel" className="flex min-h-0 flex-col">
         <div
           data-testid="model-selector-header"
-          className="flex items-center justify-between gap-2 px-2 pt-1 pb-1"
+          className="flex shrink-0 items-center justify-between gap-2 px-2 pb-1 text-[12.5px] font-medium text-zenshi-muted"
         >
-          <span className="text-[11px] font-medium text-zenshi-muted">
-            {t("composer.modelsHeader")}
-          </span>
-          <button
-            type="button"
-            onClick={() => onRefreshModels?.()}
-            aria-label="Refresh models"
-            title="Refresh models"
-            className="inline-flex h-5 w-5 items-center justify-center rounded-md text-zenshi-muted transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg motion-reduce:transition-none"
-          >
-            <RefreshCw className="h-3 w-3" aria-hidden="true" />
-          </button>
+          <span>{t("composer.modelsHeader")}</span>
+          {onRefreshModels && enabledEndpoints.length > 0 ? (
+            <button
+              type="button"
+              onClick={onRefreshModels}
+              data-testid="model-selector-header-refresh"
+              aria-label={isZh ? "刷新模型" : "Refresh models"}
+              title={isZh ? "刷新模型" : "Refresh models"}
+              className="inline-flex h-5 w-5 items-center justify-center rounded-md text-zenshi-muted transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none"
+            >
+              <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+          ) : null}
         </div>
 
-        {/* Filter Input when 5+ endpoints are configured */}
-        {enabledEndpoints.length >= 5 ? (
-          <div className="px-1 pb-1">
-            <div className="flex h-6 items-center gap-1.5 rounded-md border border-zenshi-border bg-[var(--zenshi-fill-subtle)] px-2">
-              <Search className="h-3 w-3 shrink-0 text-zenshi-muted" aria-hidden="true" />
-              <input
-                type="text"
-                value={filterQuery}
-                onChange={(e) => setFilterQuery(e.target.value)}
-                placeholder={isZh ? "筛选模型…" : "Filter models…"}
-                aria-label={isZh ? "筛选模型" : "Filter models"}
-                className="zenshi-bare-input h-full min-w-0 flex-1 bg-transparent text-xs text-zenshi-fg placeholder:text-[var(--zenshi-placeholder)]"
-              />
-            </div>
+        {enabledEndpoints.length > 0 ? (
+          <div className="flex shrink-0 items-center gap-2 border-b border-zenshi-border px-3 text-zenshi-muted">
+            <Search className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+            <input
+              ref={searchRef}
+              type="text"
+              data-testid="model-selector-filter"
+              value={filterQuery}
+              onChange={(event) => {
+                setFilterQuery(event.target.value);
+                setCollapsedMatches(new Set());
+              }}
+              placeholder={isZh ? "筛选模型…" : "Filter models…"}
+              aria-label={isZh ? "筛选模型" : "Filter models"}
+              className="zenshi-bare-input h-9.5 min-w-0 flex-1 bg-transparent text-[13px] text-zenshi-fg placeholder:text-[var(--zenshi-placeholder)]"
+            />
           </div>
         ) : null}
 
-        {/* Configured Models & Smart Multi-Endpoint Routers */}
-        <div data-testid="model-picker-list-view" className="max-h-52 overflow-y-auto">
-          {visibleGroups.length > 0 ? (
-            <div className="flex flex-col gap-px pb-1">
-              {visibleGroups.map((grp) => {
-                const selected = grp.id === activeGroupId;
-                const isOrchestrator = grp.strategy === "orchestrator";
-                const resolvePairLabel = (id: string | undefined): string | null => {
-                  if (!id) return null;
-                  const ep = enabledEndpoints.find((e) => e.id === id);
-                  return ep ? ep.label?.trim() || ep.model : null;
-                };
-                const plannerEp =
-                  enabledEndpoints.find((e) => e.id === grp.orchestratorEndpointId) ??
-                  enabledEndpoints.find((e) => e.tier === "flagship" || e.tier === "reasoning") ??
-                  enabledEndpoints[0];
-                const executorEp =
-                  enabledEndpoints.find((e) => e.id === grp.executorEndpointId) ??
-                  enabledEndpoints.find((e) => e.id !== plannerEp?.id && (e.tier === "fast" || e.tier === "standard")) ??
-                  enabledEndpoints.find((e) => e.id !== plannerEp?.id) ??
-                  plannerEp;
-                const pairSubtitle = isOrchestrator && plannerEp
-                  ? `${resolvePairLabel(plannerEp.id) ?? plannerEp.model}${
-                      executorEp && executorEp.id !== plannerEp.id
-                        ? ` → ${resolvePairLabel(executorEp.id) ?? executorEp.model}`
-                        : ""
-                    }`
-                  : null;
-                return (
-                  <button
-                    key={grp.id}
-                    type="button"
-                    role="menuitem"
-                    data-testid={isOrchestrator ? "model-selector-orchestrator-item" : "model-selector-item"}
-                    onMouseEnter={() => setHoveredGroupId(grp.id)}
-                    onMouseLeave={() => setHoveredGroupId(null)}
-                    onClick={() => {
-                      onSelectGroup(grp.id);
-                      onClose();
-                    }}
-                    className={`flex h-7 w-full items-center justify-between gap-1.5 rounded-md pl-1.5 pr-2 text-left transition-colors duration-150 motion-reduce:transition-none ${
-                      selected
-                        ? "bg-[var(--zenshi-fill-muted)] font-medium text-zenshi-fg"
-                        : "text-zenshi-fg-secondary hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg"
-                    }`}
-                  >
-                    <span className="flex min-w-0 flex-1 items-center gap-1.5">
-                      <ModelBrandIcon label={grp.label} className="h-3.5 w-3.5 shrink-0" />
-                      <span className="shrink-0 truncate">{grp.label}</span>
-                      {pairSubtitle ? (
-                        <span className="min-w-0 truncate text-[11px] font-normal text-zenshi-muted">
-                          {pairSubtitle}
-                        </span>
-                      ) : null}
-                    </span>
-                    <span className="flex shrink-0 items-center gap-1">
-                      <span className="font-mono text-[11px] text-zenshi-muted">
-                        {isOrchestrator ? "PAIR" : "AUTO"}
-                      </span>
-                      {selected ? (
-                        <Check className="h-3.5 w-3.5 text-zenshi-fg" aria-hidden="true" />
-                      ) : null}
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
-          ) : null}
-
-          {filteredEndpoints.length > 0 ? (
-            <div
-              className={`flex flex-col gap-px ${
-                visibleGroups.length > 0 ? "border-t border-zenshi-border pt-1" : ""
-              }`}
-            >
-              {filteredEndpoints.map((ep) => {
-                const pinId = `model/${ep.id}`;
-                const selected = activeGroupId === pinId;
-                const ctxTokens =
-                  ep.contextWindow ?? inferDesktopModelContextWindow(ep.model, ep.baseUrl);
-                const remSub =
-                  ep.billing === "subscription" && typeof ep.quotaUsedPct === "number"
-                    ? Math.max(0, 100 - ep.quotaUsedPct)
-                    : null;
-                const displayTitle = ep.label?.trim() || ep.model;
-                const providerBadge = resolveProviderBadge(ep);
-                const showModelSub =
-                  Boolean(ep.label?.trim()) &&
-                  ep.label.trim().toLowerCase() !== ep.model.trim().toLowerCase();
-
-                return (
-                  <button
-                    key={ep.id}
-                    type="button"
-                    role="menuitem"
-                    data-testid="model-selector-item"
-                    onMouseEnter={() => setHoveredGroupId(pinId)}
-                    onMouseLeave={() => setHoveredGroupId(null)}
-                    onClick={() => {
-                      onSelectGroup(pinId);
-                      onClose();
-                    }}
-                    title={[displayTitle, providerBadge, showModelSub ? ep.model : null]
-                      .filter(Boolean)
-                      .join(" · ")}
-                    className={`flex h-7 w-full items-center justify-between gap-1.5 rounded-md pl-1.5 pr-2 text-left transition-colors duration-150 motion-reduce:transition-none ${
-                      selected
-                        ? "bg-[var(--zenshi-fill-muted)] font-medium text-zenshi-fg"
-                        : "text-zenshi-fg-secondary hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg"
-                    }`}
-                  >
-                    <span className="flex min-w-0 flex-1 items-center gap-1.5">
-                      <ModelBrandIcon
-                        model={ep.model}
-                        label={ep.label}
-                        baseUrl={ep.baseUrl}
-                        className="h-3.5 w-3.5 shrink-0"
-                      />
-                      <span className="shrink-0 max-w-[54%] truncate">{displayTitle}</span>
-                      {providerBadge ? (
-                        <span
-                          data-testid="model-selector-provider-badge"
-                          className="shrink-0 max-w-[30%] truncate rounded bg-[var(--zenshi-fill-subtle)] px-1 py-px text-[11px] font-normal text-zenshi-muted"
-                        >
-                          {providerBadge}
-                        </span>
-                      ) : null}
-                      {showModelSub && !providerBadge ? (
-                        <span className="min-w-0 truncate font-mono text-[11px] font-normal text-zenshi-muted">
-                          {ep.model}
-                        </span>
-                      ) : null}
-                    </span>
-                    <span className="flex shrink-0 items-center gap-1 font-mono text-[11px] tabular-nums">
-                      {remSub !== null ? (
-                        <span
-                          className={
-                            remSub <= 15
-                              ? "text-zenshi-danger"
-                              : remSub <= 35
-                                ? "text-zenshi-warning"
-                                : "text-zenshi-success"
-                          }
-                        >
-                          5h {remSub}%
-                        </span>
-                      ) : null}
-                      <span className="text-zenshi-muted">{formatCtxTag(ctxTokens)}</span>
-                      {selected ? (
-                        <Check className="h-3.5 w-3.5 text-zenshi-fg" aria-hidden="true" />
-                      ) : null}
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
-          ) : enabledEndpoints.length === 0 ? (
-            <div className="px-1.5 py-1.5">
-              <p className="text-zenshi-muted">{t("composer.noModelsConfigured")}</p>
-              <button
-                type="button"
-                onClick={() => {
-                  onClose();
-                  onOpenRoutingSettings();
-                }}
-                className="mt-1.5 inline-flex h-6 w-full items-center justify-center rounded-md bg-zenshi-fg px-2 text-xs font-medium text-zenshi-bg transition-opacity duration-150 hover:opacity-90 motion-reduce:transition-none"
-              >
-                {t("composer.configureModel")}
-              </button>
-            </div>
-          ) : (
-            <p className="px-2 py-2.5 text-center text-zenshi-muted">
-              {isZh ? "无匹配模型" : "No matching models"}
-            </p>
-          )}
-        </div>
-
-        {/* Compact 22px Optical Starfield Reasoning Effort Slider */}
-        {enabledEndpoints.length > 0 ? (
+        <div data-testid="model-selector-scroll" className="flex min-h-0 flex-col group-data-[compact=true]/picker:overflow-y-auto group-data-[compact=true]/picker:overscroll-contain">
           <div
-            data-testid="model-selector-effort-section"
-            className="mt-1 border-t border-zenshi-border px-1.5 pt-1.5 pb-1"
+            ref={listRef}
+            data-testid="model-picker-list-view"
+            className="min-h-0 overflow-x-hidden overflow-y-auto overscroll-contain py-1.25 group-data-[compact=true]/picker:shrink-0 group-data-[compact=true]/picker:overflow-visible"
           >
-            <div className="mb-1 flex items-center justify-between gap-2 px-0.5">
-              <span className="text-[11px] font-medium text-zenshi-fg-secondary">
-                {t("composer.thinking")}
-              </span>
-              <span
-                key={riseKey}
-                data-testid="model-selector-effort-active-label"
-                className={`zenshi-effort-val-rise inline-flex items-center gap-1 text-[11px] font-semibold ${
-                  isEffortLocked || isOff
-                    ? "text-zenshi-muted"
-                    : "text-zenshi-primary"
-                }`}
-              >
-                {isEffortLocked ? (
-                  <Lock className="h-3 w-3" aria-hidden="true" />
-                ) : null}
-                <span>{activeEffortDisplay}</span>
-              </span>
-            </div>
-
-            <div
-              ref={sliderTrackRef}
-              role="slider"
-              tabIndex={isEffortLocked ? -1 : 0}
-              aria-label={t("composer.thinking")}
-              aria-valuemin={0}
-              aria-valuemax={EFFORT_STEPS.length - 1}
-              aria-valuenow={targetIdx}
-              aria-valuetext={activeEffortDisplay}
-              data-testid="model-effort-slider-track"
-              data-energy={isOff || isEffortLocked ? "none" : energyAttr}
-              data-locked={isEffortLocked ? "true" : "false"}
-              onKeyDown={(ev) => {
-                if (isEffortLocked) return;
-                if (ev.key === "ArrowRight" || ev.key === "ArrowUp") {
-                  ev.preventDefault();
-                  const next = EFFORT_STEPS[Math.min(EFFORT_STEPS.length - 1, targetIdx + 1)];
-                  if (next) applyEffortChange(next);
-                } else if (ev.key === "ArrowLeft" || ev.key === "ArrowDown") {
-                  ev.preventDefault();
-                  const next = EFFORT_STEPS[Math.max(0, targetIdx - 1)];
-                  if (next) applyEffortChange(next);
-                }
-              }}
-              onPointerDown={(ev) => {
-                if (isEffortLocked) return;
-                isDraggingSliderRef.current = true;
-                dragEnteredMaxRef.current = false;
-                ev.currentTarget.setPointerCapture?.(ev.pointerId);
-                commitSliderPointer(ev.clientX, true);
-              }}
-              onPointerMove={(ev) => {
-                if (!isDraggingSliderRef.current || isEffortLocked) return;
-                commitSliderPointer(ev.clientX, true);
-              }}
-              onPointerUp={(ev) => {
-                ev.currentTarget.releasePointerCapture?.(ev.pointerId);
-                finishSliderDrag();
-              }}
-              onPointerCancel={() => {
-                finishSliderDrag();
-              }}
-              className="zenshi-effort-track"
-            >
-              {/* Optical Gradient Fill + Sweeping Specular Ribbon */}
-              <div
-                data-off={isOff || isEffortLocked ? "true" : "false"}
-                className="zenshi-effort-fill"
-                style={{ width: knobPosCss }}
-              >
-                {!isOff && !isEffortLocked && !isClaudeSelected ? (
-                  <div className="zenshi-effort-sheen" aria-hidden="true" />
-                ) : null}
-              </div>
-
-              {/* 22 Golden-Ratio Drifting Star Particles */}
-              {!isOff && !isEffortLocked && !isClaudeSelected ? (
-                <div
-                  className="zenshi-effort-stars"
-                  style={{
-                    width: knobPosCss,
-                    opacity: Number((0.55 + 0.45 * visualPct).toFixed(2)),
-                  }}
-                  aria-hidden="true"
-                >
-                  {STAR_PARTICLES.map((sp) => (
-                    <span
-                      key={sp.id}
-                      className="zenshi-effort-star"
-                      style={{
-                        top: `${sp.yPct}%`,
-                        animationDuration: `${sp.durationSec}s`,
-                        animationDelay: `${sp.delaySec}s`,
-                      }}
-                    >
-                      <span
-                        className="zenshi-effort-star-dot"
-                        style={{
-                          opacity: sp.brightness,
-                          transform: `scale(${sp.brightness})`,
-                        }}
-                      />
-                    </span>
-                  ))}
-                </div>
-              ) : null}
-
-              {/* Subtle 3px Detent Tick Dots + Accessible Step Click Targets */}
-              <div className="absolute inset-0 flex" aria-hidden="false">
-                {EFFORT_STEPS.map((lv, idx) => {
-                  const stepPct = idx / (EFFORT_STEPS.length - 1);
-                  const tickPos = `calc(11px + (100% - 22px) * ${stepPct})`;
-                  const reached = idx <= targetIdx && !isOff && !isEffortLocked;
+            {visibleGroups.length > 0 ? (
+              <div className="flex flex-col gap-px pb-1">
+                {visibleGroups.map((grp) => {
+                  const selected = grp.id === activeGroupId;
+                  const isOrchestrator = grp.strategy === "orchestrator";
+                  const resolvePairLabel = (id: string | undefined): string | null => {
+                    if (!id) return null;
+                    const ep = enabledEndpoints.find((e) => e.id === id);
+                    return ep ? ep.label?.trim() || ep.model : null;
+                  };
+                  const plannerEp =
+                    enabledEndpoints.find((e) => e.id === grp.orchestratorEndpointId) ??
+                    enabledEndpoints.find((e) => e.tier === "flagship" || e.tier === "reasoning") ??
+                    enabledEndpoints[0];
+                  const executorEp =
+                    enabledEndpoints.find((e) => e.id === grp.executorEndpointId) ??
+                    enabledEndpoints.find((e) => e.id !== plannerEp?.id && (e.tier === "fast" || e.tier === "standard")) ??
+                    enabledEndpoints.find((e) => e.id !== plannerEp?.id) ??
+                    plannerEp;
+                  const pairSubtitle = isOrchestrator && plannerEp
+                    ? `${resolvePairLabel(plannerEp.id) ?? plannerEp.model}${
+                        executorEp && executorEp.id !== plannerEp.id
+                          ? ` → ${resolvePairLabel(executorEp.id) ?? executorEp.model}`
+                          : ""
+                      }`
+                    : null;
                   return (
                     <button
-                      key={lv}
+                      key={grp.id}
                       type="button"
-                      tabIndex={-1}
-                      disabled={isEffortLocked}
-                      data-testid={`model-selector-effort-${lv}`}
-                      aria-label={effortLabelFor(lv)}
-                      onClick={(ev) => {
-                        ev.stopPropagation();
-                        if (!isEffortLocked) {
-                          const r = ev.currentTarget.getBoundingClientRect();
-                          applyEffortChange(lv, {
-                            clientX: r.left + r.width / 2,
-                            clientY: r.top + r.height / 2,
-                          });
-                        }
+                      aria-current={selected || undefined}
+                      title={pairSubtitle ? grp.label + " · " + pairSubtitle : grp.label}
+                      data-testid={isOrchestrator ? "model-selector-orchestrator-item" : "model-selector-item"}
+                      onMouseEnter={() => setHoveredGroupId(grp.id)}
+                      onMouseLeave={() => setHoveredGroupId(null)}
+                      onClick={() => {
+                        onSelectGroup(grp.id);
+                        onClose();
                       }}
-                      className="h-full flex-1 bg-transparent"
+                      className={`flex h-8.5 w-full items-center gap-2.25 rounded-[var(--zenshi-menu-item-radius)] px-2 text-left text-[12.5px] leading-[18px] transition-colors duration-150 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none ${
+                        selected
+                          ? "bg-[var(--zenshi-fill-muted)] font-medium text-zenshi-fg"
+                          : "text-zenshi-fg-secondary hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg"
+                      }`}
                     >
-                      <span
-                        aria-hidden="true"
-                        data-on={reached ? "true" : "false"}
-                        className="zenshi-effort-tick"
-                        style={{ left: tickPos }}
-                      />
+                      <ModelBrandIcon label={grp.label} className="h-4 w-4" />
+                      <span className="flex min-w-0 flex-1 items-baseline gap-2.25">
+                        <span className="max-w-[62%] truncate">{grp.label}</span>
+                        {pairSubtitle ? (
+                          <span className="min-w-0 flex-1 truncate text-[11px] font-normal text-zenshi-muted">
+                            {pairSubtitle}
+                          </span>
+                        ) : null}
+                      </span>
+                      <span className="flex shrink-0 items-center gap-1">
+                        <span className="font-mono text-[11px] text-zenshi-muted">
+                          {isOrchestrator ? "PAIR" : "AUTO"}
+                        </span>
+                        {selected ? (
+                          <Check className="h-3.5 w-3.5 text-zenshi-fg" aria-hidden="true" />
+                        ) : null}
+                      </span>
                     </button>
                   );
                 })}
               </div>
+            ) : null}
 
-              {/* Compact 22x22px Pure White Tactile Knob (or 18x24px Notched Fader Cap) */}
-              <div
-                aria-hidden="true"
-                data-fader={isClaudeSelected ? "claude" : "orb"}
-                className="zenshi-effort-knob"
-                style={{ left: knobPosCss }}
-              >
-                {isClaudeSelected ? (
-                  <span className="zenshi-effort-knob-notch" />
-                ) : null}
-              </div>
-            </div>
-
-            {/* Protocol-Adaptive Persistent Reasoning Mode Toggle */}
-            {onChangePersistentReasoning && !isEffortLocked ? (
-              <div
-                title={
-                  isZh
-                    ? "Responses API 自动注入 background + persistent (24h) + clock；DeepSeek 等模型自动拉满深度推理并完整回传多轮思维链。"
-                    : "Responses API injects background + persistent (24h) + clock; DeepSeek and other models run max reasoning with preserved multi-turn traces."
-                }
-                className="mt-1.5 flex items-center justify-between gap-2 px-0.5"
-              >
-                <span className="inline-flex min-w-0 items-center gap-1.5 text-[11px] text-zenshi-fg-secondary">
-                  <InfinityIcon
-                    className={`h-3.5 w-3.5 shrink-0 ${
-                      persistentReasoning ? "text-zenshi-primary" : "text-zenshi-muted"
-                    }`}
-                    aria-hidden="true"
-                  />
-                  <span className="truncate">
-                    {isZh ? "持续推理" : "Persistent"}
-                  </span>
-                </span>
+            {visibleProviders.map((provider) => {
+              const expanded = !collapsed.has(provider.key);
+              return (
+                <div
+                  key={provider.key}
+                  role="group"
+                  aria-label={provider.label}
+                  data-testid="model-selector-provider-group"
+                  data-provider-key={provider.key}
+                  className="mt-0.5 first:mt-0"
+                >
+                  <button
+                    type="button"
+                    data-testid="model-selector-provider-header"
+                    aria-expanded={expanded}
+                    title={provider.label}
+                    onClick={() => toggleProvider(provider.key)}
+                    className="flex h-6 w-full items-center gap-1.5 rounded-[var(--zenshi-menu-item-radius)] px-2 pt-1.75 text-left text-[11px] font-semibold tracking-[0.05em] text-zenshi-muted uppercase outline-none hover:text-zenshi-fg focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-[var(--zenshi-focus-ring)]"
+                  >
+                    <ModelBrandIcon label={provider.label} baseUrl={provider.endpoints[0]?.baseUrl} className="h-3.5 w-3.5" />
+                    <span className="min-w-0 truncate">{provider.label}</span>
+                    <span className="shrink-0 font-normal tabular-nums">{provider.endpoints.length}</span>
+                    <ChevronRight
+                      aria-hidden="true"
+                      className={`ml-auto h-3 w-3 shrink-0 ${expanded ? "rotate-90" : ""}`}
+                    />
+                  </button>
+                  {expanded && provider.endpoints.map((ep) => {
+                    const pinId = `model/${ep.id}`;
+                    const selected = activeGroupId === pinId;
+                    const pause = pausedEndpoints.get(ep.id);
+                    const pauseLabel = pause === "keys"
+                      ? isZh ? "密钥已暂停" : "Keys paused"
+                      : pause ? isZh ? "已暂停" : "Paused" : null;
+                    const ctxTokens = ep.contextWindow ?? inferDesktopModelContextWindow(ep.model, ep.baseUrl);
+                    const remSub = ep.billing === "subscription" && typeof ep.quotaUsedPct === "number"
+                      ? Math.max(0, 100 - ep.quotaUsedPct)
+                      : null;
+                    const displayTitle = ep.label?.trim() || ep.model;
+                    const showModelSub = displayTitle.toLowerCase() !== ep.model.trim().toLowerCase();
+                    return (
+                      <button
+                        key={ep.id}
+                        type="button"
+                        data-testid="model-selector-item"
+                        data-endpoint-id={ep.id}
+                        data-paused={pause}
+                        disabled={Boolean(pause)}
+                        aria-current={selected || undefined}
+                        onMouseEnter={() => setHoveredGroupId(pinId)}
+                        onMouseLeave={() => setHoveredGroupId(null)}
+                        onClick={() => {
+                          onSelectGroup(pinId);
+                          onClose();
+                        }}
+                        title={[provider.label, displayTitle, showModelSub ? ep.model : null, pauseLabel]
+                          .filter(Boolean)
+                          .join(" · ")}
+                        className={`flex h-8.5 w-full items-center gap-2.25 rounded-[var(--zenshi-menu-item-radius)] pr-2 pl-5 text-left text-[12.5px] leading-[18px] transition-colors duration-150 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-[var(--zenshi-focus-ring)] disabled:cursor-default disabled:text-zenshi-muted motion-reduce:transition-none ${
+                          selected
+                            ? "bg-[var(--zenshi-fill-muted)] font-medium text-zenshi-fg"
+                            : "text-zenshi-fg-secondary enabled:hover:bg-[var(--zenshi-hover)] enabled:hover:text-zenshi-fg"
+                        }`}
+                      >
+                        <ModelBrandIcon model={ep.model} label={ep.label} baseUrl={ep.baseUrl} className="h-4 w-4" />
+                        <span className="flex min-w-0 flex-1 items-baseline gap-2.25">
+                          <span className={showModelSub ? "max-w-[62%] truncate" : "truncate"}>{displayTitle}</span>
+                          {showModelSub && (
+                            <span className="min-w-0 flex-1 truncate text-[11px] font-normal text-zenshi-muted">
+                              {ep.model}
+                            </span>
+                          )}
+                        </span>
+                        <span className="flex shrink-0 items-center gap-1 text-[11px] font-normal tabular-nums">
+                          {pauseLabel && <span className="text-zenshi-muted">{pauseLabel}</span>}
+                          {remSub !== null ? (
+                            <span
+                              className={
+                                remSub <= 15
+                                  ? "text-zenshi-danger"
+                                  : remSub <= 35
+                                    ? "text-zenshi-warning"
+                                    : "text-zenshi-success"
+                              }
+                            >
+                              5h {remSub}%
+                            </span>
+                          ) : null}
+                          <span className="text-zenshi-muted">{formatCtxTag(ctxTokens)}</span>
+                          {selected ? (
+                            <Check className="h-3.5 w-3.5 text-zenshi-fg" aria-hidden="true" />
+                          ) : null}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              );
+            })}
+            {enabledEndpoints.length === 0 ? (
+              <div className="px-1.5 py-1.5">
+                <p className="text-zenshi-muted">{t("composer.noModelsConfigured")}</p>
                 <button
                   type="button"
-                  role="switch"
-                  aria-checked={persistentReasoning}
-                  aria-label={isZh ? "持续推理模式" : "Persistent reasoning mode"}
-                  data-testid="model-selector-persistent-toggle"
-                  onClick={(ev) => {
-                    const next = !persistentReasoning;
-                    onChangePersistentReasoning(next);
-                    if (next) {
-                      const r = ev.currentTarget.getBoundingClientRect();
-                      triggerMaxEffortInhaleWave({
-                        clientX: r.left + r.width / 2,
-                        clientY: r.top + r.height / 2,
-                      });
-                    }
+                  onClick={() => {
+                    onClose();
+                    onOpenRoutingSettings();
                   }}
-                  className={`relative inline-flex h-4 w-7 shrink-0 items-center rounded-full px-0.5 transition-colors duration-150 motion-reduce:transition-none ${
-                    persistentReasoning
-                      ? "bg-zenshi-primary"
-                      : "bg-[var(--zenshi-switch-off-bg)]"
-                  }`}
+                  className="mt-1.5 inline-flex h-6 w-full items-center justify-center rounded-md bg-zenshi-fg px-2 text-xs font-medium text-zenshi-bg transition-opacity duration-150 hover:opacity-90 motion-reduce:transition-none"
                 >
-                  <span
-                    className={`inline-block h-3 w-3 rounded-full bg-zenshi-card transition-transform duration-150 motion-reduce:transition-none ${
-                      persistentReasoning ? "translate-x-3" : "translate-x-0"
-                    }`}
-                  />
+                  {t("composer.configureModel")}
                 </button>
               </div>
+            ) : !visibleProviders.length && !visibleGroups.length ? (
+              <p role="status" className="px-2 py-2.5 text-center text-zenshi-muted">
+                {isZh ? "无匹配模型" : "No matching models"}
+              </p>
             ) : null}
           </div>
-        ) : null}
 
-        {/* Footer Actions: View Usage & Manage Models */}
-        <div className="mt-1 flex flex-col gap-px border-t border-zenshi-border pt-1">
-          {onOpenUsageSettings ? (
+          {/* Compact 22px Optical Starfield Reasoning Effort Slider */}
+          {enabledEndpoints.length > 0 ? (
+            <div
+              data-testid="model-selector-effort-section"
+              className="mt-1 shrink-0 border-t border-zenshi-border px-1.5 pt-1.5 pb-1"
+            >
+              <div className="mb-1 flex items-center justify-between gap-2 px-0.5">
+                <span className="text-[11px] font-medium text-zenshi-fg-secondary">
+                  {t("composer.thinking")}
+                </span>
+                <span
+                  key={riseKey}
+                  data-testid="model-selector-effort-active-label"
+                  className={`zenshi-effort-val-rise inline-flex items-center gap-1 text-[11px] font-semibold ${
+                    isEffortLocked || isOff
+                      ? "text-zenshi-muted"
+                      : "text-zenshi-primary"
+                  }`}
+                >
+                  {isEffortLocked ? (
+                    <Lock className="h-3 w-3" aria-hidden="true" />
+                  ) : null}
+                  <span>{activeEffortDisplay}</span>
+                </span>
+              </div>
+
+              <div
+                ref={sliderTrackRef}
+                role="slider"
+                tabIndex={isEffortLocked ? -1 : 0}
+                aria-label={t("composer.thinking")}
+                aria-valuemin={0}
+                aria-valuemax={EFFORT_STEPS.length - 1}
+                aria-valuenow={targetIdx}
+                aria-valuetext={activeEffortDisplay}
+                data-testid="model-effort-slider-track"
+                data-energy={isOff || isEffortLocked ? "none" : energyAttr}
+                data-locked={isEffortLocked ? "true" : "false"}
+                onKeyDown={(ev) => {
+                  if (isEffortLocked) return;
+                  if (ev.key === "ArrowRight" || ev.key === "ArrowUp") {
+                    ev.preventDefault();
+                    const next = EFFORT_STEPS[Math.min(EFFORT_STEPS.length - 1, targetIdx + 1)];
+                    if (next) applyEffortChange(next);
+                  } else if (ev.key === "ArrowLeft" || ev.key === "ArrowDown") {
+                    ev.preventDefault();
+                    const next = EFFORT_STEPS[Math.max(0, targetIdx - 1)];
+                    if (next) applyEffortChange(next);
+                  }
+                }}
+                onPointerDown={(ev) => {
+                  if (isEffortLocked) return;
+                  isDraggingSliderRef.current = true;
+                  dragEnteredMaxRef.current = false;
+                  ev.currentTarget.setPointerCapture?.(ev.pointerId);
+                  commitSliderPointer(ev.clientX, true);
+                }}
+                onPointerMove={(ev) => {
+                  if (!isDraggingSliderRef.current || isEffortLocked) return;
+                  commitSliderPointer(ev.clientX, true);
+                }}
+                onPointerUp={(ev) => {
+                  ev.currentTarget.releasePointerCapture?.(ev.pointerId);
+                  finishSliderDrag();
+                }}
+                onPointerCancel={() => {
+                  finishSliderDrag();
+                }}
+                className="zenshi-effort-track"
+              >
+                {/* Optical Gradient Fill + Sweeping Specular Ribbon */}
+                <div
+                  data-off={isOff || isEffortLocked ? "true" : "false"}
+                  className="zenshi-effort-fill"
+                  style={{ width: knobPosCss }}
+                >
+                  {!isOff && !isEffortLocked && !isClaudeSelected ? (
+                    <div className="zenshi-effort-sheen" aria-hidden="true" />
+                  ) : null}
+                </div>
+
+                {/* 22 Golden-Ratio Drifting Star Particles */}
+                {!isOff && !isEffortLocked && !isClaudeSelected ? (
+                  <div
+                    className="zenshi-effort-stars"
+                    style={{
+                      width: knobPosCss,
+                      opacity: Number((0.55 + 0.45 * visualPct).toFixed(2)),
+                    }}
+                    aria-hidden="true"
+                  >
+                    {STAR_PARTICLES.map((sp) => (
+                      <span
+                        key={sp.id}
+                        className="zenshi-effort-star"
+                        style={{
+                          top: `${sp.yPct}%`,
+                          animationDuration: `${sp.durationSec}s`,
+                          animationDelay: `${sp.delaySec}s`,
+                        }}
+                      >
+                        <span
+                          className="zenshi-effort-star-dot"
+                          style={{
+                            opacity: sp.brightness,
+                            transform: `scale(${sp.brightness})`,
+                          }}
+                        />
+                      </span>
+                    ))}
+                  </div>
+                ) : null}
+
+                {/* Subtle 3px Detent Tick Dots + Accessible Step Click Targets */}
+                <div className="absolute inset-0 flex" aria-hidden="false">
+                  {EFFORT_STEPS.map((lv, idx) => {
+                    const stepPct = idx / (EFFORT_STEPS.length - 1);
+                    const tickPos = `calc(11px + (100% - 22px) * ${stepPct})`;
+                    const reached = idx <= targetIdx && !isOff && !isEffortLocked;
+                    return (
+                      <button
+                        key={lv}
+                        type="button"
+                        tabIndex={-1}
+                        disabled={isEffortLocked}
+                        data-testid={`model-selector-effort-${lv}`}
+                        aria-label={effortLabelFor(lv)}
+                        onClick={(ev) => {
+                          ev.stopPropagation();
+                          if (!isEffortLocked) {
+                            const r = ev.currentTarget.getBoundingClientRect();
+                            applyEffortChange(lv, {
+                              clientX: r.left + r.width / 2,
+                              clientY: r.top + r.height / 2,
+                            });
+                          }
+                        }}
+                        className="h-full flex-1 bg-transparent"
+                      >
+                        <span
+                          aria-hidden="true"
+                          data-on={reached ? "true" : "false"}
+                          className="zenshi-effort-tick"
+                          style={{ left: tickPos }}
+                        />
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {/* Compact 22x22px Pure White Tactile Knob (or 18x24px Notched Fader Cap) */}
+                <div
+                  aria-hidden="true"
+                  data-fader={isClaudeSelected ? "claude" : "orb"}
+                  className="zenshi-effort-knob"
+                  style={{ left: knobPosCss }}
+                >
+                  {isClaudeSelected ? (
+                    <span className="zenshi-effort-knob-notch" />
+                  ) : null}
+                </div>
+              </div>
+
+              {/* Protocol-Adaptive Persistent Reasoning Mode Toggle */}
+              {onChangePersistentReasoning && !isEffortLocked ? (
+                <div
+                  title={
+                    isZh
+                      ? "Responses API 自动注入 background + persistent (24h) + clock；DeepSeek 等模型自动拉满深度推理并完整回传多轮思维链。"
+                      : "Responses API injects background + persistent (24h) + clock; DeepSeek and other models run max reasoning with preserved multi-turn traces."
+                  }
+                  className="mt-1.5 flex items-center justify-between gap-2 px-0.5"
+                >
+                  <span className="inline-flex min-w-0 items-center gap-1.5 text-[11px] text-zenshi-fg-secondary">
+                    <InfinityIcon
+                      className={`h-3.5 w-3.5 shrink-0 ${
+                        persistentReasoning ? "text-zenshi-primary" : "text-zenshi-muted"
+                      }`}
+                      aria-hidden="true"
+                    />
+                    <span className="truncate">
+                      {isZh ? "持续推理" : "Persistent"}
+                    </span>
+                  </span>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={persistentReasoning}
+                    aria-label={isZh ? "持续推理模式" : "Persistent reasoning mode"}
+                    data-testid="model-selector-persistent-toggle"
+                    onClick={(ev) => {
+                      const next = !persistentReasoning;
+                      onChangePersistentReasoning(next);
+                      if (next) {
+                        const r = ev.currentTarget.getBoundingClientRect();
+                        triggerMaxEffortInhaleWave({
+                          clientX: r.left + r.width / 2,
+                          clientY: r.top + r.height / 2,
+                        });
+                      }
+                    }}
+                    className={`relative inline-flex h-4 w-7 shrink-0 items-center rounded-full px-0.5 transition-colors duration-150 motion-reduce:transition-none ${
+                      persistentReasoning
+                        ? "bg-zenshi-primary"
+                        : "bg-[var(--zenshi-switch-off-bg)]"
+                    }`}
+                  >
+                    <span
+                      className={`inline-block h-3 w-3 rounded-full bg-zenshi-card transition-transform duration-150 motion-reduce:transition-none ${
+                        persistentReasoning ? "translate-x-3" : "translate-x-0"
+                      }`}
+                    />
+                  </button>
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+
+          {/* Footer Actions: View Usage & Manage Models */}
+          <div className="mt-1 flex shrink-0 flex-col gap-px border-t border-zenshi-border pt-1">
+            {onOpenUsageSettings ? (
+              <button
+                type="button"
+                onClick={() => {
+                  onClose();
+                  onOpenUsageSettings();
+                }}
+                className="flex h-7 items-center justify-between rounded-md pl-1.5 pr-2 text-zenshi-fg-secondary transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg motion-reduce:transition-none"
+              >
+                <span className="inline-flex items-center gap-1.5 truncate">
+                  <BarChart3 className="h-3.5 w-3.5 shrink-0 text-zenshi-muted" aria-hidden="true" />
+                  <span className="truncate">{t("composer.viewUsage")}</span>
+                </span>
+                <ChevronRight className="h-3 w-3 shrink-0 text-zenshi-muted" aria-hidden="true" />
+              </button>
+            ) : null}
             <button
               type="button"
-              role="menuitem"
               onClick={() => {
                 onClose();
-                onOpenUsageSettings();
+                onOpenRoutingSettings();
               }}
               className="flex h-7 items-center justify-between rounded-md pl-1.5 pr-2 text-zenshi-fg-secondary transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg motion-reduce:transition-none"
             >
               <span className="inline-flex items-center gap-1.5 truncate">
-                <BarChart3 className="h-3.5 w-3.5 shrink-0 text-zenshi-muted" aria-hidden="true" />
-                <span className="truncate">{t("composer.viewUsage")}</span>
+                <SlidersHorizontal className="h-3.5 w-3.5 shrink-0 text-zenshi-muted" aria-hidden="true" />
+                <span className="truncate">{t("composer.manageModels")}</span>
               </span>
               <ChevronRight className="h-3 w-3 shrink-0 text-zenshi-muted" aria-hidden="true" />
             </button>
-          ) : null}
-          <button
-            type="button"
-            role="menuitem"
-            onClick={() => {
-              onClose();
-              onOpenRoutingSettings();
-            }}
-            className="flex h-7 items-center justify-between rounded-md pl-1.5 pr-2 text-zenshi-fg-secondary transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg motion-reduce:transition-none"
-          >
-            <span className="inline-flex items-center gap-1.5 truncate">
-              <SlidersHorizontal className="h-3.5 w-3.5 shrink-0 text-zenshi-muted" aria-hidden="true" />
-              <span className="truncate">{t("composer.manageModels")}</span>
-            </span>
-            <ChevronRight className="h-3 w-3 shrink-0 text-zenshi-muted" aria-hidden="true" />
-          </button>
+          </div>
         </div>
       </div>
     </div>

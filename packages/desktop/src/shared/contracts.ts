@@ -187,7 +187,7 @@ export type RoutingStrategy =
 export type ReasoningEffort = "none" | "low" | "medium" | "high" | "xhigh" | "max";
 export type EndpointTier = "fast" | "standard" | "flagship" | "reasoning";
 export type BillingMode = "free" | "subscription" | "payg" | "local";
-export type EndpointHealthStatus = "healthy" | "degraded" | "cooldown" | "disabled";
+export type EndpointHealthStatus = "healthy" | "degraded" | "cooldown" | "disabled" | "paused";
 
 export interface DesktopTokenUsage {
   readonly inputTokens: number;
@@ -208,6 +208,8 @@ export interface ProviderConnectionSettings {
 
 export interface ProviderKeyEntry extends ProviderConnectionSettings {
   readonly id: string;
+  /** Unix milliseconds, -1 for manual resume, 0 to clear. Independent of enabled and health. */
+  readonly pausedUntil?: number;
   /** Exact upstream model IDs. Omitted includes future models, [] allows none. */
   readonly allowedModels?: readonly string[];
   readonly key?: string;
@@ -219,6 +221,10 @@ export interface ProviderKeyEntry extends ProviderConnectionSettings {
 
 export interface ModelEndpointConfig extends ProviderConnectionSettings {
   readonly id: string;
+  /** Provider-wide pause copied to every endpoint of the same connection. */
+  readonly pausedUntil?: number;
+  /** Restore the model's own switch when its parent provider is permanently re-enabled. */
+  readonly enabledBeforeProviderDisable?: boolean;
   readonly label: string;
   readonly providerLabel?: string;
   readonly dialect: ProtocolDialect;
@@ -428,6 +434,7 @@ export interface RouteCompletePayload {
 
 export interface RouteErrorPayload {
   readonly reqId: string;
+  readonly code?: string;
   readonly sessionId?: string;
   readonly error: string;
   readonly timestamp: number;
@@ -441,7 +448,7 @@ export interface RouteTraceRecord {
   readonly targetNode?: string;
   /** Model recorded at request time, even if the endpoint is later edited or removed. */
   readonly targetModel?: string;
-  readonly status: "inflight" | "complete" | "error";
+  readonly status: "inflight" | "complete" | "error" | "paused";
   readonly failovers: number;
   readonly ttftMs?: number;
   readonly durationMs?: number;

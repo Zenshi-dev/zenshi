@@ -1448,6 +1448,7 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
                 tier: ep.tier,
                 billing: ep.billing,
                 enabled: ep.enabled !== false,
+                ...(ep.pausedUntil !== undefined ? { pausedUntil: ep.pausedUntil } : {}),
               }))
             : [],
         };

@@ -105,23 +105,31 @@ export class DispatchScheduler {
     };
   }
 
+  /** A catalog update can change eligibility even when no quota has been released. */
+  wakeEndpoint(id: string): void {
+    const bucket = this.buckets.get(`model:${id}`);
+    if (bucket) for (const wake of bucket.waiters) wake();
+  }
+
   /** Check and reserve both quotas synchronously. Never hold one while queued for another. */
   async acquire<T extends { entry?: ApiKeyEntry; availableAt?: number }>(
-    endpoint: ModelEndpoint,
-    candidates: (now: number) => readonly T[],
+    target: ModelEndpoint | (() => ModelEndpoint | undefined),
+    candidates: (now: number, endpoint: ModelEndpoint) => readonly T[],
     clock: () => number,
     signal?: AbortSignal,
-    onTake?: (choice: T) => void,
-  ): Promise<{ choice: T; release: () => void } | null> {
+    onTake?: (choice: T, endpoint: ModelEndpoint, now: number) => void,
+  ): Promise<{ choice: T; endpoint: ModelEndpoint; release: () => void } | null> {
     while (!signal?.aborted) {
+      const endpoint = typeof target === "function" ? target() : target;
+      if (!endpoint) return null;
       const now = clock();
+      const choices = candidates(now, endpoint);
+      if (!choices.length) return null;
       const model = this.bucket(`model:${endpoint.id}`, now);
       const modelDelay = model.delay(endpoint, now);
       const blocked = new Set<Bucket>([model]);
       let delay = modelDelay;
       if (!modelDelay) {
-        const choices = candidates(now);
-        if (!choices.length) return null;
         delay = Infinity;
         for (const choice of choices) {
           const account = choice.entry && this.bucket(`key:${choice.entry.id}`, now);
@@ -136,10 +144,10 @@ export class DispatchScheduler {
             account.byEndpoint.set(endpoint.id, (account.byEndpoint.get(endpoint.id) ?? 0) + 1);
           }
           model.take(endpoint, now);
-          onTake?.(choice);
+          onTake?.(choice, endpoint, now);
           let released = false;
           return {
-            choice,
+            choice, endpoint,
             release() {
               if (released) return;
               released = true;
@@ -152,6 +160,10 @@ export class DispatchScheduler {
               }
             },
           };
+        }
+        // A busy account may still be held when a paused sibling becomes available.
+        for (const { pausedUntil } of endpoint.apiKeyEntries ?? []) {
+          if (pausedUntil !== undefined && pausedUntil > now) delay = Math.min(delay, pausedUntil - now);
         }
       }
       await waitForCapacity(blocked, delay, signal);

@@ -69,8 +69,9 @@ export async function runMoaAdvisoryFanout(options: {
     .filter(Boolean)
     .join("\n\n");
 
-  const enabledEndpoints = options.router
-    ? options.router.listEndpoints().filter((ep) => ep.enabled !== false)
+  const router = options.router;
+  const enabledEndpoints = router
+    ? router.listEndpoints().filter((ep) => router.pool.isRoutable(ep.id))
     : [];
 
   const slots: Array<{ readonly label: string; readonly model: string; readonly lens: string }> =

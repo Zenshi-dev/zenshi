@@ -3,6 +3,18 @@
 All notable changes to Zenshi are documented in this file.
 Full release downloads and platform installers are published on [GitHub Releases](https://github.com/Zenshi-dev/zenshi/releases).
 
+## [0.1.49] - 2027-01-02
+
+### Added
+- The conversation model picker groups models by provider in the order set in Settings. Search for a provider or a model, or fold groups you don’t need (#205).
+- Pause a provider or selected API keys until a time you choose, or resume them manually. Pauses survive restarts and leave your primary key and model settings intact (#204).
+
+### Fixed
+- Computer Use can list apps and windows and inspect a window for the first time even when the model fills in unused fields (#208).
+- The title bar’s Split, Copy, Fork and Plugins menus stay open as you move into them and fit within smaller windows (#207).
+- Changing a provider’s API protocol or base URL keeps its position in Settings and the conversation picker (#206).
+- Turning a provider back on keeps previously disabled models off (#204).
+
 ## [0.1.48] - 2027-01-02
 
 ### Added

@@ -23,6 +23,14 @@ function resolveTurnErrorCopy(
   notice: TurnErrorNotice,
   isZh: boolean,
 ): ResolvedTurnErrorCopy {
+  if (notice.code === "ROUTING_PAUSED") {
+    return {
+      headline: isZh ? "这条路由已暂停" : "This route is paused",
+      hint: isZh ? "在“设置 → 模型 → 供应商”中恢复供应商或密钥，或切换模型。"
+        : "Resume a provider or key in Settings → Models → Providers, or switch models.",
+      iconKind: "info",
+    };
+  }
   if (notice.code === "NO_ELIGIBLE_KEY") {
     return {
       headline: isZh ? "没有密钥可用于此模型" : "No key can use this model",

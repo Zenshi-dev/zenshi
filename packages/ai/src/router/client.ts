@@ -169,9 +169,10 @@ export class SmartRouter {
   /** List all valid group, endpoint, and `auto/<model>` references currently enabled. */
   listValidModelReferences(): ValidModelReferences {
     const groupIds = this.pool.listGroups().map((g) => g.id);
+    const now = this.pool.now();
     const enabledEndpoints = this.pool
       .listEndpoints()
-      .filter((ep) => ep.enabled !== false);
+      .filter((ep) => this.pool.isRoutable(ep.id, now));
     const endpointIds = enabledEndpoints.map((ep) => ep.id);
     const autoModelsSet = new Set<string>();
     for (const ep of enabledEndpoints) {
@@ -317,6 +318,18 @@ export class SmartRouter {
     this.planner.reset(groupId);
   }
 
+  private directPlan(endpoint: ModelEndpoint, groupId: string): RoutePlanResult {
+    const eligible = this.pool.isRoutable(endpoint.id);
+    return {
+      groupId,
+      strategy: "direct",
+      selectionReason: eligible ? "direct:endpoint_id" : "direct:unavailable",
+      candidates: eligible ? [endpoint] : [],
+      decisionSteps: [eligible ? `Direct endpoint match: ${endpoint.id}` : `Endpoint unavailable: ${endpoint.id}`],
+      maxAttempts: 1,
+    };
+  }
+
   private resolveRoute(
     request: GenerationRequest,
     mutateState = true,
@@ -346,14 +359,7 @@ export class SmartRouter {
           };
         }
       }
-      return {
-        groupId: trimmedModel,
-        strategy: "direct",
-        selectionReason: "direct:endpoint_id",
-        candidates: [endpoint],
-        decisionSteps: [`Direct endpoint match: ${endpoint.id}`],
-        maxAttempts: 1,
-      };
+      return this.directPlan(endpoint, trimmedModel);
     }
 
     // 1. Exact routing group match (also supports `auto/<model>` virtual pools directly).
@@ -383,11 +389,14 @@ export class SmartRouter {
 
     // 1b. Virtual `auto/<model>` routing across all enabled endpoints with matching canonical model.
     if (trimmedModel.toLowerCase().startsWith("auto/")) {
-      const autoEndpoints = this.pool.resolveAutoModelEndpoints(trimmedModel);
-      if (strictModelMatch && autoEndpoints.length === 0) {
+      const now = this.pool.now();
+      const autoEndpoints = this.pool.resolveAutoModelEndpoints(trimmedModel, { now });
+      // A known but paused virtual pool is unavailable, never an unknown model.
+      if (strictModelMatch && !autoEndpoints.length &&
+          !this.pool.resolveAutoModelEndpoints(trimmedModel, { unranked: true, now }).length) {
         throw new UnrecognizedModelError(rawModel, this.listValidModelReferences());
       }
-      const healthy = autoEndpoints.filter((ep) => this.pool.isHealthy(ep.id));
+      const healthy = autoEndpoints.filter((ep) => this.pool.isHealthy(ep.id, now));
       const ordered = healthy.length > 0 ? healthy : autoEndpoints;
       return {
         groupId: trimmedModel,
@@ -403,14 +412,7 @@ export class SmartRouter {
     // 2. Direct endpoint id match.
     const directEndpoint = this.pool.getEndpoint(trimmedModel);
     if (directEndpoint && directEndpoint.enabled !== false) {
-      return {
-        groupId: directEndpoint.id,
-        strategy: "direct",
-        selectionReason: "direct:endpoint_id",
-        candidates: [directEndpoint],
-        decisionSteps: [`Direct endpoint match: ${directEndpoint.id}`],
-        maxAttempts: 1,
-      };
+      return this.directPlan(directEndpoint, directEndpoint.id);
     }
 
     // 2b. Strict mode: reject unmatched explicit identifier instead of falling back.

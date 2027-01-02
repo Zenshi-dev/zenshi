@@ -1,4 +1,5 @@
 import type { ModelEndpointConfig } from "../../shared/contracts.js";
+import { providerGroupKey } from "../../shared/routing-membership.js";
 
 export interface OrderedProviderGroup<T extends ModelEndpointConfig = ModelEndpointConfig> {
   readonly key: string;
@@ -56,7 +57,7 @@ export function normalizeProviderBrandBase(url: string): string {
 export function resolveProviderKey(
   ep: Pick<ModelEndpointConfig, "dialect" | "baseUrl">,
 ): string {
-  return `${ep.dialect}::${normalizeProviderUrl(ep.baseUrl)}`;
+  return providerGroupKey(ep.dialect, ep.baseUrl);
 }
 
 export function resolveProviderName(
@@ -165,6 +166,22 @@ export function buildOrderedProviderGroups<T extends ModelEndpointConfig>(
   }
 
   return ordered;
+}
+
+/** Keep the group's resolved name and position even if its first model is filtered out. */
+export function filterProviderGroups<T extends ModelEndpointConfig>(
+  groups: readonly OrderedProviderGroup<T>[],
+  query: string,
+): readonly OrderedProviderGroup<T>[] {
+  const q = query.trim().toLowerCase();
+  if (!q) return groups;
+  return groups.flatMap((group) => {
+    if (group.label.toLowerCase().includes(q)) return [group];
+    const endpoints = group.endpoints.filter((ep) =>
+      `${ep.label} ${ep.model} ${ep.providerLabel ?? ""} ${ep.baseUrl}`.toLowerCase().includes(q),
+    );
+    return endpoints.length ? [{ ...group, endpoints }] : [];
+  });
 }
 
 export function formatEndpointWithProvider(

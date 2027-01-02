@@ -27,6 +27,12 @@ export function classifyTurnError(input: {
 }): TurnErrorNotice {
   const rawMessage = input.message.trim() || "Upstream model error";
   const code = input.code?.trim() || undefined;
+  if (code === "ROUTING_PAUSED" || rawMessage.startsWith("Routing is paused for ")) {
+    return {
+      category: "execution", code: "ROUTING_PAUSED", rawMessage, retryable: false, continuable: false,
+      modelSwitchHelps: true, timestamp: input.timestamp ?? Date.now(),
+    };
+  }
   if (code === "NO_ELIGIBLE_KEY" || rawMessage.includes("No enabled API key allows model")) {
     return {
       category: "forbidden", code: "NO_ELIGIBLE_KEY", rawMessage, retryable: false, continuable: false,

@@ -116,7 +116,7 @@ jobs:
           node -e "const fs=require('fs'); const stat=fs.statSync(process.argv[1]); fs.writeFileSync('release-sidecar/sidecar-' + process.env.RELEASE_CHANNEL + '.json', JSON.stringify({ schemaVersion: 1, version: process.env.RELEASE_VERSION, channel: process.env.RELEASE_CHANNEL, artifact: 'zenshi-sidecar-' + process.env.RELEASE_VERSION + '.tar.gz', sha256: process.argv[2], size: stat.size, releasedAt: new Date().toISOString() }, null, 2) + '\n');" "${TARBALL}" "${SHA256}"
 
       - name: Upload Hot-Sidecar artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: hot-sidecar-runtime
           path: |
@@ -174,7 +174,7 @@ jobs:
         run: pnpm exec electron-builder ${{ matrix.builder_args }} --publish never
 
       - name: Upload desktop release artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: desktop-${{ matrix.target }}
           path: |

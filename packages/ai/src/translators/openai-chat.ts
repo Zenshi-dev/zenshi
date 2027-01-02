@@ -9,7 +9,6 @@
 import crypto from "node:crypto";
 import {
   createTokenUsage,
-  getConversationMessages,
   normalizeSystemParts,
   safeParseToolArguments,
   type CollectedResponse,
@@ -25,21 +24,22 @@ import {
   type ToolCallPart,
   type ToolChoice,
   type ToolDefinition,
-  type ToolResultPart,
 } from "../ir.js";
 import {
   inferModelCapabilities,
 } from "../model-capabilities.js";
 import type { SseEvent } from "../sse.js";
+import { messagesWithToolResults } from "./tool-results.js";
 import {
   asArray,
   asBoolean,
   asNumber,
   asString,
+  imageUrl,
   isRecord,
+  parseInboundImageUrl,
   resolveApiUrl,
   sanitizeToolParameterSchema,
-  toolResultContentToString,
   UPSTREAM_GRAMMAR_FAULT_RE,
   type DecodeStreamContext,
   type EndpointAuthContext,
@@ -113,14 +113,10 @@ function parseOpenAiUsage(raw: unknown, ctx?: DecodeStreamContext): TokenUsage |
 }
 
 function encodeImagePart(part: ImagePart): Record<string, unknown> {
-  const url =
-    part.source.type === "url"
-      ? part.source.url
-      : `data:${part.source.mediaType};base64,${part.source.data}`;
   return {
     type: "image_url",
     image_url: {
-      url,
+      url: imageUrl(part),
       ...(part.detail ? { detail: part.detail } : {}),
     },
   };
@@ -139,7 +135,7 @@ function encodeMessages(
     });
   }
 
-  for (const msg of getConversationMessages(req)) {
+  for (const msg of messagesWithToolResults(req, "openai-chat")) {
     if (msg.role === "tool") {
       for (const part of msg.content) {
         if (part.type === "tool_result") {
@@ -147,13 +143,7 @@ function encodeMessages(
             role: "tool",
             tool_call_id: part.toolCallId,
             ...(part.name ? { name: part.name } : {}),
-            content: toolResultContentToString(part.content),
-          });
-        } else if (part.type === "text") {
-          out.push({
-            role: "tool",
-            tool_call_id: msg.name ?? "tool_call",
-            content: part.text,
+            content: part.content,
           });
         }
       }
@@ -197,26 +187,7 @@ function encodeMessages(
       continue;
     }
 
-    // User message (also handles inline ToolResultParts cleanly).
-    const toolResults: ToolResultPart[] = [];
-    const userContentParts: ContentPart[] = [];
-    for (const part of msg.content) {
-      if (part.type === "tool_result") {
-        toolResults.push(part);
-      } else {
-        userContentParts.push(part);
-      }
-    }
-
-    for (const tr of toolResults) {
-      out.push({
-        role: "tool",
-        tool_call_id: tr.toolCallId,
-        ...(tr.name ? { name: tr.name } : {}),
-        content: toolResultContentToString(tr.content),
-      });
-    }
-
+    const userContentParts = msg.content;
     if (userContentParts.length === 0) {
       continue;
     }
@@ -250,24 +221,6 @@ function encodeToolChoice(choice: ToolChoice): unknown {
     return choice;
   }
   return { type: "function", function: { name: choice.name } };
-}
-
-function parseInboundImageUrl(url: string, detail?: string): ImagePart {
-  const dataMatch = /^data:([^;]+);base64,(.+)$/s.exec(url);
-  const validDetail =
-    detail === "auto" || detail === "low" || detail === "high" ? detail : undefined;
-  if (dataMatch && dataMatch[1] && dataMatch[2]) {
-    return {
-      type: "image",
-      source: { type: "base64", mediaType: dataMatch[1], data: dataMatch[2] },
-      ...(validDetail ? { detail: validDetail } : {}),
-    };
-  }
-  return {
-    type: "image",
-    source: { type: "url", url },
-    ...(validDetail ? { detail: validDetail } : {}),
-  };
 }
 
 function parseInboundToolChoice(raw: unknown): ToolChoice | undefined {

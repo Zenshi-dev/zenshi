@@ -10,33 +10,37 @@
 import crypto from "node:crypto";
 import {
   createTokenUsage,
-  getConversationMessages,
   normalizeSystemParts,
   safeParseToolArguments,
   type CollectedResponse,
   type ContentPart,
   type GenerationRequest,
+  type ImagePart,
   type JsonSchema,
   type Message,
   type ModelPricing,
   type ReasoningEffort,
   type StopReason,
   type StreamEvent,
+  type TextPart,
   type TokenUsage,
   type ToolChoice,
   type ToolDefinition,
+  type ToolResultPart,
 } from "../ir.js";
 import type { SseEvent } from "../sse.js";
 import { inferModelCapabilities } from "../model-capabilities.js";
+import { messagesWithToolResults } from "./tool-results.js";
 import {
   asArray,
   asBoolean,
   asNumber,
   asString,
+  imageUrl,
   isRecord,
+  parseInboundImageUrl,
   resolveApiUrl,
   sanitizeToolParameterSchema,
-  toolResultContentToString,
   UPSTREAM_GRAMMAR_FAULT_RE,
   type DecodeStreamContext,
   type EndpointAuthContext,
@@ -470,17 +474,42 @@ function parseResponsesUsage(raw: unknown, ctx?: DecodeStreamContext): TokenUsag
   return createTokenUsage({ input, output, cacheRead, cacheWrite: 0, reasoningTokens }, ctx?.pricing);
 }
 
+function encodeInputBlock(part: TextPart | ImagePart): Record<string, unknown> {
+  return part.type === "text"
+    ? { type: "input_text", text: part.text }
+    : { type: "input_image", image_url: imageUrl(part), ...(part.detail ? { detail: part.detail } : {}) };
+}
+
+function decodeFunctionOutput(output: unknown): ToolResultPart["content"] {
+  if (typeof output === "string") return output;
+  if (!Array.isArray(output)) return output === undefined ? "" : JSON.stringify(output);
+  const content: (TextPart | ImagePart)[] = [];
+  for (const block of output) {
+    if (isRecord(block) && block.type === "input_text" && typeof block.text === "string") {
+      content.push({ type: "text", text: block.text });
+    } else if (isRecord(block) && block.type === "input_image") {
+      content.push(typeof block.image_url === "string"
+        ? parseInboundImageUrl(block.image_url, asString(block.detail))
+        : { type: "text", text: "Image not supplied: no image URL or inline data was available." });
+    } else {
+      // Keep the previous JSON representation for content outside the text/image IR.
+      content.push({ type: "text", text: JSON.stringify(block) });
+    }
+  }
+  return content;
+}
+
 function encodeInputItems(req: GenerationRequest): Record<string, unknown>[] {
   const items: Record<string, unknown>[] = [];
 
-  for (const msg of getConversationMessages(req)) {
+  for (const msg of messagesWithToolResults(req, "openai-responses")) {
     if (msg.role === "tool") {
       for (const part of msg.content) {
         if (part.type === "tool_result") {
           items.push({
             type: "function_call_output",
             call_id: part.toolCallId,
-            output: toolResultContentToString(part.content),
+            output: typeof part.content === "string" ? part.content : part.content.map(encodeInputBlock),
           });
         }
       }
@@ -529,24 +558,8 @@ function encodeInputItems(req: GenerationRequest): Record<string, unknown>[] {
     // User message.
     const userBlocks: Record<string, unknown>[] = [];
     for (const part of msg.content) {
-      if (part.type === "tool_result") {
-        items.push({
-          type: "function_call_output",
-          call_id: part.toolCallId,
-          output: toolResultContentToString(part.content),
-        });
-      } else if (part.type === "text") {
-        userBlocks.push({ type: "input_text", text: part.text });
-      } else if (part.type === "image") {
-        const imageUrl =
-          part.source.type === "url"
-            ? part.source.url
-            : `data:${part.source.mediaType};base64,${part.source.data}`;
-        userBlocks.push({
-          type: "input_image",
-          image_url: imageUrl,
-          ...(part.detail ? { detail: part.detail } : {}),
-        });
+      if (part.type === "text" || part.type === "image") {
+        userBlocks.push(encodeInputBlock(part));
       }
     }
     if (userBlocks.length > 0) {
@@ -1338,6 +1351,7 @@ export const openaiResponsesTranslator: ProtocolTranslator = {
     if (typeof body.input === "string") {
       messages.push({ role: "user", content: [{ type: "text", text: body.input }] });
     } else if (Array.isArray(body.input)) {
+      let parallelCalls: ContentPart[] | undefined;
       for (const item of body.input) {
         if (!isRecord(item)) {
           continue;
@@ -1347,25 +1361,24 @@ export const openaiResponsesTranslator: ProtocolTranslator = {
           const name = asString(item.name) ?? "";
           const argsJson = asString(item.arguments) ?? "{}";
           const parsed = safeParseToolArguments(argsJson);
-          messages.push({
-            role: "assistant",
-            content: [
-              {
-                type: "tool_call",
-                id: callId,
-                name,
-                argumentsJson: parsed.repairedJson,
-                arguments: parsed.parsed,
-              },
-            ],
+          // Adjacent function items form one assistant turn, including on Chat replay.
+          if (!parallelCalls) {
+            parallelCalls = [];
+            messages.push({ role: "assistant", content: parallelCalls });
+          }
+          parallelCalls.push({
+            type: "tool_call",
+            id: callId,
+            name,
+            argumentsJson: parsed.repairedJson,
+            arguments: parsed.parsed,
           });
           continue;
         }
+        parallelCalls = undefined;
         if (item.type === "function_call_output") {
           const callId = asString(item.call_id) ?? "call_0";
-          const output =
-            asString(item.output) ??
-            (item.output !== undefined ? JSON.stringify(item.output) : "");
+          const output = decodeFunctionOutput(item.output);
           messages.push({
             role: "tool",
             content: [{ type: "tool_result", toolCallId: callId, content: output }],
@@ -1408,15 +1421,7 @@ export const openaiResponsesTranslator: ProtocolTranslator = {
             ) {
               parts.push({ type: "text", text: block.text });
             } else if (block.type === "input_image" && typeof block.image_url === "string") {
-              const dataMatch = /^data:([^;]+);base64,(.+)$/s.exec(block.image_url);
-              if (dataMatch && dataMatch[1] && dataMatch[2]) {
-                parts.push({
-                  type: "image",
-                  source: { type: "base64", mediaType: dataMatch[1], data: dataMatch[2] },
-                });
-              } else {
-                parts.push({ type: "image", source: { type: "url", url: block.image_url } });
-              }
+              parts.push(parseInboundImageUrl(block.image_url, asString(block.detail)));
             }
           }
         }

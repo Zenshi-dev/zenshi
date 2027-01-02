@@ -10,20 +10,22 @@
 import {
   createTokenUsage,
   estimateUsageCostUsd,
-  getConversationMessages,
   normalizeSystemParts,
   safeParseToolArguments,
   type CollectedResponse,
   type ContentPart,
   type GenerationRequest,
+  type ImagePart,
   type JsonSchema,
   type Message,
   type ReasoningEffort,
   type StopReason,
   type StreamEvent,
+  type TextPart,
   type TokenUsage,
   type ToolChoice,
   type ToolDefinition,
+  type ToolResultPart,
 } from "../ir.js";
 import {
   inferModelCapabilities,
@@ -31,6 +33,7 @@ import {
   toGeminiThinkingLevel,
 } from "../model-capabilities.js";
 import type { SseEvent } from "../sse.js";
+import { messagesWithToolResults } from "./tool-results.js";
 import {
   asArray,
   asBoolean,
@@ -41,7 +44,6 @@ import {
   reasoningEffortToBudgetTokens,
   sanitizeToolParameterSchema,
   stripTrailingSlashes,
-  toolResultContentToString,
   type DecodeStreamContext,
   type EndpointAuthContext,
   type InboundDecodeMeta,
@@ -130,24 +132,75 @@ function buildGeminiUsageMetadata(usage: TokenUsage): Record<string, unknown> {
 }
 
 // A signature belongs to the enclosing part, even when only one of several calls is signed.
-function functionCallSignature(value: unknown): { thoughtSignature?: string } {
+function partSignature(value: unknown): { thoughtSignature?: string } {
   return typeof value === "string" ? { thoughtSignature: value } : {};
 }
 
-function encodeContents(req: GenerationRequest): Record<string, unknown>[] {
-  const contents: Array<{ role: "user" | "model"; parts: Record<string, unknown>[] }> = [];
-  const callIdToName = new Map<string, string>();
+function encodeFunctionResponse(result: ToolResultPart, name: string): Record<string, unknown> {
+  const parts: Record<string, unknown>[] = [];
+  // FunctionResponse.parts carries media only. References retain its position among text blocks.
+  const output = typeof result.content === "string" ? result.content : result.content.map((part) => {
+    if (part.type === "text") return part.text;
+    const displayName = `${result.toolCallId}-image-${parts.length + 1}`;
+    const { source } = part;
+    parts.push(source.type === "base64"
+      ? { inlineData: { displayName, mimeType: source.mediaType, data: source.data } }
+      : { fileData: { displayName, fileUri: source.url } });
+    return { $ref: displayName };
+  });
+  return {
+    id: result.toolCallId,
+    name,
+    response: result.isError ? { error: output } : { result: output },
+    ...(parts.length ? { parts } : {}),
+  };
+}
 
-  // Index tool call IDs -> names so ToolResultParts without explicit name map accurately.
-  for (const msg of req.messages) {
-    for (const part of msg.content) {
-      if (part.type === "tool_call") {
-        callIdToName.set(part.id, part.name);
-      }
+function decodeFunctionContent(response: Record<string, unknown>): ToolResultPart["content"] {
+  const resp = response.response;
+  const output = isRecord(resp) ? resp.error ?? resp.result : resp;
+  const images = new Map<string, ImagePart>();
+  for (const part of asArray(response.parts) ?? []) {
+    if (!isRecord(part)) continue;
+    const media = isRecord(part.inlineData) ? part.inlineData : part.fileData;
+    if (!isRecord(media)) continue;
+    const mediaType = asString(media.mimeType);
+    if (mediaType && !mediaType.startsWith("image/")) continue;
+    const label = asString(media.displayName) ?? `#${images.size}`;
+    if (mediaType && typeof media.data === "string") {
+      images.set(label, { type: "image", source: { type: "base64", mediaType, data: media.data } });
+    } else if (typeof media.fileUri === "string") {
+      images.set(label, { type: "image", source: { type: "url", url: media.fileUri } });
     }
   }
+  const text = asString(output) ?? JSON.stringify(resp ?? "");
+  if (!images.size) return text;
+  const content: (TextPart | ImagePart)[] = [];
+  if (Array.isArray(output) && output.some((item) => isRecord(item) && typeof item.$ref === "string")) {
+    for (const item of output) {
+      const ref = isRecord(item) ? asString(item.$ref) : undefined;
+      const image = ref && images.get(ref);
+      if (image) {
+        content.push(image);
+        images.delete(ref);
+      } else {
+        content.push({ type: "text", text: asString(item) ?? JSON.stringify(item) });
+      }
+    }
+  } else if (text) {
+    content.push({ type: "text", text });
+  }
+  // Other clients may provide media without using $ref in the JSON response.
+  content.push(...images.values());
+  return content;
+}
 
-  for (const msg of getConversationMessages(req)) {
+function encodeContents(req: GenerationRequest, model: string): Record<string, unknown>[] {
+  const contents: Array<{ role: "user" | "model"; parts: Record<string, unknown>[] }> = [];
+  const callIdToName = new Map<string, string>();
+  // Before Gemini 3 images must be ordinary parts after the function responses.
+  const legacy = /(?:^|\/)gemini-(?:1|2)(?:[.-]|$)/i.test(model);
+  for (const msg of messagesWithToolResults(req, legacy ? "gemini-legacy" : "gemini")) {
     const role: "user" | "model" = msg.role === "assistant" ? "model" : "user";
     const parts: Record<string, unknown>[] = [];
 
@@ -181,22 +234,16 @@ function encodeContents(req: GenerationRequest): Record<string, unknown>[] {
           });
         }
       } else if (part.type === "tool_call") {
+        callIdToName.set(part.id, part.name);
         const args = part.arguments ?? safeParseToolArguments(part.argumentsJson).parsed;
         parts.push({
           functionCall: { id: part.id, name: part.name, args },
-          ...functionCallSignature(part.thoughtSignature),
+          ...partSignature(part.thoughtSignature),
         });
       } else if (part.type === "tool_result") {
         const resolvedName =
           part.name ?? callIdToName.get(part.toolCallId) ?? msg.name ?? "tool";
-        const contentStr = toolResultContentToString(part.content);
-        parts.push({
-          functionResponse: {
-            id: part.toolCallId,
-            name: resolvedName,
-            response: part.isError ? { error: contentStr } : { result: contentStr },
-          },
-        });
+        parts.push({ functionResponse: encodeFunctionResponse(part, resolvedName) });
       }
     }
 
@@ -247,7 +294,7 @@ export const geminiTranslator: ProtocolTranslator = {
     }
 
     const body: Record<string, unknown> = {
-      contents: encodeContents(req),
+      contents: encodeContents(req, ctx.model),
     };
 
     const systemParts = normalizeSystemParts(req);
@@ -439,7 +486,7 @@ export const geminiTranslator: ProtocolTranslator = {
               name,
               argumentsJson: parsed.repairedJson,
               arguments: parsed.parsed,
-              ...functionCallSignature(part.thoughtSignature),
+              ...partSignature(part.thoughtSignature),
               ...(parsed.parseError !== undefined ? { parseError: parsed.parseError } : {}),
               index,
             };
@@ -536,7 +583,7 @@ export const geminiTranslator: ProtocolTranslator = {
             name,
             argumentsJson: parsed.repairedJson,
             arguments: parsed.parsed,
-            ...functionCallSignature(part.thoughtSignature),
+            ...partSignature(part.thoughtSignature),
             index: idx,
           });
         }
@@ -575,6 +622,7 @@ export const geminiTranslator: ProtocolTranslator = {
 
     const messages: Message[] = [];
     const rawContents = asArray(body.contents) ?? [];
+    const openCalls = new Map<string, string[]>();
     let fnCounter = 0;
 
     for (const rawContent of rawContents) {
@@ -600,7 +648,7 @@ export const geminiTranslator: ProtocolTranslator = {
           });
         } else if (typeof rawPart.text === "string") {
           hasOnlyToolResults = false;
-          parts.push({ type: "text", text: rawPart.text });
+          parts.push({ type: "text", text: rawPart.text, ...partSignature(rawPart.thoughtSignature) });
         } else if (isRecord(rawPart.inlineData)) {
           hasOnlyToolResults = false;
           parts.push({
@@ -611,11 +659,18 @@ export const geminiTranslator: ProtocolTranslator = {
               data: asString(rawPart.inlineData.data) ?? "",
             },
           });
+        } else if (isRecord(rawPart.fileData) && typeof rawPart.fileData.fileUri === "string" &&
+          asString(rawPart.fileData.mimeType)?.startsWith("image/")) {
+          hasOnlyToolResults = false;
+          parts.push({ type: "image", source: { type: "url", url: rawPart.fileData.fileUri } });
         } else if (isRecord(rawPart.functionCall)) {
           hasOnlyToolResults = false;
           const id = asString(rawPart.functionCall.id) ?? `call_gemini_${fnCounter}`;
           fnCounter += 1;
           const name = asString(rawPart.functionCall.name) ?? "";
+          const pending = openCalls.get(name) ?? [];
+          pending.push(id);
+          openCalls.set(name, pending);
           const argsJson = JSON.stringify(rawPart.functionCall.args ?? {});
           const parsed = safeParseToolArguments(argsJson);
           parts.push({
@@ -624,18 +679,17 @@ export const geminiTranslator: ProtocolTranslator = {
             name,
             argumentsJson: parsed.repairedJson,
             arguments: parsed.parsed,
-            ...functionCallSignature(rawPart.thoughtSignature),
+            ...partSignature(rawPart.thoughtSignature),
           });
         } else if (isRecord(rawPart.functionResponse)) {
           const name = asString(rawPart.functionResponse.name) ?? "tool";
-          const id = asString(rawPart.functionResponse.id) ?? `call_gemini_${name}`;
+          const pending = openCalls.get(name) ?? [];
+          const id = asString(rawPart.functionResponse.id) ?? pending[0] ?? `call_gemini_${name}`;
+          const index = pending.indexOf(id);
+          if (index >= 0) pending.splice(index, 1);
           const resp = rawPart.functionResponse.response;
           const isError = isRecord(resp) && resp.error !== undefined;
-          const content = isRecord(resp)
-            ? asString(resp.error) ?? asString(resp.result) ?? JSON.stringify(resp)
-            : typeof resp === "string"
-              ? resp
-              : JSON.stringify(resp ?? "");
+          const content = decodeFunctionContent(rawPart.functionResponse);
           parts.push({
             type: "tool_result",
             toolCallId: id,
@@ -788,7 +842,7 @@ export const geminiTranslator: ProtocolTranslator = {
                           name: event.name,
                           args: event.arguments,
                         },
-                        ...functionCallSignature(event.thoughtSignature),
+                        ...partSignature(event.thoughtSignature),
                       },
                     ],
                   },
@@ -868,7 +922,7 @@ export const geminiTranslator: ProtocolTranslator = {
           name: tc.name,
           args: tc.arguments ?? safeParseToolArguments(tc.argumentsJson).parsed,
         },
-        ...functionCallSignature(tc.thoughtSignature),
+        ...partSignature(tc.thoughtSignature),
       });
     }
 

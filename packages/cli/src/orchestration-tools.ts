@@ -263,6 +263,7 @@ export interface SwarmMemberModelUpdate {
 }
 
 export interface OrchestrationToolsetHandle {
+  setMaxConcurrentWorkers(limit: number): void;
   updateMemberModels(updates: readonly SwarmMemberModelUpdate[]): Promise<void>;
   readonly tools: readonly CoreTool[];
   spawnTask(params: {
@@ -402,6 +403,7 @@ interface LazySwarmModule {
     }) => Promise<void>;
   }) => {
     init(): Promise<void>;
+    setMaxConcurrentWorkers(limit: number): void;
     captureSnapshot(): Promise<void>;
     discardPaused(): Promise<void>;
     updateMemberModels(updates: readonly SwarmMemberModelUpdate[]): Promise<unknown>;
@@ -1201,6 +1203,8 @@ export function createOrchestrationToolset(
     >;
   };
   const swarmByDir = new Map<string, Promise<InitializedSwarmEntry | null>>();
+  let maxConcurrentWorkers = options.maxConcurrentWorkers ?? 0;
+  const swarmRuntimes = new Set<InitializedSwarmEntry["runtime"]>();
   const owner = options.swarmOwnerId || options.parentSessionId;
   const scope = swarmKey(owner);
   let coordinatorRuntime: InitializedSwarmEntry["runtime"] | undefined;
@@ -1226,7 +1230,10 @@ export function createOrchestrationToolset(
         if (!mod) return null;
         const { stateDir, legacy } = swarmStorage(resolvedDir);
         const scopeKey = process.platform === "win32" ? stateDir.toLowerCase() : stateDir;
-        const releaseRoot = () => { liveSwarmScopes.delete(scopeKey); };
+        const releaseRoot = () => {
+          swarmRuntimes.delete(runtime);
+          liveSwarmScopes.delete(scopeKey);
+        };
         const notify = (): void => options.onSwarmUpdate?.(resolvedDir, {
           paused: runtime.isPaused(), pendingCount: runtime.getPendingCount(), scope,
         });
@@ -1243,10 +1250,6 @@ export function createOrchestrationToolset(
           rawModel && rawModel !== "inherit" && rawModel !== "default"
             ? rawModel
             : (options.getSwarmModel?.() || options.getModel());
-        const effectiveMaxConcurrentWorkers =
-          options.maxConcurrentWorkers === undefined || options.maxConcurrentWorkers === 0
-            ? Number.MAX_SAFE_INTEGER
-            : Math.max(1, Math.floor(options.maxConcurrentWorkers));
         const runtime = new mod.SwarmRuntime({
           repoRoot: resolvedDir,
           manageStorage: true,
@@ -1255,7 +1258,7 @@ export function createOrchestrationToolset(
           title: "Zenshi Swarm Colony",
           getDefaultModel: () => options.getSwarmModel?.() || options.getModel(),
           getMainModel: options.getModel,
-          maxConcurrentWorkers: effectiveMaxConcurrentWorkers,
+          maxConcurrentWorkers,
           onWorkerSkipped: (name) => {
             const queued = enqueuedWorkers.get(name);
             if (!queued) return;
@@ -1470,6 +1473,8 @@ export function createOrchestrationToolset(
         });
         if (liveSwarmScopes.has(scopeKey)) throw new Error("Swarm session is already attached.");
         liveSwarmScopes.add(scopeKey);
+        // A settings change can arrive while the runtime is still initializing.
+        swarmRuntimes.add(runtime);
         try {
           if (legacy) {
             await mod.forkSwarmSnapshot({ ...legacy, targetDir: stateDir, targetSessionId: owner });
@@ -1963,6 +1968,10 @@ export function createOrchestrationToolset(
     listBackgroundTasks: () => [...bgTasks.values()].map(toTaskSnapshot),
     sendTaskInput,
     killTask,
+    setMaxConcurrentWorkers: (limit) => {
+      maxConcurrentWorkers = limit;
+      for (const runtime of swarmRuntimes) runtime.setMaxConcurrentWorkers(limit);
+    },
     updateMemberModels: async (updates) => {
       const entry = await ensureSwarmInitialized(options.cwd);
       if (!entry) throw new Error(lastSwarmBundleError || "Swarm unavailable.");

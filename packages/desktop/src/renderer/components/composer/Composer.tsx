@@ -1316,6 +1316,21 @@ export function Composer({
   const pinnedContextMenuRef = useRef<HTMLDivElement | null>(null);
   const [inFlightActionIds, setInFlightActionIds] = useState<ReadonlySet<string>>(() => new Set());
   const draftVersionMapRef = useRef<Record<string, number>>({});
+  const pendingDraftRef = useRef<{
+    timer: ReturnType<typeof setTimeout>;
+    commit: () => void;
+  } | null>(null);
+  const cancelDraftSync = useCallback(() => {
+    const pending = pendingDraftRef.current;
+    if (!pending) return;
+    clearTimeout(pending.timer);
+    pendingDraftRef.current = null;
+  }, []);
+  const flushDraftSync = useCallback(() => {
+    const pending = pendingDraftRef.current;
+    cancelDraftSync();
+    pending?.commit();
+  }, [cancelDraftSync]);
   const pluginUndoStackRef = useRef<Record<string, PluginDraftUndoEntry[]>>({});
   const [canUndoPluginDraft, setCanUndoPluginDraft] = useState(false);
   const isComposingRef = useRef(false);
@@ -1509,6 +1524,7 @@ export function Composer({
       }
       return;
     }
+    cancelDraftSync();
     const prevText = res.restoredText ?? "";
     setCanUndoPluginDraft(res.remaining > 0);
     const nextVersion = bumpDraftVersion();
@@ -1521,7 +1537,7 @@ export function Composer({
       el?.focus();
       el?.setSelectionRange(prevText.length, prevText.length);
     });
-  }, [activeDraftSessionKey, bumpDraftVersion, locale, onDraftChange, onNotice, publishDraftSnapshot]);
+  }, [activeDraftSessionKey, bumpDraftVersion, cancelDraftSync, locale, onDraftChange, onNotice, publishDraftSnapshot]);
 
   const applyPluginComposerDirective = (
     directive: {
@@ -1604,10 +1620,7 @@ export function Composer({
       return;
     }
 
-    if (draftSyncTimerRef.current) {
-      clearTimeout(draftSyncTimerRef.current);
-      draftSyncTimerRef.current = null;
-    }
+    cancelDraftSync();
     const nextVersion = bumpDraftVersion();
     pushPluginDraftUndo(pluginUndoStackRef.current, activeDraftSessionKey, {
       previousText: currentText,
@@ -1727,10 +1740,13 @@ export function Composer({
   } | null>(null);
   const [draftText, setLocalDraftText] = useState(propDraftText);
   const lastSyncedDraftRef = useRef(propDraftText);
-  const draftSyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const draftSessionIdRef = useRef<string | null>(session?.id ?? null);
   const draftTextRef = useRef(draftText);
   draftTextRef.current = draftText;
+
+  // Keyboard navigation can switch sessions without blurring the textarea.
+  // Flush the outgoing session's own callback before loading the next draft.
+  useEffect(() => flushDraftSync, [session?.id, flushDraftSync]);
 
   // Sync external draft updates (session switch, Undo-to-Here restore, quote/command insert, submit clear)
   useEffect(() => {
@@ -1738,10 +1754,6 @@ export function Composer({
     const sessionKey = sid ?? "__default__";
     const sessionChanged = sid !== draftSessionIdRef.current;
     if (sessionChanged) {
-      if (draftSyncTimerRef.current) {
-        clearTimeout(draftSyncTimerRef.current);
-        draftSyncTimerRef.current = null;
-      }
       draftSessionIdRef.current = sid;
       lastSyncedDraftRef.current = propDraftText;
       const syncedVersion = syncSessionExternalDraftVersion(
@@ -1761,10 +1773,7 @@ export function Composer({
     const prevVersion = getSessionDraftVersion(draftVersionMapRef.current, sessionKey);
     if (propDraftText !== lastSyncedDraftRef.current) {
       const wasNonEmpty = lastSyncedDraftRef.current.length > 0;
-      if (draftSyncTimerRef.current) {
-        clearTimeout(draftSyncTimerRef.current);
-        draftSyncTimerRef.current = null;
-      }
+      cancelDraftSync();
       const nextVersion =
         propDraftVersion !== undefined && propDraftVersion > prevVersion
           ? syncSessionExternalDraftVersion(
@@ -1800,22 +1809,10 @@ export function Composer({
         nextVersion,
       );
     }
-  }, [propDraftText, propDraftVersion, publishDraftSnapshot, session?.id]);
-
-  useEffect(() => {
-    return () => {
-      if (draftSyncTimerRef.current) {
-        clearTimeout(draftSyncTimerRef.current);
-        draftSyncTimerRef.current = null;
-      }
-    };
-  }, []);
+  }, [cancelDraftSync, propDraftText, propDraftVersion, publishDraftSnapshot, session?.id]);
 
   const commitDraftImmediate = (next: string) => {
-    if (draftSyncTimerRef.current) {
-      clearTimeout(draftSyncTimerRef.current);
-      draftSyncTimerRef.current = null;
-    }
+    cancelDraftSync();
     const nextVersion = bumpDraftVersion();
     setLocalDraftText(next);
     lastSyncedDraftRef.current = next;
@@ -1827,12 +1824,14 @@ export function Composer({
     const nextVersion = bumpDraftVersion();
     setLocalDraftText(next);
     publishDraftSnapshot(next, selStart ?? next.length, selEnd ?? next.length, nextVersion);
-    if (draftSyncTimerRef.current) clearTimeout(draftSyncTimerRef.current);
-    draftSyncTimerRef.current = setTimeout(() => {
-      draftSyncTimerRef.current = null;
-      lastSyncedDraftRef.current = next;
-      onDraftChange(next, nextVersion);
-    }, 180);
+    cancelDraftSync();
+    pendingDraftRef.current = {
+      timer: setTimeout(flushDraftSync, 180),
+      commit: () => {
+        lastSyncedDraftRef.current = next;
+        onDraftChange(next, nextVersion);
+      },
+    };
   };
 
   const [caretPos, setCaretPos] = useState(propDraftText.length);
@@ -2308,10 +2307,7 @@ export function Composer({
       attachmentsCount: attachments.length,
     });
     if (action === "noop") return;
-    if (draftSyncTimerRef.current) {
-      clearTimeout(draftSyncTimerRef.current);
-      draftSyncTimerRef.current = null;
-    }
+    cancelDraftSync();
     const payloadText = draftText.trim();
     const nextVersion = bumpDraftVersion();
     clearPluginDraftUndoForSession(pluginUndoStackRef.current, activeDraftSessionKey);
@@ -2639,6 +2635,7 @@ export function Composer({
           const draft = draftTextRef.current.trim();
           const next = draft ? `${draft} ${clean}` : clean;
           if (shouldAutoSend && !canStopRef.current) {
+            cancelDraftSync();
             const nextVersion = bumpDraftVersion();
             clearPluginDraftUndoForSession(pluginUndoStackRef.current, activeDraftSessionKey);
             setCanUndoPluginDraft(false);
@@ -3335,12 +3332,7 @@ export function Composer({
                   const st = e.currentTarget.selectionStart ?? lastSelectionRef.current.start;
                   const en = e.currentTarget.selectionEnd ?? st;
                   publishDraftSnapshot(draftTextRef.current, st, en);
-                  if (draftSyncTimerRef.current) {
-                    clearTimeout(draftSyncTimerRef.current);
-                    draftSyncTimerRef.current = null;
-                    lastSyncedDraftRef.current = draftTextRef.current;
-                    onDraftChange(draftTextRef.current, getCurrentDraftVersion());
-                  }
+                  flushDraftSync();
                   if (composerCardRef.current) {
                     composerCardRef.current.style.setProperty("--zenshi-rim-alpha", "0");
                   }

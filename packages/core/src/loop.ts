@@ -1927,13 +1927,9 @@ export async function* runAgentLoop(
       }
       config.onStepInterruptController?.(toolStepController);
 
-      const maxParallelConcurrency = Math.max(
-        1,
-        Math.min(
-          64,
-          Math.floor(config.maxParallelToolConcurrency ?? DEFAULT_MAX_PARALLEL_TOOL_CONCURRENCY),
-        ),
-      );
+      // Zero and an omitted cap both leave the default batch limit in effect.
+      const requestedConcurrency = config.maxParallelToolConcurrency || DEFAULT_MAX_PARALLEL_TOOL_CONCURRENCY;
+      const maxParallelConcurrency = Math.max(1, Math.min(64, Math.floor(requestedConcurrency)));
       const outcomes = new Array<{
         readonly slot: PreparedToolSlot;
         readonly result: ToolResult;

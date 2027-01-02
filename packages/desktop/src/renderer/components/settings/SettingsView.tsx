@@ -70,7 +70,6 @@ import {
   type InternetPolicy,
   type LocalUserProfile,
   type MascotCompanionStyle,
-  type MemoryRuleFileEntry,
   type MemoryRuleTargetId,
   type ModelEndpointConfig,
   type PluginCatalogItem,
@@ -136,6 +135,7 @@ import { withRoutingEndpoints } from "../../../shared/routing-membership.js";
 import { delegationDefault, delegationOptions, eligibleGroups } from "../../lib/delegation.js";
 import { SkillsSettingsTab } from "./SkillsSettingsTab.js";
 import { McpSettingsTab } from "./McpSettingsTab.js";
+import { memoryBuffer, MemoryRuleEditor } from "./memory-rule-editor.js";
 import { ProjectSettingsTab } from "./ProjectSettingsTab.js";
 import { AboutAppTab } from "./AboutAppTab.js";
 import { ComputerUseSettingsTab } from "./ComputerUseSettingsTab.js";
@@ -650,6 +650,11 @@ export function MemoryWorkspaceSwitcher({
 
   if (projects.length === 0) return null;
 
+  const selectProject = (project?: ProjectWorkspace) => {
+    if (project && project.id !== value) onChange(project.id);
+    setOpen(false);
+  };
+
   const handleTriggerKeyDown = (event: React.KeyboardEvent<HTMLButtonElement>) => {
     if (event.key === "ArrowDown") {
       event.preventDefault();
@@ -673,11 +678,7 @@ export function MemoryWorkspaceSwitcher({
       setActiveIndex(projects.length - 1);
     } else if ((event.key === "Enter" || event.key === " ") && open) {
       event.preventDefault();
-      const target = projects[activeIndex];
-      if (target) {
-        onChange(target.id);
-      }
-      setOpen(false);
+      selectProject(projects[activeIndex]);
     } else if (event.key === "Escape" && open) {
       event.preventDefault();
       setOpen(false);
@@ -723,10 +724,7 @@ export function MemoryWorkspaceSwitcher({
               role="option"
               aria-selected={isSelected}
               onMouseEnter={() => setActiveIndex(idx)}
-              onClick={() => {
-                onChange(proj.id);
-                setOpen(false);
-              }}
+              onClick={() => selectProject(proj)}
               className={`flex h-8 w-full items-center justify-between gap-2 rounded-md px-2.5 text-left text-xs outline-none transition-colors duration-150 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none ${
                 isSelected
                   ? "bg-[var(--zenshi-fill-subtle)] font-medium text-zenshi-fg"
@@ -979,11 +977,11 @@ export function SettingsView({
   } | null>(null);
 
   // Memory & Rules editor state
-  const [memoryFiles, setMemoryFiles] = useState<readonly MemoryRuleFileEntry[]>([]);
   const [activeMemoryId, setActiveMemoryId] = useState<MemoryRuleTargetId>("user-memory");
-  const [memoryDrafts, setMemoryDrafts] = useState<Partial<Record<MemoryRuleTargetId, string>>>({});
-  const [memoryLoading, setMemoryLoading] = useState(false);
-  const [memorySaving, setMemorySaving] = useState(false);
+  const memoryEditor = useMemo(() => new MemoryRuleEditor(client), [client]);
+  const memoryState = React.useSyncExternalStore(
+    memoryEditor.subscribe, memoryEditor.snapshot, memoryEditor.snapshot,
+  );
 
   // Persistent Usage Ledger & Activity Heatmap state
   const [usageRange, setUsageRange] = useState<"month" | "7d" | "30d" | "90d" | "all">("month");
@@ -1099,52 +1097,19 @@ export function SettingsView({
   const [memoryWorkspaceId, setMemoryWorkspaceId] = useState<string>(
     () => activeProjectId ?? projects[0]?.id ?? "",
   );
+  const memoryWorkspace = projects.find((p) => p.id === memoryWorkspaceId)
+    ?? projects.find((p) => p.id === activeProjectId) ?? projects[0];
+  const memoryWorkspaceCwd = memoryWorkspace?.path ?? "";
+  const hasProjectAgents = !!memoryBuffer(memoryState, memoryWorkspaceCwd, "workspace-agents").file;
 
   useEffect(() => {
-    if (projects.length === 0) {
-      setMemoryWorkspaceId("");
-      return;
-    }
-    if (!memoryWorkspaceId || !projects.some((p) => p.id === memoryWorkspaceId)) {
-      setMemoryWorkspaceId(activeProjectId ?? projects[0]?.id ?? "");
-    }
-  }, [activeProjectId, memoryWorkspaceId, projects]);
-
-  const memoryWorkspaceCwd = useMemo(() => {
-    const selected = memoryWorkspaceId
-      ? projects.find((p) => p.id === memoryWorkspaceId)
-      : undefined;
-    return selected?.path ?? activeWorkspaceCwd;
-  }, [activeWorkspaceCwd, memoryWorkspaceId, projects]);
-
-  const loadMemoryFiles = useCallback(async () => {
-    if (!client) return;
-    setMemoryLoading(true);
-    try {
-      const files = await client.invoke("memory.getFiles", {
-        ...(memoryWorkspaceCwd ? { cwd: memoryWorkspaceCwd } : {}),
-      });
-      setMemoryFiles(files);
-      setMemoryDrafts((prev) => {
-        const next: Partial<Record<MemoryRuleTargetId, string>> = { ...prev };
-        for (const f of files) {
-          if (next[f.id] === undefined) {
-            next[f.id] = f.content;
-          }
-        }
-        return next;
-      });
-    } catch {
-      // Ignore offline preview failures
-    } finally {
-      setMemoryLoading(false);
-    }
-  }, [client, memoryWorkspaceCwd]);
+    setMemoryWorkspaceId(memoryWorkspace?.id ?? "");
+  }, [memoryWorkspace?.id]);
 
   useEffect(() => {
     if (!open || currentTab !== "memory-rules") return;
-    void loadMemoryFiles();
-  }, [open, currentTab, loadMemoryFiles]);
+    void memoryEditor.load(memoryWorkspaceCwd);
+  }, [open, currentTab, memoryEditor, memoryWorkspaceCwd]);
 
   const commitSettings = useCallback(
     async (
@@ -7262,19 +7227,16 @@ export function SettingsView({
                   <h2 className="font-display text-xl font-medium tracking-tight text-zenshi-fg">
                     {t("settings.tab.memoryRules")}
                   </h2>
-                  {projects.length > 0 ? (
+                  {memoryWorkspace ? (
                     <MemoryWorkspaceSwitcher
                       projects={projects}
-                      value={memoryWorkspaceId}
+                      value={memoryWorkspace.id}
                       ariaLabel={
                         locale.startsWith("zh")
                           ? "切换记忆所属项目"
                           : "Select memory project"
                       }
-                      onChange={(nextId) => {
-                        setMemoryWorkspaceId(nextId);
-                        setMemoryDrafts({});
-                      }}
+                      onChange={setMemoryWorkspaceId}
                     />
                   ) : null}
                 </div>
@@ -7291,8 +7253,8 @@ export function SettingsView({
                     {
                       id: "workspace-agents",
                       label: locale.startsWith("zh") ? "项目 AGENTS.md" : "Project AGENTS.md",
-                      disabled: !memoryFiles.some((f) => f.id === "workspace-agents"),
-                      ...(!memoryFiles.some((f) => f.id === "workspace-agents")
+                      disabled: !hasProjectAgents,
+                      ...(!hasProjectAgents
                         ? {
                             title: locale.startsWith("zh")
                               ? "打开项目后可用"
@@ -7309,14 +7271,8 @@ export function SettingsView({
               {(() => {
                 const autoMemoryEnabled = settings.appearance.autoMemory ?? true;
                 const isZhMem = locale.startsWith("zh");
-                const userContent =
-                  memoryDrafts["user-memory"] ??
-                  memoryFiles.find((f) => f.id === "user-memory")?.content ??
-                  "";
-                const wsContent =
-                  memoryDrafts["workspace-memory"] ??
-                  memoryFiles.find((f) => f.id === "workspace-memory")?.content ??
-                  "";
+                const userContent = memoryBuffer(memoryState, memoryWorkspaceCwd, "user-memory").text;
+                const wsContent = memoryBuffer(memoryState, memoryWorkspaceCwd, "workspace-memory").text;
                 const userChars = userContent.trim().length;
                 const wsChars = wsContent.trim().length;
                 const userPct = Math.min(100, Math.round((userChars / 1375) * 100));
@@ -7474,30 +7430,15 @@ export function SettingsView({
               })()}
 
               {(() => {
-                const activeFile = memoryFiles.find((f) => f.id === activeMemoryId);
-                const missingProjectScope =
-                  activeMemoryId === "workspace-agents" && !activeFile;
-                const draftVal = memoryDrafts[activeMemoryId] ?? activeFile?.content ?? "";
-                const isDirty = !missingProjectScope && draftVal !== (activeFile?.content ?? "");
+                const { file: activeFile, text: draftVal, saving, canSave } =
+                  memoryBuffer(memoryState, memoryWorkspaceCwd, activeMemoryId);
+                const missingProjectScope = activeMemoryId === "workspace-agents" && !memoryWorkspace;
                 const estTokens = Math.ceil(draftVal.length / 3.8);
                 const saveCurrentMemory = async () => {
-                  if (!client || memorySaving || missingProjectScope) return;
-                  setMemorySaving(true);
-                  try {
-                    const saved = await client.invoke("memory.saveFile", {
-                      id: activeMemoryId,
-                      content: draftVal,
-                      ...(memoryWorkspaceCwd ? { cwd: memoryWorkspaceCwd } : {}),
-                    });
-                    setMemoryFiles((prev) =>
-                      prev.some((f) => f.id === saved.id)
-                        ? prev.map((f) => (f.id === saved.id ? saved : f))
-                        : [...prev, saved],
-                    );
-                    setMemoryDrafts((prev) => ({ ...prev, [saved.id]: saved.content }));
-                    setSaveFeedback(t("settings.saved"));
-                  } finally {
-                    setMemorySaving(false);
+                  const saved = await memoryEditor.save(memoryWorkspaceCwd, activeMemoryId);
+                  if (saved === true) setSaveFeedback(t("settings.saved"));
+                  if (saved === false) {
+                    setSaveFeedback(locale.startsWith("zh") ? "文件未保存" : "Couldn’t save file");
                   }
                 };
 
@@ -7517,14 +7458,9 @@ export function SettingsView({
                         </span>
                         <button
                           type="button"
-                          disabled={memoryLoading}
+                          disabled={memoryState.loading || saving}
                           onClick={() => {
-                            setMemoryDrafts((prev) => {
-                              const next = { ...prev };
-                              delete next[activeMemoryId];
-                              return next;
-                            });
-                            void loadMemoryFiles();
+                            void memoryEditor.load(memoryWorkspaceCwd, activeMemoryId);
                           }}
                           className="inline-flex h-7 items-center gap-1 rounded-md border border-zenshi-border bg-zenshi-bg px-2.5 text-xs text-zenshi-fg-secondary hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg"
                         >
@@ -7534,7 +7470,7 @@ export function SettingsView({
                         <button
                           type="button"
                           data-testid="memory-save-btn"
-                          disabled={memorySaving || !isDirty}
+                          disabled={!canSave}
                           onClick={() => {
                             void saveCurrentMemory();
                           }}
@@ -7548,13 +7484,12 @@ export function SettingsView({
 
                     <textarea
                       rows={15}
-                      disabled={missingProjectScope}
+                      disabled={!activeFile}
                       data-testid="memory-editor-textarea"
                       aria-label={activeFile?.label ?? activeMemoryId}
                       value={draftVal}
                       onChange={(e) => {
-                        const val = e.target.value;
-                        setMemoryDrafts((prev) => ({ ...prev, [activeMemoryId]: val }));
+                        memoryEditor.edit(memoryWorkspaceCwd, activeMemoryId, e.target.value);
                       }}
                       onKeyDown={(e) => {
                         if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {

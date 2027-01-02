@@ -16,6 +16,17 @@ Full release downloads and platform installers are published on [GitHub Releases
 - Reinstalling a plugin refreshes its settings and local code without restarting the desktop app (#210).
 - Confirmed delegated tasks can proceed to tool review without asking you to repeat the request. Review the same operation from either conversation under the recipient’s permissions (#211).
 - File menus near the composer stay within the conversation. All actions remain reachable in short and split windows (#212).
+- Switching conversations immediately after editing keeps the latest unsent text (#213).
+- Archiving every chat moves the active selection to an open conversation or a new blank one. The last archived chat can then be deleted after confirmation (#214).
+- Setting the parallel tool limit to zero now behaves like leaving it blank (#215).
+- Expand a Read result to see all returned lines, then collapse it again (#216).
+- File mentions contribute one copy of each excerpt to the model request (#217).
+- Memory & Rules keeps unsaved drafts separate when switching projects, including when choosing the current project again (#218).
+- Changes to the Swarm worker limit apply to open conversations without interrupting running workers (#219).
+- A worker name conflict rejects the batch before any new worker starts (#220).
+- New chats respect the automatic context compaction setting. Manual compaction remains available (#221).
+- Image reads now pass image content to supported model requests. Unsupported image formats are reported explicitly (#222).
+- Clarification cards close when their request expires, and late answers are rejected (#223).
 
 ## [0.1.49] - 2027-01-02
 

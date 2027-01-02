@@ -95,7 +95,7 @@ import { formatSessionAsMarkdown } from "../shared/session-markdown.js";
 import { duplicateSessionTranscript } from "./session-transcript.js";
 import { copyConversationSwarm, locateSwarm, swarmScope } from "./swarm-snapshot.js";
 import { forkOffline, forkTarget, legacyForkSelection, type ForkResult } from "./session-fork.js";
-import { engineKeyPool } from "./routing-connection.js";
+import { engineKeyPool, engineWorkerBudget } from "./routing-connection.js";
 import { isRoutingPaused } from "../shared/provider-defaults.js";
 import { classifyTurnError } from "../shared/turn-error.js";
 import { canDeleteConfirmed, deleteArchived, manageConversations } from "../shared/archive-deletion.js";
@@ -588,6 +588,8 @@ interface PendingApprovalEntry {
 
 interface PendingQuestionEntry {
   readonly item: PendingQuestionRequest;
+  readonly remoteSessionId: string;
+  readonly expiresAt?: number;
   readonly resolve: (answers: Readonly<Record<string, readonly string[]>>) => void;
 }
 
@@ -1011,6 +1013,7 @@ export class DesktopMainRuntime {
         delegationEndpointId: routingCfg.delegationEndpointId ?? "",
         defaultSubagentModel: routingCfg.defaultSubagentModel ?? "",
         defaultSwarmModel: routingCfg.defaultSwarmModel ?? "",
+        ...engineWorkerBudget(routingCfg),
         retryPolicy: routingCfg.retryPolicy ?? null,
         secretMaskingEnabled: Boolean(routingCfg.secretMaskingEnabled),
       });
@@ -1293,6 +1296,16 @@ export class DesktopMainRuntime {
     }
   }
 
+  private finishQuestion(requestId: string, answers: Readonly<Record<string, readonly string[]>>): boolean {
+    const pending = this.pendingQuestions.get(requestId);
+    if (!pending) return false;
+    const expired = pending.expiresAt !== undefined && Date.now() >= pending.expiresAt;
+    this.pendingQuestions.delete(requestId);
+    pending.resolve(expired ? {} : answers);
+    this.emitEvent({ type: "question:resolved", payload: { requestId, sessionId: pending.item.sessionId } });
+    return !expired;
+  }
+
   private dropInvalidPeerApprovals(): void {
     for (const [requestId, entry] of this.pendingApprovals) {
       if (!entry.stillValid || entry.stillValid()) continue;
@@ -1443,6 +1456,8 @@ export class DesktopMainRuntime {
       if (remoteSid && !targetRec) {
         return { answers: {} };
       }
+      const expiresAt = typeof params["expiresAt"] === "number" && Number.isFinite(params["expiresAt"]) ? params["expiresAt"] : undefined;
+      if ((expiresAt !== undefined && expiresAt <= Date.now()) || this.pendingQuestions.has(requestId)) return { answers: {} };
       const localSessionId = targetRec?.summary.id ?? this.activeSessionId ?? "sess-main";
       const rawList = Array.isArray(params["questions"]) ? params["questions"] : [];
       const questions: PromptQuestionItem[] = rawList
@@ -1466,7 +1481,7 @@ export class DesktopMainRuntime {
 
       this.markSessionWaitingForHuman(localSessionId, true);
       const answers = await new Promise<Readonly<Record<string, readonly string[]>>>((resolve) => {
-        this.pendingQuestions.set(requestId, { item, resolve });
+        this.pendingQuestions.set(requestId, { item, remoteSessionId: remoteSid, expiresAt, resolve });
         this.emitEvent({ type: "question:requested", payload: item });
         this.maybeNotifyDesktop("Zenshi Question", questions[0]?.question ?? "Clarification needed", localSessionId);
       });
@@ -1776,6 +1791,15 @@ export class DesktopMainRuntime {
     );
     const localSid = mappedSession?.summary.id;
 
+    if (method === "question.expired") {
+      const requestId = rawObj["requestId"];
+      if (typeof requestId !== "string" || typeof rawObj["sessionId"] !== "string") return;
+      const pending = this.pendingQuestions.get(requestId);
+      if (pending && pending.remoteSessionId === rawObj["sessionId"] && pending.expiresAt === rawObj["expiresAt"]) {
+        this.finishQuestion(requestId, {});
+      }
+      return;
+    }
     if (method === "peer.started") {
       if (localSid && typeof rawObj["id"] === "string") this.peers.started(localSid, rawObj["id"]);
       return;
@@ -3048,9 +3072,10 @@ export class DesktopMainRuntime {
     this.persistSessionsTimer.unref();
   }
 
-  private async hydrateDesktopMentions(rawPrompt: string, sessionCwd?: string): Promise<string> {
+  private async hydrateDesktopMentions(rawPrompt: string, sessionCwd?: string) {
+    const handledPaths: string[] = [];
     if (!rawPrompt.includes("@")) {
-      return rawPrompt;
+      return { prompt: rawPrompt, handledPaths };
     }
     const blocks: string[] = [];
     for (const m of rawPrompt.matchAll(/@terminal:([A-Za-z0-9_-]+)/g)) {
@@ -3089,6 +3114,8 @@ export class DesktopMainRuntime {
     }
     if (sessionCwd) {
       const seenPaths = new Set<string>();
+      const readTargets = new Set<string>();
+      let realRoot: string | undefined;
       const reservedPrefixRe = /^(?:terminal|conversation|thread|rule|mcp):/i;
       const unambiguousTrailingPunctRe = /[,;!?，。；：！？、》」』】）”’"'`]+$/u;
       const stripTrailingPunct = (raw: string): string => {
@@ -3116,11 +3143,20 @@ export class DesktopMainRuntime {
         if (!cleaned || cleaned.includes("://") || reservedPrefixRe.test(cleaned)) continue;
         const rangeMatch = /:(\d+)(?:-(\d+))?$/.exec(cleaned);
         const rel = rangeMatch ? cleaned.slice(0, rangeMatch.index) : cleaned;
-        if (!rel || seenPaths.has(rel)) continue;
-        seenPaths.add(rel);
+        const abs = path.resolve(sessionCwd, rel);
+        const local = path.relative(sessionCwd, abs);
+        if (!local || local.startsWith("..") || path.isAbsolute(local) || seenPaths.has(local)) continue;
+        seenPaths.add(local);
         try {
-          const doc = await this.workspace.readWorkspaceFile(sessionCwd, rel);
-          if (!doc.isBinary && doc.content.trim()) {
+          // Check the link target as well as the workspace-relative spelling before reading.
+          realRoot ??= await fs.promises.realpath(sessionCwd);
+          const target = path.relative(realRoot, await fs.promises.realpath(abs));
+          if (target.startsWith("..") || path.isAbsolute(target)) continue;
+          // Read one excerpt per target, but account for every spelling in the authored text.
+          const doc = readTargets.has(target) ? undefined : await this.workspace.readWorkspaceFile(sessionCwd, rel);
+          readTargets.add(target);
+          handledPaths.push(local);
+          if (doc && !doc.isBinary && doc.content.trim()) {
             const startLn = rangeMatch?.[1] ? Math.max(1, Number.parseInt(rangeMatch[1], 10)) : null;
             const endLn = rangeMatch?.[2] ? Math.max(startLn ?? 1, Number.parseInt(rangeMatch[2], 10)) : startLn;
             let body = doc.content;
@@ -3145,7 +3181,7 @@ export class DesktopMainRuntime {
         }
       }
     }
-    return blocks.length > 0 ? `${rawPrompt}\n\n${blocks.join("\n\n")}` : rawPrompt;
+    return { prompt: blocks.length > 0 ? `${rawPrompt}\n\n${blocks.join("\n\n")}` : rawPrompt, handledPaths };
   }
 
   private publishQueue(rec: MainSessionRecord): void {
@@ -3897,20 +3933,27 @@ export class DesktopMainRuntime {
       "projects.remove": ({ projectId }) => ({
         projects: this.workspace.removeProject(projectId),
       }),
-      "projects.archiveAllSessions": ({ projectId }) => {
-        let archivedCount = 0;
+      "projects.archiveAllSessions": async ({ projectId }) => {
+        const archivedIds: string[] = [];
         const now = Date.now();
         for (const rec of this.sessions.values()) {
-          if (rec.summary.projectId === projectId && !rec.summary.archived) {
-            rec.summary = { ...rec.summary, archived: true, updatedAt: now };
-            archivedCount += 1;
-            this.emitEvent({ type: "session:updated", payload: { session: rec.summary } });
-          }
+          if (rec.summary.projectId !== projectId || rec.summary.archived) continue;
+          rec.summary = { ...rec.summary, archived: true, updatedAt: now };
+          archivedIds.push(rec.summary.id);
+          this.emitEvent({ type: "session:updated", payload: { session: rec.summary } });
         }
-        if (archivedCount > 0) {
-          this.schedulePersistSessions();
+        if (archivedIds.length) this.schedulePersistSessions();
+        const active = this.activeSessionId && this.sessions.get(this.activeSessionId);
+        if (!active || !active.summary.archived || active.summary.projectId !== projectId) {
+          return { archivedCount: archivedIds.length, archivedIds };
         }
-        return { archivedCount };
+        // Keep the main-process selection, persisted index and visible conversation in sync.
+        // A new blank must never be included in the archive batch just completed.
+        const other = [...this.sessions.values()].find((item) => !item.summary.archived);
+        this.activeSessionId = other?.summary.id ?? null;
+        const nextSessionId = other?.summary.id ?? (await handlers["session.create"]!({ projectId })).summary.id;
+        this.schedulePersistSessions();
+        return { archivedCount: archivedIds.length, archivedIds, nextSessionId };
       },
       "projects.worktreeStorage": ({ cwd }) => this.worktreeStorage.list(cwd),
       "projects.saveWorktreePolicy": ({ cwd, policy }) => this.worktreeStorage.save(cwd, policy),
@@ -4517,13 +4560,18 @@ export class DesktopMainRuntime {
         const canRun = routerState.hasConfiguredEndpoint || goalKind === "control";
         let remoteSid: string | undefined;
         let effectivePrompt = prompt;
+        let handledPaths: string[] = [];
         let images: ReturnType<typeof extractMultimodalAttachments>["images"] = [];
         try {
           remoteSid = peer ? rec.remoteSessionId : canRun ? await this.ensureRemoteSession(rec) : undefined;
           if (goalKind !== "control") {
             const hydrated = extractMultimodalAttachments(attachments, { sessionsDir: this.sessionsDir, sessionId });
             images = hydrated.images;
-            if (!peer) effectivePrompt = await this.hydrateDesktopMentions(prompt, rec.summary.cwd);
+            if (!peer) {
+              const mentions = await this.hydrateDesktopMentions(prompt, rec.summary.cwd);
+              effectivePrompt = mentions.prompt;
+              handledPaths = mentions.handledPaths;
+            }
             if (hydrated.textContextSuffix) effectivePrompt += `\n\n${hydrated.textContextSuffix}`;
           }
         } catch (err) {
@@ -4564,6 +4612,9 @@ export class DesktopMainRuntime {
               } : { computerTurnId: assistantId }),
               // Parse the original command before attaching context, especially for /goal resume.
               ...(runsGoal ? { prompt, goalContext: effectivePrompt.slice(prompt.length) } : { prompt: effectivePrompt }),
+              // Only the authored prefix can request additional files. Keep the full prompt for older sidecars.
+              ...(!peer && !goalKind && (handledPaths.length || effectivePrompt !== prompt)
+                ? { fileMentions: { sourceLength: prompt.length, handledPaths } } : {}),
               ...(images.length > 0 ? { images } : {}),
             })
             .then((runSummary) => {
@@ -5777,20 +5828,7 @@ export class DesktopMainRuntime {
         return { ok: true };
       },
 
-      "session.respondQuestion": ({ requestId, answers }) => {
-        const pending = this.pendingQuestions.get(requestId);
-        if (!pending) return { ok: false };
-        this.pendingQuestions.delete(requestId);
-        pending.resolve(answers);
-        this.emitEvent({
-          type: "question:resolved",
-          payload: {
-            requestId,
-            sessionId: pending.item.sessionId,
-          },
-        });
-        return { ok: true };
-      },
+      "session.respondQuestion": ({ requestId, answers }) => ({ ok: this.finishQuestion(requestId, answers) }),
 
       "browser.getState": () => this.browserController.getState(),
       "browser.act": (input) => this.browserController.act(input, { fromAgent: false }),

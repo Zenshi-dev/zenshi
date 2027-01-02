@@ -4151,26 +4151,24 @@ export function App({ client: injectedClient }: AppProps = {}) {
               void client.invoke("shell.revealPath", { path: targetPath }).catch(() => {});
             }}
             onArchiveProjectSessions={(projectId) => {
-              void client
-                .invoke("projects.archiveAllSessions", { projectId })
-                .then(() => {
-                  setSessions((prev) =>
-                    prev.map((s) =>
-                      s.projectId === projectId ? { ...s, archived: true } : s,
-                    ),
-                  );
-                  if (activeSession?.summary.projectId === projectId) {
-                    const nextActive = sessions.find(
-                      (s) => s.projectId !== projectId && !s.archived,
-                    );
-                    if (nextActive) {
-                      handleSelectSession(nextActive.id);
-                    } else {
-                      setActiveSession(null);
-                    }
+              const origin = activeSessionRef.current?.summary.id;
+              const request = blankRequest.current;
+              void client.invoke("projects.archiveAllSessions", { projectId })
+                .then(({ archivedIds, nextSessionId }) => {
+                  const archived = new Set(archivedIds);
+                  if (splitPane && archived.has(splitPane.sessionId)) {
+                    setSplitPane((prev) => prev && archived.has(prev.sessionId) ? null : prev);
+                    setSplitSession((prev) => prev && archived.has(prev.summary.id) ? null : prev);
+                  }
+                  if (request !== blankRequest.current || origin !== activeSessionIdRef.current || !origin || !archived.has(origin)) return;
+                  if (nextSessionId) handleSelectSession(nextSessionId);
+                  else {
+                    const fallback = sessions.find((s) => !s.archived && !archived.has(s.id));
+                    if (fallback) handleSelectSession(fallback.id);
+                    else handleNewConversation(projectId);
                   }
                 })
-                .catch(() => {});
+                .catch(() => showNotice(activeLocale.startsWith("zh") ? "归档未完成" : "Couldn’t archive conversations."));
             }}
             onRemoveProject={(projectId) => {
               const origin = activeSessionRef.current?.summary.id;

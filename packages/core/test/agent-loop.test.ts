@@ -10,6 +10,7 @@ import {
 import { buildSessionContext, SessionStore } from "@zenshi/session";
 import {
   createLlmCompactionSummarizer,
+  readTool,
   STRUCTURED_COMPACTION_SYSTEM_PROMPT,
   ZenshiAgent,
   type AgentEvent,
@@ -331,7 +332,7 @@ describe("ZenshiAgent core loop invariants", () => {
     expect(afterObserved).toBe(true);
   });
 
-  it("triggers auto-compaction and marks LLM compaction summarizer non-cacheable (enablePromptCache=false)", async () => {
+  it.each([true, false])("#221 honors autoCompact=%s at the threshold and keeps the summarizer non-cacheable", async (autoCompact) => {
     const cwd = makeWorkDir();
     const session = SessionStore.inMemory({ cwd });
 
@@ -369,7 +370,7 @@ describe("ZenshiAgent core loop invariants", () => {
       contextWindow: 1500,
       reserveTokens: 400,
       keepRecentTokens: 250,
-      autoCompact: true,
+      autoCompact,
       compactionSummarizer: createLlmCompactionSummarizer(summarizerStream, "mock/fast"),
     });
 
@@ -378,8 +379,14 @@ describe("ZenshiAgent core loop invariants", () => {
       events.push(e);
     });
 
-    await agent.prompt("Continue work");
-
+    const result = await agent.prompt("Continue work");
+    expect(result.finalText).toBe("Continuing after compaction.");
+    if (!autoCompact) {
+      expect(events.some((e) => e.type === "compaction" || e.type === "compaction_start")).toBe(false);
+      expect(summarizerRequests).toHaveLength(0);
+      expect(buildSessionContext(session).activeCompaction).toBeNull();
+      return;
+    }
     expect(events.some((e) => e.type === "compaction")).toBe(true);
     expect(summarizerRequests).toHaveLength(1);
     expect(summarizerRequests[0]!.enablePromptCache).toBe(false);
@@ -421,6 +428,79 @@ describe("ZenshiAgent core loop invariants", () => {
     const s2 = await agent2.prompt("ping");
     expect(s2.cacheHitRatio).toBe(0.75);
     expect(agent2.getStats().cacheHitRatio).toBe(0.75);
+  });
+
+  describe("#215 parallel tool cap", () => {
+    async function runReads(
+      cap: number | undefined,
+      count: number,
+      scheduling: Pick<CoreTool, "concurrency" | "isConcurrencySafe"> = {},
+    ) {
+      const cwd = makeWorkDir();
+      const calls = Array.from({ length: count }, (_, i) => {
+        const args = { path: `${i}.txt` };
+        fs.writeFileSync(path.join(cwd, args.path), `file ${i}`);
+        return {
+          type: "tool_call_end" as const, id: `read-${i}`, name: "read",
+          argumentsJson: JSON.stringify(args), arguments: args,
+        };
+      });
+      const { streamFn } = createScriptedStream([
+        () => [...calls, { type: "done", stopReason: "tool_use", usage: createTokenUsage({ input: 80, output: 30 }) }],
+        () => [{ type: "done", stopReason: "end_turn", usage: createTokenUsage({ input: 120, output: 10 }) }],
+      ]);
+
+      // Start events fire during preparation. Count only the time spent inside execute().
+      let active = 0;
+      const inFlightAtStart: number[] = [];
+      const completed = new Set<string>();
+      const observedRead: CoreTool = {
+        schema: readTool.schema,
+        concurrency: readTool.concurrency,
+        ...scheduling,
+        async execute(args, ctx) {
+          const file = String(args.path);
+          inFlightAtStart.push(++active);
+          try {
+            const result = await readTool.execute({ path: file }, ctx);
+            if (!result.isError) completed.add(file);
+            return result;
+          } finally {
+            active -= 1;
+          }
+        },
+      };
+      const agent = new ZenshiAgent({
+        cwd, model: "mock/model", streamFn, extraTools: [observedRead],
+        ...(cap !== undefined ? { maxParallelToolConcurrency: cap } : {}),
+      });
+      await agent.prompt("Read the files independently");
+      expect(completed.size).toBe(count);
+      return inFlightAtStart;
+    }
+
+    it.each([
+      { cap: undefined, count: 3, peak: 3 },
+      { cap: 0, count: 3, peak: 3 },
+      { cap: 1, count: 3, peak: 1 },
+      { cap: 2, count: 3, peak: 2 },
+      { cap: 3, count: 3, peak: 3 },
+      { cap: 3, count: 4, peak: 3 },
+      { cap: undefined, count: 11, peak: 10 },
+      { cap: 0, count: 11, peak: 10 },
+    ])("runs $count reads with cap $cap at a peak of $peak", async ({ cap, count, peak }) => {
+      const inFlight = await runReads(cap, count);
+      expect(Math.max(...inFlight)).toBe(peak);
+    });
+
+    it("keeps sequential tools exclusive at zero", async () => {
+      expect(await runReads(0, 3, { concurrency: "sequential" })).toEqual([1, 1, 1]);
+    });
+
+    it("runs an unsafe invocation alone between two parallel batches at zero", async () => {
+      const inFlight = await runReads(0, 5, { isConcurrencySafe: (args) => args.path !== "2.txt" });
+      expect(inFlight).toEqual([1, 2, 1, 1, 2]);
+    });
   });
 
   it("executes parallel-eligible tool batches concurrently via Promise.all while preserving source-order tool_results", async () => {

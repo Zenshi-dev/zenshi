@@ -1,5 +1,5 @@
 import { PassThrough } from "node:stream";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   startAcpServer,
   startRpcServer,
@@ -90,6 +90,30 @@ it("waits for exactly one durable shutdown across stream end, close and concurre
   await Promise.all(pending);
   expect(completed).toBe(3);
   expect(closeCalls).toBe(1);
+});
+
+it("#223 notifies the desktop when the original clarification deadline expires", async () => {
+  const input = new PassThrough(), output = new PassThrough();
+  const collector = collectFrames(output);
+  let ask!: NonNullable<import("../src/sdk.js").CreateAgentSessionOptions["onQuestionRequest"]>;
+  const rpc = startRpcServer({ input, output, sessionFactory: async (opts) => {
+    ask = opts.onQuestionRequest!;
+    return createFakeSession("questions");
+  } });
+  try {
+    input.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "session.create", params: {} }) + "\n");
+    await collector.waitFor((frame) => frame.id === 1);
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    const expiresAt = Date.now() + 120_000;
+    const result = ask({ requestId: "clarify", sessionId: "questions", questions: [{ id: "q", question: "Choose", options: ["a", "b"], multiSelect: false }] });
+    const pending = await collector.waitFor((frame) => frame.method === "question.request");
+    expect(pending.params).toMatchObject({ expiresAt, sessionId: "questions", requestId: "clarify" });
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(await result).toBeNull();
+    const expired = await collector.waitFor((frame) => frame.method === "question.expired");
+    expect(expired.params).toEqual({ expiresAt, sessionId: "questions", requestId: "clarify" });
+    input.write(JSON.stringify({ jsonrpc: "2.0", id: pending.id, result: { answers: { q: ["b"] } } }) + "\n");
+  } finally { vi.useRealTimers(); await rpc.stop(); }
 });
 
 describe("RPC and ACP parameter validation", () => {

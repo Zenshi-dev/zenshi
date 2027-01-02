@@ -76,6 +76,73 @@ async function send() {
   return { ...ctx, to, id: response.messages[0]!.id };
 }
 
+describe("Archive selection and pending questions", () => {
+  it("#214 moves off the last archived chat, persists the selection and deletes only the confirmed row", async () => {
+    const state = path.join(fixture.dir, "zenshi-state");
+    const project = { id: "one", name: "Demo", path: fixture.dir, worktrees: [], lastOpenedAt: 1 };
+    fs.writeFileSync(path.join(state, "projects.json"), JSON.stringify([project]));
+    const summary = { id: "only", title: "Old notes", cwd: fixture.dir, projectId: "one", model: "mock",
+      groupId: "group/demo", pinned: false, archived: false, status: "idle", unreadCount: 0, updatedAt: 1,
+      messageCount: 1, leafId: "user", branchCount: 1, contextUsedTokens: 0, estimatedCostUsd: 0 };
+    fs.writeFileSync(path.join(state, "sessions-index.json"), JSON.stringify({ schemaVersion: 1, activeSessionId: "only",
+      sessions: [{ summary, messages: [{ id: "user", parentId: null, role: "user", createdAt: 1, content: "text" }], queuedTurns: [], branches: [] }] }));
+    const first = launch();
+    const outcome = await first.call("projects.archiveAllSessions", { projectId: "one" }) as { nextSessionId: string };
+    expect(outcome).toMatchObject({ archivedCount: 1, archivedIds: ["only"], nextSessionId: expect.any(String) });
+    expect(outcome.nextSessionId).not.toBe("only");
+    first.runtime.shutdownSyncCleanup(); runtimes.pop();
+    const { call } = launch();
+    const rows = await call("session.list", {}) as Array<typeof summary>;
+    expect(rows).toHaveLength(2);
+    const selected = rows.find((r) => r.id === "only")!;
+    expect(selected).toMatchObject({ archived: true, messageCount: 1 });
+    expect(await call("quickEntry.target", {})).toMatchObject({ sessionId: outcome.nextSessionId });
+    const remove = (row: typeof summary) => call("session.manage", { projectId: row.projectId, cwd: row.cwd,
+      archived: true, action: "delete", selected: [row], emptyOnly: false });
+    expect(await remove({ ...selected, title: "Changed" })).toMatchObject({ deleted: [] });
+    expect(await remove(selected)).toMatchObject({ deleted: ["only"] });
+    expect(await call("session.list", {})).toMatchObject([{ id: outcome.nextSessionId, projectId: "one", messageCount: 0 }]);
+  });
+
+  it("#214 keeps an unrelated active chat and reuses it as a fallback without creating a blank", async () => {
+    const { call } = launch();
+    const { id } = await call("projects.open", { path: fixture.dir }) as { id: string };
+    const created = await call("session.create", { projectId: id }) as { summary: { id: string } };
+    expect(await call("projects.archiveAllSessions", { projectId: id })).toMatchObject({
+      archivedIds: [created.summary.id], nextSessionId: "sess-main",
+    });
+    expect(await call("projects.archiveAllSessions", { projectId: id })).toEqual({ archivedIds: [], archivedCount: 0 });
+    expect(await call("session.list", {})).toHaveLength(2);
+  });
+
+  it("#223 retires the matching timed-out question only and refuses a late submit", async () => {
+    const { runtime, call } = launch();
+    const events = vi.spyOn((runtime as unknown as { ipcBus: DesktopIpcBus }).ipcBus, "broadcast");
+    fixture.ready = true;
+    fixture.request.mockImplementation(async (name: string) => name === "session.create" ? { sessionId: "remote", model: "group/demo" } : {});
+    const { summary } = await call("session.create", { title: "Question" }) as { summary: { id: string } };
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    const request = { requestId: "q1", sessionId: "remote", expiresAt: Date.now() + 10_000,
+      questions: [{ id: "choice", question: "Choose", options: ["a", "b"] }] };
+    const question = fixture.options!.onServerRequest!("question.request", request);
+    const expire = (sessionId: string, expiresAt: number) => fixture.options!.onNotification!("question.expired", { requestId: "q1", sessionId, expiresAt });
+    expire("elsewhere", request.expiresAt); expire("remote", request.expiresAt - 1);
+    const resolved = () => events.mock.calls.filter(([event]) => event.type === "question:resolved");
+    expect(resolved()).toHaveLength(0);
+    expire("remote", request.expiresAt);
+    expect(await question).toEqual({ answers: {} });
+    expire("remote", request.expiresAt);
+    expect(resolved()).toMatchObject([[{ payload: { sessionId: summary.id, requestId: "q1" } }]]);
+    expect(await call("session.respondQuestion", { requestId: "q1", answers: { choice: ["a"] } })).toEqual({ ok: false });
+    const early = fixture.options!.onServerRequest!("question.request", { ...request, requestId: "q2" });
+    expect(await call("session.respondQuestion", { requestId: "q2", answers: { choice: ["a"] } })).toEqual({ ok: true });
+    expect(await early).toEqual({ answers: { choice: ["a"] } });
+    expect(await fixture.options!.onServerRequest!("question.request", { ...request, expiresAt: Date.now() - 1 })).toEqual({ answers: {} });
+    expect(events.mock.calls.filter(([e]) => e.type === "question:requested")).toHaveLength(2);
+    events.mockRestore();
+  });
+});
+
 describe("#177 and #181 desktop catalog migration", () => {
   it("restores the 83rd chat and exports a paste-only prompt after two restarts", async () => {
     const catalog = path.join(fixture.dir, "zenshi-state", "sessions-index.json");

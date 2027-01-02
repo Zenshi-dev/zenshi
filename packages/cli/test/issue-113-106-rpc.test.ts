@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import { startRpcServer } from "../src/rpc-server.js";
 import type { AgentSessionHandle } from "../src/sdk.js";
 
-function createFakeRpcHarness() {
+function createFakeRpcHarness(defaultAutoCompact?: boolean) {
   const input = new PassThrough();
   const output = new PassThrough();
   const frames: Array<Record<string, unknown>> = [];
@@ -57,6 +57,7 @@ function createFakeRpcHarness() {
   const server = startRpcServer({
     input,
     output,
+    defaultSessionOptions: defaultAutoCompact === undefined ? {} : { autoCompact: defaultAutoCompact },
     sessionFactory: async (opts) => {
       const sessionId = `sess_${sessionsCreated.length + 1}`;
       const record = {
@@ -127,6 +128,17 @@ function createFakeRpcHarness() {
 }
 
 describe("Issues #113 and #106 — sidecar RPC server", () => {
+  it.each([undefined, false, true])("#221 forwards explicit autoCompact without disturbing the server default %s", async (fallback) => {
+    const { server, call, sessionsCreated } = createFakeRpcHarness(fallback);
+    try {
+      for (const choice of [false, true, undefined, "false"]) {
+        const reply = await call("session.create", { autoCompact: choice });
+        expect(reply.error).toBeUndefined();
+        expect(sessionsCreated.at(-1)?.opts.autoCompact).toBe(typeof choice === "boolean" ? choice : fallback);
+      }
+    } finally { await server.stop(); }
+  });
+
   it("#143 routes sparse member changes to the owner and rejects malformed batches", async () => {
     const { server, call, sessionsCreated, memberEdits } = createFakeRpcHarness();
     try {

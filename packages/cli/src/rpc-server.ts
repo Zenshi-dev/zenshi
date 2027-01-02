@@ -147,6 +147,13 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
   let sharedAuxiliaryEndpointId: string | undefined =
     options.defaultSessionOptions?.auxiliaryEndpointId;
   let sharedDelegationEndpointId: string | undefined;
+  const workerBudget = (value: unknown) =>
+    typeof value === "number" && Number.isFinite(value) && value >= 0
+      ? { maxParallelWorkers: Math.floor(value) }
+      : undefined;
+  // Each explicit update has a new identity so a catalog-only refresh during
+  // session creation cannot overwrite that session's requested worker cap.
+  let sharedWorkerBudget: ReturnType<typeof workerBudget>;
   let defaultSubagentModel: string | undefined;
   let defaultSwarmModel: string | undefined;
   const delegationDefault = (value: unknown, fallback?: string) =>
@@ -346,16 +353,21 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
   const requestClientQuestion = async (
     req: QuestionInteractionRequest,
   ): Promise<Readonly<Record<string, readonly string[]>> | null> => {
+    const expiresAt = Date.now() + clientRequestTimeoutMs;
     try {
       const res = await sendClientRequest<{
         readonly answers?: Readonly<Record<string, readonly string[]>>;
       }>("question.request", {
         requestId: req.requestId,
         sessionId: req.sessionId,
+        expiresAt,
         questions: req.questions,
       });
       return res?.answers ?? null;
     } catch {
+      if (!stopped && !output.writableEnded) {
+        sendNotification("question.expired", { sessionId: req.sessionId, requestId: req.requestId, expiresAt });
+      }
       return null;
     }
   };
@@ -548,12 +560,7 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
           delegationDefault(params["defaultSubagentModel"], defaultSubagentModel) ?? legacyDefault);
         const effectiveSwarmModel = sessionModel(swarmModel,
           delegationDefault(params["defaultSwarmModel"], defaultSwarmModel) ?? legacyDefault);
-        const maxParallelWorkers =
-          typeof params["maxParallelWorkers"] === "number" &&
-          Number.isFinite(params["maxParallelWorkers"]) &&
-          params["maxParallelWorkers"] >= 0
-            ? Math.floor(params["maxParallelWorkers"])
-            : undefined;
+        const initialWorkerBudget = sharedWorkerBudget;
         const maxTurns =
           typeof params["maxTurns"] === "number" &&
           Number.isFinite(params["maxTurns"]) &&
@@ -563,6 +570,10 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
         const group = typeof params["group"] === "string" ? params["group"].trim() : "";
         const model = typeof params["model"] === "string" ? params["model"].trim() : "";
         const sessionDefaults = { ...options.defaultSessionOptions };
+        if (initialWorkerBudget) {
+          // An unlimited swarm should leave the ordinary tool loop's default parallelism intact.
+          sessionDefaults.maxParallelWorkers = initialWorkerBudget.maxParallelWorkers || undefined;
+        }
         // An explicit model must outrank the server's group, even on initial creation.
         if (model) delete sessionDefaults.group;
         const initialCatalog = sharedEndpoints;
@@ -712,6 +723,7 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
               }
             : {}),
           ...sessionDefaults,
+          ...(typeof params["autoCompact"] === "boolean" ? { autoCompact: params["autoCompact"] } : {}),
           // A child created by a plugin never inherits the host's local identity.
           swarmOwnerId,
           onApiKeyActivity: (activity) => {
@@ -779,7 +791,7 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
           ...(effectiveSubagentModel !== undefined ? { subagentModel: effectiveSubagentModel } : {}),
           ...(effectiveSwarmModel !== undefined ? { swarmModel: effectiveSwarmModel } : {}),
           ...(subagentReasoningEffort !== undefined ? { subagentReasoningEffort } : {}),
-          ...(maxParallelWorkers !== undefined ? { maxParallelWorkers } : {}),
+          ...workerBudget(params["maxParallelWorkers"]),
           ...(maxTurns !== undefined ? { maxTurns } : {}),
           ...(disabledCapabilities !== undefined ? { disabledCapabilities } : {}),
           ...(localPluginDirs !== undefined ? { localPluginDirs } : {}),
@@ -810,6 +822,7 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
             groups: sharedGroups,
             activeGroupId: sharedActiveGroupId,
             auxiliaryEndpointId: sharedAuxiliaryEndpointId ?? null,
+            ...(sharedWorkerBudget !== initialWorkerBudget ? sharedWorkerBudget : {}),
             retryPolicy: sharedRetryPolicy ?? null,
             secretMasker: sharedSecretMasker ?? null,
           });
@@ -963,7 +976,14 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
         // Abort may arrive during prompt preparation, before the agent has a running turn.
         const controller = managed.scheduledRunId ? new AbortController() : undefined;
         if (controller) managed.scheduledPrompt = controller;
-        const promptOptions = goalContext !== undefined ? { goalContext, images } : images.length > 0 ? { images } : undefined;
+        const mentions = params["fileMentions"] as { sourceLength?: unknown; handledPaths?: unknown } | undefined;
+        const fileMentions = typeof mentions?.sourceLength === "number" && Number.isInteger(mentions.sourceLength) &&
+          mentions.sourceLength >= 0 && mentions.sourceLength <= (promptText?.length ?? 0) &&
+          Array.isArray(mentions.handledPaths) && mentions.handledPaths.length <= 5 &&
+          mentions.handledPaths.every((item) => typeof item === "string")
+          ? { sourceLength: mentions.sourceLength, handledPaths: mentions.handledPaths } : undefined;
+        const promptOptions = goalContext !== undefined ? { goalContext, images }
+          : fileMentions ? { fileMentions, images } : images.length > 0 ? { images } : undefined;
         try {
           return await computerTurns.run(turn, () => handle.prompt(
             promptText ?? "",
@@ -1602,6 +1622,8 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
         const groups = params["groups"] as readonly RoutingGroup[];
         const activeGroupId =
           typeof params["activeGroupId"] === "string" ? params["activeGroupId"] : undefined;
+        const budget = workerBudget(params["maxParallelWorkers"]);
+        if (budget) sharedWorkerBudget = budget;
         const auxiliaryUpdated = "auxiliaryEndpointId" in params;
         if (auxiliaryUpdated) {
           const rawAux =
@@ -1644,6 +1666,7 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
             groups,
             ...(activeGroupId !== undefined ? { activeGroupId } : {}),
             ...(auxiliaryUpdated ? { auxiliaryEndpointId: sharedAuxiliaryEndpointId ?? null } : {}),
+            ...(budget ? sharedWorkerBudget : {}),
             ...(retryPolicyUpdated ? { retryPolicy: sharedRetryPolicy ?? null } : {}),
             ...(secretMaskingUpdated ? { secretMasker: sharedSecretMasker ?? null } : {}),
           });

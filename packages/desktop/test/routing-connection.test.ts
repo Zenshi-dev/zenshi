@@ -4,7 +4,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as transport from "../../ai/src/router/transport.js";
 import { WorkspaceService } from "../src/main/workspace-service.js";
-import { connectionOverrides, engineKeyPool } from "../src/main/routing-connection.js";
+import { connectionOverrides, engineKeyPool, engineWorkerBudget } from "../src/main/routing-connection.js";
 import type { ModelEndpointConfig } from "../src/shared/contracts.js";
 
 const provider = { dialect: "openai-chat", baseUrl: "https://provider.invalid/v1" } as const;
@@ -37,6 +37,17 @@ const keys = [
 ];
 
 describe("routing connection settings", () => {
+  it("#219 sends a live worker budget and explicitly clears a deleted cap", () => {
+    const ws = workspace();
+    const routing = ws.getSettings().routing;
+    for (const maxParallelWorkers of [3, 1, 0, 2.5]) {
+      ws.updateSettings({ routing: { ...routing, maxParallelWorkers } });
+      expect(engineWorkerBudget(ws.getSettings().routing)).toEqual({ maxParallelWorkers: Math.floor(maxParallelWorkers) });
+    }
+    ws.updateSettings({ routing });
+    expect(engineWorkerBudget(ws.getSettings().routing)).toEqual({ maxParallelWorkers: 0 });
+  });
+
   it("keeps equal masks distinct across reload, adding a model and exporting keys", () => {
     const ws = workspace();
     ws.updateRoutingConfig({ ...ws.getSettings().routing, endpoints: [{

@@ -1815,6 +1815,12 @@ export interface CreateAgentSessionOptions {
   readonly fetch?: typeof globalThis.fetch;
 }
 
+/** A host may have already read files and appended context after the authored prompt. */
+interface FileMentionContext {
+  readonly sourceLength: number;
+  readonly handledPaths: readonly string[];
+}
+
 /**
  * Ergonomic embedded SDK session handle returned by {@link createAgentSession}.
  */
@@ -1827,7 +1833,13 @@ export interface AgentSessionHandle {
   readonly cwd: string;
   prompt(
     text: string,
-    options?: { readonly signal?: AbortSignal; readonly images?: readonly PromptImageInput[]; readonly goalContext?: string; readonly queuedTurnIds?: readonly string[] },
+    options?: {
+      readonly signal?: AbortSignal;
+      readonly images?: readonly PromptImageInput[];
+      readonly goalContext?: string;
+      readonly queuedTurnIds?: readonly string[];
+      readonly fileMentions?: FileMentionContext;
+    },
   ): Promise<AgentRunSummary>;
   promptStream(
     text: string,
@@ -1877,6 +1889,7 @@ export interface AgentSessionHandle {
     readonly groups: readonly RoutingGroup[];
     readonly activeGroupId?: string;
     readonly auxiliaryEndpointId?: string | null;
+    readonly maxParallelWorkers?: number;
     readonly retryPolicy?: RetryPolicyConfig | null;
     readonly secretMasker?: SecretMasker | null;
   }): Promise<void>;
@@ -2744,15 +2757,15 @@ function extractMcpResourceMentions(
   return out;
 }
 
-export function hydrateWorkspaceMentions(rawPrompt: string, workspaceRoot: string): string {
+export function hydrateWorkspaceMentions(rawPrompt: string, workspaceRoot: string, handledPaths: readonly string[] = []): string {
   if (!rawPrompt.includes("@")) return rawPrompt;
   const blocks: string[] = [];
-  const seen = new Set<string>();
+  const seen = new Set(handledPaths.map((rel) => path.resolve(workspaceRoot, rel)));
   let match: RegExpExecArray | null;
   MENTION_TOKEN_RE.lastIndex = 0;
 
   while ((match = MENTION_TOKEN_RE.exec(rawPrompt)) !== null) {
-    if (blocks.length >= 5) break;
+    if (handledPaths.length + blocks.length >= 5) break;
     const rawMatched = match[1];
     if (!rawMatched) continue;
     const cleaned = stripTrailingMentionPunctuation(rawMatched);
@@ -2763,7 +2776,7 @@ export function hydrateWorkspaceMentions(rawPrompt: string, workspaceRoot: strin
     if (!rawRelPart) continue;
     const relPart = rawRelPart.replace(/:\d+(?:-\d+)?$/, "");
     let candidate = path.resolve(workspaceRoot, relPart);
-    if (!isPathInsideWorkspace(candidate, workspaceRoot)) continue;
+    if (seen.has(candidate) || !isPathInsideWorkspace(candidate, workspaceRoot)) continue;
     if (!fs.existsSync(candidate) && relPart.endsWith(".")) {
       const trimmedDot = relPart.replace(/\.+$/, "");
       if (trimmedDot) {
@@ -5334,13 +5347,17 @@ export async function createAgentSession(
     rawText: string,
     signal?: AbortSignal,
     goalContext?: string,
+    fileMentions?: FileMentionContext,
   ): Promise<
     | { readonly mode: "local"; readonly output: string }
     | { readonly mode: "agent"; readonly prompt: string; readonly readOnlyTurn?: boolean }
   > => {
+    const source = rawText.slice(0, fileMentions?.sourceLength);
+    const withFiles = (text: string) =>
+      hydrateWorkspaceMentions(text, cwd, fileMentions?.handledPaths) + rawText.slice(source.length);
     const trimmed = rawText.trim();
     if (!trimmed.startsWith("/")) {
-      return { mode: "agent", prompt: hydrateWorkspaceMentions(rawText, cwd) };
+      return { mode: "agent", prompt: withFiles(source) };
     }
 
     const spaceIdx = trimmed.search(/\s/);
@@ -5471,13 +5488,14 @@ export async function createAgentSession(
       if (tplFile) {
         try {
           const rawTpl = fs.readFileSync(tplFile, "utf8");
-          const positional = (rest.match(/(?:"[^"]*"|'[^']*'|\S+)/g) ?? []).map((tok) =>
+          const args = source.trim().slice(cmd.length).trim();
+          const positional = (args.match(/(?:"[^"]*"|'[^']*'|\S+)/g) ?? []).map((tok) =>
             tok.replace(/^['"]|['"]$/g, ""),
           );
           const expandedTpl = rawTpl
-            .replace(/\$ARGUMENTS|\$@/g, rest)
+            .replace(/\$ARGUMENTS|\$@/g, args)
             .replace(/\$([1-9])/g, (_m, d: string) => positional[Number(d) - 1] ?? "");
-          return { mode: "agent", prompt: hydrateWorkspaceMentions(expandedTpl.trim(), cwd) };
+          return { mode: "agent", prompt: withFiles(expandedTpl.trim()) };
         } catch {
           // Fall through if unreadable
         }
@@ -5730,7 +5748,7 @@ export async function createAgentSession(
   ): AsyncGenerator<AgentEvent, AgentRunSummary, void> {
     if (peerMessaging?.blocksInput) throw new Error(PEER_BUSY);
     resetMemoryConsolidationFailures?.();
-    const prepared = await prepareSlashOrPrompt(text, opts?.signal, opts?.goalContext);
+    const prepared = await prepareSlashOrPrompt(text, opts?.signal, opts?.goalContext, opts?.fileMentions);
     const queuedOrigin = opts?.queuedTurnIds?.length ? { queuedTurnIds: opts.queuedTurnIds } : {};
     if (prepared.mode === "local") {
       if (opts?.queuedTurnIds?.length) opts.signal?.throwIfAborted();
@@ -6113,6 +6131,7 @@ export async function createAgentSession(
       groups,
       activeGroupId,
       auxiliaryEndpointId,
+      maxParallelWorkers,
       retryPolicy,
       secretMasker,
     }) => {
@@ -6144,6 +6163,9 @@ export async function createAgentSession(
         onAfterRequestError: dispatchAfterRequestError,
         onCompactBeforeRetry: compactBeforeRetry,
       });
+      if (maxParallelWorkers !== undefined) {
+        orchestrationHandle?.setMaxConcurrentWorkers(maxParallelWorkers);
+      }
       if (inheritsGroup && activeGroupId && activeGroupId !== agent.model) {
         currentModelLabel = activeGroupId;
         await agent.setModel(activeGroupId, {

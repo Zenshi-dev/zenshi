@@ -5,6 +5,7 @@ import type {
   ModelEndpointConfig,
   ProviderConnectionSettings as Connection,
   ProviderKeyEntry,
+  RoutingPoolConfig,
 } from "../shared/contracts.js";
 
 const MASK = "••••••••";
@@ -165,6 +166,12 @@ export function portableConnection(options: Record<string, unknown>, model: unkn
     ...(keySelectionMode === "round-robin" || keySelectionMode === "sticky-primary" ? { keySelectionMode } : {}),
     ...(entries.length ? { apiKeyEntries: entries } : {}),
   };
+}
+
+/** A full settings sync must explicitly clear the live cap when the badge is reset. */
+export function engineWorkerBudget(routing: Pick<RoutingPoolConfig, "maxParallelWorkers">) {
+  const limit = routing.maxParallelWorkers;
+  return { maxParallelWorkers: typeof limit === "number" && Number.isFinite(limit) && limit >= 1 ? Math.floor(limit) : 0 };
 }
 
 /** Paused keys stay in primary order so the engine can reuse them at expiry without a reload. */

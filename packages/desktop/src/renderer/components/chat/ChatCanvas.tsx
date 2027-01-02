@@ -50,6 +50,7 @@ import type {
   ToolCallBlock,
 } from "../../../shared/contracts.js";
 import { mountArtifactMenu } from "./artifact-menu.js";
+import { prepareToolOutput } from "./tool-output.js";
 import { TurnErrorNoticeCard } from "./TurnErrorNoticeCard.js";
 import { PeerActivity } from "./PeerActivity.js";
 import { peerTimeline, type PeerMailbox } from "../../lib/peer-messages.js";
@@ -3681,6 +3682,7 @@ const ToolCallCard = memo(function ToolCallCard({
   );
   const [showFullOutput, setShowFullOutput] = useState(false);
   const [showAllParams, setShowAllParams] = useState(false);
+  const outputId = useId();
   const outputPreRef = useRef<HTMLPreElement | null>(null);
   const [liveMs, setLiveMs] = useState(() => Math.max(0, Date.now() - toolCall.startedAt));
 
@@ -3744,6 +3746,12 @@ const ToolCallCard = memo(function ToolCallCard({
       return [];
     }
   }, [isZh, toolCall.argsJson]);
+
+  const isRunning = toolCall.status === "running" && sessionWorking;
+  const { text: output, preview } = useMemo(
+    () => prepareToolOutput(expanded && !subagentMeta ? toolCall.output : undefined, { isRunning, isZh, streamerMode }),
+    [expanded, subagentMeta, toolCall.output, isRunning, isZh, streamerMode],
+  );
 
   if (isHiddenStepTool || todoPayload) {
     return null;
@@ -3828,7 +3836,6 @@ const ToolCallCard = memo(function ToolCallCard({
     );
   }
 
-  const isRunning = toolCall.status === "running" && sessionWorking;
   const isInterrupted = isCancelledCall || (toolCall.status === "running" && !sessionWorking);
   const humanVerb = formatHumanToolVerb(verb, isRunning, isZh);
 
@@ -3841,19 +3848,8 @@ const ToolCallCard = memo(function ToolCallCard({
         ? `${Math.round(liveMs / 1000)}s`
         : null;
 
-  const outputLines = useMemo(
-    () => (toolCall.output ? toolCall.output.split(/\r?\n/) : []),
-    [toolCall.output],
-  );
-  const canFoldOutput = !showFullOutput && !isRunning && outputLines.length > 26;
-  const displayedOutput = canFoldOutput
-    ? [...outputLines.slice(0, 8), `… (${outputLines.length - 16} lines omitted) …`, ...outputLines.slice(-8)].join("\n")
-    : toolCall.output;
   const redactedTarget = target ? redactForStreamerMode(target, streamerMode) : target;
   const redactedSummary = summary ? redactForStreamerMode(summary, streamerMode) : undefined;
-  const redactedOutput = displayedOutput
-    ? redactForStreamerMode(displayedOutput, streamerMode)
-    : displayedOutput;
   const isCommandRow = verb === "Bash";
   const commandStatusPrefix = isCommandRow
     ? isRealErrorCall
@@ -3868,12 +3864,45 @@ const ToolCallCard = memo(function ToolCallCard({
     : undefined;
 
   const visibleParams = showAllParams ? parsedParamRows : parsedParamRows.slice(0, 4);
+  const displayedOutput = preview && !showFullOutput ? preview.text : output;
+  const blurOutput = streamerMode && streamerBlurOutputs;
+  const outputBlock = displayedOutput ? (
+    <>
+      <pre
+        id={outputId}
+        ref={outputPreRef}
+        className={`max-h-56 overflow-auto px-2.5 py-2 font-mono text-[11px] text-zenshi-fg-secondary ${
+          blurOutput ? "zenshi-streamer-blur !block" : ""
+        }`}
+        data-testid={blurOutput ? "streamer-blur-block" : "tool-output"}
+      >
+        {blurOutput ? displayedOutput : renderStreamerBlurText(displayedOutput, streamerMode, streamerTerms)}
+      </pre>
+      {preview ? (
+        <button
+          type="button"
+          data-testid="tool-output-toggle"
+          aria-controls={outputId}
+          aria-expanded={showFullOutput}
+          onClick={() => setShowFullOutput((value) => !value)}
+          className="w-full border-t border-zenshi-border px-2.5 py-1 text-left text-[11px] text-zenshi-muted outline-none hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-zenshi-primary/40"
+        >
+          {showFullOutput
+            ? isZh ? "收起" : "Show less"
+            : isZh
+              ? `展开全部 ${preview.lineCount} 行${isCommandRow ? "终端输出" : "输出"}`
+              : `Show all ${preview.lineCount} output lines`}
+        </button>
+      ) : null}
+    </>
+  ) : null;
 
   return (
-    <div className="my-0.5">
+    <div className="my-0.5" data-testid="tool-call-card">
       <div className="group/tool -ml-1.5 flex min-h-7 w-full items-center justify-between gap-2 rounded-md px-1.5 py-0.5 text-xs transition-colors duration-150 ease-out hover:bg-[var(--zenshi-hover)] motion-reduce:transition-none">
         <button
           type="button"
+          data-testid="tool-call-toggle"
           onClick={() =>
             setExpanded((v) => {
               const next = !v;
@@ -4004,25 +4033,7 @@ const ToolCallCard = memo(function ToolCallCard({
                 </span>
                 {durationLabel ? <span className="shrink-0 text-zenshi-muted">{durationLabel}</span> : null}
               </div>
-              {redactedOutput ? (
-                <pre
-                  ref={outputPreRef}
-                  className="max-h-56 overflow-auto px-2.5 py-2 font-mono text-[11px] text-zenshi-fg-secondary"
-                >
-                  {redactedOutput}
-                </pre>
-              ) : null}
-              {canFoldOutput ? (
-                <button
-                  type="button"
-                  onClick={() => setShowFullOutput(true)}
-                  className="w-full border-t border-zenshi-border px-2.5 py-1 text-left text-[11px] text-zenshi-muted hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg"
-                >
-                  {isZh
-                    ? `展开全部 ${outputLines.length} 行终端输出`
-                    : `Show all ${outputLines.length} output lines`}
-                </button>
-              ) : null}
+              {outputBlock}
             </div>
           ) : (
             <>
@@ -4056,20 +4067,8 @@ const ToolCallCard = memo(function ToolCallCard({
                 </div>
               ) : null}
               {toolCall.diff ? <InlineDiffView diff={toolCall.diff} /> : null}
-              {redactedOutput ? (
-                <pre
-                  ref={outputPreRef}
-                  className={`max-h-56 overflow-auto rounded-md bg-zenshi-surface px-2.5 py-2 font-mono text-[11px] text-zenshi-fg-secondary ${
-                    streamerMode && streamerBlurOutputs ? "zenshi-streamer-blur !block" : ""
-                  }`}
-                  data-testid={
-                    streamerMode && streamerBlurOutputs ? "streamer-blur-block" : undefined
-                  }
-                >
-                  {streamerMode && streamerBlurOutputs
-                    ? redactedOutput
-                    : renderStreamerBlurText(redactedOutput, streamerMode, streamerTerms)}
-                </pre>
+              {outputBlock ? (
+                <div className="overflow-hidden rounded-md bg-zenshi-surface">{outputBlock}</div>
               ) : null}
             </>
           )}

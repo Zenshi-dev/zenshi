@@ -1006,7 +1006,7 @@ function createBrowserPreviewBridge(): ZenshiDesktopBridge {
       const dispatch = async (): Promise<unknown> => {
         switch (method) {
           case "system.getBootstrap": {
-            const first = [...sessions.values()][0] ?? null;
+            const first = [...sessions.values()].find((s) => !s.summary.archived) ?? null;
             const auth = getPreviewAuthStatus();
             const configuredName = (
               auth.currentUser?.displayName ??
@@ -1273,17 +1273,18 @@ function createBrowserPreviewBridge(): ZenshiDesktopBridge {
           }
           case "projects.archiveAllSessions": {
             const p = params as DesktopRpcMap["projects.archiveAllSessions"]["params"];
-            let archivedCount = 0;
+            const archivedIds: string[] = [];
             for (const [sid, sess] of sessions.entries()) {
-              if (sess.summary.projectId === p.projectId && !sess.summary.archived) {
-                sessions.set(sid, {
-                  ...sess,
-                  summary: { ...sess.summary, archived: true },
-                });
-                archivedCount += 1;
-              }
+              if (sess.summary.projectId !== p.projectId || sess.summary.archived) continue;
+              const summary = { ...sess.summary, archived: true, updatedAt: Date.now() };
+              sessions.set(sid, { ...sess, summary });
+              emit({ type: "session:updated", payload: { session: summary } });
+              archivedIds.push(sid);
             }
-            return { archivedCount };
+            const other = [...sessions.values()].find((entry) => !entry.summary.archived);
+            const nextSessionId = other?.summary.id ?? (archivedIds.length
+              ? (await this.invoke("session.create", { projectId: p.projectId })).summary.id : undefined);
+            return { archivedCount: archivedIds.length, archivedIds, nextSessionId };
           }
           case "projects.gitStatus":
             return gitStatus;

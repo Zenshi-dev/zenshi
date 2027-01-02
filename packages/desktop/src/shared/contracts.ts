@@ -2397,7 +2397,7 @@ export interface DesktopRpcMap {
   };
   "projects.archiveAllSessions": {
     readonly params: { readonly projectId: string };
-    readonly result: { readonly archivedCount: number };
+    readonly result: { readonly archivedCount: number; readonly archivedIds: readonly string[]; readonly nextSessionId?: string };
   };
   "projects.pickDirectory": {
     readonly params: Record<string, never>;

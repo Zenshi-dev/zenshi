@@ -5,11 +5,11 @@
 import type {
   CollectedResponse,
   GenerationRequest,
+  ImagePart,
   ModelPricing,
   ProtocolDialect,
   ReasoningEffort,
   StreamEvent,
-  ToolResultPart,
 } from "../ir.js";
 import type { SseEvent } from "../sse.js";
 
@@ -126,23 +126,23 @@ export function resolveApiUrl(
   return `${cleanBase}${fullPath}`;
 }
 
-export function toolResultContentToString(content: ToolResultPart["content"]): string {
-  if (typeof content === "string") {
-    return content;
-  }
-  const segments: string[] = [];
-  for (const part of content) {
-    if (part.type === "text") {
-      segments.push(part.text);
-    } else if (part.type === "image") {
-      segments.push(
-        part.source.type === "url"
-          ? `[image:${part.source.url}]`
-          : `[image:${part.source.mediaType}]`,
-      );
-    }
-  }
-  return segments.join("\n");
+export function imageUrl(part: ImagePart): string {
+  return part.source.type === "url"
+    ? part.source.url
+    : `data:${part.source.mediaType};base64,${part.source.data}`;
+}
+
+export function parseInboundImageUrl(url: string, detail?: string): ImagePart {
+  const dataMatch = /^data:([^;]+);base64,(.+)$/s.exec(url);
+  const validDetail =
+    detail === "auto" || detail === "low" || detail === "high" ? detail : undefined;
+  return {
+    type: "image",
+    source: dataMatch?.[1] && dataMatch[2]
+      ? { type: "base64", mediaType: dataMatch[1], data: dataMatch[2] }
+      : { type: "url", url },
+    ...(validDetail ? { detail: validDetail } : {}),
+  };
 }
 
 export function reasoningEffortToBudgetTokens(

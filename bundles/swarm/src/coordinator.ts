@@ -180,6 +180,12 @@ export interface UpdateMemberModelEntry {
   readonly reasoningEffort?: SwarmReasoningEffort | null;
 }
 
+interface MemberSpec {
+  readonly name: string;
+  readonly brief: string;
+  readonly group?: string;
+}
+
 interface RunningWorkerHandle {
   readonly started: boolean;
   readonly reserved: boolean;
@@ -220,7 +226,8 @@ export class SwarmRuntime {
     return member.model;
   }
   private readonly defaultExecutor?: WorkerExecutor;
-  private readonly maxConcurrentWorkers: number;
+  private maxConcurrentWorkers = Number.MAX_SAFE_INTEGER;
+  private readonly addingMembers = new Set<string>();
   private readonly onWorkerEnqueued?: (record: SwarmMemberRecord) => void;
   private readonly onStateChange?: () => void;
   private activeWorkerSlots = 0;
@@ -259,10 +266,7 @@ export class SwarmRuntime {
     this.getMainModel = options.getMainModel ?? this.getDefaultModel;
     this.availableModels = options.availableModels ?? [this.defaultModel];
     this.defaultExecutor = options.workerExecutor;
-    this.maxConcurrentWorkers =
-      options.maxConcurrentWorkers === undefined || options.maxConcurrentWorkers === 0
-        ? Number.MAX_SAFE_INTEGER
-        : Math.max(1, Math.floor(options.maxConcurrentWorkers));
+    this.setMaxConcurrentWorkers(options.maxConcurrentWorkers ?? 0);
     this.onWorkerEnqueued = options.onWorkerEnqueued;
     this.onWorkerRetired = options.onWorkerRetired;
     this.onWorkerSkipped = options.onWorkerSkipped;
@@ -441,6 +445,14 @@ export class SwarmRuntime {
     return this.paused;
   }
 
+  /** Existing reservations drain naturally when the global budget shrinks. */
+  public setMaxConcurrentWorkers(limit: number): void {
+    if (!Number.isFinite(limit) || limit < 0) return;
+    const previous = this.maxConcurrentWorkers;
+    this.maxConcurrentWorkers = limit === 0 ? Number.MAX_SAFE_INTEGER : Math.max(1, Math.floor(limit));
+    if (this.maxConcurrentWorkers > previous) this.pumpWaitQueue();
+  }
+
   private canAcquireSlot(modelKey: string, now = Date.now()): boolean {
     if (this.paused) return false;
     if (this.activeWorkerSlots >= this.maxConcurrentWorkers) return false;
@@ -555,38 +567,7 @@ export class SwarmRuntime {
     const generation = this.generation;
     await this.init();
     if (this.disposed || generation !== this.generation) throw new Error("Swarm stopped.");
-    const workspaceMode: WorkspaceMode = options.workspace ?? "inherit";
-    const addedBy = options.addedBy ?? "coordinator";
-    const rawRequestedModel = options.model?.trim();
-    const hasConfiguredDefault =
-      this.defaultModel.trim().length > 0 &&
-      this.defaultModel !== "default" &&
-      this.defaultModel !== "inherit";
-    const model =
-      rawRequestedModel && rawRequestedModel !== "inherit" && rawRequestedModel !== "default"
-        ? rawRequestedModel
-        : hasConfiguredDefault
-          ? this.defaultModel
-          : rawRequestedModel || this.defaultModel;
-    const executor = options.executor ?? this.defaultExecutor;
-
-    let forkedFrom: string | undefined;
-    if (options.fork !== undefined && options.fork.trim().length > 0) {
-      const candidateFork = options.fork.trim().toLowerCase();
-      if (candidateFork !== "coordinator") {
-        const forkSource = await this.roster.getMember(candidateFork);
-        if (!forkSource) {
-          throw new Error(`Cannot fork from unknown member "${options.fork}".`);
-        }
-      }
-      forkedFrom = candidateFork;
-    }
-
-    const initialChannels = options.channels
-      ? [...new Set(options.channels.map((c) => c.trim().toLowerCase().replace(/^#/, "")).filter(Boolean))]
-      : undefined;
-
-    const specs: { readonly name: string; readonly brief: string; readonly group?: string }[] = [];
+    const specs: MemberSpec[] = [];
     if (options.tasks && options.tasks.length > 0) {
       for (let i = 0; i < options.tasks.length; i += 1) {
         const memberName = `${options.name}-${i + 1}`;
@@ -615,14 +596,54 @@ export class SwarmRuntime {
       });
     }
 
+    // Claim the whole batch before awaiting the roster read. Unrelated adds can still proceed.
+    for (const { name } of specs) {
+      if (this.addingMembers.has(name)) throw new Error(`Swarm member "${name}" is already being added.`);
+    }
+    for (const { name } of specs) this.addingMembers.add(name);
+    try {
+      return await this.createMembers(options, specs, generation);
+    } finally {
+      for (const { name } of specs) this.addingMembers.delete(name);
+    }
+  }
+
+  private async createMembers(
+    options: AddMemberOptions, specs: readonly MemberSpec[], generation: number,
+  ): Promise<readonly SwarmMemberRecord[]> {
+    const { members } = await this.roster.load();
+    const forkedFrom = options.fork?.trim().toLowerCase() || undefined;
+    if (forkedFrom && forkedFrom !== "coordinator" && !members[forkedFrom]) {
+      throw new Error(`Cannot fork from unknown member "${options.fork}".`);
+    }
+    for (const { name } of specs) {
+      const existing = members[name];
+      if (existing) {
+        throw new Error(`Swarm member "${name}" already exists (state: ${existing.state}).`);
+      }
+    }
+
+    const workspaceMode: WorkspaceMode = options.workspace ?? "inherit";
+    const addedBy = options.addedBy ?? "coordinator";
+    const rawRequestedModel = options.model?.trim();
+    const hasConfiguredDefault =
+      this.defaultModel.trim().length > 0 &&
+      this.defaultModel !== "default" &&
+      this.defaultModel !== "inherit";
+    const model =
+      rawRequestedModel && rawRequestedModel !== "inherit" && rawRequestedModel !== "default"
+        ? rawRequestedModel
+        : hasConfiguredDefault
+          ? this.defaultModel
+          : rawRequestedModel || this.defaultModel;
+    const executor = options.executor ?? this.defaultExecutor;
+    const initialChannels = options.channels
+      ? [...new Set(options.channels.map((c) => c.trim().toLowerCase().replace(/^#/, "")).filter(Boolean))]
+      : undefined;
+
     const created: SwarmMemberRecord[] = [];
     for (const spec of specs) {
       if (this.disposed || generation !== this.generation) break;
-      const existing = await this.roster.getMember(spec.name);
-      if (existing) {
-        throw new Error(`Swarm member "${spec.name}" already exists (state: ${existing.state}).`);
-      }
-
       const provisioned = await this.worktrees.provision({
         name: spec.name,
         mode: workspaceMode,

@@ -180,7 +180,7 @@ const RESERVED_ATTRIBUTION_HEADER_KEYS = new Set(["user-agent"]);
  * stripping case-insensitive `user-agent` collisions from static endpoint
  * configuration. Non-standard attribution headers (`X-Title`, `HTTP-Referer`)
  * are NOT attached by default. Plugins that need to override, add, or suppress
- * any header do so explicitly via `request:beforeSend` (`mergePluginRequestHeaders`).
+ * any header do so explicitly via `request:beforeSend` (`mergeRequestHeaders`).
  */
 function applyDefaultClientIdentityHeaders(
   headers: Readonly<Record<string, string>>,
@@ -195,10 +195,10 @@ function applyDefaultClientIdentityHeaders(
 }
 
 /**
- * Apply header overrides returned by `request:beforeSend` plugins with
+ * Apply account and plugin header overrides with
  * case-insensitive replacement and empty-string deletion support.
  */
-function mergePluginRequestHeaders(
+function mergeRequestHeaders(
   base: Readonly<Record<string, string>>,
   patch: Readonly<Record<string, string>>,
 ): Record<string, string> {
@@ -811,25 +811,33 @@ export async function* executeWithFailover(
 
   for (let attemptIdx = 0; ; attemptIdx += 1) {
     const endpoint = orderedCandidates[attemptIdx % orderedCandidates.length]!;
-    const attemptStart = pool.now();
     let triedKeys = triedKeysByEndpoint.get(endpoint.id);
     if (!triedKeys) {
       triedKeys = new Set<string>();
       triedKeysByEndpoint.set(endpoint.id, triedKeys);
     }
-    const acquiredApiKey = compatRetryKey ?? pool.acquireApiKey(endpoint.id, attemptStart, triedKeys);
+    const dispatch = await pool.acquireDispatch(endpoint.id, callerSignal, triedKeys, compatRetryKey);
     compatRetryKey = undefined;
-    if (acquiredApiKey) {
-      triedKeys.add(acquiredApiKey);
+    if (!dispatch || callerSignal?.aborted) {
+      dispatch?.release();
+      if (!callerSignal?.aborted && attemptIdx + 1 < orderedCandidates.length) continue;
+      const error = callerSignal?.aborted ? classifyThrownFailure(callerSignal.reason, callerSignal) : lastError;
+      telemetry.emit("route:error", { reqId, error: error.message, timestamp: pool.now() });
+      yield { type: "error", error };
+      return;
     }
-    const endpointWithKey: ModelEndpoint =
-      acquiredApiKey !== undefined ? { ...endpoint, apiKey: acquiredApiKey } : endpoint;
+    // Admission can wait much longer than TTFT. Start billing and watchdogs only after it succeeds.
+    const attemptStart = pool.now();
+    const { apiKey: acquiredApiKey, entry } = dispatch;
+    if (acquiredApiKey) triedKeys.add(acquiredApiKey);
+    const endpointWithKey: ModelEndpoint = {
+      ...endpoint,
+      apiKey: acquiredApiKey,
+      ...(entry?.headers ? { headers: mergeRequestHeaders(endpoint.headers ?? {}, entry.headers) } : {}),
+      ...(entry?.proxyUrl?.trim() ? { proxyUrl: entry.proxyUrl } : {}),
+    };
     const wireModel = resolveWireModel(endpoint);
-    const endpointFetch = resolveEndpointFetch(
-      endpoint,
-      fetchImpl,
-      Boolean(options.hasCustomFetch),
-    );
+    const endpointFetch = resolveEndpointFetch(endpointWithKey, fetchImpl, Boolean(options.hasCustomFetch));
     const reservedUsd = pool.reserveBudget(
       endpoint.id,
       estimateReservationUsd(endpoint),
@@ -917,18 +925,6 @@ export async function* executeWithFailover(
       }
     };
 
-    const releaseDispatchSlot = await pool.acquireDispatchSlot(endpoint.id, callerSignal);
-    if (releaseDispatchSlot === null) {
-      const abortedInfo = classifyThrownFailure(callerSignal?.reason, callerSignal);
-      telemetry.emit("route:error", {
-        reqId,
-        error: abortedInfo.message,
-        timestamp: pool.now(),
-      });
-      yield { type: "error", error: abortedInfo };
-      return;
-    }
-
     pool.markRequestStart(endpoint.id, attemptStart);
     let hasCommittedOutput = false;
     let hasEmittedToolCall = false;
@@ -1010,7 +1006,6 @@ export async function* executeWithFailover(
             retryable: false,
           };
           reconcileOnce(0, pool.now());
-          pool.markRequestEnd(endpoint.id);
           telemetry.emit("route:error", {
             reqId,
             error: cancelInfo.message,
@@ -1023,7 +1018,7 @@ export async function* executeWithFailover(
           finalBody = hookOutcome.body;
         }
         if (hookOutcome?.headers) {
-          finalHeaders = mergePluginRequestHeaders(finalHeaders, hookOutcome.headers);
+          finalHeaders = mergeRequestHeaders(finalHeaders, hookOutcome.headers);
         }
         if (typeof hookOutcome?.url === "string" && hookOutcome.url.trim().length > 0) {
           finalUrl = hookOutcome.url.trim();
@@ -1268,7 +1263,19 @@ export async function* executeWithFailover(
           : 0,
       );
       pool.markRequestEnd(endpoint.id);
-      releaseDispatchSlot();
+      // Set cooldown before waking waiters or emitting final activity for this key.
+      if (attemptError && attemptError.code !== "ABORTED" && !persistentReject &&
+          !(ordinaryRequest && (attemptError.statusCode === 400 || attemptError.statusCode === 422)) &&
+          !(!hasCommittedOutput && !compatFallbackUsed.has(endpoint.id) && isCompatPayloadReject(attemptError))) {
+        pool.recordFailure(endpoint.id, {
+          statusCode: attemptError.statusCode,
+          code: attemptError.code,
+          reason: attemptError.message,
+          apiKey: acquiredApiKey,
+          retryAfterMs: attemptError.retryAfterMs,
+        });
+      }
+      dispatch.release();
     }
 
     // Handle attempt failure.
@@ -1334,20 +1341,6 @@ export async function* executeWithFailover(
         return;
       }
 
-      if (attemptError.code !== "ABORTED") {
-        pool.recordFailure(endpoint.id, {
-          ...(attemptError.statusCode !== undefined
-            ? { statusCode: attemptError.statusCode }
-            : {}),
-          code: attemptError.code,
-          reason: attemptError.message,
-          ...(acquiredApiKey !== undefined ? { apiKey: acquiredApiKey } : {}),
-          ...(attemptError.retryAfterMs !== undefined
-            ? { retryAfterMs: attemptError.retryAfterMs }
-            : {}),
-        });
-      }
-
       // 0b. Automatic compatibility retry on the same endpoint (strips optional beta /
       //     output_config / prompt_cache_key / stream_options / max_completion_tokens / strict
       //     schema extensions on HTTP 400 rejects or mid-stream upstream grammar compiler crashes).
@@ -1369,6 +1362,7 @@ export async function* executeWithFailover(
           ...(attemptError.statusCode !== undefined ? { statusCode: attemptError.statusCode } : {}),
           timestamp: pool.now(),
         });
+        compatRetryKey = acquiredApiKey;
         attemptIdx -= 1;
         continue;
       }
@@ -1576,6 +1570,9 @@ export async function* executeWithFailover(
             yield { type: "error", error: abortedInfo };
             return;
           }
+          // A new retry budget round may revisit accounts. Never fall back to an
+          // unconfigured credential after exhausting the preceding round.
+          triedKeysByEndpoint.clear();
           if (hasCommittedOutput || hasEmittedToolCall) {
             yield {
               type: "retry_reset",

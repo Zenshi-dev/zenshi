@@ -54,6 +54,7 @@ export interface ReadBoardResult {
 
 export interface WaitForMentionOptions {
   readonly signal?: AbortSignal;
+  readonly isIdle?: () => boolean;
   readonly mentionsOnly?: boolean;
   readonly group?: string;
   readonly channels?: readonly string[];
@@ -456,7 +457,7 @@ export class SwarmBoard {
       if (msg.agent.trim().toLowerCase() === normalizedMember) {
         return false;
       }
-      if (!mentionsOnly) {
+      if (!mentionsOnly || (normalizedMember === "coordinator" && msg.kind === "done")) {
         return true;
       }
       return matchesMemberMention(msg.mentions, normalizedMember, {
@@ -466,18 +467,19 @@ export class SwarmBoard {
     };
 
     const checkExisting = async (): Promise<readonly BoardMessage[] | undefined> => {
+      const idleAtStart = options.isIdle?.();
       const all = await this.loadAllMessages();
       const after = all.filter((msg) => msg.seq > since);
-      if (after.some(shouldWakeFor)) {
+      if (after.some(shouldWakeFor) || (idleAtStart && options.isIdle?.())) {
         return after;
       }
       return undefined;
     };
 
     const immediate = await checkExisting();
-    if (immediate !== undefined) {
-      return immediate;
-    }
+    if (signal?.aborted || this.disposed) throw createAbortError("waitForMention aborted.");
+    if (immediate !== undefined) return immediate;
+    if (timeoutMs === 0) return [];
 
     return await new Promise<readonly BoardMessage[]>((resolve, reject) => {
       let settled = false;
@@ -489,6 +491,7 @@ export class SwarmBoard {
 
       const cleanup = (): void => {
         this.emitter.off("message", onInProcessMessage);
+        this.emitter.off("idle", triggerCheck);
         this.emitter.off("dispose", onDispose);
         signal?.removeEventListener("abort", onAbort);
         if (watcher) {
@@ -562,6 +565,7 @@ export class SwarmBoard {
       };
 
       this.emitter.on("message", onInProcessMessage);
+      if (options.isIdle) this.emitter.on("idle", triggerCheck);
       this.emitter.once("dispose", onDispose);
       if (signal) {
         signal.addEventListener("abort", onAbort, { once: true });
@@ -599,6 +603,10 @@ export class SwarmBoard {
       // Re-check once after attaching listeners to eliminate any window between initial read and subscribe.
       triggerCheck();
     });
+  }
+
+  public notifyIdle(): void {
+    this.emitter.emit("idle");
   }
 
   public dispose(): void {

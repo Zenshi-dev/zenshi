@@ -40,6 +40,7 @@ import type {
   SidebarSectionId,
 } from "../../../shared/contracts.js";
 import { useI18n } from "../../lib/i18n.js";
+import { useReleaseHint } from "../../lib/release-hint.js";
 import { formatShortcut } from "../../lib/shortcuts.js";
 import type { PeerTarget } from "../../lib/peer-messages.js";
 import { AgentPulseMatrix } from "../chrome/TitleBar.js";
@@ -237,6 +238,10 @@ export const Sidebar = memo(function Sidebar({
 }: SidebarProps) {
   const { t, locale } = useI18n();
   const isZh = locale.startsWith("zh");
+  const showReleaseHint = useReleaseHint(
+    updateStatus ? appVersion : undefined,
+    open && !hasPendingUpdate && updateStatus !== "downloaded",
+  );
   const [viewPrefs, setViewPrefs] = useState<SidebarViewPrefs>(loadSidebarPrefs);
   const [manualOrder, setManualOrder] = useState<readonly string[]>(loadManualOrder);
   const [dragSessionId, setDragSessionId] = useState<string | null>(null);
@@ -578,7 +583,8 @@ export const Sidebar = memo(function Sidebar({
     const isSelected = activeSection === "chat" && session.id === activeSessionId;
     const hasDraft = Boolean(threadDraftIds?.has(session.id)) && !isSelected;
     const isCompacting = compactionStatusBySession?.[session.id]?.phase === "running";
-    const isWorking = session.status === "working";
+    const showCompaction = isCompacting && !(activeSection === "chat" && (isSelected || session.id === splitSessionId));
+    const isWorking = !isCompacting && session.status === "working";
     const isWaiting = session.status === "waiting";
     const isError = session.status === "error";
     const hasUnread =
@@ -745,7 +751,7 @@ export const Sidebar = memo(function Sidebar({
           aria-current={isSelected ? "page" : undefined}
           title={session.title}
           className={`flex min-h-9 min-w-0 flex-1 items-center py-1.5 pl-2.5 text-left ${
-            isCompacting ? "pr-20" : "pr-12"
+            showCompaction ? "pr-20" : "pr-12"
           }`}
         >
           <span
@@ -758,7 +764,7 @@ export const Sidebar = memo(function Sidebar({
         </button>
 
         <span className="pointer-events-none absolute right-2.5 flex items-center transition-opacity duration-150 group-focus-within/thread:opacity-0 group-hover/thread:opacity-0 motion-reduce:transition-none">
-          {isCompacting ? (
+          {showCompaction ? (
             <span
               data-testid="status-compacting"
               aria-label={isZh ? "正在压缩" : "Compacting"}
@@ -2345,7 +2351,9 @@ export const Sidebar = memo(function Sidebar({
                   ? isZh
                     ? "发现新版本，点击查看更新"
                     : "Update available — click to view"
-                  : `Zenshi v${appVersion}`
+                  : isZh
+                    ? `查看 v${appVersion} 更新日志`
+                    : `What’s new in v${appVersion}`
             }
             aria-label={
               updateStatus === "downloaded"
@@ -2363,6 +2371,14 @@ export const Sidebar = memo(function Sidebar({
                   : "Restart to update"
                 : `v${appVersion}`}
             </span>
+            {showReleaseHint ? (
+              <span
+                data-testid="sidebar-release-hint"
+                className="rounded-md bg-[var(--zenshi-accent-soft)] px-1.5 py-0.5 font-sans text-[11px] font-medium text-zenshi-primary"
+              >
+                {widthPx < 250 ? (isZh ? "新" : "New") : (isZh ? "更新日志" : "What’s new")}
+              </span>
+            ) : null}
             {hasPendingUpdate || updateStatus === "downloaded" ? (
               <span
                 data-testid="sidebar-update-dot"

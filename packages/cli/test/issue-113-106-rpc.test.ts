@@ -19,6 +19,7 @@ function createFakeRpcHarness() {
     }
   });
 
+  const memberEdits: Array<{ sessionId: string; updates: unknown }> = [];
   const sessionsCreated: Array<{
     sessionId: string;
     opts: Record<string, unknown>;
@@ -94,6 +95,9 @@ function createFakeRpcHarness() {
         setSwarmModel: (m: string | undefined) => {
           record.swarmModel = m;
         },
+        updateSwarmMemberModels: async (updates: unknown) => {
+          memberEdits.push({ sessionId, updates });
+        },
         setSubagentReasoningEffort: () => undefined,
         listPluginComposerActions: () => mockActions,
         listPluginUiSlots: () => mockSlots,
@@ -119,10 +123,33 @@ function createFakeRpcHarness() {
     throw new Error(`RPC timeout for ${method} (id=${id})`);
   };
 
-  return { server, call, sessionsCreated, mockActions, mockSlots, mockMascots };
+  return { server, call, sessionsCreated, memberEdits, mockActions, mockSlots, mockMascots };
 }
 
 describe("Issues #113 and #106 — sidecar RPC server", () => {
+  it("#143 routes sparse member changes to the owner and rejects malformed batches", async () => {
+    const { server, call, sessionsCreated, memberEdits } = createFakeRpcHarness();
+    try {
+      await call("session.create", { cwd: "/tmp", swarmModel: "model/team" });
+      await call("session.create", { cwd: "/other" });
+      const sessionId = sessionsCreated[0]!.sessionId;
+      const updates = [
+        { name: "coordinator", model: null },
+        { name: "a", reasoningEffort: "none" },
+        { name: "b", model: "group/g-123", reasoningEffort: null },
+      ];
+      expect((await call("swarm.updateMemberModels", { sessionId, updates }))["result"]).toEqual({ ok: true, sessionId });
+      for (const item of [{ name: "a", model: 12 }, { name: "a", model: " " }, { name: "a", reasoningEffort: "bad" }]) {
+        const res = await call("swarm.updateMemberModels", { sessionId, updates: [updates[0], item] });
+        expect(res["error"]).toBeDefined();
+      }
+      expect(memberEdits).toEqual([{ sessionId, updates }]);
+      expect(sessionsCreated[0]!.swarmModel).toBe("model/team");
+    } finally {
+      server.stop();
+    }
+  });
+
   it("Issue #113: plugins.listComposerActions returns actions, slots, and mascots", async () => {
     const { server, call, mockActions, mockSlots, mockMascots } = createFakeRpcHarness();
     try {
@@ -136,6 +163,31 @@ describe("Issues #113 and #106 — sidecar RPC server", () => {
         slots: mockSlots,
         mascots: mockMascots,
       });
+    } finally {
+      server.stop();
+    }
+  });
+
+  it("keeps independent group, pin and follow choices through live changes and resets", async () => {
+    const { server, call, sessionsCreated } = createFakeRpcHarness();
+    try {
+      const configure = (defaultSubagentModel: string, defaultSwarmModel: string) =>
+        call("router.configure", { endpoints: [], groups: [], defaultSubagentModel, defaultSwarmModel,
+          delegationEndpointId: "old" });
+      await configure("group/review", "model/fast");
+      await call("session.create", { cwd: "/tmp" });
+      const first = sessionsCreated[0]!;
+      expect(first).toMatchObject({ subagentModel: "group/review", swarmModel: "model/fast" });
+      await call("session.setAgentModels", { sessionId: first.sessionId, subagentModel: "inherit", swarmModel: "group/team" });
+      await configure("model/new", "inherit");
+      expect(first.subagentModel).toBeUndefined();
+      expect(first.swarmModel).toBe("group/team");
+      await call("session.create", { cwd: "/tmp" });
+      expect(sessionsCreated[1]!.subagentModel).toBe("model/new");
+      expect(sessionsCreated[1]!.swarmModel).toBeUndefined();
+      await call("session.setAgentModels", { sessionId: first.sessionId, subagentModel: "", swarmModel: "" });
+      expect(first.subagentModel).toBe("model/new");
+      expect(first.swarmModel).toBeUndefined();
     } finally {
       server.stop();
     }

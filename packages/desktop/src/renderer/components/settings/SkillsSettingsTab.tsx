@@ -93,16 +93,18 @@ export function SkillsSettingsTab({
     if (!client) return;
     setLoading(true);
     try {
-      const list = await client.invoke("plugins.list", {});
+      const list = await client.invoke("plugins.list", activeCwd ? { cwd: activeCwd } : {});
       setSkills(list.filter((item) => item.category === "skill"));
     } catch {
       // Ignore offline preview failures
     } finally {
       setLoading(false);
     }
-  }, [client]);
+  }, [client, activeCwd]);
 
   useEffect(() => {
+    setExpandedId(null);
+    setPreviewTextById({});
     void refreshSkills();
   }, [refreshSkills]);
 
@@ -125,6 +127,7 @@ export function SkillsSettingsTab({
       const updated = await client.invoke("plugins.toggle", {
         id: item.id,
         enabled: !item.enabled,
+        ...(activeCwd ? { cwd: activeCwd } : {}),
       });
       setSkills((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
       onNotify?.(
@@ -226,10 +229,10 @@ export function SkillsSettingsTab({
   };
 
   const handleDeleteSkill = async (item: PluginCatalogItem) => {
-    if (!client || item.source === "builtin") return;
+    if (!client || item.source === "builtin" || item.skillReadOnly) return;
     setBusyId(item.id);
     try {
-      await client.invoke("plugins.uninstall", { id: item.id });
+      await client.invoke("plugins.uninstall", { id: item.id, ...(activeCwd ? { cwd: activeCwd } : {}) });
       setSkills((prev) => prev.filter((s) => s.id !== item.id));
       onNotify?.(isZh ? `已移除 ${item.name}` : `Removed ${item.name}`);
     } finally {
@@ -239,7 +242,9 @@ export function SkillsSettingsTab({
 
   const scopeBadgeLabel = (s: PluginCatalogItem): string => {
     if (s.source === "builtin") return isZh ? "内置" : "Built-in";
-    if (s.id.includes("workspace")) return isZh ? "项目" : "Workspace";
+    if (s.skillOrigin === "workspace-agents") return isZh ? "项目 · .agents" : "Project · .agents";
+    if (s.skillOrigin === "global-agents") return isZh ? "全局 · .agents" : "Global · .agents";
+    if (s.skillOrigin === "workspace-declared" || s.id.includes("workspace")) return isZh ? "项目" : "Workspace";
     if (s.source === "registry") return isZh ? "市场" : "Registry";
     return isZh ? "全局" : "Global";
   };
@@ -495,10 +500,10 @@ export function SkillsSettingsTab({
                   </button>
 
                   <div className="flex shrink-0 items-center gap-1.5">
-                    {onTryInChat ? (
+                    {onTryInChat && item.enabled && item.skillSlash !== null ? (
                       <button
                         type="button"
-                        onClick={() => onTryInChat(`/${item.name} `)}
+                        onClick={() => onTryInChat(`${item.skillSlash ?? `/${item.name}`} `)}
                         title={isZh ? "在对话中试用" : "Try in chat"}
                         aria-label={isZh ? `试用 ${item.name}` : `Try ${item.name}`}
                         className="inline-flex h-7 items-center rounded-md border border-zenshi-border bg-zenshi-card px-2 text-[11px] font-medium text-zenshi-fg-secondary transition-colors hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg"
@@ -506,7 +511,7 @@ export function SkillsSettingsTab({
                         {isZh ? "试用" : "Try"}
                       </button>
                     ) : null}
-                    {item.source !== "builtin" ? (
+                    {item.source !== "builtin" && !item.skillReadOnly ? (
                       <>
                         <button
                           type="button"
@@ -535,7 +540,9 @@ export function SkillsSettingsTab({
                       role="switch"
                       aria-checked={item.enabled}
                       disabled={busyId === item.id}
-                      aria-label={item.enabled ? `Disable ${item.name}` : `Enable ${item.name}`}
+                      aria-label={isZh
+                        ? `${item.enabled ? "停用" : "启用"} ${item.name}`
+                        : `${item.enabled ? "Disable" : "Enable"} ${item.name}`}
                       onClick={() => void handleToggleSkill(item)}
                       className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors ${
                         item.enabled ? "bg-zenshi-primary" : "bg-zenshi-border-strong"

@@ -62,6 +62,34 @@ function openRpc(cwd: string) {
 }
 
 describe("session-owned main model routing", () => {
+  it("#142 forwards per-key lease and cooldown snapshots through RPC after a live router update", async () => {
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "zenshi-key-events-"));
+    const { call, configure, failFirst, notices, server } = openRpc(cwd);
+    try {
+      await configure("group/pair");
+      const { sessionId } = await call("session.create");
+      await configure("group/pair", {
+        endpoints: endpoints.map((ep) => ({
+          ...ep,
+          apiKeyEntries: [{ id: `key-${ep.id}`, key: `private-${ep.id}`, headers: { "X-Custom": "private-header" } }],
+          apiKeys: [`private-${ep.id}`],
+        })),
+      });
+      failFirst();
+      await call("session.prompt", { sessionId, prompt: "test failover" });
+      const events = notices.filter((frame) => frame.method === "route:key-activity").map((frame) => frame.params);
+      expect(events).toContainEqual(expect.objectContaining({ endpointId: "a", keyId: "key-a", inflight: 1, status: "active" }));
+      const failure = events.find((e) => e.keyId === "key-a" && e.status === "cooldown");
+      expect(failure).toMatchObject({ inflight: 0, lastErrorCode: 503 });
+      expect(failure!.cooldownUntil).toBeGreaterThan(Number(failure!.timestamp));
+      expect(events.at(-1)).toMatchObject({ endpointId: "b", keyId: "key-b", inflight: 0, status: "idle" });
+      expect(JSON.stringify(events)).not.toContain("private-");
+    } finally {
+      await server.stop();
+      fs.rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
   it("keeps pins across refresh and reopen without leaking to inherited or new sessions", async () => {
     const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "zenshi-routes-"));
     const sessionFile = path.join(cwd, "session.jsonl");

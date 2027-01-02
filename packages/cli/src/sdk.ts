@@ -4,6 +4,8 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   AccountPool,
+  DispatchScheduler,
+  type ApiKeyActivity,
   createTokenUsage,
   inferModelCapabilities,
   RouteTelemetryBus,
@@ -118,6 +120,7 @@ import {
   type BrowserInteractionCallback,
   type ComputerInteractionCallback,
   type OrchestrationToolsetHandle,
+  type SwarmMemberModelUpdate,
   type QuestionInteractionCallback,
   type SubagentTelemetrySnapshot,
 } from "./orchestration-tools.js";
@@ -278,6 +281,8 @@ export interface ExecutionPolicyChangedContext {
 export type ToolApprovalCallback = (request: ToolApprovalRequest, signal?: AbortSignal) => Promise<ApprovalDecision>;
 
 export interface SkillSummaryInfo {
+  readonly sourceLayer?: string;
+  readonly filePath?: string;
   readonly name: string;
   readonly description: string;
   readonly slashCommand?: string;
@@ -567,7 +572,7 @@ interface LoadedPluginHostAdapter {
     pluginId: string,
     patch: Readonly<Record<string, unknown>>,
   ): Promise<Readonly<Record<string, unknown>>>;
-  reload(): Promise<readonly CoreTool[]>;
+  reload(dirs: readonly string[], preserveMounted: boolean): Promise<readonly CoreTool[]>;
   dispose(): Promise<void>;
 }
 
@@ -578,6 +583,7 @@ function buildPluginProvidersSnapshot(
   readonly providers: readonly {
     readonly id: string;
     readonly name: string;
+    readonly providerLabel?: string;
     readonly model: string;
     readonly protocol: string;
     readonly baseUrl?: string;
@@ -606,6 +612,7 @@ function buildPluginProvidersSnapshot(
     return {
       id: ep.id,
       name: ep.label?.trim() || ep.id,
+      ...(ep.providerLabel?.trim() ? { providerLabel: ep.providerLabel.trim() } : {}),
       model: ep.model,
       protocol: ep.dialect,
       ...(ep.baseUrl ? { baseUrl: ep.baseUrl } : {}),
@@ -1019,6 +1026,17 @@ async function loadOptionalLocalPlugins(
   initialEndpoints?: readonly ModelEndpoint[],
   initialGroups?: readonly RoutingGroup[],
 ): Promise<LoadedPluginHostAdapter | null> {
+  const installedDirs = (): string[] => {
+    try {
+      const registry: unknown = JSON.parse(fs.readFileSync(path.join(homeDir, ".zenshi", "cli-plugins.json"), "utf8"));
+      if (!Array.isArray(registry)) return [];
+      return registry.flatMap((item) => item?.category === "plugin" && typeof item.path === "string" && path.isAbsolute(item.path)
+        && fs.statSync(item.path, { throwIfNoEntry: false })?.isDirectory() ? [item.path as string] : []);
+    } catch {
+      return [];
+    }
+  };
+  const installed = installedDirs();
   const extraDirs = (localPluginDirs ?? [])
     .map((d) => d.trim())
     .filter((d) => d.length > 0)
@@ -1030,6 +1048,7 @@ async function loadOptionalLocalPlugins(
     path.join(homeDir, ".zenshi", "extensions"),
     ...(extensionsDir ? [path.join(extensionsDir, "plugins")] : []),
     ...extraDirs,
+    ...installed,
   ];
   if (!hasAnyFilesInDirs(pluginDirs)) {
     return null;
@@ -1050,13 +1069,6 @@ async function loadOptionalLocalPlugins(
               cliPluginDirs?: readonly string[];
               workspaceTrusted: boolean;
             };
-            patchConfig?: {
-              readonly plugins: Readonly<
-                Record<string, { readonly disabled: boolean; readonly config: Record<string, unknown> }>
-              >;
-              readonly provenance: readonly unknown[];
-              readonly skipped: readonly unknown[];
-            };
           }) => {
             kernel: {
               listTools(): readonly {
@@ -1070,6 +1082,7 @@ async function loadOptionalLocalPlugins(
                 args: Readonly<Record<string, unknown>>,
                 ctx: { cwd: string; signal?: AbortSignal },
               ): Promise<{ content: string; isError?: boolean }>;
+              getTool(name: string): unknown;
               getCommand(name: string): unknown;
               invokeCommand(
                 name: string,
@@ -1242,8 +1255,10 @@ async function loadOptionalLocalPlugins(
                 payload?: unknown,
               ): Promise<{ readonly ok: boolean; readonly result?: unknown; readonly error?: string }>;
             };
-            loadLocalPlugins(): Promise<unknown>;
-            reloadAll(): Promise<unknown>;
+            loadLocalPlugins(
+              discovery: { cliPluginDirs: readonly string[] },
+              live: { disabled: ReadonlySet<string>; preserveMounted: boolean },
+            ): Promise<unknown>;
             dispose(): Promise<void>;
           };
         };
@@ -1251,20 +1266,9 @@ async function loadOptionalLocalPlugins(
           const cliPluginDirs = [
             ...(extensionsDir ? [path.join(extensionsDir, "plugins")] : []),
             ...extraDirs,
+            ...installed,
           ];
-          const disabledPluginMap: Record<
-            string,
-            { readonly disabled: boolean; readonly config: Record<string, unknown> }
-          > = {};
-          for (const rawId of disabledSet ?? []) {
-            disabledPluginMap[rawId] = { disabled: true, config: {} };
-            if (rawId.startsWith("local.plugin.")) {
-              disabledPluginMap[rawId.slice("local.plugin.".length)] = {
-                disabled: true,
-                config: {},
-              };
-            }
-          }
+          const disabled = disabledSet ?? new Set<string>();
           const initialSnap = buildPluginProvidersSnapshot(initialEndpoints, initialGroups);
           const host = new mod.ZenshiPluginHost({
             storageDir: resolvePluginStorageDir(homeDir),
@@ -1276,17 +1280,8 @@ async function loadOptionalLocalPlugins(
               ...(cliPluginDirs.length > 0 ? { cliPluginDirs } : {}),
               workspaceTrusted: true,
             },
-            ...(Object.keys(disabledPluginMap).length > 0
-              ? {
-                  patchConfig: {
-                    plugins: disabledPluginMap,
-                    provenance: [],
-                    skipped: [],
-                  },
-                }
-              : {}),
           });
-          await host.loadLocalPlugins();
+          await host.loadLocalPlugins({ cliPluginDirs }, { disabled, preserveMounted: true });
 
           const wrapTools = (): readonly CoreTool[] =>
             host.kernel.listTools().map((pt) => ({
@@ -1302,6 +1297,9 @@ async function loadOptionalLocalPlugins(
               },
               concurrency: "sequential" as const,
               execute: async (args, ctx) => {
+                if (host.kernel.getTool(pt.name) !== pt) {
+                  return { content: "Plugin unavailable.", isError: true };
+                }
                 const res = await host.kernel.invokeTool(pt.name, args, {
                   cwd: ctx.cwd,
                   ...(ctx.signal ? { signal: ctx.signal } : {}),
@@ -1526,8 +1524,13 @@ async function loadOptionalLocalPlugins(
               }
               return writePersistedPluginConfig(pluginId, patch, homeDir);
             },
-            reload: async () => {
-              await host.reloadAll();
+            reload: async (dirs, preserveMounted) => {
+              const roots = [
+                ...(extensionsDir ? [path.join(extensionsDir, "plugins")] : []),
+                ...dirs.map((dir) => dir.trim()).filter(Boolean).map((dir) => path.resolve(cwd, dir)),
+                ...installedDirs(),
+              ];
+              await host.loadLocalPlugins({ cliPluginDirs: roots }, { disabled, preserveMounted });
               return wrapTools();
             },
             dispose: () => host.dispose(),
@@ -1546,6 +1549,8 @@ interface CachedSkillsPackageModule {
   SkillLoader?: new (opts: {
     readonly cwd: string;
     readonly globalDir?: string;
+    readonly homeDir?: string;
+    readonly disabledSkillIds?: ReadonlySet<string>;
     readonly globalConfigPaths?: readonly string[];
     readonly builtinSkillNames?: readonly string[];
   }) => LazySkillLoaderAdapter;
@@ -1570,6 +1575,22 @@ function loadSkillsPackageModule(): Promise<CachedSkillsPackageModule | null> {
     })();
   }
   return cachedSkillsModPromise;
+}
+
+// Avoid importing and parsing every built-in just to probe a bare SDK workspace.
+function hasSharedWorkspaceSkills(cwd: string): boolean {
+  const start = path.resolve(cwd);
+  let dir = start;
+  let shared = false;
+  while (true) {
+    shared ||= fs.existsSync(path.join(dir, ".agents", "skills"));
+    if (dir === start && shared) return true;
+    if (fs.existsSync(path.join(dir, ".git"))) return shared;
+    const parent = path.dirname(dir);
+    // Outside a repository only the current directory is a workspace root.
+    if (parent === dir) return false;
+    dir = parent;
+  }
 }
 
 async function createLazySkillLoader(
@@ -1600,6 +1621,8 @@ async function createLazySkillLoader(
         : undefined;
     return new mod.SkillLoader({
       cwd,
+      homeDir,
+      disabledSkillIds: disabledSet,
       globalDir,
       ...(globalConfigPaths.length > 0 ? { globalConfigPaths } : {}),
       ...(builtinSkillNames ? { builtinSkillNames } : {}),
@@ -1635,6 +1658,8 @@ export interface CreateAgentSessionOptions {
   readonly router?: SmartRouter;
   /** Optional endpoints used to construct a `SmartRouter` automatically. */
   readonly endpoints?: readonly ModelEndpoint[];
+  /** Per-account routing activity for SDK-managed routers. */
+  readonly onApiKeyActivity?: (event: ApiKeyActivity) => void;
   /** Optional routing groups used alongside `endpoints`. */
   readonly groups?: readonly RoutingGroup[];
   /** Single-endpoint upstream base URL (falls back to env vars). */
@@ -1771,7 +1796,7 @@ export interface AgentSessionHandle {
   readonly cwd: string;
   prompt(
     text: string,
-    options?: { readonly signal?: AbortSignal; readonly images?: readonly PromptImageInput[] },
+    options?: { readonly signal?: AbortSignal; readonly images?: readonly PromptImageInput[]; readonly goalContext?: string },
   ): Promise<AgentRunSummary>;
   promptStream(
     text: string,
@@ -1811,6 +1836,7 @@ export interface AgentSessionHandle {
   setGroup(groupId: string): Promise<void>;
   setSubagentModel(model: string | undefined): void;
   setSwarmModel(model: string | undefined): void;
+  updateSwarmMemberModels(updates: readonly SwarmMemberModelUpdate[]): Promise<void>;
   setSubagentReasoningEffort(effort: ReasoningEffort | undefined): void;
   reconfigureRouter(config: {
     readonly endpoints: readonly ModelEndpoint[];
@@ -1823,7 +1849,12 @@ export interface AgentSessionHandle {
   getRouterHealth(): readonly import("@zenshi/ai").EndpointHealthSnapshot[];
   clearEndpointCooldown(endpointId: string): void;
   listSkills(): Promise<readonly SkillSummaryInfo[]>;
-  reloadSkills(): Promise<readonly SkillSummaryInfo[]>;
+  reloadSkills(options?: {
+    readonly disabledCapabilities?: readonly string[];
+    readonly localPluginDirs?: readonly string[];
+    readonly preserveMounted?: boolean;
+    readonly refreshMcp?: boolean;
+  }): Promise<readonly SkillSummaryInfo[]>;
   listPluginSettingsPages(): readonly Record<string, unknown>[];
   listPluginComposerActions(): readonly {
     readonly id: string;
@@ -1935,6 +1966,9 @@ export interface AgentSessionHandle {
   close(): Promise<void>;
 }
 
+// Share quotas across independent sessions and hot router replacements in this engine.
+const engineDispatch = new DispatchScheduler();
+
 function inferDefaultRouter(
   options: CreateAgentSessionOptions,
   sharedTelemetry?: RouteTelemetryBus,
@@ -1972,7 +2006,10 @@ function inferDefaultRouter(
               endpointIds: endpoints.map((ep) => ep.id),
             },
           ];
-    const pool = new AccountPool({ endpoints, groups });
+    const pool = new AccountPool({
+      endpoints, groups, scheduler: engineDispatch,
+      onApiKeyActivity: options.onApiKeyActivity,
+    });
     const router = new SmartRouter({
       pool,
       telemetry,
@@ -2040,6 +2077,8 @@ function inferDefaultRouter(
   };
 
   const pool = new AccountPool({
+    scheduler: engineDispatch,
+    onApiKeyActivity: options.onApiKeyActivity,
     endpoints: [endpoint],
     groups: [
       {
@@ -2922,7 +2961,8 @@ export async function createAgentSession(
           ...(opts?.signal ? { signal: opts.signal } : {}),
           // Preserve group strategies and their failover, but don't silently
           // replace an explicitly selected group after it has been removed.
-          strictModelMatch: strictSelection && req.model === currentModelLabel,
+          strictModelMatch: Boolean(req.routingRole && req.routingRole !== "main") ||
+            (strictSelection && req.model === currentModelLabel),
         });
       };
 
@@ -3203,11 +3243,10 @@ export async function createAgentSession(
   }
 
   let mcpBundleHandle: LoadedMcpBundleHandle | null = null;
-  if (
-    (options.enableMcpTools ?? Boolean(options.enableOrchestrationTools)) &&
-    !disabledSet.has("zenshi.bundle.mcp-client") &&
-    !disabledSet.has("zenshi.mcp.filesystem")
-  ) {
+  const supportsMcp = options.enableMcpTools ?? Boolean(options.enableOrchestrationTools);
+  const mcpEnabled = () => supportsMcp && !disabledSet.has("zenshi.bundle.mcp-client") &&
+    !disabledSet.has("zenshi.mcp.filesystem");
+  if (mcpEnabled()) {
     mcpBundleHandle = await loadOptionalWorkspaceMcpTools(cwd, options.extensionsDir, disabledSet);
     if (mcpBundleHandle) {
       for (const mt of mcpBundleHandle.tools) {
@@ -3227,6 +3266,7 @@ export async function createAgentSession(
   };
 
   const todoStore = new SessionTodoStore(options.onTodoUpdate);
+  let schedulerTool: CoreTool | undefined;
   let resetMemoryConsolidationFailures: (() => void) | undefined;
   if (options.enableKnowledgeTools ?? Boolean(options.enableOrchestrationTools)) {
     const searchDirs = [
@@ -3240,16 +3280,20 @@ export async function createAgentSession(
       sessionSearchDirs: searchDirs,
       todoStore,
       ...(options.onTodoUpdate ? { onTodoUpdate: options.onTodoUpdate } : {}),
-      onSkillsChanged: async () => {
-        const loader = await getSkillLoader();
-        loader?.reload();
-      },
-      ...(options.cronBridge && !disabledSet.has("zenshi.bundle.scheduler")
+      listDiscoveredSkills: async () => (await getSkillLoader())?.skills,
+      // The active turn can search newly written skills immediately. Preserve its
+      // cached static prefix until an explicit catalog refresh or a new session.
+      onSkillsChanged: async () => { (await getSkillLoader())?.reload(); },
+      ...(options.cronBridge
         ? { cronBridge: options.cronBridge }
         : {}),
     });
     resetMemoryConsolidationFailures = knowledge.resetConsolidationFailures;
     for (const kt of knowledge.tools) {
+      if (kt.schema.name === "cronjob_manage") {
+        schedulerTool = kt;
+        if (disabledSet.has("zenshi.bundle.scheduler")) continue;
+      }
       if (!combinedExtraTools.some((t) => t.schema.name === kt.schema.name)) {
         combinedExtraTools.push(kt);
       }
@@ -3643,16 +3687,14 @@ export async function createAgentSession(
     }
   }
 
-  if (options.enableLocalPlugins ?? Boolean(options.enableOrchestrationTools)) {
-    pluginHostHandle = await loadOptionalLocalPlugins(
-      cwd,
-      homeDir,
-      options.extensionsDir,
-      options.localPluginDirs,
-      disabledSet,
-      activeRouter?.listEndpoints(),
-      activeRouter?.listGroups(),
-    );
+  const localPluginsEnabled = options.enableLocalPlugins ?? Boolean(options.enableOrchestrationTools);
+  let localPluginDirs = options.localPluginDirs ?? [];
+  const openPluginHost = () => loadOptionalLocalPlugins(
+    cwd, homeDir, options.extensionsDir, localPluginDirs, disabledSet,
+    activeRouter?.listEndpoints(), activeRouter?.listGroups(),
+  );
+  if (localPluginsEnabled) {
+    pluginHostHandle = await openPluginHost();
     if (pluginHostHandle) {
       for (const pt of pluginHostHandle.tools) {
         if (!combinedExtraTools.some((t) => t.schema.name === pt.schema.name)) {
@@ -3662,6 +3704,8 @@ export async function createAgentSession(
     }
   }
 
+  const swarmToolNames = new Set(["swarm", "post_message", "read_board", "swarm_wait"]);
+  const workerTools = [...loadedSearchTools, ...loadedWebTools];
   const activeSubagentIds = new Set<string>();
   let orchestrationHandle: OrchestrationToolsetHandle | null = null;
   if (options.enableOrchestrationTools) {
@@ -3678,8 +3722,9 @@ export async function createAgentSession(
           return { ok: true, executionModel: rawModel };
         }
         try {
-          const plan = activeRouter.resolveExplicitModelReference(rawModel);
+          const plan = activeRouter.resolveExplicitModelReference(rawModel, "subagent");
           const primary = plan.candidates[0];
+          if (!primary) return { ok: false, error: `No eligible subagent route for "${rawModel}".` };
           const isRegisteredGroup = activeRouter.pool.hasGroupReference(rawModel.trim());
           const executionModel = isRegisteredGroup
             ? plan.groupId
@@ -3703,7 +3748,7 @@ export async function createAgentSession(
         ? { maxConcurrentWorkers: options.maxParallelWorkers }
         : {}),
       streamFn: dynamicStreamFn,
-      searchTools: [...loadedSearchTools, ...loadedWebTools],
+      searchTools: workerTools,
       baseGuard: effectiveGuard,
       onSubagentUpdate: (snap) => {
         subagentSnapshots.set(snap.id, snap);
@@ -3773,7 +3818,6 @@ export async function createAgentSession(
       ...(options.onBrowserRequest ? { onBrowserRequest: options.onBrowserRequest } : {}),
       ...(options.onComputerRequest ? { onComputerRequest: options.onComputerRequest } : {}),
     });
-    const swarmToolNames = new Set(["swarm", "post_message", "read_board", "swarm_wait"]);
     for (const ot of orchestrationHandle.tools) {
       if (disabledSet.has("zenshi.bundle.swarm") && swarmToolNames.has(ot.schema.name)) {
         continue;
@@ -3784,14 +3828,10 @@ export async function createAgentSession(
     }
   }
 
-  const mcpEnabled =
-    (options.enableMcpTools ?? Boolean(options.enableOrchestrationTools)) &&
-    !disabledSet.has("zenshi.bundle.mcp-client") &&
-    !disabledSet.has("zenshi.mcp.filesystem");
-
+  const mcpHelpers: CoreTool[] = [];
   let agentRef: ZenshiAgent | null = null;
 
-  if (mcpEnabled) {
+  if (supportsMcp) {
     const listMcpResourcesTool: CoreTool = {
       schema: {
         name: "list_mcp_resources",
@@ -3888,28 +3928,10 @@ export async function createAgentSession(
       },
       concurrency: "sequential",
       async execute() {
-        const prev = mcpBundleHandle;
-        mcpBundleHandle = await loadOptionalWorkspaceMcpTools(
-          cwd,
-          options.extensionsDir,
-          disabledSet,
-        );
-        if (prev) {
-          await prev.dispose().catch(() => undefined);
-        }
-        const newNames: string[] = [];
-        if (mcpBundleHandle) {
-          for (const mt of mcpBundleHandle.tools) {
-            const idx = combinedExtraTools.findIndex((t) => t.schema.name === mt.schema.name);
-            if (idx >= 0) combinedExtraTools[idx] = mt;
-            else combinedExtraTools.push(mt);
-            agentRef?.registerDeferredTool(mt);
-            newNames.push(mt.schema.name);
-          }
-          if (newNames.length > 0) {
-            agentRef?.activateTools(newNames);
-          }
-        }
+        const request = extensionQueue.then(refreshMcp);
+        extensionQueue = request.then(() => undefined, () => undefined);
+        const newNames = await request;
+        agentRef?.activateTools(newNames);
         const errs = Object.entries(mcpBundleHandle?.errors ?? {});
         return {
           content: [
@@ -3924,15 +3946,17 @@ export async function createAgentSession(
       },
     };
 
-    for (const mcpHelper of [listMcpResourcesTool, readMcpResourceTool, refreshMcpToolsTool]) {
-      if (!combinedExtraTools.some((t) => t.schema.name === mcpHelper.schema.name)) {
+    mcpHelpers.push(listMcpResourcesTool, readMcpResourceTool, refreshMcpToolsTool);
+    for (const mcpHelper of mcpHelpers) {
+      if (mcpEnabled() && !combinedExtraTools.some((t) => t.schema.name === mcpHelper.schema.name)) {
         combinedExtraTools.push(mcpHelper);
       }
     }
   }
 
   const explicitCallerToolNames = new Set((options.extraTools ?? []).map((t) => t.schema.name));
-  const localPluginToolNames = new Set((pluginHostHandle?.tools ?? []).map((t) => t.schema.name));
+  let pluginTools = (pluginHostHandle?.tools ?? []).filter((tool) => combinedExtraTools.includes(tool));
+  const localPluginToolNames = new Set(pluginTools.map((t) => t.schema.name));
   const ALWAYS_ACTIVE_NAMES = new Set([
     "glob",
     "grep",
@@ -4345,7 +4369,9 @@ export async function createAgentSession(
       fs.existsSync(path.join(cwd, "AGENTS.md")) ||
       fs.existsSync(path.join(cwd, "ZENSHI.md")) ||
       fs.existsSync(path.join(cwd, "CLAUDE.md")) ||
-      fs.existsSync(path.join(cwd, ".zenshi")));
+      fs.existsSync(path.join(cwd, ".zenshi")) ||
+      (options.homeDir !== undefined && fs.existsSync(path.join(homeDir, ".agents", "skills"))) ||
+      hasSharedWorkspaceSkills(cwd));
 
   let discoveredRulesSection: string | undefined;
   let skillCatalogSection: string | undefined;
@@ -4396,7 +4422,7 @@ export async function createAgentSession(
   const persistentMemoryBlock = knowledgeToolsActive
     ? loadPersistentMemoryInstructions(cwd, homeDir, 6_000, activeAutoMemory)
     : undefined;
-  const mergedStaticInstructions = [
+  const renderStaticInstructions = () => [
     options.staticInstructions,
     discoveredRulesSection,
     skillCatalogSection,
@@ -4408,6 +4434,8 @@ export async function createAgentSession(
   ]
     .filter((s): s is string => Boolean(s && s.trim().length > 0))
     .join("\n\n");
+
+  let mergedStaticInstructions = renderStaticInstructions();
 
   let activeSecretMasker: SecretMasker | undefined = options.secretMasker;
 
@@ -4503,7 +4531,13 @@ export async function createAgentSession(
     model: activeModel,
     session,
     ...(activeRouter !== undefined ? { router: activeRouter } : {}),
-    streamFn: peers ? (req, opts) => dynamicStreamFn(peers.modelRequest(req), opts) : dynamicStreamFn,
+    streamFn: async function* (req, opts) {
+      const main = peers ? peers.modelRequest(req) : req;
+      const coordinator = await orchestrationHandle?.coordinatorRoute();
+      yield* dynamicStreamFn(coordinator
+        ? { ...main, ...coordinator, routingRole: "coordinator" }
+        : main, opts);
+    },
     ...(coreActiveExtraTools.length > 0 ? { extraTools: coreActiveExtraTools } : {}),
     ...(deferredExtraTools.length > 0 ? { deferredTools: deferredExtraTools } : {}),
     toolGuard: effectiveGuard,
@@ -4645,7 +4679,7 @@ export async function createAgentSession(
   });
   agentRef = agent;
   agentCompactorRef = (opts) => agent.compact(opts);
-  if (pluginHostHandle) {
+  const bindPluginSession = (pluginHostHandle: LoadedPluginHostAdapter) => {
     pluginHostHandle.setSessionCompactor(async (opts) => {
       const entry = await agent.compact({
         ...(opts?.customInstructions ? { customInstructions: opts.customInstructions } : {}),
@@ -4790,7 +4824,93 @@ export async function createAgentSession(
         };
       }
     });
+  };
+  if (pluginHostHandle) bindPluginSession(pluginHostHandle);
+
+  const replaceBundleTools = (previous: readonly CoreTool[], next: readonly CoreTool[]) => {
+    const retained = combinedExtraTools.filter((tool) => !previous.includes(tool));
+    const additions = next.filter((tool) => !retained.some((other) => other.schema.name === tool.schema.name));
+    combinedExtraTools.splice(0, combinedExtraTools.length, ...retained, ...additions);
+    agent.replaceExtensionTools(previous, additions.filter((tool) => isCoreActiveExtra(tool.schema.name)),
+      additions.filter((tool) => !isCoreActiveExtra(tool.schema.name)));
+  };
+  const refreshMcp = async () => {
+    const prev = mcpBundleHandle;
+    mcpBundleHandle = null;
+    replaceBundleTools([...(prev?.tools ?? []), ...mcpHelpers], []);
+    await prev?.dispose().catch(() => undefined);
+    if (mcpEnabled()) {
+      mcpBundleHandle = await loadOptionalWorkspaceMcpTools(cwd, options.extensionsDir, disabledSet);
+      replaceBundleTools([], [...(mcpBundleHandle?.tools ?? []), ...mcpHelpers]);
+    }
+    return (mcpBundleHandle?.tools ?? []).map((tool) => tool.schema.name);
+  };
+  async function refreshSkillCatalog(): Promise<readonly SkillSummaryInfo[]> {
+    const loader = await getSkillLoader();
+    loader?.reload();
+    if (loader && options.enableSkills !== false) {
+      skillCatalogSection = loader.renderIndex().text.trim();
+      mergedStaticInstructions = renderStaticInstructions();
+      agent.replaceStaticInstructions(mergedStaticInstructions);
+    }
+    return loader?.skills ?? [];
   }
+
+  let extensionQueue = Promise.resolve();
+  let closing = false;
+  const reloadSkills: AgentSessionHandle["reloadSkills"] = (update = {}) => {
+    const request = extensionQueue.then(async () => {
+      if (closing) return [];
+      const previousDisabled = new Set(disabledSet);
+      if (update.disabledCapabilities) {
+        disabledSet.clear();
+        for (const id of update.disabledCapabilities) disabledSet.add(id);
+        skillLoaderPromise = null;
+      }
+      if (update.localPluginDirs) localPluginDirs = update.localPluginDirs;
+      if (localPluginsEnabled) {
+        let discovered: readonly CoreTool[];
+        if (pluginHostHandle) {
+          discovered = await pluginHostHandle.reload(localPluginDirs, update.preserveMounted === true);
+        } else {
+          pluginHostHandle = await openPluginHost();
+          if (pluginHostHandle) bindPluginSession(pluginHostHandle);
+          discovered = pluginHostHandle?.tools ?? [];
+        }
+        const retained = combinedExtraTools.filter((tool) => !pluginTools.includes(tool));
+        const names = new Set(retained.map((tool) => tool.schema.name));
+        const next = discovered.filter((tool) => !names.has(tool.schema.name));
+        if (pluginTools.length || next.length) {
+          agent.replaceExtensionTools(pluginTools, next);
+          combinedExtraTools.splice(0, combinedExtraTools.length, ...retained, ...next);
+          pluginTools = next;
+          localPluginToolNames.clear();
+          for (const tool of next) localPluginToolNames.add(tool.schema.name);
+        }
+      }
+      const changed = (id: string) => previousDisabled.has(id) !== disabledSet.has(id);
+      if (changed("zenshi.bundle.swarm") && orchestrationHandle) {
+        const tools = orchestrationHandle.tools.filter((tool) => swarmToolNames.has(tool.schema.name));
+        replaceBundleTools(tools, disabledSet.has("zenshi.bundle.swarm") ? [] : tools);
+      }
+      if (changed("zenshi.bundle.scheduler") && schedulerTool) {
+        replaceBundleTools([schedulerTool], disabledSet.has("zenshi.bundle.scheduler") ? [] : [schedulerTool]);
+      }
+      if (changed("zenshi.bundle.search") && options.enableSearchTools) {
+        const previous = loadedSearchTools;
+        loadedSearchTools = disabledSet.has("zenshi.bundle.search") ? [] : await loadOptionalSearchTools();
+        workerTools.splice(0, workerTools.length, ...loadedSearchTools, ...loadedWebTools);
+        replaceBundleTools(previous, loadedSearchTools);
+      }
+      if (supportsMcp && (update.refreshMcp || [...previousDisabled, ...disabledSet].some((id) =>
+        changed(id) && (id.startsWith("local.mcp.") || id === "zenshi.bundle.mcp-client" || id === "zenshi.mcp.filesystem")))) {
+        await refreshMcp();
+      }
+      return refreshSkillCatalog();
+    });
+    extensionQueue = request.then(() => undefined, () => undefined);
+    return request;
+  };
 
   if (activeExecutionPolicy?.policy === "plan" || modelPlanModeActive) {
     agent.activateTools(["enter_plan_mode", "exit_plan_mode"]);
@@ -4923,7 +5043,7 @@ export async function createAgentSession(
   };
 
   const ensureMcpBundleLoaded = async (): Promise<LoadedMcpBundleHandle | null> => {
-    if (!mcpBundleHandle && mcpEnabled) {
+    if (!mcpBundleHandle && mcpEnabled()) {
       mcpBundleHandle = await loadOptionalWorkspaceMcpTools(
         cwd,
         options.extensionsDir,
@@ -5089,6 +5209,7 @@ export async function createAgentSession(
   const prepareSlashOrPrompt = async (
     rawText: string,
     signal?: AbortSignal,
+    goalContext?: string,
   ): Promise<
     | { readonly mode: "local"; readonly output: string }
     | { readonly mode: "agent"; readonly prompt: string; readonly readOnlyTurn?: boolean }
@@ -5213,7 +5334,7 @@ export async function createAgentSession(
 
     // Markdown Slash Prompt Templates (`.zenshi/prompts/<name>.md` or `~/.zenshi/prompts/<name>.md`)
     const promptTemplateName = cmd.slice(1).replace(/[^a-z0-9_-]/gi, "");
-    if (promptTemplateName.length > 0) {
+    if (promptTemplateName.length > 0 && !(cmd === "/goal" && goalContext !== undefined)) {
       const tplCandidates = [
         path.join(cwd, ".zenshi", "prompts", `${promptTemplateName}.md`),
         path.join(homeDir, ".zenshi", "prompts", `${promptTemplateName}.md`),
@@ -5241,7 +5362,7 @@ export async function createAgentSession(
         return { mode: "local", output: res.output };
       }
       if (res.kind === "prompt") {
-        return { mode: "agent", prompt: res.expandedPrompt };
+        return { mode: "agent", prompt: res.expandedPrompt + (goalContext ?? "") };
       }
     }
 
@@ -5268,7 +5389,9 @@ export async function createAgentSession(
           "",
           `[Swarm Runtime Initialized]`,
           `Active Swarm Goal: ${rest}`,
-          `You are @coordinator. Decompose the goal into disjoint worker ownership slices, spawn workers via \`swarm\` (\`action: "add"\`), await completion with \`swarm_wait\`, verify results independently, and merge/land any \`share\`/\`branch\` worktrees before concluding.`,
+          `You are @coordinator. Split approved work into disjoint slices. Use swarm action=add for the first wave. Queue other ready, independent tasks immediately with action=queue, name (member or group), and tasks. Workers claim them as they finish.`,
+          `Use swarm_wait with the returned since cursor. As dependencies clear, use action=continue with name and a new brief to reuse that worker's context and workspace. Do not wait for an entire wave, repeat assignments, poll, or invent work for idle members. Respect approvals and stop requests.`,
+          `Verify results independently and merge/land any share/branch worktrees before concluding.`,
         ].join("\n"),
       };
     }
@@ -5375,15 +5498,7 @@ export async function createAgentSession(
     }
 
     if (cmd === "/reload") {
-      if (pluginHostHandle) {
-        const reloadedTools = await pluginHostHandle.reload().catch(() => []);
-        for (const pt of reloadedTools) {
-          agent.registerTool(pt);
-        }
-      }
-      const loader = await getSkillLoader();
-      loader?.reload();
-      const count = loader ? loader.skills.length : 0;
+      const count = (await reloadSkills()).length;
       return {
         mode: "local",
         output: `Reloaded ${count} discovered skill(s) and local workspace extensions.`,
@@ -5453,24 +5568,40 @@ export async function createAgentSession(
     return agent;
   };
 
+  let desktopGoalAbort: AbortController | undefined;
   async function runPromptToCompletion(
     text: string,
-    opts?: { readonly signal?: AbortSignal; readonly images?: readonly PromptImageInput[] },
+    opts?: Parameters<AgentSessionHandle["prompt"]>[1],
   ): Promise<AgentRunSummary> {
-    const gen = runSessionPromptStream(text, opts);
-    while (true) {
-      const next = await gen.next();
-      if (next.done) return next.value;
+    const desktopGoal = opts?.goalContext !== undefined && /^\/goal\s/i.test(text.trim());
+    if (desktopGoal && (desktopGoalAbort || agent.isRunning || peerMessaging?.blocksInput)) {
+      throw new Error("Session is busy.");
+    }
+    const controller = desktopGoal ? new AbortController() : undefined;
+    if (controller) desktopGoalAbort = controller;
+    const signal = controller && opts?.signal ? AbortSignal.any([controller.signal, opts.signal]) : controller?.signal;
+    const gen = runSessionPromptStream(text, signal ? { ...opts, signal } : opts);
+    try {
+      while (true) {
+        const next = await gen.next();
+        if (next.done) return next.value;
+      }
+    } finally {
+      if (controller) {
+        desktopGoalAbort = undefined;
+        // A rejected submit hook, failed startup or stop can bypass the goal's stop gate.
+        if (goalManager.getSnapshot().status === "active") await goalManager.handleSlashCommand("/goal pause");
+      }
     }
   }
 
   async function* runSessionPromptStream(
     text: string,
-    opts?: { readonly signal?: AbortSignal; readonly images?: readonly PromptImageInput[] },
+    opts?: Parameters<AgentSessionHandle["prompt"]>[1],
   ): AsyncGenerator<AgentEvent, AgentRunSummary, void> {
     if (peerMessaging?.blocksInput) throw new Error(PEER_BUSY);
     resetMemoryConsolidationFailures?.();
-    const prepared = await prepareSlashOrPrompt(text, opts?.signal);
+    const prepared = await prepareSlashOrPrompt(text, opts?.signal, opts?.goalContext);
     if (prepared.mode === "local") {
       const summary = makeLocalSummary(prepared.output);
       const startEv: AgentEvent = { type: "agent_start", sessionId, model: agent.model };
@@ -5553,6 +5684,7 @@ export async function createAgentSession(
     let turnCompletedCleanly = false;
     try {
       const result = yield* agent.promptStream(effectiveAgentPrompt, opts);
+      if (result.stopReason === "cancelled") orchestrationHandle?.cancelSwarmWorkers();
       turnCompletedCleanly = result.stopReason !== "cancelled" && result.stopReason !== "error";
       return result;
     } finally {
@@ -5561,6 +5693,7 @@ export async function createAgentSession(
       if (committed) {
         options.onCheckpointUpdate?.(checkpoints.listCheckpoints());
       }
+      orchestrationHandle?.endCoordinatorTurn();
       // Reset Swarm coordinator back to waiting once the main turn finishes.
       if (orchestrationHandle && activeSubagentIds.size === 0) {
         void orchestrationHandle.setCoordinatorState("waiting", cwd).catch(() => undefined);
@@ -5756,7 +5889,9 @@ export async function createAgentSession(
     cancelQueuedTurn: (target) => agent.cancelQueuedTurn(target),
     replaceQueuedTurns: (next) => interactiveAgent().replaceQueuedTurns(next),
     abort: () => {
+      desktopGoalAbort?.abort();
       abortedSinceLastPrompt = true;
+      orchestrationHandle?.cancelSwarmWorkers();
       agent.abort();
       activeRouter?.pool.resetTransientCooldowns();
     },
@@ -5841,7 +5976,10 @@ export async function createAgentSession(
       const prevHealth = activeRouter ? activeRouter.pool.exportHealthSnapshot() : undefined;
       const telemetry = sharedTelemetry ?? new RouteTelemetryBus();
       sharedTelemetry = telemetry;
-      const pool = new AccountPool({ endpoints, groups });
+      const pool = new AccountPool({
+        endpoints, groups, scheduler: engineDispatch,
+        onApiKeyActivity: options.onApiKeyActivity,
+      });
       if (prevHealth) {
         pool.importHealthSnapshot(prevHealth);
       }
@@ -5904,18 +6042,7 @@ export async function createAgentSession(
       const loader = await getSkillLoader();
       return loader ? loader.skills : [];
     },
-    reloadSkills: async () => {
-      if (pluginHostHandle) {
-        const reloadedTools = await pluginHostHandle.reload().catch(() => []);
-        for (const pt of reloadedTools) {
-          agent.registerTool(pt);
-        }
-      }
-      const loader = await getSkillLoader();
-      if (!loader) return [];
-      loader.reload();
-      return loader.skills;
-    },
+    reloadSkills,
     expandSlashSkillPrompt,
     listCheckpoints: () => checkpoints.listCheckpoints(),
     previewRollback: (rbOpts) => checkpoints.previewRollback(rbOpts),
@@ -5941,6 +6068,12 @@ export async function createAgentSession(
     setSubagentModel: (model) => {
       currentSubagentModel = model?.trim() || undefined;
     },
+    updateSwarmMemberModels: async (updates) => {
+      if (!orchestrationHandle || disabledSet.has("zenshi.bundle.swarm")) {
+        throw new Error("Swarm unavailable.");
+      }
+      await orchestrationHandle.updateMemberModels(updates);
+    },
     setSwarmModel: (model) => {
       currentSwarmModel = model?.trim() || undefined;
     },
@@ -5963,6 +6096,8 @@ export async function createAgentSession(
     },
     getStats: () => agent.getStats(),
     close: async () => {
+      closing = true;
+      await extensionQueue;
       proactiveLoop.stop();
       if (orchestrationHandle) {
         await orchestrationHandle.dispose();

@@ -89,7 +89,11 @@ import {
   type WindowInfo,
 } from "../shared/contracts.js";
 import { duplicateSessionTranscript } from "./session-transcript.js";
+import { engineKeyPool } from "./routing-connection.js";
 import { classifyTurnError } from "../shared/turn-error.js";
+import { enabledPluginUi, pluginDisabled } from "../shared/plugin-lifecycle.js";
+import { goalBusyMessage, goalCommandKind } from "../shared/goal-command.js";
+import { readRouteKeyActivity } from "./route-key-activity.js";
 
 const CANCELLED_TOOL_OUTPUT_RE =
   /^(?:Tool execution cancelled by abort signal\.|\[aborted after \d+ms\]|Aborted\.|Interrupted before tool completion\.|\[Request interrupted by user[^\]]*\]|Skipped due to (?:abort|cancel|steering))/i;
@@ -242,24 +246,11 @@ function buildEngineRouterPayload(routing: RoutingPoolConfig): {
 } {
   let hasLiveEndpoint = false;
   const endpoints = routing.endpoints.map((ep) => {
-    const enabledEntryKeys = Array.isArray(ep.apiKeyEntries)
-      ? [
-          ...ep.apiKeyEntries.filter((e) => e.enabled !== false && e.isPrimary),
-          ...ep.apiKeyEntries.filter((e) => e.enabled !== false && !e.isPrimary),
-        ]
-          .map((e) => (e.key ?? "").trim())
-          .filter((k) => k.length > 0 && !k.includes("••••"))
-      : [];
-    const apiKey =
-      enabledEntryKeys[0] || resolveEndpointApiKey(ep.dialect, ep.apiKey);
-    const cleanPoolKeys = Array.from(
-      new Set([
-        ...enabledEntryKeys,
-        ...(Array.isArray(ep.apiKeys)
-          ? ep.apiKeys.map((k) => k.trim()).filter((k) => k.length > 0 && !k.includes("••••"))
-          : []),
-      ]),
-    );
+    const { apiKeyEntries, apiKeys: cleanPoolKeys } = engineKeyPool(ep);
+    const apiKey = ep.apiKeyEntries?.length
+      ? apiKeyEntries[0]?.key
+      : resolveEndpointApiKey(ep.dialect, ep.apiKey);
+    const maxConcurrency = ep.modelMaxConcurrency ?? ep.providerMaxConcurrency ?? ep.maxConcurrency;
     const isLocal = ep.billing === "local" || ep.baseUrl.includes("127.0.0.1") || ep.baseUrl.includes("localhost");
     if (ep.enabled && (apiKey || cleanPoolKeys.length > 0 || isLocal)) {
       hasLiveEndpoint = true;
@@ -267,14 +258,16 @@ function buildEngineRouterPayload(routing: RoutingPoolConfig): {
     return {
       id: ep.id,
       label: ep.label,
+      ...(ep.providerLabel?.trim() ? { providerLabel: ep.providerLabel.trim() } : {}),
       dialect: ep.dialect,
       baseUrl: ep.baseUrl,
       model: ep.model,
       ...(apiKey !== undefined ? { apiKey } : {}),
       ...(cleanPoolKeys.length > 0 ? { apiKeys: cleanPoolKeys } : {}),
+      ...(apiKeyEntries.length > 0 ? { apiKeyEntries } : {}),
       ...(ep.keySelectionMode ? { keySelectionMode: ep.keySelectionMode } : {}),
       ...(ep.authMode ? { authMode: ep.authMode } : {}),
-      ...(ep.maxConcurrency !== undefined ? { maxConcurrency: ep.maxConcurrency } : {}),
+      ...(maxConcurrency !== undefined ? { maxConcurrency } : {}),
       ...(ep.requestsPerMinute !== undefined ? { requestsPerMinute: ep.requestsPerMinute } : {}),
       ...(ep.minIntervalMs !== undefined ? { minIntervalMs: ep.minIntervalMs } : {}),
       ...(ep.wireModel ? { wireModel: ep.wireModel } : {}),
@@ -301,6 +294,8 @@ function buildEngineRouterPayload(routing: RoutingPoolConfig): {
     ...routing.groups.map((g) => ({
       id: g.id,
       strategy: g.strategy,
+      ...(g.allowedRoles ? { allowedRoles: g.allowedRoles } : {}),
+      ...(g.memberRoles ? { memberRoles: g.memberRoles } : {}),
       endpointIds:
         g.endpointIds.length > 0
           ? g.endpointIds
@@ -971,6 +966,8 @@ export class DesktopMainRuntime {
         activeGroupId: payload.activeGroupId,
         auxiliaryEndpointId: routingCfg.auxiliaryEndpointId ?? "",
         delegationEndpointId: routingCfg.delegationEndpointId ?? "",
+        defaultSubagentModel: routingCfg.defaultSubagentModel ?? "",
+        defaultSwarmModel: routingCfg.defaultSwarmModel ?? "",
         retryPolicy: routingCfg.retryPolicy ?? null,
         secretMaskingEnabled: Boolean(routingCfg.secretMaskingEnabled),
       });
@@ -1038,6 +1035,8 @@ export class DesktopMainRuntime {
           ...(rec.summary.persistentReasoning ? { persistentReasoning: true } : {}),
           ...(rec.summary.subagentModel ? { subagentModel: rec.summary.subagentModel } : {}),
           ...(rec.summary.swarmModel ? { swarmModel: rec.summary.swarmModel } : {}),
+          defaultSubagentModel: fullSettings.routing.defaultSubagentModel ?? "",
+          defaultSwarmModel: fullSettings.routing.defaultSwarmModel ?? "",
           ...(fullSettings.routing.delegationEndpointId
             ? { delegationEndpointId: fullSettings.routing.delegationEndpointId }
             : {}),
@@ -1179,7 +1178,11 @@ export class DesktopMainRuntime {
           readonly description: string;
           readonly slashCommand?: string;
         }[];
-      }>("skills.list", cwd ? { cwd } : {});
+      }>("skills.list", {
+        ...(cwd ? { cwd } : {}),
+        extensionsDir: this.workspace.getExtensionsDir(),
+        disabledCapabilities: this.workspace.getDisabledPluginIds(),
+      });
       const seen = new Set(DEFAULT_SLASH_COMMANDS.map((c) => c.name.toLowerCase()));
       const extras: SlashCommandItem[] = [];
       for (const sk of res.skills ?? []) {
@@ -1691,6 +1694,11 @@ export class DesktopMainRuntime {
 
   private handleSidecarNotification(method: string, params: unknown): void {
     if (typeof params !== "object" || params === null) return;
+    if (method === "route:key-activity") {
+      const payload = readRouteKeyActivity(params, this.workspace.getSettings().routing.endpoints);
+      if (payload) this.emitEvent({ type: "route:key-activity", payload });
+      return;
+    }
     const rawObj = params as Record<string, unknown>;
     const mappedSession = [...this.sessions.values()].find(
       (s) => s.remoteSessionId === rawObj["sessionId"],
@@ -3488,15 +3496,26 @@ export class DesktopMainRuntime {
     }
   }
 
-  private async reloadExtensionsAndBroadcast(cwd?: string): Promise<void> {
-    for (const rec of this.sessions.values()) {
-      if (rec.summary.status !== "working") {
-        delete rec.remoteSessionId;
+  private pluginRevision = 0;
+  private pluginReloads = 0;
+
+  private async reloadExtensionsAndBroadcast(cwd?: string, preserveMounted = false, refreshMcp = false): Promise<void> {
+    const revision = ++this.pluginRevision;
+    this.pluginReloads++;
+    try {
+      if (this.sidecar.getStatus().state === "ready") {
+        await this.sidecar.request("plugins.reload", {
+          disabledCapabilities: this.workspace.getDisabledPluginIds(),
+          localPluginDirs: this.workspace.getSettings().pluginsRegistry.localPluginDirs,
+          preserveMounted, refreshMcp,
+        });
+      }
+    } finally {
+      if (--this.pluginReloads === 0) {
+        this.emitEvent({ type: "plugins:updated", payload: this.workspace.listPlugins(cwd) });
       }
     }
-    if (this.sidecar.getStatus().state === "ready") {
-      await this.sidecar.request("skills.reload", {}).catch(() => undefined);
-    }
+    if (revision !== this.pluginRevision) return;
     const activeRec = this.activeSessionId
       ? (this.sessions.get(this.activeSessionId) ?? null)
       : null;
@@ -3515,7 +3534,7 @@ export class DesktopMainRuntime {
         ? "正在处理会话消息。请等它结束或先停止，草稿已保留。"
         : "Wait for the incoming message to finish or stop it first. Your draft was kept.");
     };
-    return {
+    const handlers: DesktopHandlers = {
       "peer.manage": (command) => this.peers.manage(command),
       "system.getBootstrap": async (): Promise<DesktopBootstrapPayload> => {
         const projects = this.workspace.listProjects();
@@ -3561,7 +3580,7 @@ export class DesktopMainRuntime {
           sessions: [...this.sessions.values()].map((s) => s.summary),
           activeSession: activeRec ? this.toSessionDetail(activeRec) : null,
           settings,
-          plugins: this.workspace.listPlugins(),
+          plugins: this.workspace.listPlugins(defaultCwd),
           slashCommands,
           scheduledTasks: this.workspace.listScheduledTasks(),
           swarm: this.resolveSwarmOverviewForCwd(defaultCwd),
@@ -4149,6 +4168,11 @@ export class DesktopMainRuntime {
           throw new Error("The recipient is no longer available.");
         }
         if (!peer) requireInteractiveTurn(sessionId);
+        const goalKind = peer ? undefined : goalCommandKind(prompt);
+        const runsGoal = goalKind === "prompt";
+        if (goalKind && (rec.activeAssistantMsgId || rec.compacting || rec.summary.status === "working" || rec.summary.status === "waiting")) {
+          throw new Error(goalBusyMessage(this.isZhUi()));
+        }
         const now = Date.now();
         const prevUiLeafId =
           rec.messages.length > 0 ? rec.messages[rec.messages.length - 1]!.id : null;
@@ -4192,20 +4216,47 @@ export class DesktopMainRuntime {
         rec.activeRunToken = assistantId;
         this.emitEvent({ type: "session:message", payload: { sessionId, message: assistantMsg } });
 
-        const remoteSid = peer ? rec.remoteSessionId : routerState.hasLiveEndpoint
-          ? await this.ensureRemoteSession(rec)
-          : undefined;
+        const failGoalStartup = (message: string) => {
+          if (rec.activeRunToken !== assistantId) return { ok: false, messageId: userMsg.id };
+          delete rec.activeAssistantMsgId;
+          delete rec.activeRunToken;
+          const idx = rec.messages.findIndex((item) => item.id === assistantId);
+          const failed = { ...(rec.messages[idx] ?? assistantMsg), turnError: classifyTurnError({ message }) };
+          if (idx !== -1) rec.messages[idx] = failed;
+          rec.summary = {
+            ...rec.summary, status: "error", leafId: assistantId,
+            messageCount: rec.messages.length, updatedAt: Date.now(),
+          };
+          this.schedulePersistSessions();
+          this.emitEvent({ type: "session:message", payload: { sessionId, message: failed } });
+          this.emitEvent({ type: "session:done", payload: { sessionId, messageId: assistantId } });
+          this.emitEvent({ type: "session:updated", payload: { session: rec.summary } });
+          return { ok: false, messageId: userMsg.id };
+        };
+        const canRun = routerState.hasLiveEndpoint || goalKind === "control";
+        let remoteSid: string | undefined;
+        let effectivePrompt = prompt;
+        let images: ReturnType<typeof extractMultimodalAttachments>["images"] = [];
+        try {
+          remoteSid = peer ? rec.remoteSessionId : canRun ? await this.ensureRemoteSession(rec) : undefined;
+          if (goalKind !== "control") {
+            const hydrated = extractMultimodalAttachments(attachments, { sessionsDir: this.sessionsDir, sessionId });
+            images = hydrated.images;
+            if (!peer) effectivePrompt = await this.hydrateDesktopMentions(prompt, rec.summary.cwd);
+            if (hydrated.textContextSuffix) effectivePrompt += `\n\n${hydrated.textContextSuffix}`;
+          }
+        } catch (err) {
+          if (!goalKind) throw err;
+          return failGoalStartup(err instanceof Error ? err.message : String(err));
+        }
 
-        const { images, textContextSuffix } = extractMultimodalAttachments(attachments, {
-          sessionsDir: this.sessionsDir,
-          sessionId,
-        });
-        const desktopHydratedPrompt = peer ? prompt : await this.hydrateDesktopMentions(prompt, rec.summary.cwd);
-        const effectivePrompt = textContextSuffix
-          ? `${desktopHydratedPrompt}\n\n${textContextSuffix}`
-          : desktopHydratedPrompt;
-
-        if (this.sidecar.getStatus().state === "ready" && remoteSid && routerState.hasLiveEndpoint) {
+        if (goalKind && rec.activeRunToken !== assistantId) {
+          // Stop can arrive while a new session is warming up or resolving mentions.
+          rec.abortedAssistantMsgIds?.delete(assistantId);
+          this.emitEvent({ type: "session:done", payload: { sessionId, messageId: assistantId } });
+          return { ok: true, messageId: userMsg.id };
+        }
+        if (this.sidecar.getStatus().state === "ready" && remoteSid && canRun) {
           if (!peer && rec.activeRunToken === assistantId) this.computerController.beginTurn(sessionId, assistantId);
           rec.needsParagraphBreak = false;
           void this.sidecar
@@ -4225,7 +4276,8 @@ export class DesktopMainRuntime {
                   ...(peer.kind === "task" ? { taskConfirmed: true } : {}),
                 },
               } : { computerTurnId: assistantId }),
-              prompt: effectivePrompt,
+              // Parse the original command before attaching context, especially for /goal resume.
+              ...(runsGoal ? { prompt, goalContext: effectivePrompt.slice(prompt.length) } : { prompt: effectivePrompt }),
               ...(images.length > 0 ? { images } : {}),
             })
             .then((runSummary) => {
@@ -4580,7 +4632,7 @@ export class DesktopMainRuntime {
             });
         } else {
           // Local slash commands (/context, /mcp, /hooks, /doctor, /tree, /reload, /verify, /loop, /rollback, /undo) can run via sidecar even without an upstream API key!
-          const localOnlySlash = /^\/(?:context|mcp|hooks|doctor|tree|reload|verify|loop|rollback|undo|goal\b|swarm\s+status)\b/i.test(
+          const localOnlySlash = /^\/(?:context|mcp|hooks|doctor|tree|reload|verify|loop|rollback|undo|swarm\s+status)\b/i.test(
             prompt.trim(),
           );
           const localRemoteSid =
@@ -4647,6 +4699,7 @@ export class DesktopMainRuntime {
               ? `创建对话会话引擎失败${errDetail}。请检查「设置 -> 运行环境」状态并重试。`
               : `Failed to initialize session engine${this.lastEnsureSessionError ? `: ${this.lastEnsureSessionError}` : ""}. Check Settings -> Runtime and retry.`;
           }
+          if (goalKind) return failGoalStartup(reply);
           setTimeout(() => {
             delete rec.activeAssistantMsgId;
             const idx = rec.messages.findIndex((m) => m.id === assistantId);
@@ -4958,7 +5011,7 @@ export class DesktopMainRuntime {
               if (tc.status !== "running") return tc;
               const fixed: ToolCallBlock = {
                 ...tc,
-                status: "error",
+                status: "cancelled",
                 output: tc.output || "Aborted.",
                 durationMs:
                   tc.durationMs ?? (tc.startedAt ? Math.max(0, Date.now() - tc.startedAt) : 0),
@@ -4989,11 +5042,16 @@ export class DesktopMainRuntime {
         return { ok: true };
       },
 
-      "session.goalCommand": async ({ sessionId, command }) => {
+      "session.goalCommand": async ({ sessionId, command, attachments }) => {
         const rec = this.getSessionOrThrow(sessionId);
         const cleanCommand = command.trim();
         if (!cleanCommand) {
           return { ok: false, handled: false, message: "Empty goal command." };
+        }
+        const prompt = cleanCommand.startsWith("/") ? cleanCommand : `/goal ${cleanCommand}`;
+        if (goalCommandKind(prompt) === "prompt") {
+          const result = await handlers["session.prompt"]({ sessionId, prompt, attachments });
+          return { ok: result.ok, handled: true };
         }
         if (this.sidecar.getStatus().state !== "ready") {
           return { ok: false, handled: false, message: "Engine sidecar is not ready." };
@@ -5829,10 +5887,12 @@ export class DesktopMainRuntime {
       "router.simulateRoute": (params) => this.workspace.simulateRoute(params),
       "router.testEndpoint": (params) => this.workspace.testEndpoint(params),
       "router.copyKeys": (params) => {
-        const keys = this.workspace.getEndpointKeysForCopy(params);
-        if (keys.length === 0) return { ok: false, count: 0 };
-        clipboard.writeText(keys.join("\n"));
-        return { ok: true, count: keys.length };
+        const entries = this.workspace.getEndpointKeyEntriesForCopy(params);
+        if (entries.length === 0) return { ok: false, count: 0 };
+        clipboard.writeText(params.format === "json"
+          ? JSON.stringify({ apiKeyEntries: entries }, null, 2)
+          : entries.map((entry) => entry.key).join("\n"));
+        return { ok: true, count: entries.length };
       },
       "router.detectSubscriptions": () => this.workspace.detectSubscriptions(),
       "router.connectSubscription": async (params) => {
@@ -5936,14 +5996,7 @@ export class DesktopMainRuntime {
           await this.pushExecutionPolicyToActiveSessions();
         }
         if (patch.pluginsRegistry?.localPluginDirs !== undefined) {
-          for (const rec of this.sessions.values()) {
-            if (rec.summary.status !== "working") {
-              delete rec.remoteSessionId;
-            }
-          }
-          if (this.sidecar.getStatus().state === "ready") {
-            void this.sidecar.request("skills.reload", {}).catch(() => undefined);
-          }
+          await this.reloadExtensionsAndBroadcast();
         }
         if (patch.appearance?.theme) {
           this.windowState = { ...this.windowState, theme: resolveTheme(patch.appearance.theme) };
@@ -5998,6 +6051,15 @@ export class DesktopMainRuntime {
         return this.workspace.getPublicSettings();
       },
 
+      "swarm.updateMemberModels": async ({ sessionId, updates }) => {
+        const rec = this.getSessionOrThrow(sessionId);
+        const remoteId = await this.ensureRemoteSession(rec);
+        if (!remoteId) throw new Error("Swarm session unavailable.");
+        const owner = this.resolveSwarmOverviewForCwd(rec.summary.cwd).sessionId;
+        if (owner && owner !== sessionId) throw new Error("Swarm session changed.");
+        await this.sidecar.request("swarm.updateMemberModels", { sessionId: remoteId, updates });
+        return this.resolveSwarmOverviewForCwd(rec.summary.cwd);
+      },
       "swarm.getOverview": ({ cwd }) => this.resolveSwarmOverviewForCwd(cwd),
 
       "tasks.list": () => [...this.backgroundTasks],
@@ -6036,31 +6098,32 @@ export class DesktopMainRuntime {
       },
       "scheduled.delete": ({ id }) => ({ ok: this.workspace.deleteScheduledTask(id) }),
 
-      "plugins.list": () => this.workspace.listPlugins(),
+      "plugins.list": ({ cwd }) => this.workspace.listPlugins(cwd),
       "plugins.syncMarketplace": ({ registryUrl, includeCommunity }) =>
         this.workspace.syncMarketplaceRegistry(registryUrl, {
           ...(includeCommunity !== undefined ? { includeCommunity } : {}),
         }),
       "plugins.discoverCommunity": ({ topic }) =>
         this.workspace.discoverCommunityTopicPlugins(topic),
-      "plugins.toggle": ({ id, enabled }) => {
-        const toggled = this.workspace.togglePlugin(id, enabled);
-        void this.reloadExtensionsAndBroadcast();
+      "plugins.toggle": async ({ id, enabled, cwd }) => {
+        const toggled = this.workspace.togglePlugin(id, enabled, cwd);
+        await this.reloadExtensionsAndBroadcast(cwd, true, toggled.category === "mcp");
         return toggled;
       },
-      "plugins.uninstall": ({ id }) => {
-        const updated = this.workspace.uninstallPlugin(id);
-        void this.reloadExtensionsAndBroadcast();
+      "plugins.uninstall": async ({ id, cwd }) => {
+        const mcp = this.workspace.listPlugins(cwd).some((item) => item.id === id && item.category === "mcp");
+        const updated = this.workspace.uninstallPlugin(id, cwd);
+        await this.reloadExtensionsAndBroadcast(cwd, true, mcp);
         return updated;
       },
-      "plugins.installLocal": ({ path: pluginPath, kind }) => {
+      "plugins.installLocal": async ({ path: pluginPath, kind }) => {
         const installed = this.workspace.installLocalPlugin(pluginPath, kind);
-        void this.reloadExtensionsAndBroadcast();
+        await this.reloadExtensionsAndBroadcast(undefined, false, installed.category === "mcp");
         return installed;
       },
       "plugins.installRemote": async (params) => {
         const installed = await this.workspace.installRemotePlugin(params);
-        void this.reloadExtensionsAndBroadcast();
+        await this.reloadExtensionsAndBroadcast(undefined, false, installed.category === "mcp");
         return installed;
       },
       "plugins.pickPath": async ({ kind }) => {
@@ -6087,10 +6150,12 @@ export class DesktopMainRuntime {
         return { path: res.filePaths[0] ?? null };
       },
       "plugins.listSettingsPages": async ({ cwd }) => {
+        const revision = this.pluginRevision;
         const fullSettings = this.workspace.getSettings();
         const providers = fullSettings.routing.endpoints.map((ep) => ({
           id: ep.id,
           name: ep.label?.trim() || ep.id,
+          ...(ep.providerLabel?.trim() ? { providerLabel: ep.providerLabel.trim() } : {}),
           model: ep.model,
           protocol: ep.dialect,
           ...(ep.baseUrl ? { baseUrl: ep.baseUrl } : {}),
@@ -6110,15 +6175,19 @@ export class DesktopMainRuntime {
           }>("plugins.listSettingsPages", {
             cwd: effectiveCwd,
             extensionsDir: this.workspace.getExtensionsDir(),
+            disabledCapabilities: this.workspace.getDisabledPluginIds(),
             localPluginDirs: fullSettings.pluginsRegistry.localPluginDirs,
           });
-          return { pages: res.pages ?? [], providers };
+          const disabled = new Set(this.workspace.getDisabledPluginIds());
+          return { pages: revision === this.pluginRevision && !this.pluginReloads
+            ? (res.pages ?? []).filter((page) => !pluginDisabled(disabled, page.pluginId)) : [], providers };
         } catch {
           return { pages: [], providers };
         }
       },
       "plugins.listComposerActions": async ({ sessionId }) => {
-        if (this.sidecar.getStatus().state !== "ready") {
+        const revision = this.pluginRevision;
+        if (this.pluginReloads || this.sidecar.getStatus().state !== "ready") {
           return { actions: [], slots: [], mascots: [] };
         }
         try {
@@ -6127,16 +6196,24 @@ export class DesktopMainRuntime {
           const res = await this.sidecar.request<
             import("../shared/contracts.js").DesktopRpcMap["plugins.listComposerActions"]["result"]
           >("plugins.listComposerActions", { sessionId: target.remoteId });
-          return {
+          if (revision !== this.pluginRevision || this.sessions.get(target.localId)?.remoteSessionId !== target.remoteId) {
+            return { actions: [], slots: [], mascots: [] };
+          }
+          const snapshot = enabledPluginUi({
             actions: res.actions ?? [],
             slots: res.slots ?? [],
             mascots: res.mascots ?? [],
-          };
+          }, new Set(this.workspace.getDisabledPluginIds()));
+          return revision ? { ...snapshot, revision } : snapshot;
         } catch {
           return { actions: [], slots: [], mascots: [] };
         }
       },
-      "plugins.invokeComposerAction": async ({ sessionId, actionId, draft }) => {
+      "plugins.invokeComposerAction": async ({ sessionId, actionId, draft, revision = 0 }) => {
+        if (this.pluginReloads || revision !== this.pluginRevision ||
+          pluginDisabled(new Set(this.workspace.getDisabledPluginIds()), actionId.split(":")[0]!)) {
+          return { action: "noop" };
+        }
         if (this.sidecar.getStatus().state !== "ready") {
           return { action: "noop", notice: "Sidecar is not ready." };
         }
@@ -6145,6 +6222,7 @@ export class DesktopMainRuntime {
           if (!target || (draft.sessionId !== undefined && draft.sessionId !== target.localId)) {
             return { action: "noop", notice: "No matching draft session." };
           }
+          if (revision !== this.pluginRevision) return { action: "noop" };
           // Plugins compare draft.sessionId to session.getInfo().id. The editor uses the local ID.
           const result = await this.sidecar.request<
             import("../shared/contracts.js").DesktopRpcMap["plugins.invokeComposerAction"]["result"]
@@ -6156,6 +6234,7 @@ export class DesktopMainRuntime {
           if (this.sessions.get(target.localId)?.remoteSessionId !== target.remoteId) {
             return { action: "noop", notice: "Draft session changed." };
           }
+          if (revision !== this.pluginRevision) return { action: "noop" };
           if (result.expectedSessionId === undefined) return result;
           if (result.expectedSessionId !== target.remoteId) {
             return { action: "noop", notice: "Draft session changed." };
@@ -6169,12 +6248,17 @@ export class DesktopMainRuntime {
         }
       },
       "plugin.rpcCall": async ({ pluginId, method, payload, sessionId }) => {
+        const revision = this.pluginRevision;
+        if (this.pluginReloads || pluginDisabled(new Set(this.workspace.getDisabledPluginIds()), pluginId)) {
+          return { ok: false };
+        }
         if (this.sidecar.getStatus().state !== "ready") {
           return { ok: false, error: "Sidecar is not ready." };
         }
         try {
           const target = await this.resolvePluginSession(sessionId);
           if (!target) return { ok: false, error: "No matching session." };
+          if (revision !== this.pluginRevision) return { ok: false };
           const res = await this.sidecar.request<{
             readonly ok?: boolean;
             readonly result?: unknown;
@@ -6186,6 +6270,9 @@ export class DesktopMainRuntime {
             ...(payload !== undefined ? { payload } : {}),
             sessionId: target.remoteId,
           });
+          if (revision !== this.pluginRevision || this.sessions.get(target.localId)?.remoteSessionId !== target.remoteId) {
+            return { ok: false };
+          }
           const val = res?.result !== undefined ? res.result : res?.value;
           return {
             ok: Boolean(res?.ok),
@@ -6240,7 +6327,7 @@ export class DesktopMainRuntime {
           this.workspace.listProjects()[0]?.path ??
           process.cwd();
         const saved = this.workspace.saveCustomSkill({ ...input, cwd: effectiveCwd });
-        void this.reloadExtensionsAndBroadcast(effectiveCwd);
+        void this.reloadExtensionsAndBroadcast(effectiveCwd, true).catch(() => undefined);
         return saved;
       },
       "mcp.saveServer": (input) => {
@@ -6253,7 +6340,7 @@ export class DesktopMainRuntime {
           this.workspace.listProjects()[0]?.path ??
           process.cwd();
         const saved = this.workspace.saveMcpServer({ ...input, cwd: effectiveCwd });
-        void this.reloadExtensionsAndBroadcast(effectiveCwd);
+        void this.reloadExtensionsAndBroadcast(effectiveCwd, true, true).catch(() => undefined);
         return saved;
       },
       "mcp.testServer": (input) => {
@@ -6317,6 +6404,7 @@ export class DesktopMainRuntime {
       "updater.exportDiagnostics": ({ targetPath }) =>
         this.updater.exportDiagnostics(targetPath),
     };
+    return handlers;
   }
 
   private registerIpcHandlers(): void {

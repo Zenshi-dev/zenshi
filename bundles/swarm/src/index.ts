@@ -30,6 +30,8 @@ export {
   type MemberState,
   type SwarmChannelRecord,
   type SwarmMemberRecord,
+  type SwarmModelSource,
+  type SwarmReasoningEffort,
   type SwarmMembersFile,
   type UpdateMemberStateOptions,
   type UpsertMemberInput,
@@ -83,6 +85,8 @@ export {
   type KillMemberOptions,
   type SwarmRuntimeOptions,
   type SwarmStatusSnapshot,
+  type SwarmWorkStatus,
+  type UpdateMemberModelEntry,
   type WorkerContext,
   type WorkerExecutor,
 } from "./coordinator.js";

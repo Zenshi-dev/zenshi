@@ -76,16 +76,16 @@ export const SWARM_TOOL_SCHEMA: SwarmToolSchema = {
     properties: {
       action: {
         type: "string",
-        enum: ["status", "models", "add", "model", "kill", "title", "channel"],
+        enum: ["status", "models", "add", "continue", "queue", "model", "kill", "title", "channel"],
         description: "Swarm lifecycle action to execute.",
       },
       name: {
         type: "string",
-        description: "Roster member name (or base group name for add/model/kill).",
+        description: "Member name, or group name for add/queue/model/kill.",
       },
       brief: {
         type: "string",
-        description: "Assignment posted publicly on the board for action='add'.",
+        description: "Initial assignment (add), same-context follow-up after the current run (continue), or shared instructions (queue).",
       },
       fork: {
         type: "string",
@@ -121,7 +121,7 @@ export const SWARM_TOOL_SCHEMA: SwarmToolSchema = {
       tasks: {
         type: "array",
         items: { type: "string" },
-        description: "Sharded per-worker targets for action='add'.",
+        description: "Per-worker slices for add. For queue, ready tasks claimed once as workers finish. Identical assignments are skipped.",
       },
       title: {
         type: "string",
@@ -222,7 +222,6 @@ export const SWARM_WAIT_TOOL_SCHEMA: SwarmToolSchema = {
         description: "Optional maximum milliseconds to wait before returning empty.",
       },
     },
-    required: ["since"],
     additionalProperties: false,
   },
 };
@@ -310,6 +309,7 @@ export function createSwarmTool(
             const reasoningEffort: SwarmReasoningEffort | undefined = isSwarmReasoningEffort(rawEffort)
               ? rawEffort
               : undefined;
+            ctx.signal?.throwIfAborted();
             const members = await runtime.addMember({
               name,
               brief,
@@ -326,6 +326,32 @@ export function createSwarmTool(
               content: JSON.stringify(members, null, 2),
               isError: false,
               metadata: { added: members.map((m) => m.name) },
+            };
+          }
+          case "continue":
+          case "queue": {
+            const name = asOptionalString(args.name);
+            const brief = asOptionalString(args.brief);
+            const tasks = asOptionalStringArray(args.tasks);
+            if (!name || (action === "continue" && (!brief || args.tasks !== undefined)) ||
+                (action === "queue" && (!tasks?.length || tasks.some((task) => !task.trim())))) {
+              return {
+                content: action === "continue"
+                  ? "Use 'continue' with one member name and a new brief."
+                  : "Use 'queue' with a member or group name and non-empty ready tasks.",
+                isError: true,
+              };
+            }
+            ctx.signal?.throwIfAborted();
+            const assignments = action === "continue" ? [brief!] : tasks!.map((task) =>
+              brief ? `${brief}\nSlice target: ${task.trim()}` : task.trim(),
+            );
+            const result = await runtime.queueWork(name, assignments, caller, action === "continue");
+            const { accepted, duplicates, work } = result;
+            return {
+              content: JSON.stringify({ accepted, duplicates, pending: work.pending.length, blocked: work.blocked }),
+              isError: false,
+              metadata: { accepted },
             };
           }
           case "model": {
@@ -473,7 +499,10 @@ export function createSwarmWaitTool(
   return {
     schema: SWARM_WAIT_TOOL_SCHEMA,
     async execute(args, ctx): Promise<SwarmToolResult> {
-      const rawSince = args.since === undefined ? 0 : asOptionalInteger(args.since);
+      const caller = ctx.agentName ?? defaultAgent;
+      const rawSince = args.since === undefined
+        ? (await runtime.roster.getMember(caller))?.lastReadSeq ?? 0
+        : asOptionalInteger(args.since);
       if (rawSince === undefined || rawSince < 0) {
         return {
           content: "swarm_wait requires a non-negative integer 'since' sequence number.",
@@ -484,13 +513,14 @@ export function createSwarmWaitTool(
       const mentionsOnly = typeof args.mentions_only === "boolean" ? args.mentions_only : true;
       const timeoutMs = asOptionalInteger(args.timeout_ms);
       try {
-        const messages = await runtime.waitForMention(ctx.agentName ?? defaultAgent, since, {
+        const messages = await runtime.waitForProgress(caller, since, {
           signal: ctx.signal,
           mentionsOnly,
           timeoutMs,
         });
+        const { pending, ...work } = runtime.getWorkStatus();
         return {
-          content: JSON.stringify({ messages }, null, 2),
+          content: JSON.stringify({ messages, since: messages.at(-1)?.seq ?? since, work: { ...work, pendingCount: pending.length } }),
           isError: false,
           metadata: { count: messages.length },
         };

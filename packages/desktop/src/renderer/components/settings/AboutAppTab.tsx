@@ -4,6 +4,9 @@ import type { AppUpdaterState, DesktopSettings } from "../../../shared/contracts
 import { APP_ICON_CATALOG } from "../../lib/app-icons.js";
 import type { ZenshiDesktopClient } from "../../lib/client.js";
 import { useI18n } from "../../lib/i18n.js";
+import { ErrorBoundary, lazyWithRetry } from "../ErrorBoundary.js";
+
+const ReleaseNotesPanel = lazyWithRetry(() => import("./ReleaseNotesPanel.js"));
 
 export interface AboutAppTabProps {
   readonly settings: DesktopSettings;
@@ -270,6 +273,12 @@ export function AboutAppTab({
           {updaterNotice}
         </div>
       ) : null}
+
+      <ErrorBoundary fallbackVariant="panel" resetKeys={[updaterState.currentVersion]}>
+        <React.Suspense fallback={null}>
+          <ReleaseNotesPanel currentVersion={updaterState.currentVersion} openExternal={openExternal} />
+        </React.Suspense>
+      </ErrorBoundary>
 
       {/* GitHub Open-Source Card with Bright Gold Star CTA */}
       <button

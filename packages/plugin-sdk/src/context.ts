@@ -124,8 +124,10 @@ export interface SubagentEndHookData {
 export interface PluginProviderInfo {
   /** Stable provider/endpoint ID matching `providerId` / `endpointId` in `request:beforeSend`. */
   readonly id: string;
-  /** Human-readable provider display name. */
+  /** Endpoint display name, falling back to its ID. */
   readonly name: string;
+  /** User-defined provider name, when configured. */
+  readonly providerLabel?: string;
   /** Canonical model name configured for this provider/endpoint. */
   readonly model: string;
   /** Wire protocol dialect (`openai-chat`, `openai-responses`, `anthropic-messages`, `gemini`). */

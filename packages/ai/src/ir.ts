@@ -112,7 +112,11 @@ export type ToolChoice =
   | "required"
   | { readonly type: "tool"; readonly name: string };
 
+export type RoutingRole = "main" | "subagent" | "coordinator" | "worker";
+
 export interface GenerationRequest {
+  /** Local routing scope. Unscoped calls use the main conversation policy. */
+  readonly routingRole?: RoutingRole;
   readonly requestId?: string;
   /** Target model identifier or routing group identifier (e.g. "group/coding"). */
   readonly model: string;

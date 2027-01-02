@@ -773,13 +773,14 @@ export function parseSkillFrontmatter(
 export function readSkillFrontmatterFromFile(
   filePath: string,
   maxHeaderBytes = 16_384,
+  allowUnknownKeys = false,
 ): SkillFrontmatter {
   const fd = fs.openSync(filePath, "r");
   try {
     const buf = Buffer.allocUnsafe(maxHeaderBytes);
     const bytesRead = fs.readSync(fd, buf, 0, maxHeaderBytes, 0);
     const chunk = buf.subarray(0, bytesRead).toString("utf8");
-    return parseSkillFrontmatter(chunk, filePath);
+    return parseSkillFrontmatter(chunk, { sourcePath: filePath, allowUnknownKeys });
   } finally {
     fs.closeSync(fd);
   }

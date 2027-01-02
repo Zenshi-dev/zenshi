@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DesktopMainRuntime } from "../src/main/index.js";
-import { createDefaultSettings } from "../src/main/workspace-service.js";
+import { createDefaultSettings, WorkspaceService } from "../src/main/workspace-service.js";
 import type { SidecarSupervisorOptions } from "../src/main/sidecar.js";
 import type { DesktopIpcBus } from "../src/main/ipc-bus.js";
 import type { PeerSnapshot, PeerCommand } from "../src/shared/peer-messages.js";
@@ -77,6 +77,85 @@ async function send() {
 }
 
 describe("desktop session creation and plugin IPC", () => {
+  it("#130 retains disabled manifest IDs when another project is active", () => {
+    const cwd = path.join(fixture.dir, "second");
+    const dir = path.join(cwd, ".zenshi", "plugins", "folder");
+    fs.mkdirSync(dir, { recursive: true });
+    const id = "test.other-project";
+    fs.writeFileSync(path.join(dir, "zenshi-plugin.json"), JSON.stringify({
+      schemaVersion: 1, apiVersion: "1.0", id, name: "Other", version: "1.0.0",
+      engines: { zenshi: "*" }, kind: "code", entry: "./index.mjs",
+    }));
+    fs.writeFileSync(path.join(dir, "index.mjs"), "export default () => {};");
+    const open = () => new WorkspaceService({ dataDir: path.join(fixture.dir, "zenshi-state"), defaultWorkspacePath: fixture.dir });
+    const workspace = open();
+    workspace.togglePlugin(id, false, cwd);
+    expect(workspace.getDisabledPluginIds()).toContain(id);
+    expect(open().getDisabledPluginIds()).toContain(id);
+    workspace.togglePlugin(id, true, cwd);
+    expect(open().getDisabledPluginIds()).not.toContain(id);
+  });
+
+  it("#130 waits for the live reload, drops late UI and keeps the same remote session", async () => {
+    const { call } = launch();
+    const sessionId = "sess-main";
+    const pluginId = "zenshi.bundle.swarm";
+    const actionId = `${pluginId}:show`;
+    const invoke = { sessionId, actionId, draft: { text: "", sessionId } };
+    const extension = {
+      actions: [{ pluginId, id: actionId, label: "Show" }],
+      slots: [{ pluginId, id: "status" }], mascots: [{ pluginId, id: "idle" }],
+    };
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    let started!: () => void;
+    const running = new Promise<void>((resolve) => { started = resolve; });
+    fixture.ready = true;
+    fixture.request.mockImplementation(async (method: string) => {
+      if (method === "session.create") return { sessionId: "remote", model: "group/demo" };
+      if (method === "plugins.listComposerActions") return extension;
+      if (method === "plugins.invokeComposerAction") {
+        started();
+        await gate;
+        return { action: "openPanel", html: "old" };
+      }
+      if (method === "plugins.reload") await gate;
+      return {};
+    });
+    expect(await call("plugins.listComposerActions", { sessionId })).toEqual(extension);
+    const late = call("plugins.invokeComposerAction", invoke);
+    await running;
+    const toggle = call("plugins.toggle", { id: pluginId, enabled: false });
+    await vi.waitFor(() => expect(fixture.request).toHaveBeenCalledWith("plugins.reload", expect.objectContaining({
+      disabledCapabilities: expect.arrayContaining([pluginId]), preserveMounted: true,
+    })));
+    expect(await call("plugins.invokeComposerAction", invoke)).toEqual({ action: "noop" });
+    release();
+    await toggle;
+    expect(await late).toEqual({ action: "noop" });
+    expect(await call("plugins.listComposerActions", { sessionId })).toMatchObject({ actions: [], slots: [], mascots: [] });
+    await call("plugins.toggle", { id: pluginId, enabled: true });
+    expect(await call("plugins.invokeComposerAction", invoke)).toEqual({ action: "noop" });
+    const fresh = await call("plugins.listComposerActions", { sessionId }) as { revision: number };
+    expect(fresh).toMatchObject(extension);
+    expect(await call("plugins.invokeComposerAction", { ...invoke, revision: fresh.revision })).toMatchObject({ action: "openPanel" });
+    expect(fixture.request.mock.calls.filter(([name]) => name === "session.create")).toHaveLength(1);
+  });
+
+  it("#143 saves member edits using the restored remote session and surfaces failures", async () => {
+    const { call } = launch();
+    const sessionId = "sess-main";
+    const updates = [{ name: "coordinator", model: null }, { name: "a", reasoningEffort: "high" }];
+    fixture.ready = true;
+    fixture.request.mockImplementation(async (method: string) =>
+      method === "session.create" ? { sessionId: "remote-demo", model: "group/demo" } : { ok: true });
+    await call("swarm.updateMemberModels", { sessionId, updates });
+    expect(fixture.request).toHaveBeenCalledWith("swarm.updateMemberModels", { sessionId: "remote-demo", updates });
+    expect(fixture.request.mock.calls.some(([method]) => method === "session.setAgentModels")).toBe(false);
+    fixture.request.mockRejectedValueOnce(new Error("Cannot update working member"));
+    await expect(call("swarm.updateMemberModels", { sessionId, updates })).rejects.toThrow(/working member/);
+  });
+
   it.each([true, false])("forwards global delegation, per-session models and action metadata (default configured: %s)", async (configured) => {
     const file = path.join(fixture.dir, "zenshi-state", "settings.json");
     const settings = JSON.parse(fs.readFileSync(file, "utf8"));

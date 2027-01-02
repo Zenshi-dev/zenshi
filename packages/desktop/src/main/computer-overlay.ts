@@ -18,14 +18,16 @@ interface OverlayRuntime {
   readonly screen: Electron.Screen;
 }
 
-function controlBounds(area: Electron.Rectangle, point: Electron.Point): Electron.Rectangle {
-  const width = Math.min(384, area.width - 24);
-  const height = 60;
-  const x = area.x + area.width - width - 12;
-  const y = area.y + 12;
+export function controlBounds(area: Electron.Rectangle, point: Electron.Point): Electron.Rectangle {
+  // Work areas and BrowserWindow geometry use device-independent pixels, even on mixed-DPI desktops.
+  const margin = Math.max(0, Math.min(20, Math.round(Math.min(area.width, area.height) / 70), Math.floor((area.height - 60) / 2)));
+  const width = Math.max(1, Math.min(384, area.width - margin * 2));
+  const height = Math.max(1, Math.min(60, area.height));
+  const x = area.x + area.width - width - margin;
+  const y = area.y + margin;
   // Move away from the action before injecting input, including on negative-origin displays.
   const overlaps = point.x >= x - 16 && point.y <= y + height + 16;
-  return { x, y: overlaps ? area.y + area.height - height - 12 : y, width, height };
+  return { x, y: overlaps ? area.y + area.height - height - margin : y, width, height };
 }
 
 /** Owns both windows for one active desktop session. No DesktopCapturer or WebGL. */

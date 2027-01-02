@@ -45,6 +45,7 @@ import type {
   PendingToolApprovalItem,
   QueuedTurnItem,
   ResolvedTheme,
+  SessionCompactionStatus,
   SessionDetail,
   ToolCallBlock,
 } from "../../../shared/contracts.js";
@@ -84,6 +85,8 @@ import { AgentPulseMatrix, ZenshiInkMark } from "../chrome/TitleBar.js";
 
 export interface ChatCanvasProps {
   readonly session: SessionDetail | null;
+  readonly compactionStatus?: SessionCompactionStatus | null;
+  readonly onDismissCompactionStatus?: () => void;
   readonly peerMailbox?: PeerMailbox;
   readonly onJumpSession?: (sessionId: string) => void;
   readonly userName?: string;
@@ -3498,6 +3501,60 @@ const InlineTodoChecklistCard = memo(function InlineTodoChecklistCard({
   );
 });
 
+function formatCompactWholeTok(tokens: number): string {
+  if (tokens >= 1_000_000) {
+    const m = tokens / 1_000_000;
+    return `${Number.isInteger(m) ? m : m.toFixed(1)}M`;
+  }
+  if (tokens >= 1_000) {
+    const k = tokens / 1_000;
+    return `${Number.isInteger(k) ? k : k >= 10 ? Math.round(k) : k.toFixed(1)}k`;
+  }
+  return String(tokens);
+}
+
+export function formatCompactionDoneLabel(
+  status: Pick<SessionCompactionStatus, "tokensBefore" | "tokensAfter">,
+  isZh: boolean,
+): string {
+  const base = isZh ? "已压缩上下文" : "Context compacted";
+  if (status.tokensAfter === undefined) return base;
+  if (status.tokensBefore !== undefined && status.tokensBefore > 0) {
+    return `${base} · ${formatCompactWholeTok(status.tokensBefore)} → ${formatCompactWholeTok(status.tokensAfter)} tokens`;
+  }
+  return status.tokensAfter > 0 ? `${base} · ${formatCompactWholeTok(status.tokensAfter)} tokens` : base;
+}
+
+function CompactionResult({ status, onDismiss }: {
+  readonly status: SessionCompactionStatus;
+  readonly onDismiss?: (() => void) | undefined;
+}) {
+  const { locale } = useI18n();
+  const isZh = locale.startsWith("zh");
+  const text = status.phase === "done"
+    ? formatCompactionDoneLabel(status, isZh)
+    : status.phase === "skipped"
+      ? isZh ? "无需压缩，当前上下文尚未达到压缩阈值" : "No compaction needed — context is below the threshold"
+      : status.error || (isZh ? "上下文压缩失败" : "Context compaction failed");
+  return (
+    <div role="status" data-testid="compaction-timeline-result" data-phase={status.phase}
+      className="my-1 flex items-center gap-2 text-xs text-zenshi-muted">
+      <span className={status.phase === "error" ? "break-words text-zenshi-danger" : undefined}>{text}</span>
+      {onDismiss ? (
+        <button
+          type="button"
+          data-testid="compaction-status-dismiss"
+          onClick={onDismiss}
+          aria-label={isZh ? "关闭压缩状态提示" : "Dismiss compaction status"}
+          className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-md outline-none hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--zenshi-focus-ring)]"
+        >
+          <X className="h-3 w-3" aria-hidden="true" />
+        </button>
+      ) : null}
+    </div>
+  );
+}
+
 export const CompactionStepRow = memo(function CompactionStepRow({
   compaction,
 }: {
@@ -3518,7 +3575,7 @@ export const CompactionStepRow = memo(function CompactionStepRow({
   if (compaction.status === "running") {
     const liveLabel = isZh ? "正在压缩上下文…" : "Compacting conversation context…";
     return (
-      <div className="my-1" data-testid="compaction-timeline-row" data-status="running">
+      <div role="status" className="my-1" data-testid="compaction-timeline-row" data-status="running">
         <div className="-ml-1.5 inline-flex min-h-7 items-center gap-1.5 px-1.5 text-xs text-zenshi-muted">
           <span className="zenshi-shimmer-text">
             <span className="shimmer-text-mask">
@@ -4988,7 +5045,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
   }, [isActiveStreaming, streamChoreography, reducedMotion, msg.content]);
 
   if (msg.role === "system" && msg.compaction) {
-    return <CompactionStepRow compaction={msg.compaction} />;
+    return msg.compaction.status === "running" ? null : <CompactionStepRow compaction={msg.compaction} />;
   }
 
   return (
@@ -5328,7 +5385,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
                 );
               }
               if (seg.kind === "compaction") {
-                return <CompactionStepRow key={seg.id} compaction={seg} />;
+                return seg.status === "running" ? null : <CompactionStepRow key={seg.id} compaction={seg} />;
               }
               if (seg.kind === "tools") {
                 const calls = (Array.isArray(seg.toolCallIds) ? seg.toolCallIds : [])
@@ -5795,8 +5852,28 @@ const STARTER_PROMPTS: readonly string[] = [
   "/plan Design a minimal patch with unit test coverage.",
 ];
 
+export function captureChatSelection(selection: Selection | null, container: HTMLElement | null) {
+  if (!container || !selection || selection.isCollapsed || !selection.rangeCount) return null;
+  const range = selection.getRangeAt(0);
+  if (!container.contains(range.commonAncestorContainer)) return null;
+  const rawText = selection.toString();
+  if (!rawText) return null;
+  const rect = range.getBoundingClientRect();
+  if (!rect.width && !rect.height) return null;
+  return { rawText, rect };
+}
+
+export function selectionExcerpt(rawText: string, action: "quote" | "ask"): string {
+  const text = rawText.trim();
+  const preview = action === "ask" ? text.replace(/\s+/g, " ") : text;
+  const limit = action === "ask" ? 220 : 1200;
+  return preview.slice(0, limit).replace(/[\uD800-\uDBFF]$/, "");
+}
+
 export const ChatCanvas = memo(function ChatCanvas({
   session,
+  compactionStatus,
+  onDismissCompactionStatus,
   peerMailbox,
   onJumpSession,
   userName,
@@ -5886,11 +5963,12 @@ export const ChatCanvas = memo(function ChatCanvas({
   const copiedMsgTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const selectionCopyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [selectionPill, setSelectionPill] = useState<{
-    readonly text: string;
+    readonly rawText: string;
     readonly x: number;
     readonly y: number;
   } | null>(null);
-  const [selectionCopied, setSelectionCopied] = useState(false);
+  const [copiedSelection, setCopiedSelection] = useState<typeof selectionPill>(null);
+  const selectionCopied = selectionPill !== null && copiedSelection === selectionPill;
 
   useEffect(() => {
     return () => {
@@ -5901,26 +5979,15 @@ export const ChatCanvas = memo(function ChatCanvas({
 
   const updateSelectionPill = useCallback(() => {
     if (typeof window === "undefined") return;
-    const sel = window.getSelection();
-    const container = scrollRef.current;
-    if (!sel || sel.isCollapsed || !container) {
+    const snapshot = captureChatSelection(window.getSelection(), scrollRef.current);
+    if (!snapshot) {
       setSelectionPill(null);
       return;
     }
-    const text = sel.toString().trim();
-    if (text.length < 2 || !container.contains(sel.anchorNode)) {
-      setSelectionPill(null);
-      return;
-    }
-    const range = sel.rangeCount > 0 ? sel.getRangeAt(0) : null;
-    const rect = range?.getBoundingClientRect();
-    if (!rect || (rect.width === 0 && rect.height === 0)) {
-      setSelectionPill(null);
-      return;
-    }
+    const { rawText, rect } = snapshot;
     const x = Math.min(window.innerWidth - 220, Math.max(16, rect.left + rect.width / 2 - 96));
     const y = Math.max(48, rect.top - 40);
-    setSelectionPill({ text: text.slice(0, 1200), x, y });
+    setSelectionPill({ rawText, x, y });
   }, []);
 
   useEffect(() => {
@@ -5975,6 +6042,7 @@ export const ChatCanvas = memo(function ChatCanvas({
     const currentId = session?.summary.id ?? null;
     if (!el || currentId === lastSessionIdRef.current) return;
     lastSessionIdRef.current = currentId;
+    setSelectionPill(null);
     setStickToBottom(true);
     setShowScrollBottomBtn(false);
     pinScrollToBottom(el);
@@ -6024,6 +6092,21 @@ export const ChatCanvas = memo(function ChatCanvas({
 
   // Auto-follow streaming output when user is near the bottom
   const lastMessage = session?.messages[session.messages.length - 1];
+  // The session event and streamed segment may describe the same operation.
+  // Keep live feedback outside collapsible work groups and leave settled rows in place.
+  const lastSegment = lastMessage?.segments?.at(-1);
+  const lastCompaction = lastMessage?.compaction ?? (lastSegment?.kind === "compaction" ? lastSegment : undefined);
+  const compactionRunning = compactionStatus
+    ? compactionStatus.phase === "running"
+    : lastCompaction?.status === "running";
+  const compactionResult = compactionStatus && (
+    compactionStatus.phase === "skipped" ||
+    (compactionStatus.phase === "error" && (compactionStatus.error ||
+      (lastCompaction?.status !== "error" && compactionStatus.reason === "manual"))) ||
+    (compactionStatus.phase === "done" && compactionStatus.reason === "manual" &&
+      compactionStatus.recentlyCompacted && lastCompaction?.status !== "done" &&
+      !session?.messages.some((message) => message.compaction?.status === "done" && message.compaction.reason === "manual"))
+  ) ? compactionStatus : null;
   const lastContentLen = lastMessage?.content.length ?? 0;
   const lastThinkingLen = lastMessage?.thinking?.length ?? 0;
   const lastToolsLen = lastMessage?.toolCalls?.length ?? 0;
@@ -6043,6 +6126,8 @@ export const ChatCanvas = memo(function ChatCanvas({
     messageCount,
     peerMailbox?.snapshot.messages.length,
     lastContentLen,
+    compactionRunning,
+    compactionResult,
     lastThinkingLen,
     lastToolsLen,
     lastPlanKey,
@@ -6310,9 +6395,11 @@ export const ChatCanvas = memo(function ChatCanvas({
       {selectionPill ? (
         <div
           role="toolbar"
-          aria-label="Selection quick actions"
+          aria-label={locale.startsWith("zh") ? "选中文本操作" : "Selection quick actions"}
           data-testid="selection-quick-ask-pill"
           onMouseDown={(e) => e.preventDefault()}
+          onMouseUp={(e) => e.stopPropagation()}
+          onKeyUp={(e) => e.stopPropagation()}
           className="fixed z-40 inline-flex h-8 items-center gap-0.5 rounded-xl border border-zenshi-border-strong bg-zenshi-card px-1 text-xs"
           style={{
             left: `${Math.round(selectionPill.x)}px`,
@@ -6320,11 +6407,11 @@ export const ChatCanvas = memo(function ChatCanvas({
             boxShadow: "var(--zenshi-shadow-md)",
           }}
         >
-          {onAskBtwSelection ? (
+          {onAskBtwSelection && selectionPill.rawText.trim() ? (
             <button
               type="button"
               onClick={() => {
-                const excerpt = selectionPill.text;
+                const excerpt = selectionExcerpt(selectionPill.rawText, "ask");
                 setSelectionPill(null);
                 window.getSelection()?.removeAllRanges();
                 onAskBtwSelection(excerpt);
@@ -6334,11 +6421,11 @@ export const ChatCanvas = memo(function ChatCanvas({
               <span>{t("chat.askBtwSelection")}</span>
             </button>
           ) : null}
-          {onQuoteSelection ? (
+          {onQuoteSelection && selectionPill.rawText.trim() ? (
             <button
               type="button"
               onClick={() => {
-                const excerpt = selectionPill.text;
+                const excerpt = selectionExcerpt(selectionPill.rawText, "quote");
                 setSelectionPill(null);
                 window.getSelection()?.removeAllRanges();
                 onQuoteSelection(excerpt);
@@ -6351,14 +6438,14 @@ export const ChatCanvas = memo(function ChatCanvas({
           <button
             type="button"
             onClick={() => {
-              void copyTextToClipboard(selectionPill.text).then((ok) => {
+              void copyTextToClipboard(selectionPill.rawText).then((ok) => {
                 if (!ok) return;
                 if (selectionCopyTimerRef.current) clearTimeout(selectionCopyTimerRef.current);
-                setSelectionCopied(true);
+                setCopiedSelection(selectionPill);
                 selectionCopyTimerRef.current = setTimeout(() => {
                   selectionCopyTimerRef.current = null;
-                  setSelectionCopied(false);
-                  setSelectionPill(null);
+                  setCopiedSelection(null);
+                  setSelectionPill((current) => current === selectionPill ? null : current);
                 }, 700);
               });
             }}
@@ -6374,7 +6461,7 @@ export const ChatCanvas = memo(function ChatCanvas({
         </div>
       ) : null}
 
-      {timeline.length === 0 ? (
+      {timeline.length === 0 && !compactionRunning && !compactionResult ? (
         <div className="zenshi-stage-enter flex min-h-full flex-1 flex-col px-4 pb-1">
           {/* Optical 32vh Horizon Spacer */}
           <div
@@ -6548,6 +6635,12 @@ export const ChatCanvas = memo(function ChatCanvas({
               />
             ))}
           </div>
+
+          {compactionRunning ? (
+            <CompactionStepRow compaction={{ status: "running" }} />
+          ) : compactionResult ? (
+            <CompactionResult status={compactionResult} onDismiss={onDismissCompactionStatus} />
+          ) : null}
 
           {reconnectingNotice && session?.summary.status === "working" ? (
             <ReconnectingStatusLine

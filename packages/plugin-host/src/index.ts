@@ -115,6 +115,8 @@ export {
   type VerifiedDownloadArtifact,
 } from "./registry-client.js";
 
+export { findPluginBundleEntries, findPluginManifest, readPluginDirectory, type PluginDirectory } from "./plugin-directory.js";
+
 export {
   FORBIDDEN_INTERNAL_PACKAGES,
   ForbiddenImportError,

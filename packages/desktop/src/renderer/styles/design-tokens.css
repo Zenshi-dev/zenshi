@@ -230,6 +230,7 @@
   --zenshi-card-gap: 8px;
 
   /* Radius Scale (strictly 3 non-zero tiers: 6px, 12px, 16px) */
+  --zenshi-curve: superellipse(1.5);
   --zenshi-radius-none: 0px;
   --zenshi-radius-sm: 6px;
   --zenshi-radius-md: 12px;
@@ -241,7 +242,7 @@
   --zenshi-shell-inset: 4px;
   --zenshi-shell-radius: max(0px, calc(var(--zenshi-window-radius) - var(--zenshi-shell-inset)));
   --zenshi-shell-inner-corner: 6px;
-  --zenshi-menu-inset: 4px;
+  --zenshi-menu-inset: calc(1px + var(--spacing) * 1);
   --zenshi-menu-item-radius: max(0px, calc(var(--zenshi-radius-md) - var(--zenshi-menu-inset)));
 
   /* Motion & Ergonomics */
@@ -738,7 +739,7 @@ samp,
   margin-right: var(--zenshi-shell-inset);
   margin-bottom: var(--zenshi-shell-inset);
   border-radius: var(--zenshi-shell-radius);
-  corner-shape: superellipse(1.5);
+  corner-shape: var(--zenshi-curve);
   box-shadow: 0 1px 3px 0 rgb(15 18 24 / 0.025);
 }
 
@@ -758,20 +759,45 @@ samp,
   border-top-left-radius: 0;
 }
 
-/* G2/G3 Continuous Curvature & Concentric Nested Menu Radii (R_inner = R_outer - padding) */
-.zenshi-menu,
-[role="menu"],
-.zenshi-composer-elevated,
-.zenshi-surface-composer,
-.zenshi-surface-composer-card,
-.zenshi-sidebar-raised,
-[role="dialog"] > div {
-  corner-shape: superellipse(1.5);
+/* Shape only painted rectangles. Full radii, circular controls, scrollbars and
+   masks stay round. A zero radius (including one-sided joins) stays square. */
+:where(.rounded, .rounded-sm, .rounded-md, .rounded-lg, .rounded-xl, .rounded-2xl,
+       .rounded-3xl, .rounded-l-md, .rounded-r-md, .rounded-r-lg, .rounded-b-xl,
+       [data-title-rename], .zenshi-inline-code, .zenshi-kbd, .zenshi-tooltip,
+       .zenshi-heatmap-cell, .zenshi-streamer-blur, .zenshi-menu,
+       .zenshi-composer-elevated, .zenshi-sidebar-raised,
+       .zenshi-effort-knob[data-fader="claude"]) {
+  corner-shape: var(--zenshi-curve);
+}
+
+.zenshi-composer-optical-rim::before, .zenshi-conv-aura-host {
+  corner-shape: inherit;
+}
+
+.zenshi-menu {
+  border-radius: var(--zenshi-radius-md);
 }
 
 .zenshi-menu [role="menuitem"] {
   border-radius: var(--zenshi-menu-item-radius);
-  corner-shape: superellipse(1.5);
+  corner-shape: var(--zenshi-curve);
+}
+
+/* Match the inset of compact segmented controls, including a one-pixel stroke. */
+:is(.rounded-md, .rounded-xl, .rounded-2xl):is(.p-0\.5, .p-1, .p-1\.5, .p-2) {
+  --outer: var(--zenshi-radius-sm);
+  --gutter: calc(var(--spacing) * .5);
+  --stroke: 0px;
+  &.rounded-xl { --outer: var(--zenshi-radius-md); }
+  &.rounded-2xl { --outer: var(--zenshi-radius-lg); }
+  &.p-1 { --gutter: var(--spacing); }
+  &.p-1\.5 { --gutter: calc(var(--spacing) * 1.5); }
+  &.p-2 { --gutter: calc(var(--spacing) * 2); }
+  &.border { --stroke: 1px; }
+  --inset-radius: max(0px, calc(var(--outer) - var(--gutter) - var(--stroke)));
+  & > :is(button, [role="tab"], [role="menuitem"], [role="option"]):is(.rounded, .rounded-md, .rounded-lg, .rounded-xl) {
+    border-radius: var(--inset-radius);
+  }
 }
 
 :root.dark .zenshi-inset-shell,

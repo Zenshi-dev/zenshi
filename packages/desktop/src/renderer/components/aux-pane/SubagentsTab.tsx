@@ -9,12 +9,14 @@ import {
 } from "lucide-react";
 import type {
   ModelEndpointConfig,
+  RoutingGroupConfig,
   ReasoningEffort,
   SubagentItem,
 } from "../../../shared/contracts.js";
 import { useI18n } from "../../lib/i18n.js";
 import { redactForStreamerMode } from "../../lib/streamer-redact.js";
 import { formatModelDisplayName } from "../../lib/model-display.js";
+import { delegationOptions } from "../../lib/delegation.js";
 import { StatusRing } from "../chrome/TitleBar.js";
 
 export interface SubagentsTabProps {
@@ -23,6 +25,7 @@ export interface SubagentsTabProps {
   readonly shareAgentsAcrossSessions?: boolean;
   readonly endpoints?: readonly ModelEndpointConfig[];
   readonly streamerMode?: boolean;
+  readonly routingGroups?: readonly RoutingGroupConfig[];
   readonly activeSubagentModel?: string;
   readonly activeSubagentEffort?: ReasoningEffort;
   readonly onUpdateAgentModels?: (next: {
@@ -70,6 +73,7 @@ export function SubagentsTab({
   shareAgentsAcrossSessions = false,
   endpoints = [],
   streamerMode = false,
+  routingGroups = [],
   activeSubagentModel,
   activeSubagentEffort,
   onUpdateAgentModels,
@@ -163,7 +167,7 @@ export function SubagentsTab({
         </div>
 
         {/* Per-session Subagent Model & Reasoning Effort Quick Switch */}
-        {onUpdateAgentModels && endpoints.length > 0 ? (
+        {onUpdateAgentModels && (endpoints.length > 0 || activeSubagentModel) ? (
           <div className="mt-2.5 flex flex-wrap items-center gap-1.5 border-t border-zenshi-border pt-2 text-[11px] text-zenshi-muted">
             <select
               value={activeSubagentModel ?? ""}
@@ -171,14 +175,11 @@ export function SubagentsTab({
               aria-label={isZh ? "切换当前会话子代理模型" : "Switch session subagent model"}
               className="h-6 min-w-0 flex-1 rounded-md border border-zenshi-border bg-zenshi-card px-1.5 font-mono text-[11px] text-zenshi-fg focus-visible:ring-2 focus-visible:ring-[var(--zenshi-focus-ring)]"
             >
-              <option value="">{t("subagents.modelFollowMain")}</option>
-              {endpoints
-                .filter((ep) => ep.enabled)
-                .map((ep) => (
-                  <option key={ep.id} value={`model/${ep.id}`}>
-                    {ep.model || ep.label}
-                  </option>
-                ))}
+              <option value="">{isZh ? "子代理模型：全局设置" : "Model: Global default"}</option>
+              <option value="inherit">{t("subagents.modelFollowMain")}</option>
+              {delegationOptions(routingGroups, endpoints, "subagent", isZh, activeSubagentModel).map((item) => (
+                <option key={item.value} value={item.value}>{item.label}</option>
+              ))}
             </select>
             <select
               value={activeSubagentEffort ?? ""}

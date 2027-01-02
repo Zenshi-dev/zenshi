@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import readline from "node:readline/promises";
 import { promisify } from "node:util";
+import { findPluginBundleEntries, findPluginManifest, readPluginDirectory } from "@zenshi/plugin-host";
 
 const execFileAsync = promisify(execFile);
 
@@ -27,6 +28,7 @@ export interface CliPluginRecord {
 }
 
 interface ManifestMeta {
+  readonly id?: string;
   readonly name: string;
   readonly version: string;
   readonly description: string;
@@ -105,15 +107,15 @@ function readManifestMeta(targetPath: string, forcedKind?: CliPluginCategory): M
   }
 
   const skillFile = path.join(targetPath, "SKILL.md");
-  const pluginJson = path.join(targetPath, "plugin.json");
-  const pkgJson = path.join(targetPath, "package.json");
-  if (fs.existsSync(pluginJson) || fs.existsSync(pkgJson)) {
-    const mPath = fs.existsSync(pluginJson) ? pluginJson : pkgJson;
-    const raw = JSON.parse(fs.readFileSync(mPath, "utf8")) as Record<string, unknown>;
+  const skill = forcedKind === "skill" || (!forcedKind && fs.existsSync(skillFile) &&
+    findPluginManifest(targetPath) === path.join(targetPath, "package.json"));
+  const info = skill ? undefined : readPluginDirectory(targetPath);
+  if (info) {
     return {
-      name: typeof raw["name"] === "string" && raw["name"].trim() ? raw["name"].trim() : path.basename(targetPath),
-      version: typeof raw["version"] === "string" && raw["version"].trim() ? raw["version"].trim() : "0.1.0",
-      description: typeof raw["description"] === "string" ? raw["description"].trim() : "",
+      ...(forcedKind === "mcp" ? {} : { id: info.id }),
+      name: info.name,
+      version: info.version,
+      description: typeof info.raw["description"] === "string" ? info.raw["description"].trim() : "",
       category: forcedKind ?? "plugin",
     };
   }
@@ -128,38 +130,7 @@ function readManifestMeta(targetPath: string, forcedKind?: CliPluginCategory): M
       category: forcedKind ?? "skill",
     };
   }
-  throw new Error(`Directory must contain plugin.json, package.json, or SKILL.md: ${targetPath}`);
-}
-
-function findBundleEntries(rootDir: string, filterNames: readonly string[]): string[] {
-  const hasRoot =
-    fs.existsSync(path.join(rootDir, "plugin.json")) ||
-    fs.existsSync(path.join(rootDir, "package.json")) ||
-    fs.existsSync(path.join(rootDir, "SKILL.md"));
-  if (hasRoot && filterNames.length === 0) {
-    return [rootDir];
-  }
-  const found: string[] = [];
-  for (const sub of ["plugins", "skills"]) {
-    const subDir = path.join(rootDir, sub);
-    if (!fs.existsSync(subDir)) continue;
-    for (const ent of fs.readdirSync(subDir, { withFileTypes: true })) {
-      if (!ent.isDirectory()) continue;
-      if (filterNames.length > 0 && !filterNames.includes(ent.name)) continue;
-      const child = path.join(subDir, ent.name);
-      if (
-        fs.existsSync(path.join(child, "plugin.json")) ||
-        fs.existsSync(path.join(child, "package.json")) ||
-        fs.existsSync(path.join(child, "SKILL.md"))
-      ) {
-        found.push(child);
-      }
-    }
-  }
-  if (found.length === 0 && hasRoot) {
-    return [rootDir];
-  }
-  return found;
+  throw new Error(`Directory must contain zenshi-plugin.json, plugin.json, package.json, or SKILL.md: ${targetPath}`);
 }
 
 async function confirmTrust(label: string, skipConfirm: boolean): Promise<boolean> {
@@ -191,7 +162,7 @@ function installLocalEntry(
     throw new Error(`Path does not exist: ${resolved}`);
   }
   const meta = readManifestMeta(resolved, options.forcedKind);
-  const slug = toSlug(meta.name);
+  const slug = meta.id ?? toSlug(meta.name);
   const stat = fs.statSync(resolved);
 
   let finalPath = resolved;
@@ -214,7 +185,7 @@ function installLocalEntry(
   }
 
   const record: CliPluginRecord = {
-    id: `${options.devLink ? "dev" : "local"}.${meta.category}.${slug}`,
+    id: meta.id ?? `${options.devLink ? "dev" : "local"}.${meta.category}.${slug}`,
     name: meta.name,
     version: meta.version,
     category: meta.category,
@@ -224,7 +195,7 @@ function installLocalEntry(
     installedAt: new Date().toISOString(),
   };
 
-  const existing = readRegistry().filter((r) => r.id !== record.id);
+  const existing = readRegistry().filter((r) => r.id !== record.id && r.path !== record.path);
   writeRegistry([record, ...existing]);
   return record;
 }
@@ -411,9 +382,9 @@ export async function runPluginCliCommand(argv: readonly string[]): Promise<numb
       }
       if (parsed.kind === "github") {
         const { dir, repoUrl } = await cloneGitHubRepo(parsed.normalized);
-        const entries = findBundleEntries(dir, []);
+        const entries = findPluginBundleEntries(dir, []);
         if (entries.length === 0) {
-          throw new Error(`No plugin.json, package.json, or SKILL.md found in ${repoUrl}`);
+          throw new Error(`No zenshi-plugin.json, plugin.json, package.json, or SKILL.md found in ${repoUrl}`);
         }
         const installed = installLocalEntry(entries[0]!, {
           ...(forcedKind ? { forcedKind } : {}),
@@ -424,7 +395,7 @@ export async function runPluginCliCommand(argv: readonly string[]): Promise<numb
         return 0;
       }
       const extractDir = await unpackNpmPackage(parsed.normalized);
-      const installed = installLocalEntry(extractDir, {
+      const installed = installLocalEntry(findPluginBundleEntries(extractDir)[0] ?? extractDir, {
         ...(forcedKind ? { forcedKind } : {}),
         sourceLabel: "npm",
       });
@@ -455,7 +426,7 @@ export async function runPluginCliCommand(argv: readonly string[]): Promise<numb
         }
         rootDir = await unpackNpmPackage(parsed.normalized);
       }
-      const entries = findBundleEntries(path.resolve(rootDir), filters);
+      const entries = findPluginBundleEntries(path.resolve(rootDir), filters);
       if (entries.length === 0) {
         process.stderr.write(`No matching plugins or skills found in ${rootDir}.\n`);
         return 1;

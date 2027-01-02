@@ -169,7 +169,7 @@ export class ZenshiAgent {
   #model: string;
   readonly #streamFn: StreamGeneratorFn;
   readonly #basePrompt?: string;
-  readonly #staticInstructions?: string;
+  #staticInstructions?: string;
   readonly #extraTools: CoreTool[];
   readonly #deferredTools: CoreTool[];
   readonly #activatedDeferredNames = new Set<string>();
@@ -356,6 +356,31 @@ export class ZenshiAgent {
       this.#extraTools[existingIdx] = tool;
     } else {
       this.#extraTools.push(tool);
+    }
+    this.#stablePrefix = this.#computePrefix();
+  }
+
+  /** Refresh the prefix when a changed skill catalog is explicitly reloaded. */
+  replaceStaticInstructions(instructions: string): void {
+    if (instructions === (this.#staticInstructions ?? "")) return;
+    this.#staticInstructions = instructions;
+    this.#stablePrefix = this.#computePrefix();
+  }
+
+  /** Replace only registrations still owned by the previous extension snapshot. */
+  replaceExtensionTools(previous: readonly CoreTool[], next: readonly CoreTool[], deferred: readonly CoreTool[] = []): void {
+    const owned = new Set(previous);
+    const retained = this.#extraTools.filter((tool) => !owned.has(tool));
+    const retainedDeferred = this.#deferredTools.filter((tool) => !owned.has(tool));
+    const reserved = new Set(createToolRegistry(retained).keys());
+    for (const tool of retainedDeferred) reserved.add(tool.schema.name);
+    this.#extraTools.splice(0, this.#extraTools.length, ...retained,
+      ...next.filter((tool) => !reserved.has(tool.schema.name)));
+    this.#deferredTools.splice(0, this.#deferredTools.length, ...retainedDeferred,
+      ...deferred.filter((tool) => !reserved.has(tool.schema.name)));
+    const available = new Set(this.#deferredTools.map((tool) => tool.schema.name));
+    for (const name of this.#activatedDeferredNames) {
+      if (!available.has(name)) this.#activatedDeferredNames.delete(name);
     }
     this.#stablePrefix = this.#computePrefix();
   }
@@ -623,13 +648,10 @@ export class ZenshiAgent {
           ? { promptImages: options.images }
           : {}),
         stablePrefix: this.#stablePrefix,
+        getLivePrefix: () => this.#stablePrefix,
         extraTools: this.#extraTools,
-        ...(this.#deferredTools.length > 0
-          ? {
-              deferredTools: this.#deferredTools,
-              getActiveDeferredToolNames: () => this.#activatedDeferredNames,
-            }
-          : {}),
+        deferredTools: this.#deferredTools,
+        getActiveDeferredToolNames: () => this.#activatedDeferredNames,
         toolGuard: this.#toolGuard,
         ...(this.#outputBudget !== undefined ? { outputBudget: this.#outputBudget } : {}),
         ...(this.#maxTurns !== undefined ? { maxTurns: this.#maxTurns } : {}),

@@ -188,30 +188,33 @@ export function renderSkillIndex(
     return true;
   });
 
-  const includedSkills = eligible.slice(0, maxEntries);
-  const omittedCount = Math.max(0, eligible.length - includedSkills.length);
-
-  if (includedSkills.length === 0) {
-    const budget = measureCombinedPromptBudget("", coreBaseTokens, combinedLimitTokens);
-    return {
-      text: "",
-      includedSkills: [],
-      omittedCount: 0,
-      estimatedTokens: 0,
-      budget,
-    };
+  // Reserve room for the small built-in catalog, then fill in discovery order.
+  // A caller-supplied entry cap still selects the highest-priority candidates first.
+  const candidates = options.maxEntries === undefined ? eligible : eligible.slice(0, maxEntries);
+  const lines = new Map<DiscoveredSkill, string>();
+  const fits = (candidate: string) =>
+    measureCombinedPromptBudget(candidate, coreBaseTokens, combinedLimitTokens).withinBudget;
+  let reserved = "Skills:";
+  for (const builtin of [true, false]) {
+    for (const skill of candidates) {
+      if (lines.size >= maxEntries) break;
+      if ((skill.sourceLayer === "builtin") !== builtin) continue;
+      const prefix = `\n- ${skill.name}: `;
+      const desc = normalizeDescription(skill.description, options.maxDescriptionChars);
+      let line = prefix + desc;
+      if (!fits(reserved + line)) line = prefix + normalizeDescription(desc, 48);
+      if (!fits(reserved + line)) continue;
+      lines.set(skill, line);
+      reserved += line;
+    }
   }
-
-  const lines: string[] = ["Skills:"];
-  for (const skill of includedSkills) {
-    const desc = normalizeDescription(skill.description, options.maxDescriptionChars);
-    lines.push(`- ${skill.name}: ${desc}`);
+  const includedSkills = candidates.filter((skill) => lines.has(skill));
+  let text = lines.size ? "Skills:" + includedSkills.map((skill) => lines.get(skill)).join("") : "";
+  const omittedCount = eligible.length - includedSkills.length;
+  if (text && omittedCount > 0) {
+    const summary = `\n(${omittedCount} more skills available via skill search)`;
+    if (fits(text + summary)) text += summary;
   }
-  if (omittedCount > 0) {
-    lines.push(`(${omittedCount} more skills available via skill search)`);
-  }
-
-  const text = lines.join("\n");
   const budget = measureCombinedPromptBudget(text, coreBaseTokens, combinedLimitTokens);
 
   return {
@@ -493,7 +496,10 @@ export class SkillLoader {
     }
 
     const raw = fs.readFileSync(skill.filePath, "utf8");
-    const parsed = parseSkillDocument(raw, skill.filePath);
+    const parsed = parseSkillDocument(raw, {
+      sourcePath: skill.filePath,
+      allowUnknownKeys: skill.sourceLayer === "workspace-agents" || skill.sourceLayer === "global-agents",
+    });
     this.bodyCache.set(skill.filePath, {
       mtimeMs: stat.mtimeMs,
       body: parsed.body,

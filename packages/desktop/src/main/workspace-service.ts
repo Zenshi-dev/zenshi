@@ -1,11 +1,21 @@
 import { execFile, spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
-import http from "node:http";
-import https from "node:https";
+import { createLocalAwareFetch, resolveEndpointFetch } from "../../../ai/src/router/transport.js";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
+import { findPluginBundleEntries, findPluginManifest, readPluginDirectory, type PluginDirectory } from "@zenshi/plugin-host";
+import { discoverSkillsAndRules } from "../../../skills/src/discovery.js";
+import {
+  connectionOverrides,
+  mapConnectionValues,
+  normalizeProviderModels,
+  portableConnection,
+  defaultsByProvider,
+  providerGroupKey as normalizeProviderGroupKey,
+  publicConnection,
+} from "./routing-connection.js";
 import {
   DEFAULT_MARKETPLACE_REGISTRY_URL,
   fetchCuratedMarketplaceIndex,
@@ -445,10 +455,6 @@ function isRealSecretValue(raw: string | undefined): raw is string {
   return clean.length > 0 && !clean.includes("••••") && !clean.startsWith("enc:");
 }
 
-function normalizeProviderGroupKey(dialect: string, baseUrl: string): string {
-  return `${dialect}::${baseUrl.trim().replace(/\/+$/, "").toLowerCase()}`;
-}
-
 function makeStableKeyEntryId(secret: string): string {
   const hash = crypto.createHash("sha256").update(secret.trim()).digest("hex").slice(0, 10);
   return `k-${hash}`;
@@ -459,13 +465,14 @@ function extractRealKeyEntries(ep: ModelEndpointConfig): ProviderKeyEntry[] {
   const seenSecrets = new Set<string>();
   const pushSecret = (
     secret: string | undefined,
-    meta?: { id?: string; note?: string; enabled?: boolean; isPrimary?: boolean },
+    meta?: Partial<ProviderKeyEntry>,
   ): void => {
     if (!isRealSecretValue(secret)) return;
     const clean = secret.trim();
     if (seenSecrets.has(clean)) return;
     seenSecrets.add(clean);
     result.push({
+      ...(meta ? connectionOverrides(meta) : {}),
       id: meta?.id?.trim() || makeStableKeyEntryId(clean),
       key: clean,
       keyMasked: maskApiKeyValue(clean),
@@ -477,12 +484,7 @@ function extractRealKeyEntries(ep: ModelEndpointConfig): ProviderKeyEntry[] {
 
   if (Array.isArray(ep.apiKeyEntries)) {
     for (const entry of ep.apiKeyEntries) {
-      pushSecret(entry.key, {
-        id: entry.id,
-        ...(entry.note !== undefined ? { note: entry.note } : {}),
-        ...(entry.enabled !== undefined ? { enabled: entry.enabled } : {}),
-        ...(entry.isPrimary !== undefined ? { isPrimary: entry.isPrimary } : {}),
-      });
+      pushSecret(entry.key, entry);
     }
   }
   pushSecret(ep.apiKey, { isPrimary: result.every((e) => !e.isPrimary) });
@@ -512,6 +514,7 @@ function syncEndpointKeyFields(
       explicitPrimaryIdx = normalizedEntries.length;
     }
     normalizedEntries.push({
+      ...connectionOverrides(entry),
       id: entry.id?.trim() || makeStableKeyEntryId(cleanKey),
       key: cleanKey,
       keyMasked: maskApiKeyValue(cleanKey),
@@ -644,14 +647,18 @@ function consolidateRoutingDuplicates(routing: RoutingPoolConfig): {
     return ep;
   });
 
+  const endpoints = normalizeProviderModels(finalized);
   if (!changed) {
-    return { routing, changed: false };
+    return { routing: { ...routing, endpoints }, changed: false };
   }
 
   const remapId = (id: string): string => idRemap.get(id) ?? id;
   const groups = routing.groups.map((g) => ({
     ...g,
     endpointIds: Array.from(new Set(g.endpointIds.map(remapId))),
+    ...(g.memberRoles ? { memberRoles: Object.fromEntries(
+      Object.entries(g.memberRoles).map(([id, roles]) => [remapId(id), roles]),
+    ) } : {}),
     ...(g.pinnedEndpointId ? { pinnedEndpointId: remapId(g.pinnedEndpointId) } : {}),
     ...(g.orchestratorEndpointId
       ? { orchestratorEndpointId: remapId(g.orchestratorEndpointId) }
@@ -665,7 +672,7 @@ function consolidateRoutingDuplicates(routing: RoutingPoolConfig): {
   return {
     routing: {
       ...routing,
-      endpoints: finalized,
+      endpoints,
       groups,
       activeGroupId,
     },
@@ -817,7 +824,18 @@ export class WorkspaceService {
     this.accountsState = this.loadAccounts();
     this.scheduledTasks = this.loadScheduledTasks();
     this.pluginEnabledMap = readJsonSafe<Record<string, boolean>>(this.pluginsStateFile) ?? {};
-    this.customLocalPlugins = readJsonSafe<PluginCatalogItem[]>(this.customPluginsFile) ?? [];
+    this.customLocalPlugins = (readJsonSafe<PluginCatalogItem[]>(this.customPluginsFile) ?? []).map((item) => {
+      if (item.category !== "plugin" || !item.path) return item;
+      try {
+        const info = readPluginDirectory(item.path);
+        if (!info) return item;
+        const enabled = this.pluginEnabledMap[info.id] ?? this.pluginEnabledMap[item.id] ?? this.directoryEnabled(info, item.enabled);
+        this.pluginEnabledMap[info.id] = enabled;
+        return { ...item, ...this.directoryMetadata(info), enabled };
+      } catch {
+        return item;
+      }
+    });
     const cachedMarketplace = readJsonSafe<{
       readonly updatedAt?: string;
       readonly plugins?: PluginCatalogItem[];
@@ -1490,6 +1508,7 @@ export class WorkspaceService {
           const synced = syncEndpointKeyFields(ep, realEntries);
           const encEntries = synced.apiKeyEntries?.map((entry) => ({
             ...entry,
+            ...mapConnectionValues(entry, (value) => this.encryptStoredApiKey(value)),
             ...(entry.key ? { key: this.encryptStoredApiKey(entry.key) } : {}),
             ...(entry.keyMasked ? { keyMasked: entry.keyMasked } : {}),
           }));
@@ -1538,6 +1557,8 @@ export class WorkspaceService {
           const realEntries = extractRealKeyEntries(ep);
           const synced = syncEndpointKeyFields(ep, realEntries);
           const publicEntries = synced.apiKeyEntries?.map((entry) => ({
+            ...connectionOverrides(entry),
+            ...publicConnection(entry),
             id: entry.id,
             key: entry.keyMasked || maskApiKeyValue(entry.key ?? ""),
             keyMasked: entry.keyMasked || maskApiKeyValue(entry.key ?? ""),
@@ -1575,7 +1596,7 @@ export class WorkspaceService {
       const decryptedEntries: ProviderKeyEntry[] = [];
       if (Array.isArray(ep.apiKeyEntries)) {
         for (const entry of ep.apiKeyEntries) {
-          const rawKey = entry.key?.trim();
+          const rawKey = typeof entry?.key === "string" ? entry.key.trim() : undefined;
           if (!rawKey) continue;
           if (!rawKey.startsWith("enc:") && !rawKey.includes("••••")) {
             migratedPlaintext = true;
@@ -1583,10 +1604,17 @@ export class WorkspaceService {
           const dec = this.decryptStoredApiKey(rawKey);
           if (isRealSecretValue(dec)) {
             decryptedEntries.push({
-              id: entry.id || makeStableKeyEntryId(dec),
+              ...connectionOverrides({
+                ...entry,
+                ...mapConnectionValues(entry, (value) => {
+                  if (value && !value.startsWith("enc:")) migratedPlaintext = true;
+                  return this.decryptStoredApiKey(value) ?? (value === "" ? "" : undefined);
+                }),
+              }),
+              id: (typeof entry.id === "string" && entry.id.trim()) || makeStableKeyEntryId(dec),
               key: dec,
               keyMasked: maskApiKeyValue(dec),
-              ...(entry.note?.trim() ? { note: entry.note.trim() } : {}),
+              ...(typeof entry.note === "string" && entry.note.trim() ? { note: entry.note.trim() } : {}),
               enabled: entry.enabled !== false,
               ...(entry.isPrimary ? { isPrimary: true } : {}),
             });
@@ -1649,7 +1677,8 @@ export class WorkspaceService {
     const rawGroups = loaded.routing?.groups ?? defaults.routing.groups;
     const cleanedGroups = rawGroups.map((g) => ({
       ...g,
-      endpointIds: g.endpointIds.filter((id) => cleanedIds.has(id)),
+      endpointIds: g.endpointIds.filter((id) => cleanedIds.has(id) || id.startsWith("auto/") ||
+        rawGroups.some((child) => child.id === id || `group/${child.id}` === id)),
     }));
     const consolidated = consolidateRoutingDuplicates({
       ...defaults.routing,
@@ -2020,6 +2049,7 @@ export class WorkspaceService {
     const existingById = new Map(this.settings.routing.endpoints.map((ep) => [ep.id, ep]));
     const prevEntriesByProvider = new Map<string, ProviderKeyEntry[]>();
     const prevLabelByProvider = new Map<string, string>();
+    const templates = defaultsByProvider(this.settings.routing.endpoints);
     for (const prevEp of this.settings.routing.endpoints) {
       const pKey = normalizeProviderGroupKey(prevEp.dialect, prevEp.baseUrl);
       const list = prevEntriesByProvider.get(pKey) ?? [];
@@ -2052,7 +2082,8 @@ export class WorkspaceService {
         const clean = rawStr;
         const existingMatch = candidates.find((c) => c.key === clean);
         return {
-          id: entryId || existingMatch?.id || makeStableKeyEntryId(clean),
+          ...(existingMatch ? connectionOverrides(existingMatch) : {}),
+          id: existingMatch?.id || entryId || makeStableKeyEntryId(clean),
           key: clean,
           keyMasked: maskApiKeyValue(clean),
           ...(existingMatch?.note ? { note: existingMatch.note } : {}),
@@ -2065,9 +2096,9 @@ export class WorkspaceService {
         if (byId) return byId;
       }
       if (rawStr && rawStr.includes("••••")) {
-        const byMask = candidates.find((c) => maskApiKeyValue(c.key!) === rawStr);
-        if (byMask) return byMask;
-        if (candidates[idx]) return candidates[idx];
+        const matches = candidates.filter((c) => maskApiKeyValue(c.key!) === rawStr);
+        if (matches.length === 1) return matches[0];
+        if (!entryId && matches.includes(candidates[idx]!)) return candidates[idx];
       }
       return undefined;
     };
@@ -2075,6 +2106,7 @@ export class WorkspaceService {
     const mergedEndpoints = routing.endpoints.map((ep) => {
       const prev = existingById.get(ep.id);
       const pKey = normalizeProviderGroupKey(ep.dialect, ep.baseUrl);
+      const template = !prev ? templates.get(pKey) : undefined;
       const prevEpEntries = prev ? extractRealKeyEntries(prev) : [];
       const providerEntries = prevEntriesByProvider.get(pKey) ?? [];
       const candidates = [...prevEpEntries];
@@ -2090,21 +2122,24 @@ export class WorkspaceService {
       if (Array.isArray(ep.apiKeyEntries)) {
         resolvedEntries = [];
         ep.apiKeyEntries.forEach((incoming, idx) => {
-          const match = resolveMaskedSecret(incoming.key ?? incoming.keyMasked, incoming.id, idx, candidates);
+          if (!incoming || typeof incoming !== "object") return;
+          const id = typeof incoming.id === "string" ? incoming.id.trim() : undefined;
+          const match = resolveMaskedSecret(incoming.key ?? incoming.keyMasked, id, idx, candidates);
           if (!match || !isRealSecretValue(match.key)) return;
           resolvedEntries.push({
-            id: incoming.id?.trim() || match.id,
+            ...connectionOverrides(prev ? incoming : { ...match, ...incoming }, match),
+            id: match.id,
             key: match.key.trim(),
             keyMasked: maskApiKeyValue(match.key.trim()),
-            ...(incoming.note !== undefined
+            ...(typeof incoming.note === "string"
               ? incoming.note.trim()
                 ? { note: incoming.note.trim() }
                 : {}
               : match.note
                 ? { note: match.note }
                 : {}),
-            enabled: incoming.enabled !== undefined ? incoming.enabled : match.enabled !== false,
-            ...(incoming.isPrimary ? { isPrimary: true } : {}),
+            enabled: typeof incoming.enabled === "boolean" ? incoming.enabled : match.enabled !== false,
+            ...(incoming.isPrimary === true ? { isPrimary: true } : {}),
           });
         });
       } else if (Array.isArray(ep.apiKeys)) {
@@ -2122,6 +2157,7 @@ export class WorkspaceService {
         const existingMatch = candidates.find((e) => e.key === clean);
         resolvedEntries = [
           {
+            ...(existingMatch ? connectionOverrides(existingMatch) : {}),
             id: existingMatch?.id || makeStableKeyEntryId(clean),
             key: clean,
             keyMasked: maskApiKeyValue(clean),
@@ -2142,6 +2178,7 @@ export class WorkspaceService {
 
       return syncEndpointKeyFields(
         {
+          ...template,
           ...ep,
           ...(providerLabel ? { providerLabel } : {}),
         },
@@ -2158,6 +2195,15 @@ export class WorkspaceService {
     readonly keyId?: string;
     readonly all?: boolean;
   }): string[] {
+    return this.getEndpointKeyEntriesForCopy(params).map((entry) => entry.key!);
+  }
+
+  getEndpointKeyEntriesForCopy(params: {
+    readonly dialect: ProtocolDialect;
+    readonly baseUrl: string;
+    readonly keyId?: string;
+    readonly all?: boolean;
+  }): ProviderKeyEntry[] {
     const targetGroup = normalizeProviderGroupKey(params.dialect, params.baseUrl);
     const seen = new Set<string>();
     const entries: ProviderKeyEntry[] = [];
@@ -2171,12 +2217,9 @@ export class WorkspaceService {
     }
     if (params.keyId) {
       const matched = entries.find((e) => e.id === params.keyId);
-      return matched?.key ? [matched.key] : [];
+      return matched ? [matched] : [];
     }
-    if (params.all) {
-      return entries.map((e) => e.key!).filter(Boolean);
-    }
-    return entries[0]?.key ? [entries[0].key] : [];
+    return params.all ? entries : entries.slice(0, 1);
   }
 
   updateRoutingConfig(routing: RoutingPoolConfig): RoutingPoolConfig {
@@ -2534,16 +2577,16 @@ export class WorkspaceService {
       };
     }
 
-    const storedMatch = this.settings.routing.endpoints.find(
-      (ep) =>
-        ep.dialect === params.dialect &&
-        ep.baseUrl.trim().replace(/\/+$/, "").toLowerCase() === cleanBase.toLowerCase() &&
-        extractRealKeyEntries(ep).some((e) => e.enabled !== false && isRealSecretValue(e.key)),
+    const providerModels = this.settings.routing.endpoints.filter(
+      (ep) => ep.dialect === params.dialect &&
+        ep.baseUrl.trim().replace(/\/+$/, "").toLowerCase() === cleanBase.toLowerCase() && ep.hasApiKey,
     );
-    const storedKey = storedMatch
-      ? extractRealKeyEntries(storedMatch).find((e) => e.enabled !== false && isRealSecretValue(e.key))
-          ?.key
-      : undefined;
+    const storedMatch = providerModels.find((ep) => ep.model === params.model) ?? providerModels[0];
+    const active = storedMatch ? extractRealKeyEntries(storedMatch).filter((e) => e.enabled !== false) : [];
+    const selected = isRealSecretValue(params.apiKey)
+      ? active.find((entry) => entry.key === params.apiKey!.trim())
+      : active.find((entry) => entry.isPrimary) ?? active[0];
+    const storedKey = selected?.key;
     const key =
       params.apiKey && params.apiKey.trim() && !params.apiKey.includes("••••")
         ? params.apiKey.trim()
@@ -2598,6 +2641,13 @@ export class WorkspaceService {
       if (key) headers["Authorization"] = `Bearer ${key}`;
     }
 
+    for (const [name, value] of Object.entries(selected?.headers ?? {})) {
+      for (const other of Object.keys(headers)) {
+        if (name.toLowerCase() === other.toLowerCase()) delete headers[other];
+      }
+      headers[name] = value;
+    }
+
     const isLoopbackProbe =
       cleanBase.includes("127.0.0.1") ||
       cleanBase.includes("localhost") ||
@@ -2608,7 +2658,8 @@ export class WorkspaceService {
     const cachedModelsDev = this.getCachedModelsDevLimits();
 
     try {
-      const probeRes = await probeEndpointHttpGet(probeUrl, headers, 5500);
+      const proxyUrl = selected?.proxyUrl ?? params.proxyUrl ?? storedMatch?.proxyUrl;
+      const probeRes = await probeEndpointHttpGet(probeUrl, headers, 5500, proxyUrl);
       const latencyMs = Date.now() - startedAt;
       const bodyText = probeRes.bodyText;
       let discoveredModels: string[] | undefined;
@@ -2823,9 +2874,12 @@ export class WorkspaceService {
   }
 
   getDisabledPluginIds(): readonly string[] {
-    return this.listPlugins()
-      .filter((p) => !p.enabled)
-      .map((p) => p.id);
+    const disabled = new Set(this.listPlugins().filter((p) => !p.enabled).map((p) => p.id));
+    for (const [id, enabled] of Object.entries(this.pluginEnabledMap)) {
+      // The current catalog covers one project. Other projects can still have live sessions.
+      if (!enabled) disabled.add(id);
+    }
+    return [...disabled];
   }
 
   async listContextCandidatesAsync(
@@ -3518,7 +3572,13 @@ export class WorkspaceService {
       members.push({
         name: rawName,
         role: typeof m["role"] === "string" ? m["role"] : "agent",
-        model: typeof m["model"] === "string" ? m["model"] : "default",
+        model: m["modelSource"] === "main" ? "inherit" : typeof m["model"] === "string" ? m["model"] : "default",
+        ...(m["modelSource"] === "main" || m["modelSource"] === "fixed" || m["modelSource"] === "default"
+          ? { modelSource: m["modelSource"] }
+          : rawName === "coordinator" ? { modelSource: "default" as const } : {}),
+        ...(m["reasoningEffort"] === "none" || m["reasoningEffort"] === "low" || m["reasoningEffort"] === "medium" ||
+            m["reasoningEffort"] === "high" || m["reasoningEffort"] === "xhigh" || m["reasoningEffort"] === "max"
+          ? { reasoningEffort: m["reasoningEffort"] } : {}),
         state: effectiveState,
         workspaceMode,
         ...(branchVal ? { branch: branchVal } : {}),
@@ -3819,7 +3879,7 @@ export class WorkspaceService {
   // Plugins, Skills, Agents & MCP Catalog
   // -------------------------------------------------------------------------
 
-  listPlugins(): readonly PluginCatalogItem[] {
+  listPlugins(cwd?: string): readonly PluginCatalogItem[] {
     const isRegistryInstalled = (id: string) =>
       Object.prototype.hasOwnProperty.call(this.pluginEnabledMap, id);
 
@@ -4123,7 +4183,12 @@ export class WorkspaceService {
       remoteById.set(remoteItem.id, remoteItem);
     }
 
+    const discoveredOnDisk = this.discoverDiskExtensions(cwd);
     const hydratedBuiltins = builtins.map((b) => {
+      if (b.category === "skill" && b.source === "builtin") {
+        const skill = discoveredOnDisk.find((item) => item.id === b.id);
+        if (skill) return { ...skill, ...b };
+      }
       const remote = remoteById.get(b.id);
       if (!remote || b.source !== "registry") return b;
       return {
@@ -4135,9 +4200,10 @@ export class WorkspaceService {
       };
     });
 
-    const discoveredOnDisk = this.discoverDiskExtensions();
-    const seenIds = new Set<string>(hydratedBuiltins.map((b) => b.id));
-    const merged: PluginCatalogItem[] = [...hydratedBuiltins];
+    const localIds = new Set([...this.customLocalPlugins, ...discoveredOnDisk]
+      .filter((item) => item.category === "plugin").map((item) => item.id));
+    const merged = hydratedBuiltins.filter((item) => item.source !== "registry" || !localIds.has(item.id));
+    const seenIds = new Set(merged.map((item) => item.id));
     const installedRepos = new Set<string>();
     for (const lp of this.customLocalPlugins) {
       if (lp.repository) installedRepos.add(lp.repository.toLowerCase().replace(/\/+$/, ""));
@@ -4152,7 +4218,7 @@ export class WorkspaceService {
           `https://github.com/${remoteItem.installSpec.spec.replace(/^github:/i, "").toLowerCase()}`,
         );
       }
-      if (!seenIds.has(remoteItem.id)) {
+      if (!seenIds.has(remoteItem.id) && !localIds.has(remoteItem.id)) {
         seenIds.add(remoteItem.id);
         merged.push({
           ...remoteItem,
@@ -4165,7 +4231,7 @@ export class WorkspaceService {
     for (const topicItem of this.discoveredTopicPlugins) {
       const repoKey = (topicItem.repository ?? "").toLowerCase().replace(/\/+$/, "");
       if (repoKey && curatedRepos.has(repoKey)) continue;
-      if (!seenIds.has(topicItem.id)) {
+      if (!seenIds.has(topicItem.id) && !localIds.has(topicItem.id)) {
         seenIds.add(topicItem.id);
         const alreadyInstalled = Boolean(repoKey && installedRepos.has(repoKey));
         merged.push({
@@ -4295,43 +4361,63 @@ export class WorkspaceService {
     }
   }
 
-  private discoverDiskExtensions(): PluginCatalogItem[] {
+  private directoryEnabled(info: PluginDirectory, fallback = true): boolean {
+    if (Object.hasOwn(this.pluginEnabledMap, info.id)) return this.pluginEnabledMap[info.id]!;
+    const previous = info.legacyIds.map((key) => this.pluginEnabledMap[key]);
+    return previous.includes(false) ? false : previous.includes(true) || fallback;
+  }
+
+  private directoryMetadata(info: PluginDirectory) {
+    const { id, name, version, raw, manifest } = info;
+    const author = manifest?.publisher || (typeof raw["author"] === "string" ? raw["author"].trim() : "");
+    const capabilities = manifest?.capabilities
+      ? [...(manifest.capabilities.required ?? []), ...(manifest.capabilities.optional ?? [])]
+      : Array.isArray(raw["capabilities"]) ? raw["capabilities"].filter((c): c is string => typeof c === "string") : [];
+    return {
+      id, name, version,
+      ...(author ? { author } : {}),
+      ...(typeof raw["description"] === "string" && raw["description"].trim() ? { description: raw["description"].trim() } : {}),
+      ...(typeof raw["repository"] === "string" ? { repository: raw["repository"] } : {}),
+      ...(capabilities.length ? { capabilities } : {}),
+    };
+  }
+
+  private discoverDiskExtensions(cwd?: string): PluginCatalogItem[] {
     const out: PluginCatalogItem[] = [];
-    const activeRoot = this.projects[0]?.path ?? process.cwd();
+    const activeRoot = cwd && cwd !== "." ? cwd : this.projects[0]?.path ?? process.cwd();
     const home = os.homedir();
 
-    // 1. Custom workspace & user SKILL.md entries (including agent-created skills via skill_manage)
-    const skillRoots = [
-      { dir: path.join(activeRoot, ".zenshi", "skills"), tag: "workspace" },
-      { dir: path.join(home, ".zenshi", "skills"), tag: "user" },
-    ];
-    for (const sr of skillRoots) {
-      if (!fs.existsSync(sr.dir)) continue;
-      try {
-        for (const ent of fs.readdirSync(sr.dir, { withFileTypes: true })) {
-          if (!ent.isDirectory()) continue;
-          const md = path.join(sr.dir, ent.name, "SKILL.md");
-          if (!fs.existsSync(md)) continue;
-          const raw = fs.readFileSync(md, "utf8");
-          const descMatch = /^description:\s*(.+)$/m.exec(raw);
-          out.push({
-            id: `local.skill.${sr.tag}.${ent.name}`,
-            name: ent.name,
-            version: "0.1.0",
-            description: descMatch?.[1]?.trim() ?? `Custom ${sr.tag} procedural skill`,
-            category: "skill",
-            author: "local",
-            installed: true,
-            enabled: true,
-            verifiedSignature: false,
-            source: "local",
-            path: md,
-          });
-        }
-      } catch {
-        // Ignore unreadable directory
-      }
-    }
+    discoverSkillsAndRules({
+      cwd: activeRoot,
+      homeDir: home,
+      onSkillCandidate: (skill, id, sourcePath) => {
+        const layer = skill.sourceLayer;
+        const builtin = layer === "builtin";
+        const external = layer === "workspace-agents" || layer === "global-agents" ||
+          layer === "workspace-declared" || layer === "global-declared";
+        const linked = path.relative(sourcePath, skill.filePath) !== "";
+        const direct = path.basename(skill.dirPath) === "skills" && path.basename(path.dirname(skill.dirPath)) === ".zenshi";
+        out.push({
+          id,
+          name: skill.name,
+          version: "0.1.0",
+          description: skill.description,
+          ...(builtin && skill.name === "zenshi-development"
+            ? { descriptionZh: "Zenshi 插件开发指南、示例、测试与分发。" }
+            : {}),
+          category: "skill",
+          author: builtin ? "Zenshi" : "local",
+          installed: true,
+          enabled: this.pluginEnabledMap[id] ?? true,
+          verifiedSignature: builtin,
+          source: builtin ? "builtin" : "local",
+          path: skill.filePath,
+          skillReadOnly: builtin || external || linked || direct,
+          skillSlash: skill.slashCommand ?? null,
+          ...(external ? { skillOrigin: layer } : {}),
+        });
+      },
+    });
 
     // 2. Local .ts / .mjs plugins & extensions
     const pluginRoots = [
@@ -4359,23 +4445,23 @@ export class WorkspaceService {
               source: "local",
               path: full,
             });
-          } else if (ent.isDirectory()) {
-            const pkgFile = path.join(full, "package.json");
-            if (fs.existsSync(pkgFile)) {
-              const pkg = readJsonSafe<Record<string, unknown>>(pkgFile) ?? {};
+          } else if (ent.isDirectory() && !ent.name.startsWith(".")) {
+            try {
+              const info = readPluginDirectory(full);
+              if (!info) continue;
               out.push({
-                id: `local.pkg.${String(pkg["name"] ?? ent.name)}`,
-                name: String(pkg["name"] ?? ent.name),
-                version: String(pkg["version"] ?? "0.1.0"),
-                description: String(pkg["description"] ?? `Local plugin directory (${ent.name})`),
+                description: `Local plugin directory (${ent.name})`,
+                author: "local",
+                ...this.directoryMetadata(info),
                 category: "plugin",
-                author: String(pkg["author"] ?? "local"),
                 installed: true,
-                enabled: true,
+                enabled: this.directoryEnabled(info),
                 verifiedSignature: false,
                 source: "local",
                 path: full,
               });
+            } catch {
+              // Invalid entries do not hide other plugins in the same directory.
             }
           }
         }
@@ -4627,7 +4713,16 @@ export class WorkspaceService {
     }
   }
 
-  togglePlugin(id: string, enabled: boolean): PluginCatalogItem {
+  togglePlugin(id: string, enabled: boolean, cwd?: string): PluginCatalogItem {
+    const item = this.listPlugins(cwd).find((plugin) => plugin.id === id);
+    if (!item) throw new Error(`Unknown plugin "${id}".`);
+    if (item.category === "plugin" && item.path) {
+      const directory = fs.statSync(item.path, { throwIfNoEntry: false })?.isDirectory()
+        ? readPluginDirectory(item.path) : undefined;
+      if (directory?.id === id) {
+        for (const alias of directory.legacyIds) delete this.pluginEnabledMap[alias];
+      }
+    }
     this.pluginEnabledMap[id] = enabled;
     writeJsonAtomic(this.pluginsStateFile, this.pluginEnabledMap);
     this.customLocalPlugins = this.customLocalPlugins.map((p) =>
@@ -4635,20 +4730,20 @@ export class WorkspaceService {
     );
     writeJsonAtomic(this.customPluginsFile, this.customLocalPlugins);
     this.syncManagedExtensions();
-    const found = this.listPlugins().find((p) => p.id === id);
+    const found = this.listPlugins(cwd).find((p) => p.id === id);
     if (!found) {
       throw new Error(`Unknown plugin "${id}".`);
     }
     return found;
   }
 
-  uninstallPlugin(id: string): PluginCatalogItem | null {
-    const existing = this.listPlugins().find((p) => p.id === id);
+  uninstallPlugin(id: string, cwd?: string): PluginCatalogItem | null {
+    const existing = this.listPlugins(cwd).find((p) => p.id === id);
     if (!existing) {
       throw new Error(`Unknown plugin "${id}".`);
     }
-    if (existing.source === "builtin") {
-      return this.togglePlugin(id, false);
+    if (existing.source === "builtin" || existing.skillReadOnly) {
+      return this.togglePlugin(id, false, cwd);
     }
     delete this.pluginEnabledMap[id];
     writeJsonAtomic(this.pluginsStateFile, this.pluginEnabledMap);
@@ -4666,9 +4761,12 @@ export class WorkspaceService {
       const skillDir = existing.path.endsWith("SKILL.md")
         ? path.dirname(existing.path)
         : existing.path;
-      const inManagedSkills = skillDir.startsWith(path.join(this.extensionsDir, "skills"));
-      const inWorkspaceSkills = skillDir.includes(`${path.sep}.zenshi${path.sep}skills${path.sep}`);
-      if ((inManagedSkills || inWorkspaceSkills) && fs.existsSync(skillDir)) {
+      const inManagedSkills = path.dirname(skillDir) === path.join(this.extensionsDir, "skills");
+      const inWorkspaceSkills = path.basename(path.dirname(skillDir)) === "skills" &&
+        path.basename(path.dirname(path.dirname(skillDir))) === ".zenshi" &&
+        !skillDir.split(path.sep).includes(".agents");
+      if ((inManagedSkills || inWorkspaceSkills) && fs.existsSync(skillDir) &&
+          !path.relative(skillDir, fs.realpathSync(skillDir))) {
         try {
           fs.rmSync(skillDir, { recursive: true, force: true });
         } catch {
@@ -4676,10 +4774,18 @@ export class WorkspaceService {
         }
       }
     }
+    if (existing.category === "plugin" && existing.path && this.customLocalPlugins.some((p) => p.id === id)) {
+      if (existing.developmentLink) {
+        const dirs = this.settings.pluginsRegistry.localPluginDirs.filter((dir) => dir !== existing.path);
+        this.updateSettings({ pluginsRegistry: { ...this.settings.pluginsRegistry, localPluginDirs: dirs } });
+      } else if (path.dirname(path.resolve(existing.path)) === path.join(this.extensionsDir, "plugins")) {
+        fs.rmSync(existing.path, { recursive: true, force: true });
+      }
+    }
     this.customLocalPlugins = this.customLocalPlugins.filter((p) => p.id !== id);
     writeJsonAtomic(this.customPluginsFile, this.customLocalPlugins);
     this.syncManagedExtensions();
-    return this.listPlugins().find((p) => p.id === id) ?? null;
+    return this.listPlugins(cwd).find((p) => p.id === id) ?? null;
   }
 
   private resolveLocalPluginIcon(
@@ -4703,14 +4809,12 @@ export class WorkspaceService {
     }
     const stat = fs.statSync(resolved);
 
-    const inferredKind: "plugin" | "skill" | "mcp" =
-      kind ??
-      (resolved.toLowerCase().endsWith("skill.md") ||
-      (stat.isDirectory() && fs.existsSync(path.join(resolved, "SKILL.md")))
+    const manifestPath = stat.isDirectory() ? findPluginManifest(resolved) : undefined;
+    const inferredKind = kind ?? (manifestPath && path.basename(manifestPath) !== "package.json"
+      ? "plugin"
+      : resolved.toLowerCase().endsWith("skill.md") || (stat.isDirectory() && fs.existsSync(path.join(resolved, "SKILL.md")))
         ? "skill"
-        : resolved.toLowerCase().endsWith(".json")
-          ? "mcp"
-          : "plugin");
+        : resolved.toLowerCase().endsWith(".json") ? "mcp" : "plugin");
 
     if (inferredKind === "skill") {
       const skillFile = stat.isFile() ? resolved : path.join(resolved, "SKILL.md");
@@ -4804,70 +4908,47 @@ export class WorkspaceService {
       return item;
     }
 
-    // Plugin file (.js/.mjs/.ts) or plugin directory (with package.json or plugin.json)
-    let pluginName = path.basename(resolved, path.extname(resolved)) || "local-plugin";
-    let pluginVersion = "0.1.0";
-    let pluginDesc = resolved;
-    let pluginAuthor = "local";
-    let pluginIconUrl: string | undefined;
-    let pluginIconEmoji: string | undefined;
-
-    if (stat.isDirectory()) {
-      const manifestPath = fs.existsSync(path.join(resolved, "plugin.json"))
-        ? path.join(resolved, "plugin.json")
-        : fs.existsSync(path.join(resolved, "package.json"))
-          ? path.join(resolved, "package.json")
-          : null;
-      if (!manifestPath) {
-        throw new Error(`Plugin directory must contain plugin.json or package.json: ${resolved}`);
-      }
-      const manifest = readJsonSafe<Record<string, unknown>>(manifestPath) ?? {};
-      if (typeof manifest["name"] === "string" && manifest["name"].trim()) {
-        pluginName = manifest["name"].trim();
-      }
-      if (typeof manifest["version"] === "string" && manifest["version"].trim()) {
-        pluginVersion = manifest["version"].trim();
-      }
-      if (typeof manifest["description"] === "string" && manifest["description"].trim()) {
-        pluginDesc = manifest["description"].trim();
-      }
-      if (typeof manifest["author"] === "string" && manifest["author"].trim()) {
-        pluginAuthor = manifest["author"].trim();
-      }
-      const resolvedIcon = this.resolveLocalPluginIcon(resolved, manifest);
-      pluginIconUrl = resolvedIcon.iconUrl;
-      pluginIconEmoji = resolvedIcon.iconEmoji;
-    } else if (!/\.(?:js|mjs|cjs|ts)$/i.test(resolved)) {
+    const info = stat.isDirectory() ? readPluginDirectory(resolved) : undefined;
+    if (stat.isDirectory() && !info) {
+      throw new Error(`Plugin directory must contain zenshi-plugin.json, plugin.json or package.json: ${resolved}`);
+    }
+    if (stat.isFile() && !/\.(?:js|mjs|cjs|mts|ts)$/i.test(resolved)) {
       throw new Error(`Unsupported plugin file extension: ${resolved}`);
     }
-
-    const slug = pluginName.toLowerCase().replace(/[^a-z0-9._-]/g, "-");
-    const destTarget = stat.isDirectory()
-      ? path.join(this.extensionsDir, "plugins", slug)
-      : path.join(this.extensionsDir, "plugins", path.basename(resolved));
+    const name = path.basename(resolved, path.extname(resolved)) || "local-plugin";
+    const metadata = info ? this.directoryMetadata(info) : {
+      id: `local.${name.toLowerCase().replace(/[^a-z0-9._-]/g, "-")}`, name, version: "0.1.0",
+    };
+    const { id } = metadata;
+    const existing = this.customLocalPlugins.find((p) => p.id === id);
+    const root = path.join(this.extensionsDir, "plugins");
+    const destTarget = !existing?.developmentLink && existing?.path && path.dirname(existing.path) === root
+      ? existing.path
+      : path.join(root, info ? id : path.basename(resolved));
     if (path.resolve(resolved) !== path.resolve(destTarget)) {
-      fs.mkdirSync(path.dirname(destTarget), { recursive: true });
+      fs.mkdirSync(root, { recursive: true });
       fs.cpSync(resolved, destTarget, { recursive: true, force: true });
     }
-
-    const id = `local.${slug}`;
+    if (existing?.developmentLink && existing.path) {
+      const registry = this.settings.pluginsRegistry;
+      this.updateSettings({ pluginsRegistry: {
+        ...registry, localPluginDirs: registry.localPluginDirs.filter((dir) => dir !== existing.path),
+      } });
+    }
     const item: PluginCatalogItem = {
-      id,
-      name: pluginName,
-      version: pluginVersion,
-      description: pluginDesc,
+      description: resolved,
+      author: "local",
+      ...metadata,
+      ...(info ? this.resolveLocalPluginIcon(resolved, info.raw) : {}),
       category: "plugin",
-      author: pluginAuthor,
-      ...(pluginIconUrl ? { iconUrl: pluginIconUrl } : {}),
-      ...(pluginIconEmoji ? { iconEmoji: pluginIconEmoji } : {}),
       installed: true,
-      enabled: true,
+      enabled: info ? this.directoryEnabled(info) : true,
       verifiedSignature: false,
       source: "local",
       path: destTarget,
     };
     this.customLocalPlugins = [item, ...this.customLocalPlugins.filter((p) => p.id !== id)];
-    this.pluginEnabledMap[id] = true;
+    this.pluginEnabledMap[id] = item.enabled;
     writeJsonAtomic(this.customPluginsFile, this.customLocalPlugins);
     writeJsonAtomic(this.pluginsStateFile, this.pluginEnabledMap);
     return item;
@@ -4929,73 +5010,50 @@ export class WorkspaceService {
       }
       const stat = fs.statSync(resolved);
       const baseDir = stat.isDirectory() ? resolved : path.dirname(resolved);
-      let name = path.basename(baseDir) || "dev-extension";
-      let version = "0.1.0-dev";
-      let description = `Live development link (${resolved})`;
-      let author = "dev-local";
-      let repository: string | undefined;
-      let capabilities: string[] | undefined;
-
-      const manifestPath = fs.existsSync(path.join(baseDir, "plugin.json"))
-        ? path.join(baseDir, "plugin.json")
-        : fs.existsSync(path.join(baseDir, "package.json"))
-          ? path.join(baseDir, "package.json")
-          : null;
-      if (manifestPath) {
-        const manifest = readJsonSafe<Record<string, unknown>>(manifestPath) ?? {};
-        if (typeof manifest["name"] === "string" && manifest["name"].trim()) {
-          name = manifest["name"].trim();
-        }
-        if (typeof manifest["version"] === "string" && manifest["version"].trim()) {
-          version = manifest["version"].trim();
-        }
-        if (typeof manifest["description"] === "string" && manifest["description"].trim()) {
-          description = manifest["description"].trim();
-        }
-        if (typeof manifest["author"] === "string" && manifest["author"].trim()) {
-          author = manifest["author"].trim();
-        }
-        if (typeof manifest["repository"] === "string") {
-          repository = manifest["repository"];
-        }
-        if (Array.isArray(manifest["capabilities"])) {
-          capabilities = manifest["capabilities"].filter((c): c is string => typeof c === "string");
-        }
-      }
-
-      const inferredKind: "plugin" | "skill" | "mcp" =
-        input.kind ??
-        (fs.existsSync(path.join(baseDir, "SKILL.md")) || resolved.toLowerCase().endsWith("skill.md")
+      const manifestPath = findPluginManifest(baseDir);
+      const inferredKind = input.kind ?? (stat.isDirectory() && manifestPath && path.basename(manifestPath) !== "package.json"
+        ? "plugin"
+        : fs.existsSync(path.join(baseDir, "SKILL.md")) || resolved.toLowerCase().endsWith("skill.md")
           ? "skill"
-          : resolved.toLowerCase().endsWith(".json") && !manifestPath
-            ? "mcp"
-            : "plugin");
-
+          : resolved.toLowerCase().endsWith(".json") && !manifestPath ? "mcp" : "plugin");
+      const info = inferredKind === "plugin" ? readPluginDirectory(baseDir) : undefined;
+      if (inferredKind === "plugin" && stat.isDirectory() && !info) {
+        throw new Error(`Plugin directory must contain zenshi-plugin.json, plugin.json or package.json: ${baseDir}`);
+      }
+      const name = path.basename(baseDir) || "dev-extension";
       const slug = name.toLowerCase().replace(/[^a-z0-9._-]/g, "-") || "dev-extension";
-      const id = `dev.${inferredKind}.${slug}`;
+      const id = info?.id ?? `dev.${inferredKind}.${slug}`;
       const item: PluginCatalogItem = {
         id,
         name,
-        version,
-        description,
+        version: "0.1.0-dev",
+        description: `Live development link (${resolved})`,
         category: inferredKind,
-        author,
-        ...(repository ? { repository } : {}),
-        ...(capabilities ? { capabilities } : {}),
+        author: "dev-local",
+        ...(info ? this.directoryMetadata(info) : {}),
+        ...(info ? this.resolveLocalPluginIcon(baseDir, info.raw) : {}),
         developmentLink: true,
         installed: true,
-        enabled: true,
+        enabled: info ? this.directoryEnabled(info) : true,
         verifiedSignature: false,
         source: "local",
-        path: inferredKind === "skill" ? path.join(baseDir, "SKILL.md") : resolved,
+        path: inferredKind === "skill" ? path.join(baseDir, "SKILL.md") : info ? baseDir : resolved,
       };
 
+      const previous = this.customLocalPlugins.find((p) => p.id === id);
+      if (info && previous?.path && previous.path !== baseDir && !previous.developmentLink &&
+          path.dirname(previous.path) === path.join(this.extensionsDir, "plugins") && fs.existsSync(previous.path)) {
+        // Keep the previous copy outside discovery so unlinking cannot reactivate it.
+        const backup = path.join(this.extensionsDir, "replaced-plugins");
+        fs.mkdirSync(backup, { recursive: true });
+        fs.renameSync(previous.path, path.join(backup, `${id}-${crypto.randomUUID()}`));
+      }
       this.customLocalPlugins = [item, ...this.customLocalPlugins.filter((p) => p.id !== id)];
-      this.pluginEnabledMap[id] = true;
+      this.pluginEnabledMap[id] = item.enabled;
       writeJsonAtomic(this.customPluginsFile, this.customLocalPlugins);
       writeJsonAtomic(this.pluginsStateFile, this.pluginEnabledMap);
       if (inferredKind === "plugin") {
-        const curDirs = this.settings.pluginsRegistry.localPluginDirs;
+        const curDirs = this.settings.pluginsRegistry.localPluginDirs.filter((dir) => !previous?.developmentLink || dir !== previous.path);
         if (!curDirs.includes(baseDir)) {
           this.updateSettings({
             pluginsRegistry: {
@@ -5031,34 +5089,7 @@ export class WorkspaceService {
         timeout: 45_000,
       });
 
-      // Resolve monorepo/multi-plugin repositories cleanly if root has no manifest
-      let targetDir = destDir;
-      const hasRootManifest =
-        fs.existsSync(path.join(destDir, "plugin.json")) ||
-        fs.existsSync(path.join(destDir, "package.json")) ||
-        fs.existsSync(path.join(destDir, "SKILL.md"));
-      if (!hasRootManifest) {
-        const candidates: string[] = [];
-        for (const sub of ["plugins", "skills"]) {
-          const subDir = path.join(destDir, sub);
-          if (!fs.existsSync(subDir)) continue;
-          for (const ent of fs.readdirSync(subDir, { withFileTypes: true })) {
-            if (!ent.isDirectory()) continue;
-            const child = path.join(subDir, ent.name);
-            if (
-              fs.existsSync(path.join(child, "plugin.json")) ||
-              fs.existsSync(path.join(child, "package.json")) ||
-              fs.existsSync(path.join(child, "SKILL.md"))
-            ) {
-              candidates.push(child);
-            }
-          }
-        }
-        if (candidates[0]) {
-          targetDir = candidates[0];
-        }
-      }
-
+      const targetDir = findPluginBundleEntries(destDir)[0] ?? destDir;
       const installed = this.installLocalPlugin(targetDir, input.kind);
       const enriched: PluginCatalogItem = {
         ...installed,
@@ -5108,7 +5139,7 @@ export class WorkspaceService {
         ["-xzf", path.join(tmpPackDir, tgzName), "-C", extractDir, "--strip-components=1"],
         { timeout: 30_000 },
       );
-      const installed = this.installLocalPlugin(extractDir, input.kind);
+      const installed = this.installLocalPlugin(findPluginBundleEntries(extractDir)[0] ?? extractDir, input.kind);
       const enriched: PluginCatalogItem = {
         ...installed,
         packageName: cleanSpec,
@@ -5686,6 +5717,7 @@ export class WorkspaceService {
 
     const pushCandidate = (cand: {
       readonly source: string;
+      readonly connection?: Partial<ModelEndpointConfig>;
       readonly label: string;
       readonly dialect: ProtocolDialect;
       readonly baseUrl: string;
@@ -5698,13 +5730,22 @@ export class WorkspaceService {
       existingKeys.add(dedupeKey);
       if (!sources.includes(cand.source)) sources.push(cand.source);
       const id = `ep-imp-${crypto.createHash("sha256").update(dedupeKey).digest("hex").slice(0, 8)}`;
+      const existing = this.getEndpointKeyEntriesForCopy({ dialect: cand.dialect, baseUrl: cand.baseUrl, all: true });
+      const imported = cand.connection?.apiKeyEntries ?? [];
+      // Re-importing a known key must preserve its enabled state and the provider's primary.
+      const pool = [...existing, ...imported.filter((entry) => !existing.some((e) => e.key === entry.key?.trim()))];
+      const key = cand.apiKey?.trim();
+      if (isRealSecretValue(key) && !pool.some((entry) => entry.key === key)) {
+        pool.push({ id: makeStableKeyEntryId(key), key, enabled: true });
+      }
       added.push({
+        ...cand.connection,
         id,
         label: cand.label,
         dialect: cand.dialect,
         baseUrl: cand.baseUrl.replace(/\/+$/, ""),
         model: cand.model,
-        ...(cand.apiKey ? { apiKey: cand.apiKey, apiKeyMasked: maskApiKeyValue(cand.apiKey), hasApiKey: true } : {}),
+        ...(pool.length ? { apiKeyEntries: pool } : {}),
         tier: "flagship",
         billing: /127\.0\.0\.1|localhost/i.test(cand.baseUrl) ? "local" : "payg",
         priority: this.settings.routing.endpoints.length + added.length + 1,
@@ -5737,6 +5778,7 @@ export class WorkspaceService {
           for (const mId of modelKeys) {
             pushCandidate({
               source: "zenshi-portable",
+              connection: portableConnection(opts, modelsObj?.[mId]),
               label: `${provName} · ${mId}`,
               dialect: "openai-chat",
               baseUrl,
@@ -5788,7 +5830,7 @@ export class WorkspaceService {
       };
     }
 
-    const nextRouting = this.updateRoutingConfig({
+    this.updateRoutingConfig({
       ...this.settings.routing,
       endpoints: [...this.settings.routing.endpoints, ...added],
       groups: this.settings.routing.groups.map((g, idx) =>
@@ -5803,12 +5845,12 @@ export class WorkspaceService {
       importedCount: added.length,
       sources,
       message: `已导入 ${added.length} 个模型节点（来源：${sources.join(", ")}）`,
-      routing: nextRouting,
+      routing: this.getPublicSettings().routing,
     };
   }
 
   readExtensionSource(pluginId: string, cwd?: string): ExtensionSourceSnapshot {
-    const found = this.listPlugins().find((p) => p.id === pluginId);
+    const found = this.listPlugins(cwd).find((p) => p.id === pluginId);
     if (!found) {
       throw new Error(`Unknown extension "${pluginId}".`);
     }
@@ -5862,9 +5904,8 @@ export class WorkspaceService {
       const st = fs.statSync(found.path);
       const targetFile = st.isDirectory()
         ? [
+            ...(found.category === "plugin" ? [findPluginManifest(found.path) ?? ""] : []),
             path.join(found.path, "SKILL.md"),
-            path.join(found.path, "plugin.json"),
-            path.join(found.path, "package.json"),
             path.join(found.path, "index.ts"),
             path.join(found.path, "index.mjs"),
           ].find((f) => fs.existsSync(f))
@@ -5875,7 +5916,7 @@ export class WorkspaceService {
           pluginId,
           kind: found.category === "skill" ? "skill" : found.category === "mcp" ? "mcp" : "plugin",
           path: targetFile,
-          editable: found.source === "local" && found.category === "skill",
+          editable: found.source === "local" && found.category === "skill" && !found.skillReadOnly,
           sourceText: text,
         };
       }
@@ -5895,7 +5936,7 @@ export class WorkspaceService {
           pluginId,
           kind: "skill",
           path: candidateSkill,
-          editable: found.source === "local",
+          editable: found.source === "local" && !found.skillReadOnly,
           sourceText: fs.readFileSync(candidateSkill, "utf8").slice(0, 65_536),
         };
       }
@@ -5934,7 +5975,7 @@ export class WorkspaceService {
       throw new Error("Skill name is required.");
     }
     const slug = cleanName.toLowerCase().replace(/[^a-z0-9._-]/g, "-").replace(/^-+|-+$/g, "");
-    if (!slug) {
+    if (!slug || slug === "." || slug === "..") {
       throw new Error("Skill name must contain alphanumeric characters.");
     }
     const cleanDesc = input.description.trim() || `Procedural skill (${cleanName})`;
@@ -5946,8 +5987,12 @@ export class WorkspaceService {
     const destDir = isWorkspace
       ? path.join(activeRoot, ".zenshi", "skills", slug)
       : path.join(this.extensionsDir, "skills", slug);
-    fs.mkdirSync(destDir, { recursive: true });
     const skillMdPath = path.join(destDir, "SKILL.md");
+    if ([path.dirname(path.dirname(destDir)), path.dirname(destDir), destDir, skillMdPath].some((entry) =>
+      fs.lstatSync(entry, { throwIfNoEntry: false })?.isSymbolicLink())) {
+      throw new Error("Linked skills are read-only.");
+    }
+    fs.mkdirSync(destDir, { recursive: true });
 
     const trimmedBody = input.body.trim();
     const fullDoc = trimmedBody.startsWith("---\n") || trimmedBody.startsWith("---\r\n")
@@ -6755,89 +6800,14 @@ export function estimateNextCronTimestamp(cronExpr: string, afterMs = Date.now()
   return afterMs + 3_600_000;
 }
 
-const directProbeHttpAgent = new http.Agent({ keepAlive: true });
-const directProbeHttpsAgent = new https.Agent({ keepAlive: true });
-
-function isLocalOrVirtualProbeHost(rawHostname: string): boolean {
-  const host = rawHostname.trim().toLowerCase().replace(/^\[|\]$/g, "");
-  if (
-    host === "localhost" ||
-    host.endsWith(".localhost") ||
-    host.endsWith(".local") ||
-    host === "::1" ||
-    host === "0:0:0:0:0:0:0:1"
-  ) {
-    return true;
-  }
-  if (host.includes(":") && (host.startsWith("fe8") || host.startsWith("fc") || host.startsWith("fd"))) {
-    return true;
-  }
-  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
-  if (!m) return false;
-  const a = Number(m[1]);
-  const b = Number(m[2]);
-  const c = Number(m[3]);
-  const d = Number(m[4]);
-  if (a > 255 || b > 255 || c > 255 || d > 255) return false;
-  if (a === 0 || a === 127 || a === 10) return true;
-  if (a === 172 && b >= 16 && b <= 31) return true;
-  if (a === 192 && b === 168) return true;
-  if (a === 169 && b === 254) return true;
-  if (a === 198 && (b === 18 || b === 19)) return true;
-  if (a === 100 && b >= 64 && b <= 127) return true;
-  return false;
-}
-
 async function probeEndpointHttpGet(
   urlStr: string,
   headers: Record<string, string>,
   timeoutMs: number,
+  proxyUrl?: string,
 ): Promise<{ readonly status: number; readonly bodyText: string }> {
-  const parsedUrl = new URL(urlStr);
-  const envHasProxy = Boolean(
-    process.env["HTTP_PROXY"] ||
-      process.env["HTTPS_PROXY"] ||
-      process.env["ALL_PROXY"] ||
-      process.env["http_proxy"] ||
-      process.env["https_proxy"] ||
-      process.env["all_proxy"],
-  );
-  const isMockedFetch = typeof globalThis.fetch === "function" && "mock" in globalThis.fetch;
-
-  if (!isMockedFetch && envHasProxy && isLocalOrVirtualProbeHost(parsedUrl.hostname)) {
-    return new Promise((resolve, reject) => {
-      const isHttps = parsedUrl.protocol === "https:";
-      const mod = isHttps ? https : http;
-      const req = mod.request(
-        {
-          protocol: parsedUrl.protocol,
-          hostname: parsedUrl.hostname.replace(/^\[|\]$/g, ""),
-          port: parsedUrl.port ? Number(parsedUrl.port) : isHttps ? 443 : 80,
-          path: `${parsedUrl.pathname}${parsedUrl.search}`,
-          method: "GET",
-          headers,
-          agent: isHttps ? directProbeHttpsAgent : directProbeHttpAgent,
-        },
-        (res) => {
-          const chunks: Buffer[] = [];
-          res.on("data", (chunk: Buffer) => chunks.push(chunk));
-          res.on("end", () => {
-            resolve({
-              status: res.statusCode ?? 0,
-              bodyText: Buffer.concat(chunks).toString("utf8"),
-            });
-          });
-        },
-      );
-      req.setTimeout(timeoutMs, () => {
-        req.destroy(new Error(`Connection timed out after ${timeoutMs}ms`));
-      });
-      req.on("error", reject);
-      req.end();
-    });
-  }
-
-  const res = await fetch(urlStr, {
+  const probeFetch = resolveEndpointFetch({ proxyUrl }, createLocalAwareFetch());
+  const res = await probeFetch(urlStr, {
     method: "GET",
     headers,
     signal: AbortSignal.timeout(timeoutMs),

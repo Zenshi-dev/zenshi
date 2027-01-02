@@ -66,6 +66,7 @@ import {
   TerminalSessionInfo,
   VoiceTranscriptionResult,
 } from "../../../shared/contracts.js";
+import { goalBusyMessage, goalCommandKind } from "../../../shared/goal-command.js";
 import { useI18n } from "../../lib/i18n.js";
 import { formatEndpointWithProvider } from "../../lib/model-grouping.js";
 import type { PeerTarget } from "../../lib/peer-messages.js";
@@ -73,11 +74,10 @@ import { ModelBrandIcon } from "../common/ModelBrandIcon.js";
 import { PeriodicModelConsole, type ModelPickerViewMode } from "./PeriodicModelConsole.js";
 import {
   describeRouteSwitch,
-  formatCompactionDoneLabel,
-  getCompactionBlockReason,
+  getCompactionGuard,
   QuotaVialPopover,
 } from "./QuotaVialPopover.js";
-export { formatCompactionDoneLabel, getCompactionBlockReason };
+export { getCompactionGuard };
 import { VoiceBarsGlyph, VoiceMicGlyph } from "./VoiceGlyphs.js";
 import { VoiceStage } from "./VoiceStage.js";
 import { ComposerMascotRig } from "../mascot/ComposerMascotRig.js";
@@ -916,72 +916,6 @@ export function encodeMonoWavBase64(
     : Buffer.from(bytes).toString("base64");
 }
 
-export function CompactionStatusStrip({
-  status,
-  onDismiss,
-}: {
-  readonly status?: SessionCompactionStatus | null | undefined;
-  readonly onDismiss?: (() => void) | undefined;
-}) {
-  const { locale } = useI18n();
-  const isZh = locale.startsWith("zh");
-  if (!status || status.phase === "idle") return null;
-
-  if (status.phase === "running") {
-    const label = isZh ? "正在压缩上下文…" : "Compacting session…";
-    return (
-      <div
-        role="status"
-        data-testid="compaction-status-strip"
-        data-phase="running"
-        className="mb-2 flex items-center gap-2 rounded-md border border-zenshi-border bg-[var(--zenshi-fill-subtle)] px-3 py-1.5 text-xs text-zenshi-fg-secondary"
-      >
-        <span className="zenshi-shimmer-text truncate font-medium">
-          <span className="shimmer-text-mask">
-            <span className="shimmer-text-track">{label}</span>
-          </span>
-        </span>
-      </div>
-    );
-  }
-
-  const isError = status.phase === "error";
-  const text =
-    status.phase === "done"
-      ? formatCompactionDoneLabel(status, isZh)
-      : status.phase === "skipped"
-        ? isZh
-          ? "无需压缩，当前上下文尚未达到压缩阈值"
-          : "No compaction needed — context is below the threshold"
-        : status.error || (isZh ? "上下文压缩失败" : "Context compaction failed");
-
-  return (
-    <div
-      role="status"
-      data-testid="compaction-status-strip"
-      data-phase={status.phase}
-      className={`mb-2 flex items-center justify-between gap-2 rounded-md px-3 py-1.5 text-xs ${
-        isError
-          ? "border border-zenshi-danger/30 bg-[var(--zenshi-danger-soft)] text-zenshi-danger"
-          : "border border-zenshi-border bg-[var(--zenshi-fill-subtle)] text-zenshi-fg-secondary"
-      }`}
-    >
-      <span className="min-w-0 truncate">{text}</span>
-      {onDismiss ? (
-        <button
-          type="button"
-          data-testid="compaction-status-dismiss"
-          onClick={onDismiss}
-          aria-label={isZh ? "关闭压缩状态提示" : "Dismiss compaction status"}
-          className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-md text-zenshi-muted outline-none transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none"
-        >
-          <X className="h-3 w-3" aria-hidden="true" />
-        </button>
-      ) : null}
-    </div>
-  );
-}
-
 // ---------------------------------------------------------------------------
 // Composer Component
 // ---------------------------------------------------------------------------
@@ -1047,7 +981,6 @@ export interface ComposerProps {
   readonly onInspectContext?: () => Promise<ContextBreakdownSnapshot | null>;
   readonly onCompactSession?: () => void;
   readonly compactionStatus?: SessionCompactionStatus | null;
-  readonly onDismissCompactionStatus?: () => void;
   readonly onPickFiles?: () => Promise<readonly ConversationAttachment[]>;
   readonly onPickFolderAttachment?: () => Promise<ConversationAttachment | null>;
   readonly onOpenBrowser?: () => void;
@@ -1344,7 +1277,6 @@ export function Composer({
   onInspectContext,
   onCompactSession,
   compactionStatus = null,
-  onDismissCompactionStatus,
   onPickFiles,
   onPickFolderAttachment,
   onOpenBrowser,
@@ -2338,15 +2270,19 @@ export function Composer({
       return;
     }
     const firstWord = draftText.trim().split(/\s+/)[0]?.toLowerCase() ?? "";
+    if (isStreaming && goalCommandKind(draftText) === "prompt") {
+      onNotice?.(goalBusyMessage(locale.startsWith("zh")));
+      return;
+    }
     if (firstWord === "/compact") {
-      const compactBlockReason = getCompactionBlockReason({
+      const guard = getCompactionGuard({
         isStreaming,
         hasPendingApproval,
         compactionPhase: compactionStatus?.phase,
         isZh: locale.startsWith("zh"),
       });
-      if (compactBlockReason) {
-        onNotice?.(compactBlockReason);
+      if (guard.blocked) {
+        if (guard.hint) onNotice?.(guard.hint);
         return;
       }
     }
@@ -3266,11 +3202,6 @@ export function Composer({
                   document.body,
                 )
               : null}
-
-            <CompactionStatusStrip
-              status={compactionStatus}
-              {...(onDismissCompactionStatus ? { onDismiss: onDismissCompactionStatus } : {})}
-            />
 
             {voiceErrorBanner ? (
               <div

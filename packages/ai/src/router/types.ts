@@ -90,11 +90,37 @@ export interface RoutingConditionRule {
   readonly timeWindowUtc?: string;
 }
 
+/** Active account. Use the same opaque id across the provider's models. */
+export interface ApiKeyEntry {
+  readonly id: string;
+  readonly key: string;
+  readonly headers?: Readonly<Record<string, string>>;
+  readonly proxyUrl?: string;
+  readonly maxConcurrency?: number;
+  readonly requestsPerMinute?: number;
+  readonly minIntervalMs?: number;
+}
+
+/** Safe to forward to the renderer. Never include credentials, headers or upstream bodies. */
+export interface ApiKeyActivity {
+  readonly endpointId: string;
+  /** Portion of account-wide inflight attributed to this model. */
+  readonly endpointInflight?: number;
+  readonly keyId: string;
+  readonly inflight: number;
+  readonly status: "active" | "idle" | "cooldown" | "error";
+  readonly cooldownUntil: number;
+  readonly lastErrorCode?: number | string;
+  readonly timestamp: number;
+}
+
 export interface ModelEndpoint {
   /** Unique identifier for this endpoint/credential node (e.g. "acct-a-sonnet", "local-ollama"). */
   readonly id: string;
   /** Optional human-friendly label for UI/telemetry displays. */
   readonly label?: string;
+  /** User-defined provider name, independent of the endpoint label. */
+  readonly providerLabel?: string;
   readonly dialect: ProtocolDialect;
   readonly baseUrl: string;
   /** Canonical model identifier used for capability inference and `auto/<model>` matching. */
@@ -104,6 +130,8 @@ export interface ModelEndpoint {
   readonly apiKey?: string;
   /** Optional multi-key rotation pool with independent per-key cooldown tracking. */
   readonly apiKeys?: readonly string[];
+  /** Ordered enabled accounts. Key limits apply in addition to model-wide limits. */
+  readonly apiKeyEntries?: readonly ApiKeyEntry[];
   /** Key selection policy when `apiKeys` contains multiple keys. Default: `"round-robin"`. */
   readonly keySelectionMode?: "round-robin" | "sticky-primary";
   /** Explicit upstream auth header policy (`auto` infers from key prefix/billing). */
@@ -150,6 +178,9 @@ export interface ModelEndpoint {
 }
 
 export interface RoutingGroup {
+  /** Missing lists allow all roles. Empty lists allow none. */
+  readonly allowedRoles?: readonly import("../ir.js").RoutingRole[];
+  readonly memberRoles?: Readonly<Record<string, readonly import("../ir.js").RoutingRole[]>>;
   /** Group identifier referenced by `GenerationRequest.model` (e.g. "group/coding"). */
   readonly id: string;
   readonly strategy: RoutingStrategy;
@@ -203,6 +234,8 @@ export interface EndpointHealthSnapshot {
 }
 
 export interface PersistedKeyHealthState {
+  /** Prefer stable account identity when the active key order has changed. */
+  readonly keyId?: string;
   readonly cooldownUntil: number;
   readonly quotaExhaustedUntil?: number;
   readonly errorStreak?: number;

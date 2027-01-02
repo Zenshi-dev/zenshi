@@ -6,6 +6,8 @@ export type MemberState = "working" | "waiting" | "stopped" | "killed";
 
 export type WorkspaceMode = "inherit" | "share" | "branch";
 
+export type SwarmModelSource = "main" | "default" | "fixed";
+
 export type SwarmReasoningEffort = "none" | "low" | "medium" | "high" | "xhigh" | "max";
 
 const VALID_REASONING_EFFORTS: ReadonlySet<string> = new Set([
@@ -29,6 +31,7 @@ export interface SwarmMemberRecord {
   readonly workspacePath: string;
   readonly branchName?: string;
   readonly model?: string;
+  readonly modelSource?: SwarmModelSource;
   readonly reasoningEffort?: SwarmReasoningEffort;
   readonly group?: string;
   readonly brief?: string;
@@ -70,6 +73,7 @@ export interface UpsertMemberInput {
   readonly workspacePath: string;
   readonly branchName?: string;
   readonly model?: string;
+  readonly modelSource?: SwarmModelSource;
   readonly reasoningEffort?: SwarmReasoningEffort;
   readonly group?: string;
   readonly brief?: string;
@@ -83,6 +87,7 @@ export interface UpsertMemberInput {
 
 export interface UpdateMemberStateOptions {
   readonly waitSince?: number | null;
+  readonly brief?: string;
   readonly model?: string;
   readonly reasoningEffort?: SwarmReasoningEffort;
   readonly workspacePath?: string;
@@ -153,7 +158,10 @@ function parseMemberRecord(raw: unknown): SwarmMemberRecord | undefined {
     workspaceMode: raw.workspaceMode,
     workspacePath: raw.workspacePath,
     ...(typeof raw.branchName === "string" ? { branchName: raw.branchName } : {}),
-    ...(typeof raw.model === "string" ? { model: raw.model } : {}),
+    ...(typeof raw.model === "string" && raw.modelSource !== "main" ? { model: raw.model } : {}),
+    ...(raw.modelSource === "main" || raw.modelSource === "default" || raw.modelSource === "fixed"
+      ? { modelSource: raw.modelSource }
+      : {}),
     ...(isSwarmReasoningEffort(raw.reasoningEffort)
       ? { reasoningEffort: raw.reasoningEffort }
       : {}),
@@ -375,6 +383,9 @@ export class MemberRosterStore {
           : existing?.model !== undefined
             ? { model: existing.model }
             : {}),
+        ...(input.modelSource ? { modelSource: input.modelSource }
+          : input.model !== undefined ? { modelSource: "fixed" as const }
+          : existing?.modelSource ? { modelSource: existing.modelSource } : {}),
         ...(input.reasoningEffort !== undefined
           ? { reasoningEffort: input.reasoningEffort }
           : existing?.reasoningEffort !== undefined
@@ -429,6 +440,41 @@ export class MemberRosterStore {
     });
   }
 
+  /** Validate and persist the whole edit against one roster revision, without changing worker state. */
+  public async updateModels(
+    updates: readonly {
+      readonly name: string;
+      readonly model?: string | null;
+      readonly reasoningEffort?: SwarmReasoningEffort | null;
+    }[],
+    validate: (member: SwarmMemberRecord) => void,
+  ): Promise<readonly SwarmMemberRecord[]> {
+    return withPathQueue(this.filePath, async () => {
+      const current = (await this.readUnlocked()) ?? createEmptyRoster();
+      const members = { ...current.members };
+      const updatedAt = new Date().toISOString();
+      const updated = updates.map((entry) => {
+        const member = Object.hasOwn(members, entry.name) ? members[entry.name] : undefined;
+        if (!member) throw new Error(`Unknown swarm member "${entry.name}".`);
+        validate(member);
+        const { model, reasoningEffort, ...rest } = member;
+        const nextModel = entry.model === undefined ? model : entry.model?.trim();
+        const effort = entry.reasoningEffort === undefined ? reasoningEffort : entry.reasoningEffort;
+        const next: SwarmMemberRecord = {
+          ...rest,
+          ...(entry.model !== undefined ? { modelSource: nextModel ? "fixed" : "main" } : {}),
+          ...(nextModel ? { model: nextModel } : {}),
+          ...(effort ? { reasoningEffort: effort } : {}),
+          updatedAt,
+        };
+        members[entry.name] = next;
+        return next;
+      });
+      await this.writeUnlocked({ ...current, members, updatedAt });
+      return updated;
+    });
+  }
+
   public async updateState(
     name: string,
     state: MemberState,
@@ -457,7 +503,8 @@ export class MemberRosterStore {
       const updated: SwarmMemberRecord = {
         ...existing,
         state,
-        ...(extra.model !== undefined ? { model: extra.model } : {}),
+        ...(extra.brief !== undefined ? { brief: extra.brief } : {}),
+        ...(extra.model !== undefined ? { model: extra.model, modelSource: "fixed" } : {}),
         ...(extra.reasoningEffort !== undefined ? { reasoningEffort: extra.reasoningEffort } : {}),
         ...(extra.workspacePath !== undefined ? { workspacePath: extra.workspacePath } : {}),
         ...(extra.branchName !== undefined ? { branchName: extra.branchName } : {}),

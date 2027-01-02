@@ -771,6 +771,7 @@ const messages: Readonly<Record<string, string>> = Object.freeze({
   "settings.models.inheritMain": "跟隨預設主對話模型",
   "settings.models.fallbackTitle": "故障轉移優先級鏈",
   "settings.models.fallbackDesc": "當上游回傳 429 或 5xx 時，系統按此順序毫秒級無縫切換。",
+  "settings.models.reorder": "拖曳調整 {name} 的順序 · Alt+↑/↓",
   "settings.models.moveUp": "上移",
   "settings.models.moveDown": "下移",
   "settings.models.presetCatalogTitle": "快速連接服務商",

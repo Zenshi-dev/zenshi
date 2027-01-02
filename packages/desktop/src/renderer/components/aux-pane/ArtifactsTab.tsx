@@ -150,6 +150,7 @@ const OFFLINE_SANDBOX_UTILITY_CSS = [
   ".gap-1{gap:4px}.gap-2{gap:8px}.gap-3{gap:12px}.gap-4{gap:16px}",
   ".p-2{padding:8px}.p-3{padding:12px}.p-4{padding:16px}.px-2{padding-left:8px;padding-right:8px}.px-3{padding-left:12px;padding-right:12px}.py-1{padding-top:4px;padding-bottom:4px}.py-2{padding-top:8px;padding-bottom:8px}",
   ".m-0{margin:0}.mt-2{margin-top:8px}.mt-3{margin-top:12px}.mb-2{margin-bottom:8px}.w-full{width:100%}.min-w-0{min-width:0}",
+  ".rounded,.rounded-md,.rounded-lg,button{corner-shape:superellipse(1.5)}",
   ".rounded{border-radius:var(--zenshi-radius-sm,4px)}.rounded-md{border-radius:var(--zenshi-radius-md,6px)}.rounded-lg{border-radius:var(--zenshi-radius-lg,8px)}",
   ".border{border:1px solid var(--zenshi-border,rgba(128,128,128,0.22))}.border-b{border-bottom:1px solid var(--zenshi-border,rgba(128,128,128,0.22))}",
   ".bg-card{background:var(--zenshi-card,transparent)}.bg-surface{background:var(--zenshi-surface,transparent)}.bg-transparent{background:transparent}",

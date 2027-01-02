@@ -22,8 +22,10 @@ import type {
   ZenshiWindowControls,
   PluginCatalogItem,
   ProjectWorkspace,
+  ProviderKeyEntry,
   QueuedTurnItem,
   ResolvedTheme,
+  RouteKeyActivity,
   RouteTraceRecord,
   RoutingPoolConfig,
   ScheduledTaskItem,
@@ -388,6 +390,22 @@ function createBrowserPreviewBridge(): ZenshiDesktopBridge {
       source: "builtin",
     },
     {
+      id: "zenshi.skill.zenshi-development",
+      name: "zenshi-development",
+      version: "0.1.0",
+      description: "Zenshi plugin SDK, examples, testing and distribution.",
+      descriptionZh: "Zenshi 插件开发指南、示例、测试与分发。",
+      category: "skill",
+      shelf: "developer-tools",
+      author: "Zenshi",
+      installed: true,
+      enabled: true,
+      verifiedSignature: true,
+      source: "builtin",
+      skillReadOnly: true,
+      skillSlash: null,
+    },
+    {
       id: "zenshi.skill.grill-me",
       name: "grill-me",
       version: "0.1.0",
@@ -571,7 +589,7 @@ function createBrowserPreviewBridge(): ZenshiDesktopBridge {
     },
   ];
 
-  const swarmSnapshot: SwarmOverviewSnapshot = {
+  let swarmSnapshot: SwarmOverviewSnapshot = {
     active: true,
     goal: "Deliver Zenshi Desktop Workbench (M3.1 - M3.4)",
     updatedAt: now - 5_000,
@@ -1908,6 +1926,7 @@ function createBrowserPreviewBridge(): ZenshiDesktopBridge {
             const p = params as DesktopRpcMap["router.copyKeys"]["params"];
             const norm = (u: string) => u.trim().replace(/\/+$/, "").toLowerCase();
             const keys = new Set<string>();
+            const entries = new Map<string, ProviderKeyEntry>();
             for (const ep of settings.routing.endpoints) {
               if (ep.dialect !== p.dialect || norm(ep.baseUrl) !== norm(p.baseUrl)) continue;
               if (Array.isArray(ep.apiKeyEntries)) {
@@ -1915,10 +1934,21 @@ function createBrowserPreviewBridge(): ZenshiDesktopBridge {
                   if (p.keyId && entry.id !== p.keyId) continue;
                   const val = entry.keyMasked || entry.key;
                   if (val) keys.add(val);
+                  if (entry.key && !entry.key.includes("••••")) entries.set(entry.id, entry);
                 }
               } else if (ep.apiKeyMasked || ep.apiKey) {
                 keys.add(ep.apiKeyMasked || ep.apiKey!);
+                if (ep.apiKey && !ep.apiKey.includes("••••")) {
+                  entries.set(ep.id, { id: ep.id, key: ep.apiKey });
+                }
               }
+            }
+            if (p.format === "json") {
+              if (!entries.size || typeof navigator === "undefined" || !navigator.clipboard) {
+                return { ok: false, count: 0 };
+              }
+              await navigator.clipboard.writeText(JSON.stringify({ apiKeyEntries: [...entries.values()] }));
+              return { ok: true, count: entries.size };
             }
             const list = Array.from(keys);
             if (list.length > 0 && typeof navigator !== "undefined" && navigator.clipboard) {
@@ -2135,6 +2165,27 @@ function createBrowserPreviewBridge(): ZenshiDesktopBridge {
             emit({ type: "settings:updated", payload: settings });
             return settings;
           }
+          case "swarm.updateMemberModels": {
+            const { updates } = params as DesktopRpcMap["swarm.updateMemberModels"]["params"];
+            swarmSnapshot = {
+              ...swarmSnapshot,
+              updatedAt: Date.now(),
+              members: swarmSnapshot.members.map((member) => {
+                const update = updates.find((entry) => entry.name === member.name);
+                if (!update) return member;
+                const { reasoningEffort, ...rest } = member;
+                const effort = update.reasoningEffort === undefined ? reasoningEffort : update.reasoningEffort;
+                return {
+                  ...rest,
+                  ...(update.model === undefined ? {} : update.model === null
+                    ? { model: "inherit", modelSource: "main" as const }
+                    : { model: update.model, modelSource: "fixed" as const }),
+                  ...(effort ? { reasoningEffort: effort } : {}),
+                };
+              }),
+            };
+            return swarmSnapshot;
+          }
           case "swarm.getOverview":
             return swarmSnapshot;
           case "tasks.list":
@@ -2253,7 +2304,7 @@ function createBrowserPreviewBridge(): ZenshiDesktopBridge {
             const p = params as DesktopRpcMap["plugins.uninstall"]["params"];
             const existing = plugins.find((pl) => pl.id === p.id);
             if (!existing) throw new Error(`Unknown plugin "${p.id}".`);
-            if (existing.source === "local") {
+            if (existing.source === "local" && !existing.skillReadOnly) {
               plugins = plugins.filter((pl) => pl.id !== p.id);
               return null;
             }
@@ -2261,7 +2312,7 @@ function createBrowserPreviewBridge(): ZenshiDesktopBridge {
             plugins = plugins.map((pl) => {
               if (pl.id !== p.id) return pl;
               out =
-                pl.source === "builtin"
+                pl.source === "builtin" || pl.skillReadOnly
                   ? { ...pl, enabled: false }
                   : { ...pl, installed: false, enabled: false };
               return out;
@@ -2290,6 +2341,7 @@ function createBrowserPreviewBridge(): ZenshiDesktopBridge {
             const providers = settings.routing.endpoints.map((ep) => ({
               id: ep.id,
               name: ep.label?.trim() || ep.id,
+              ...(ep.providerLabel?.trim() ? { providerLabel: ep.providerLabel.trim() } : {}),
               model: ep.model,
               protocol: ep.dialect,
               ...(ep.baseUrl ? { baseUrl: ep.baseUrl } : {}),
@@ -2353,7 +2405,7 @@ function createBrowserPreviewBridge(): ZenshiDesktopBridge {
             return {
               pluginId: p.id,
               kind: hit?.category === "skill" ? "skill" : hit?.category === "mcp" ? "mcp" : "plugin",
-              editable: hit?.source === "local" && hit.category === "skill",
+              editable: hit?.source === "local" && hit.category === "skill" && !hit.skillReadOnly,
               sourceText: `# ${hit?.name ?? p.id}\n${hit?.description ?? ""}\n`,
             };
           }
@@ -2589,6 +2641,10 @@ export class ZenshiDesktopClient {
     DesktopEventType,
     Set<(payload: unknown) => void>
   >();
+  // Provider-scoped IDs are shared by models. Keep the latest aggregate even
+  // while both routing views are closed, without persisting activity to disk.
+  private readonly keyActivity = new Map<string, RouteKeyActivity>();
+  private readonly activeKeyModels = new Map<string, Map<string, number>>();
   private readonly anyListeners = new Set<DesktopAnyEventListener>();
   private readonly unsubscribeBridge: () => void;
 
@@ -2605,6 +2661,32 @@ export class ZenshiDesktopClient {
     }
 
     this.unsubscribeBridge = this.bridge.onEvent((event) => {
+      if (event.type === "route:key-activity") {
+        const activity = event.payload;
+        const previous = this.keyActivity.get(activity.keyId);
+        if (previous && previous.timestamp > activity.timestamp) return;
+        this.keyActivity.set(activity.keyId, activity);
+        if (!activity.inflight || activity.endpointInflight === undefined) {
+          this.activeKeyModels.delete(activity.keyId);
+        } else {
+          const counts = this.activeKeyModels.get(activity.keyId) ?? new Map<string, number>();
+          if (activity.endpointInflight) counts.set(activity.endpointId, activity.endpointInflight);
+          else counts.delete(activity.endpointId);
+          this.activeKeyModels.set(activity.keyId, counts);
+        }
+      } else if (event.type === "sidecar:status" && event.payload.state !== "ready") {
+        this.keyActivity.clear();
+        this.activeKeyModels.clear();
+      } else if (event.type === "settings:updated" && this.keyActivity.size) {
+        const configured = new Set(event.payload.routing.endpoints.flatMap((endpoint) =>
+          endpoint.apiKeyEntries?.map((entry) => entry.id) ?? []));
+        for (const key of this.keyActivity.keys()) {
+          if (!configured.has(key)) {
+            this.keyActivity.delete(key);
+            this.activeKeyModels.delete(key);
+          }
+        }
+      }
       const bucket = this.typedListeners.get(event.type);
       if (bucket) {
         for (const fn of [...bucket]) {
@@ -2650,6 +2732,15 @@ export class ZenshiDesktopClient {
     return () => {
       bucket?.delete(wrapped);
     };
+  }
+
+  getRouteKeyActivity(keyId: string, endpointId?: string): RouteKeyActivity | undefined {
+    const latest = this.keyActivity.get(keyId);
+    if (!latest || !endpointId) return latest;
+    const count = latest.endpointInflight === undefined
+      ? (latest.endpointId === endpointId ? latest.inflight : 0)
+      : (this.activeKeyModels.get(keyId)?.get(endpointId) ?? 0);
+    return { ...latest, endpointId, endpointInflight: count };
   }
 
   onAny(listener: DesktopAnyEventListener): () => void {
@@ -2704,6 +2795,8 @@ export class ZenshiDesktopClient {
   dispose(): void {
     this.unsubscribeBridge();
     this.typedListeners.clear();
+    this.keyActivity.clear();
+    this.activeKeyModels.clear();
     this.anyListeners.clear();
   }
 }

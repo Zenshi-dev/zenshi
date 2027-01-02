@@ -4,8 +4,10 @@ import type {
   ModelEndpointConfig,
   RoutingGroupConfig,
   RoutingPoolConfig,
+  RoutingRole,
   RoutingStrategy,
 } from "../../../shared/contracts.js";
+import { eligibleGroups } from "../../lib/delegation.js";
 import { useI18n } from "../../lib/i18n.js";
 
 export interface RoutingGroupsCardProps {
@@ -25,6 +27,8 @@ const DEFAULT_NEW_STRATEGIES: readonly { readonly id: RoutingStrategy; readonly 
   { id: "free-cheap", zh: "免费低价", en: "Free-Cheap" },
   { id: "manual", zh: "手动固定", en: "Manual Pin" },
 ];
+
+const roles: readonly RoutingRole[] = ["main", "subagent", "coordinator", "worker"];
 
 export function RoutingGroupsCard({
   routing,
@@ -103,6 +107,38 @@ export function RoutingGroupsCard({
       return rest;
     });
     await onCommitRouting({ ...routing, groups: nextGroups });
+  };
+
+  const mainGroups = eligibleGroups(routing.groups, endpoints, "main");
+  const roleLabels = isZh
+    ? { main: "主对话", subagent: "子代理", coordinator: "协调者", worker: "工作成员" }
+    : { main: "Main", subagent: "Subagent", coordinator: "Coordinator", worker: "Worker" };
+  const roleControls = (group: RoutingGroupConfig, member?: string) => {
+    const allowed = (member ? group.memberRoles?.[member] : group.allowedRoles) ?? roles;
+    return (
+      <div className="flex flex-wrap items-center gap-2 text-[11px] text-zenshi-fg-secondary">
+        {roles.map((role) => (
+          <label key={role} className="inline-flex items-center gap-1">
+            <input
+              type="checkbox"
+              checked={allowed.includes(role)}
+              aria-label={`${member ?? group.label} · ${roleLabels[role]}`}
+              onChange={(event) => {
+                const next = event.target.checked ? [...allowed, role] : allowed.filter((r) => r !== role);
+                const groups = routing.groups.map((item) => item.id !== group.id ? item : member
+                  ? { ...item, memberRoles: { ...item.memberRoles, [member]: next } }
+                  : { ...item, allowedRoles: next });
+                const choices = eligibleGroups(groups, endpoints, "main");
+                const activeGroupId = routing.activeGroupId === group.id && !choices.some((g) => g.id === group.id)
+                  ? choices[0]?.id ?? routing.activeGroupId : routing.activeGroupId;
+                void onCommitRouting({ ...routing, groups, activeGroupId });
+              }}
+            />
+            {roleLabels[role]}
+          </label>
+        ))}
+      </div>
+    );
   };
 
   const coolingEndpoints = endpoints.filter((e) => e.health === "cooldown");
@@ -188,6 +224,7 @@ export function RoutingGroupsCard({
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <button
                   type="button"
+                  disabled={!mainGroups.some((g) => g.id === grp.id)}
                   onClick={() => void onCommitRouting({ ...routing, activeGroupId: grp.id })}
                   className="flex min-w-0 items-center gap-2 text-left"
                 >
@@ -228,6 +265,10 @@ export function RoutingGroupsCard({
 
               {isEditing ? (
                 <div className="mt-2.5 space-y-2 border-t border-zenshi-border pt-2.5">
+                  <div className="flex flex-wrap items-center gap-3">
+                    <span>{isZh ? "路由组可用角色" : "Group roles"}</span>
+                    {roleControls(grp)}
+                  </div>
                   {grp.strategy === "orchestrator" && endpoints.length > 0 ? (
                     <div
                       data-testid="orchestrator-pair-controls"
@@ -302,6 +343,12 @@ export function RoutingGroupsCard({
                       </div>
                     </div>
                   ) : null}
+                  {endpoints.filter((ep) => grp.endpointIds.includes(ep.id)).map((ep) => (
+                    <div key={ep.id} className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="max-w-48 truncate">{ep.label || ep.model}</span>
+                      {roleControls(grp, ep.id)}
+                    </div>
+                  ))}
                   <div className="flex flex-wrap gap-1.5">
                     {endpoints.map((ep) => {
                       const included = grp.endpointIds.includes(ep.id);

@@ -1,5 +1,5 @@
 import React from "react";
-import { EyeOff, Monitor, ShieldAlert, Square } from "lucide-react";
+import { CirclePause, Ellipsis, Eye, EyeOff, MousePointer2, ShieldAlert, Square } from "lucide-react";
 import type {
   ComputerApprovalDecision,
   ComputerApprovalRequestEvent,
@@ -65,13 +65,13 @@ export function ComputerUseApprovalCard({
       aria-live="assertive"
       data-testid="computer-approval-card"
       data-request-id={request.requestId}
-      className="mx-auto w-full max-w-2xl rounded-xl border border-zenshi-border-strong bg-zenshi-card px-4 py-3"
+      className="mx-auto w-full max-w-2xl rounded-2xl border border-zenshi-border-strong bg-zenshi-card p-2 [overflow-wrap:anywhere]"
       style={{ boxShadow: "var(--zenshi-shadow-sm)" }}
     >
       <div className="flex flex-wrap items-start justify-between gap-2">
         <div className="flex min-w-0 items-center gap-2">
           <ShieldAlert className="h-4 w-4 shrink-0 text-zenshi-warning" aria-hidden="true" />
-          <span className="truncate text-[13px] font-medium text-zenshi-fg">
+          <span className="min-w-0 text-[13px] font-medium text-zenshi-fg">
             {title}
           </span>
         </div>
@@ -150,28 +150,29 @@ export function ComputerUsePipBadge({
   }
 
   const labels = computerOverlayLabels(overlay, isZh);
-  const validAccent = /^#[0-9a-fA-F]{6}$/.test(overlay.accentColor)
-    ? overlay.accentColor
-    : undefined;
+  const phase = overlay.phase ?? "operating";
+  const Icon = phase === "observing" ? Eye : phase === "waiting" ? CirclePause : phase === "thinking" ? Ellipsis : MousePointer2;
+  const validAccent = phase === "waiting" ? "var(--zenshi-warning)"
+    : phase === "thinking" ? "var(--zenshi-fg-secondary)"
+    : /^#[0-9a-fA-F]{6}$/.test(overlay.accentColor) ? overlay.accentColor : "var(--zenshi-primary)";
 
   return (
     <div
       role="status"
       aria-live="polite"
       data-testid="computer-pip-badge"
-      data-phase={overlay.phase}
-      className="fixed top-12 right-4 z-40 inline-flex max-w-[min(28rem,calc(100vw-2rem))] items-center gap-2 rounded-xl border border-zenshi-border-strong bg-zenshi-card px-3 py-1.5 shadow-sm"
+      data-phase={phase}
+      className="fixed top-12 right-4 z-40 inline-flex max-w-[min(28rem,calc(100vw-2rem))] items-center gap-2 rounded-2xl border border-zenshi-border-strong bg-zenshi-card p-1.5 shadow-md"
     >
       <span
         aria-hidden="true"
-        className={`inline-block h-2 w-2 shrink-0 rounded-full bg-[var(--zenshi-primary)] ${
-          overlay.phase === "operating" && overlay.animate ? "animate-pulse motion-reduce:animate-none" : ""
-        }`}
-        style={validAccent ? { backgroundColor: validAccent } : undefined}
-      />
-      <Monitor className="h-3.5 w-3.5 shrink-0 text-zenshi-muted" aria-hidden="true" />
-      <div className="flex min-w-0 flex-col text-xs text-zenshi-fg">
-        <span className="truncate font-medium">{labels.label}</span>
+        className="ml-1 inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full"
+        style={{ color: `color-mix(in srgb, ${validAccent} 65%, var(--zenshi-fg))`, backgroundColor: `color-mix(in srgb, ${validAccent} 12%, transparent)` }}
+      >
+        <Icon className="h-4 w-4" />
+      </span>
+      <div className="flex min-w-0 flex-col gap-0.5 text-xs text-zenshi-fg">
+        <span className="truncate text-[13px] font-medium" title={labels.label}>{labels.label}</span>
         <span data-testid="computer-pip-app-name" className="truncate text-zenshi-muted">
           {labels.detail}
         </span>
@@ -179,7 +180,7 @@ export function ComputerUsePipBadge({
       {labels.esc ? (
         <kbd
           data-testid="computer-pip-esc-label"
-          className="shrink-0 rounded-md border border-zenshi-border bg-[var(--zenshi-fill-subtle)] px-1.5 py-0.5 font-mono text-[11px] text-zenshi-fg-secondary"
+          className="hidden shrink-0 rounded-md border border-zenshi-border bg-[var(--zenshi-fill-subtle)] px-1.5 py-0.5 font-mono text-[11px] text-zenshi-fg-secondary sm:inline-block"
         >
           {labels.esc}
         </kbd>
@@ -204,9 +205,9 @@ export function ComputerUsePipBadge({
           aria-keyshortcuts={labels.esc ? "Escape" : undefined}
           title={labels.stopTitle}
           onClick={onStop}
-          className={`inline-flex h-8 shrink-0 items-center gap-1 rounded-md border border-zenshi-danger bg-[var(--zenshi-danger-soft)] px-2 text-xs font-medium text-zenshi-danger transition-colors duration-150 hover:opacity-90 motion-reduce:transition-none ${FOCUS_RING_CLASS}`}
+          className={`inline-flex h-10 shrink-0 items-center gap-1.5 rounded-lg border border-transparent bg-[var(--zenshi-danger-soft)] px-3 text-xs font-medium text-zenshi-danger transition-colors duration-150 hover:opacity-90 motion-reduce:transition-none ${FOCUS_RING_CLASS}`}
         >
-          <Square className="h-3 w-3" aria-hidden="true" />
+          <Square className="h-3 w-3" fill="currentColor" aria-hidden="true" />
           <span>{labels.stop}</span>
         </button>
       ) : null}

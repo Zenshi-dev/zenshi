@@ -201,7 +201,8 @@ function analyzeRequestSignals(req: GenerationRequest): RequestSignalProfile {
   const meta = req.metadata;
   const isSubagent =
     parseBooleanMetadata(meta?.["isSubagent"]) ??
-    (meta?.["role"] === "subagent" ||
+    (req.routingRole === "subagent" ||
+      meta?.["role"] === "subagent" ||
       meta?.["agentKind"] === "subagent" ||
       meta?.["source"] === "subagent" ||
       Boolean(meta?.["parentSessionId"]));
@@ -490,6 +491,8 @@ export class StrategyPlanner {
     visited?: Set<string>,
   ): StrategySelection {
     const decisionSteps: string[] = [];
+    const role = req.routingRole ?? "main";
+    const permits = (id: string) => group.memberRoles?.[id]?.includes(role) !== false;
     const signals = analyzeRequestSignals(req);
 
     // Record nested group / auto model expansion details for UI explainability.
@@ -630,6 +633,7 @@ export class StrategyPlanner {
         expandVisited.add(group.id);
 
         for (const ref of targetRefs) {
+          if (!permits(ref)) continue;
           const inPrimary = primaryPool.find((ep) => ep.id === ref);
           if (inPrimary && !promotedIds.has(inPrimary.id)) {
             promotedIds.add(inPrimary.id);
@@ -644,7 +648,7 @@ export class StrategyPlanner {
             now,
           });
           for (const ep of expanded) {
-            if (promotedIds.has(ep.id)) continue;
+            if (!permits(ep.id) || promotedIds.has(ep.id)) continue;
             if (!pool.isHealthy(ep.id, now)) continue;
             const estUsd = estimateRequestReservationUsd(ep, req, signals.estimatedInputTokens);
             if (pool.budgetHardBlock && pool.isBudgetExhausted(ep.id, estUsd, now)) continue;
@@ -695,7 +699,7 @@ export class StrategyPlanner {
     }
 
     // 2. 1-Click Manual Group Pin (`group.pinnedEndpointId`)
-    if (group.pinnedEndpointId) {
+    if (group.pinnedEndpointId && permits(group.pinnedEndpointId)) {
       const expandVisited = new Set(visited);
       expandVisited.add(group.id);
       const pinnedExpanded = pool.resolveTargetReference(group.pinnedEndpointId, expandVisited, {
@@ -707,7 +711,7 @@ export class StrategyPlanner {
       const healthyPinned: ModelEndpoint[] = [];
       const pinnedIds = new Set<string>();
       for (const ep of pinnedExpanded) {
-        if (pinnedIds.has(ep.id)) continue;
+        if (!permits(ep.id) || pinnedIds.has(ep.id)) continue;
         const inPrimary = primaryPool.find((p) => p.id === ep.id);
         const estUsd = estimateRequestReservationUsd(ep, req, signals.estimatedInputTokens);
         const okBudget = !pool.budgetHardBlock || !pool.isBudgetExhausted(ep.id, estUsd, now);
@@ -933,7 +937,8 @@ export class StrategyPlanner {
               )[0]!
             : planner);
 
-        const roleHint = req.metadata?.["role"]?.trim().toLowerCase();
+        const roleHint = req.routingRole === "coordinator" ? "planner"
+          : req.routingRole === "worker" ? "worker" : req.metadata?.["role"]?.trim().toLowerCase();
         const preferExecutor =
           roleHint === "executor" ||
           roleHint === "worker" ||

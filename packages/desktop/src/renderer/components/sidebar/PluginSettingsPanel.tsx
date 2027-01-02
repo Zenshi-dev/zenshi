@@ -214,11 +214,14 @@ export function buildSandboxedSettingsHtml(
   return `<!doctype html><html><head><meta charset="utf-8" />${bridgeScript}</head><body>${rawHtml}</body></html>`;
 }
 
-function usePluginConfig(client: ZenshiDesktopClient, pluginId: string, html?: string) {
+function usePluginConfig(client: ZenshiDesktopClient, pluginId: string, html: string | undefined, providers: readonly PluginProviderSummaryContract[]) {
   const [config, setConfig] = useState<Readonly<Record<string, unknown>>>({});
   const [ready, setReady] = useState(false);
   const [saveState, setSaveState] = useState<PluginSaveState>("idle");
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
+  useEffect(() => {
+    iframeRef.current?.contentWindow?.postMessage({ type: "zenshi:plugin-settings:providersUpdated", providers }, "*");
+  }, [providers]);
   const saver = useRef<ReturnType<typeof createPluginConfigSaver> | null>(null);
 
   useEffect(() => {
@@ -315,6 +318,7 @@ function PluginSettingsEditor({
     client,
     page.pluginId,
     page.html,
+    providers,
   );
 
   useEffect(() => {
@@ -374,6 +378,7 @@ function PluginSettingsEditor({
     return providers.filter(
       (p) =>
         p.name.toLowerCase().includes(q) ||
+        p.providerLabel?.toLowerCase().includes(q) ||
         p.id.toLowerCase().includes(q) ||
         p.model.toLowerCase().includes(q) ||
         p.protocol.toLowerCase().includes(q),
@@ -526,7 +531,7 @@ function PluginSettingsEditor({
                               <div className="min-w-0 flex-1">
                                 <div className="flex flex-wrap items-center gap-2">
                                   <span className="text-xs font-medium text-zenshi-fg">
-                                    {prov.name}
+                                    {prov.name}{prov.providerLabel ? ` · ${prov.providerLabel}` : ""}
                                   </span>
                                   <span className="font-mono text-[11px] text-zenshi-muted">
                                     {prov.id}
@@ -933,7 +938,7 @@ function PluginDockContent({
   onClose,
 }: PluginDockModalProps) {
   const { isZh } = useI18n();
-  const { config, ready, saveState, iframeRef, retry } = usePluginConfig(client, pluginId, html);
+  const { config, ready, saveState, iframeRef, retry } = usePluginConfig(client, pluginId, html, providers);
   const onGetDraftRef = useRef(onGetDraft);
   onGetDraftRef.current = onGetDraft;
   const onApplyDraftRef = useRef(onApplyDraft);

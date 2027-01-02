@@ -1,10 +1,10 @@
 # Zenshi Skills, Progressive Disclosure & Hooks Guide
 
-Zenshi ships with 9 built-in skills and a deterministic progressive-disclosure loader (`@zenshi/skills`) designed to deliver rich domain workflows without blowing up the base system prompt budget.
+Zenshi loads skill descriptions at startup and reads instructions and references on demand.
 
 ---
 
-## Built-In Skills (9 Canonical Skills)
+## Built-In Skills
 
 Built-in skills live under `skills/` and are explicitly registered in `BUILTIN_SKILL_NAMES` (never blind-scanned):
 
@@ -17,6 +17,11 @@ Built-in skills live under `skills/` and are explicitly registered in `BUILTIN_S
 | `workflow` | `/workflow` | `auto` | Deterministic multi-stage fan-out and fan-in agent orchestration pipelines |
 | `theme` | `/theme` | `auto` | JSONC theme design and WCAG 2.2 AA contrast validation |
 | `plugin-dev` | `/plugin` | `user-only` | Scaffolding, manifest validation, testing, and `.lpkg` packaging for local and registry plugins |
+| [`zenshi-development`](../skills/zenshi-development/SKILL.md) | — | `auto` | Read-only [plugin workflow](PLUGIN-DEVELOPMENT.md) and [command example with an offline test](../skills/zenshi-development/references/command.md) |
+| `goal` | `/goal` | `user-only` | Run a goal loop with verification |
+| `docx`, `pptx`, `xlsx` | — | `auto` | Create and edit documents, presentations and spreadsheets |
+| `pdf`, `pdf-reading` | — | `auto` | Create, inspect or read PDFs in page ranges |
+| `draft-design-system` | — | `auto` | Draft a design system |
 | `generative-ui` | `/ui` | `auto` | Self-contained sandboxed HTML micro-widgets synchronized to active design tokens |
 | `learn-memory` | `/learn` (alias `/memory`) | `auto` | Cross-session memory curation and durable repository rules gated by `MemoryCurationGate` with unified diff preview and explicit user confirmation |
 
@@ -39,11 +44,13 @@ Supplementary executable tooling (validators, linters, audit scripts) runs as to
 
 `discoverSkillsAndRules()` resolves skills and repository rule files deterministically from highest to lowest precedence (recording overrides cleanly in `OverriddenSkillRecord`):
 
-1. Explicit CLI/runtime overrides
-2. Nearest workspace `.zenshi/skills/` & `.zenshi/rules/` walking upward to git root
-3. User global `~/.zenshi/skills/` & `~/.zenshi/rules/`
-4. Plugin-contributed skills/rules declared in `zenshi-plugin.json`
-5. Built-in skills (`BUILTIN_SKILL_NAMES`)
+1. Starting at the working directory, check `.zenshi/skills/` then `.agents/skills/` at each level through the Git root. Without a repository, check only the working directory. Project rules come from `.zenshi/rules/` and root instruction files.
+2. Project `.zenshi/skills.json` entries, nearest first.
+3. User `~/.zenshi/skills/` then `~/.agents/skills/`. User rules come from `~/.zenshi/`.
+4. Built-in skills (`BUILTIN_SKILL_NAMES`).
+5. Global `~/.zenshi/skills.json` and managed extension entries.
+
+Each root accepts `<name>/SKILL.md` or a direct `SKILL.md`. Links to the same file count once. Settings → Skills shows shared project and user skills separately. Disabling one leaves the files in place and lets the next enabled copy with the same name take precedence. Edit shared skills in their source directory.
 
 Repository rule files are individually capped at `24 KB` on clean line boundaries (`DEFAULT_RULE_FILE_MAX_BYTES = 24_000`) and globally budgeted at `20,000` tokens (`DEFAULT_GLOBAL_RULES_TOKEN_BUDGET`). Rules beyond the inline budget automatically downgrade to lightweight path pointers (`PointerBudgetedRule`) so the agent can `read` them only when relevant.
 

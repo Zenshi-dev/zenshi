@@ -200,12 +200,12 @@ export class SmartRouter {
    * or `auto/<model>` reference without falling back to `defaultGroupId`.
    * Throws `UnrecognizedModelError` when unmatched.
    */
-  resolveExplicitModelReference(ref: string): RoutePlanResult {
+  resolveExplicitModelReference(ref: string, routingRole: GenerationRequest["routingRole"] = "main"): RoutePlanResult {
     const trimmed = ref.trim();
     if (!trimmed) {
       throw new UnrecognizedModelError(ref, this.listValidModelReferences());
     }
-    return this.resolveRoute({ model: trimmed, messages: [] }, false, true);
+    return this.resolveRoute({ model: trimmed, messages: [], routingRole }, false, true);
   }
 
   /** Stream unified IR `StreamEvent`s for a `GenerationRequest`. */

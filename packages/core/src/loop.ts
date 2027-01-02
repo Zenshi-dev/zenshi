@@ -192,6 +192,7 @@ export interface AgentLoopConfig {
   readonly prompt?: string;
   readonly promptImages?: readonly PromptImageInput[];
   readonly stablePrefix?: StablePromptPrefix;
+  readonly getLivePrefix?: () => StablePromptPrefix;
   readonly extraTools?: readonly CoreTool[];
   /**
    * Callable tools whose full JSON schemas stay out of the LLM prompt until
@@ -895,7 +896,7 @@ export async function* runAgentLoop(
   });
   const keepRecentTokens = config.keepRecentTokens ?? initialCompactionPolicy.tailBudget;
 
-  const stablePrefix =
+  let stablePrefix =
     config.stablePrefix ??
     buildStablePromptPrefix({
       cwd,
@@ -904,13 +905,30 @@ export async function* runAgentLoop(
     });
 
   // Attach explicit cache breakpoint on the final core tool schema for KV cache alignment.
-  const coreAiTools: ToolDefinition[] = coreToolSchemas.map((schema, idx) => ({
+  const buildCoreTools = () => coreToolSchemas.map((schema, idx) => ({
     name: schema.name,
     description: schema.description,
     parameters: schema.parameters,
     ...(idx === coreToolSchemas.length - 1 ? { cacheControl: stablePrefix.cacheControl } : {}),
   }));
+  let coreAiTools: ToolDefinition[] = buildCoreTools();
+  const refreshTools = () => {
+    const current = config.getLivePrefix?.();
+    if (!current || current === stablePrefix) return;
+    stablePrefix = current;
+    const core = createToolRegistry(config.extraTools);
+    coreToolSchemas.splice(0, coreToolSchemas.length, ...Array.from(core.values(), (t) => t.schema));
+    coreAiTools = buildCoreTools();
+    deferredList.splice(0, deferredList.length, ...(config.deferredTools ?? []).filter((t) => !core.has(t.schema.name)));
+    toolRegistry.clear();
+    for (const [name, tool] of core) toolRegistry.set(name, tool);
+    for (const tool of deferredList) toolRegistry.set(tool.schema.name, tool);
+    if (persistentClockTool && usePersistentReasoning) {
+      toolRegistry.set(persistentClockTool.schema.name, persistentClockTool);
+    }
+  };
   const buildTurnAiTools = (): ToolDefinition[] => {
+    refreshTools();
     const extras: ToolDefinition[] = [];
     if (deferredList.length > 0) {
       const activeNames = config.getActiveDeferredToolNames?.();
@@ -1000,6 +1018,7 @@ export async function* runAgentLoop(
   };
 
   outerLoop: while (totalTurns < maxTurns) {
+    refreshTools();
     if (config.signal?.aborted) {
       lastStopReason = "cancelled";
       break;
@@ -1677,6 +1696,7 @@ export async function* runAgentLoop(
     let cursor = 0;
 
     while (cursor < pendingToolCalls.length) {
+      refreshTools();
       const firstTc = pendingToolCalls[cursor]!;
 
       if (steeredMidBatch || config.hasSteering?.()) {

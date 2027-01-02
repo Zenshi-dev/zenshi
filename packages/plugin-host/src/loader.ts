@@ -8,6 +8,7 @@
  * - Backend Registry verified downloads & lockfile persistence
  */
 
+import path from "node:path";
 import type {
   PluginProviderInfo,
   PluginRoutingGroupInfo,
@@ -182,7 +183,10 @@ export class ZenshiPluginHost {
   /**
    * Discover and mount all eligible local plugins and `.ts`/`.mjs` extensions.
    */
-  async loadLocalPlugins(overrideDiscovery?: LocalDiscoveryOptions): Promise<LoadLocalSummary> {
+  async loadLocalPlugins(
+    overrideDiscovery?: LocalDiscoveryOptions,
+    live?: { readonly disabled: ReadonlySet<string>; readonly preserveMounted: boolean },
+  ): Promise<LoadLocalSummary> {
     const discovery = discoverLocalPlugins({
       ...this.discoveryOptions,
       ...(overrideDiscovery ?? {}),
@@ -198,9 +202,32 @@ export class ZenshiPluginHost {
       ...discovery.extensions,
     ];
 
-    for (const candidate of allCandidates) {
-      if (this.isDisabledByPatch(candidate.id)) {
-        skippedDisabled.push(candidate.id);
+    const eligible = allCandidates.filter((candidate) => {
+      const id = candidate.manifest?.id ?? candidate.id;
+      const aliases = [id, `local.${id}`, `local.plugin.${id}`, `local.pkg.${id}`, `dev.plugin.${id}`, ...(candidate.legacyIds ?? [])];
+      if (candidate.isExtensionFile) aliases.push(`local.extension.${id.slice(4)}`);
+      else aliases.push(`local.${path.basename(candidate.directory)}`);
+      if (aliases.some((alias) => this.isDisabledByPatch(alias) || live?.disabled.has(alias))) {
+        skippedDisabled.push(id);
+        return false;
+      }
+      return true;
+    });
+    if (live) {
+      const next = new Map(eligible.map((candidate) => [candidate.id, candidate.entryPath]));
+      this.declarativeManifests.clear();
+      const pending: Promise<boolean>[] = [];
+      for (const [id, file] of this.trackedFiles) {
+        if (next.get(id) === file.entryPath) continue;
+        this.trackedFiles.delete(id);
+        pending.push(this.kernel.unmountPlugin(id));
+      }
+      await Promise.all(pending);
+    }
+
+    for (const candidate of eligible) {
+      if (live?.preserveMounted && this.trackedFiles.has(candidate.id)) {
+        if (candidate.manifest) this.declarativeManifests.set(candidate.id, candidate.manifest);
         continue;
       }
 

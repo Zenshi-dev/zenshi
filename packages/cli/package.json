@@ -23,6 +23,7 @@
   "dependencies": {
     "@zenshi/ai": "workspace:*",
     "@zenshi/core": "workspace:*",
+    "@zenshi/plugin-host": "workspace:*",
     "@zenshi/session": "workspace:*"
   },
   "scripts": {

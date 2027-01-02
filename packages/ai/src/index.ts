@@ -25,6 +25,7 @@ export {
   type DoneEvent,
   type ErrorEvent,
   type GenerationRequest,
+  type RoutingRole,
   type ImagePart,
   type ImageSource,
   type JsonSchema,
@@ -115,6 +116,9 @@ export {
 // Smart Router, Account Pool & Auto-Failover
 export {
   AccountPool,
+  DispatchScheduler,
+  type ApiKeyActivity,
+  type ApiKeyEntry,
   buildAppAttributionHeaders,
   classifyHttpFailure,
   classifyRequestComplexity,

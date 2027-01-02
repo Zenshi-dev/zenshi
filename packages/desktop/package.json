@@ -1,6 +1,6 @@
 {
   "name": "@zenshi/desktop",
-  "version": "0.1.44",
+  "version": "0.1.45",
   "private": true,
   "description": "Zenshi clean-room Electron desktop workbench shell and renderer runtime",
   "author": "koko <kokozenshii0308@gmail.com>",
@@ -35,7 +35,8 @@
     "@types/react": "^19.1.0",
     "@types/react-dom": "^19.1.0",
     "@vitejs/plugin-react": "^5.0.0",
-    "electron": "^35.2.0",
+    "@zenshi/plugin-host": "workspace:*",
+    "electron": "^44.9.3",
     "electron-builder": "^26.18.0",
     "electron-vite": "^5.0.0",
     "lucide-react": "^0.511.0",

@@ -2,7 +2,10 @@
  * Public exports for `@zenshi/ai` routing, account pool, and failover engine.
  */
 
+export { DispatchScheduler } from "./dispatch.js";
 export type {
+  ApiKeyActivity,
+  ApiKeyEntry,
   BillingMode,
   ComplexityLevel,
   EndpointHealthSnapshot,

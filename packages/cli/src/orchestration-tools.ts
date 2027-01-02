@@ -225,8 +225,8 @@ export interface OrchestrationToolsetOptions {
   readonly getReasoningEffort?: () => ReasoningEffort | undefined;
   readonly getSubagentReasoningEffort?: () => ReasoningEffort | undefined;
   /**
-   * Optional strict validator/resolver invoked when `invoke_subagent` receives
-   * an explicit non-empty `model` argument. Returning `{ ok: false, error }`
+   * Validate explicit and configured subagent routes before starting a child.
+   * Returning `{ ok: false, error }`
    * rejects the call immediately before spawning a child agent.
    */
   readonly resolveSubagentModel?: (rawModel: string) => SubagentModelResolutionResult;
@@ -242,7 +242,14 @@ export interface OrchestrationToolsetOptions {
   readonly onComputerRequest?: ComputerInteractionCallback;
 }
 
+export interface SwarmMemberModelUpdate {
+  readonly name: string;
+  readonly model?: string | null;
+  readonly reasoningEffort?: ReasoningEffort | null;
+}
+
 export interface OrchestrationToolsetHandle {
+  updateMemberModels(updates: readonly SwarmMemberModelUpdate[]): Promise<void>;
   readonly tools: readonly CoreTool[];
   spawnTask(params: {
     readonly command: string;
@@ -258,7 +265,10 @@ export interface OrchestrationToolsetHandle {
     readonly summary: string;
   }>;
   getSwarmStatus(workDir?: string): Promise<string>;
+  coordinatorRoute(): Promise<{ model: string; reasoningEffort?: ReasoningEffort } | undefined>;
+  endCoordinatorTurn(): void;
   setCoordinatorState(state: "working" | "waiting" | "stopped", workDir?: string): Promise<void>;
+  cancelSwarmWorkers(): void;
   dispose(): Promise<void>;
 }
 
@@ -346,7 +356,11 @@ interface LazySwarmModule {
     readonly sessionId?: string;
     readonly title?: string;
     readonly defaultModel?: string;
+    readonly getDefaultModel?: () => string;
+    readonly getMainModel?: () => string;
     readonly maxConcurrentWorkers?: number;
+    readonly onWorkerRetired?: (name: string) => void;
+    readonly onWorkerSkipped?: (name: string) => void;
     readonly onWorkerEnqueued?: (record: {
       readonly name: string;
       readonly brief?: string;
@@ -365,6 +379,9 @@ interface LazySwarmModule {
     }) => Promise<void>;
   }) => {
     init(): Promise<void>;
+    updateMemberModels(updates: readonly SwarmMemberModelUpdate[]): Promise<unknown>;
+    getCoordinatorModel(): Promise<{ model: string; reasoningEffort?: ReasoningEffort } | undefined>;
+    cancelWorkers?(): void;
     setCoordinatorState?(state: "working" | "waiting" | "stopped"): Promise<void>;
     dispose(): Promise<void>;
   };
@@ -578,8 +595,8 @@ export function createOrchestrationToolset(
       let executionModel = requestedModel;
       let resolvedEndpointId: string | undefined;
       let resolvedModel: string | undefined;
-      if (explicitModelArg !== undefined && options.resolveSubagentModel) {
-        const resolution = options.resolveSubagentModel(explicitModelArg);
+      if ((explicitModelArg || options.getSubagentModel?.()) && options.resolveSubagentModel) {
+        const resolution = options.resolveSubagentModel(requestedModel);
         if (!resolution.ok) {
           return { content: resolution.error, isError: true };
         }
@@ -643,7 +660,7 @@ export function createOrchestrationToolset(
         model: executionModel,
         ...(requestedEffort !== undefined ? { reasoningEffort: requestedEffort } : {}),
         session: childSession,
-        streamFn: options.streamFn,
+        streamFn: (req, opts) => options.streamFn({ ...req, routingRole: "subagent" }, opts),
         extraTools: options.searchTools,
         toolGuard: effectiveGuard,
         staticInstructions: profile.systemPrompt,
@@ -1055,10 +1072,7 @@ export function createOrchestrationToolset(
 
   // 5. Lazy Swarm Tools (`swarm`, `post_message`, `read_board`, `swarm_wait`)
   type InitializedSwarmEntry = {
-    readonly runtime: {
-      setCoordinatorState?(state: "working" | "waiting" | "stopped"): Promise<void>;
-      dispose(): Promise<void>;
-    };
+    readonly runtime: InstanceType<LazySwarmModule["SwarmRuntime"]>;
     readonly byName: ReadonlyMap<
       string,
       {
@@ -1070,6 +1084,7 @@ export function createOrchestrationToolset(
     >;
   };
   const swarmByDir = new Map<string, Promise<InitializedSwarmEntry | null>>();
+  let coordinatorRuntime: InitializedSwarmEntry["runtime"] | undefined;
 
   const ensureSwarmInitialized = (workDir: string) => {
     const resolvedDir = path.resolve(workDir);
@@ -1079,6 +1094,7 @@ export function createOrchestrationToolset(
         const mod = await loadSwarmBundle();
         if (!mod) return null;
         const stateDir = path.join(resolvedDir, ".zenshi", "swarm");
+        const workerSessions = new Map<string, SessionStore>();
         const enqueuedWorkers = new Map<
           string,
           {
@@ -1101,10 +1117,34 @@ export function createOrchestrationToolset(
           stateDir,
           sessionId: options.parentSessionId,
           title: "Zenshi Swarm Colony",
-          defaultModel: options.getSwarmModel?.() || options.getModel(),
+          getDefaultModel: () => options.getSwarmModel?.() || options.getModel(),
+          getMainModel: options.getModel,
           maxConcurrentWorkers: effectiveMaxConcurrentWorkers,
+          onWorkerSkipped: (name) => {
+            const queued = enqueuedWorkers.get(name);
+            if (!queued) return;
+            enqueuedWorkers.delete(name);
+            options.onSubagentUpdate?.({
+              id: queued.id,
+              parentSessionId: options.parentSessionId,
+              name: `@${name}`,
+              role: `Swarm Worker (@${name})`,
+              status: "error",
+              model: queued.model,
+              tokenUsage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, totalTokens: 0 },
+              startedAt: queued.startedAt,
+              completedAt: Date.now(),
+              summary: queued.brief.slice(0, 160),
+            });
+          },
+          onWorkerRetired: (name) => {
+            enqueuedWorkers.delete(name);
+            const session = workerSessions.get(name);
+            workerSessions.delete(name);
+            void session?.close().catch(() => undefined);
+          },
           onWorkerEnqueued: (rec) => {
-            const workerSubId = `swarm_${rec.name}_${Date.now().toString(36)}`;
+            const workerSubId = `swarm_${rec.name}_${Date.now().toString(36)}_${nextSubSeq++}`;
             const startedAt = Date.now();
             const workerModel = resolveWorkerModel(rec.model);
             const brief = rec.brief ?? "";
@@ -1148,7 +1188,7 @@ export function createOrchestrationToolset(
             const enqueued = enqueuedWorkers.get(wctx.name);
             const workerSubId = enqueued?.id ?? `swarm_${wctx.name}_${Date.now().toString(36)}`;
             const startedAt = enqueued?.startedAt ?? Date.now();
-            const workerModel = resolveWorkerModel(wctx.model ?? enqueued?.model);
+            const workerModel = resolveWorkerModel(wctx.model);
             const workerEffort =
               wctx.reasoningEffort ??
               options.getSubagentReasoningEffort?.() ??
@@ -1189,13 +1229,14 @@ export function createOrchestrationToolset(
               totalTokens: 0,
             });
 
-            const workerSession = SessionStore.inMemory({ cwd: wctx.workspacePath });
+            const workerSession = workerSessions.get(wctx.name) ?? SessionStore.inMemory({ cwd: wctx.workspacePath });
+            workerSessions.set(wctx.name, workerSession);
             const workerAgent = new ZenshiAgent({
               cwd: wctx.workspacePath,
               model: workerModel,
               ...(workerEffort !== undefined ? { reasoningEffort: workerEffort } : {}),
               session: workerSession,
-              streamFn: options.streamFn,
+              streamFn: (req, opts) => options.streamFn({ ...req, routingRole: "worker" }, opts),
               extraTools: options.searchTools,
               toolGuard: options.baseGuard ?? createLocalTrustGuard(),
               staticInstructions: `You are Swarm worker "@${wctx.name}" operating inside workspace "${wctx.workspacePath}". Complete your assigned brief cleanly and verify your changes.`,
@@ -1214,7 +1255,9 @@ export function createOrchestrationToolset(
             };
             let activeAstIdx = -1;
             let turnSeq = 1;
+            let workerError: string | undefined;
             const unsubWorker = workerAgent.subscribe((ev) => {
+              if (ev.type === "error") workerError = ev.error.message;
               if (ev.type === "turn_start") {
                 activeAstIdx = -1;
                 return;
@@ -1262,17 +1305,22 @@ export function createOrchestrationToolset(
             });
             try {
               const res = await workerAgent.prompt(wctx.brief, { signal: wctx.signal });
+              wctx.signal.throwIfAborted();
+              if (res.stopReason !== "end_turn" && res.stopReason !== "stop_sequence") {
+                throw new Error(workerError || res.finalText || `Worker stopped: ${res.stopReason}`);
+              }
               const summary = res.finalText.trim().slice(0, 500) || "Completed assigned slice.";
               await wctx.postMessage(`@coordinator [done] ${summary}`);
               emitWorkerSubagent("done", summary.slice(0, 200), readWorkerUsage(), Date.now());
             } catch (err) {
               const msg = err instanceof Error ? err.message : String(err);
-              await wctx.postMessage(`@coordinator [stall] Worker encountered error: ${msg}`);
+              if (!wctx.signal.aborted) {
+                await wctx.postMessage(`@coordinator [stall] Worker encountered error: ${msg}`);
+              }
               emitWorkerSubagent("error", msg.slice(0, 200), readWorkerUsage(), Date.now());
             } finally {
               enqueuedWorkers.delete(wctx.name);
               unsubWorker();
-              await workerSession.close();
               options.onSwarmUpdate?.(resolvedDir);
             }
           },
@@ -1304,10 +1352,14 @@ export function createOrchestrationToolset(
       if (!impl) {
         return { content: `Swarm tool "${schema.name}" not found.`, isError: true };
       }
+      if (ctx.signal?.aborted) return { isError: true, content: "Swarm action cancelled." };
       const res = await impl.execute(args, {
         cwd: ctx.cwd,
         ...(ctx.signal ? { signal: ctx.signal } : {}),
       });
+      if (!res.isError && (schema.name !== "swarm" || args["action"] !== "models")) {
+        coordinatorRuntime = initialized.runtime;
+      }
       options.onSwarmUpdate?.(ctx.cwd);
       return { content: res.content, isError: res.isError };
     },
@@ -1316,17 +1368,17 @@ export function createOrchestrationToolset(
   const swarmToolProxy = makeLazySwarmTool({
     name: "swarm",
     description:
-      "Manage multi-agent swarm colony: spawn isolated Git worktree workers ('add'), inspect 'status', 'models', switch 'model', 'kill' & merge worktree, or set 'title'.",
+      "Add isolated workers, queue ready tasks for a member/group, or continue one worker in its current context and workspace after it finishes. Status includes pending work. Kill retires a worker and can merge its worktree.",
     parameters: {
       type: "object",
       properties: {
         action: {
           type: "string",
-          enum: ["status", "models", "add", "model", "kill", "title"],
+          enum: ["status", "models", "add", "continue", "queue", "model", "kill", "title"],
           description: "Swarm lifecycle action.",
         },
-        name: { type: "string", description: "Worker roster name." },
-        brief: { type: "string", description: "Task brief posted on the shared board." },
+        name: { type: "string", description: "Worker name, or group name for queue/model/kill." },
+        brief: { type: "string", description: "Assignment for add/continue, or optional shared instructions for queue." },
         workspace: {
           type: "string",
           enum: ["inherit", "share", "branch"],
@@ -1342,7 +1394,7 @@ export function createOrchestrationToolset(
         tasks: {
           type: "array",
           items: { type: "string" },
-          description: "Per-worker task slices when spawning a sharded worker group.",
+          description: "Per-worker slices for add. For queue, independent ready tasks claimed once as workers finish. Duplicate briefs are skipped.",
         },
         title: { type: "string", description: "Swarm colony goal/title." },
         merge_back: {
@@ -1394,12 +1446,16 @@ export function createOrchestrationToolset(
         since: {
           type: "integer",
           description:
-            "Last seen message sequence number; returns immediately if newer messages already exist.",
+            "Last read sequence. Defaults to the caller's cursor. Use the returned since for the next wait.",
+        },
+        mentions_only: {
+          type: "boolean",
+          description: "Wake on mentions and completions only (default true).",
         },
         timeout_ms: {
           type: "integer",
           description:
-            "Maximum milliseconds to wait before returning current status (default 30000, max 120000).",
+            "Optional maximum milliseconds to wait for a message or idle workers.",
         },
       },
       additionalProperties: false,
@@ -1752,6 +1808,11 @@ export function createOrchestrationToolset(
       options.onBackgroundTaskUpdate?.(toTaskSnapshot(target));
       return true;
     },
+    updateMemberModels: async (updates) => {
+      const entry = await ensureSwarmInitialized(options.cwd);
+      if (!entry) throw new Error(lastSwarmBundleError || "Swarm unavailable.");
+      await entry.runtime.updateMemberModels(updates);
+    },
     bootstrapSwarmGoal: async (goal, workDir = options.cwd) => {
       const initialized = await ensureSwarmInitialized(workDir);
       if (!initialized) {
@@ -1763,6 +1824,7 @@ export function createOrchestrationToolset(
         };
       }
       const swarmImpl = initialized.byName.get("swarm");
+      coordinatorRuntime = initialized.runtime;
       const cleanTitle = goal.trim().slice(0, 120) || "Swarm Session";
       if (swarmImpl) {
         await swarmImpl.execute({ action: "title", title: cleanTitle }, { cwd: workDir });
@@ -1773,6 +1835,8 @@ export function createOrchestrationToolset(
         : { content: `Initialized Swarm for: ${cleanTitle}` };
       return { ok: true, summary: statusRes.content };
     },
+    coordinatorRoute: async () => coordinatorRuntime?.getCoordinatorModel(),
+    endCoordinatorTurn: () => { coordinatorRuntime = undefined; },
     getSwarmStatus: async (workDir = options.cwd) => {
       const initialized = await ensureSwarmInitialized(workDir);
       if (!initialized) {
@@ -1786,6 +1850,11 @@ export function createOrchestrationToolset(
       }
       const res = await swarmImpl.execute({ action: "status" }, { cwd: workDir });
       return res.content;
+    },
+    cancelSwarmWorkers: () => {
+      for (const pending of swarmByDir.values()) {
+        void pending.then((sw) => sw?.runtime.cancelWorkers?.()).catch(() => undefined);
+      }
     },
     setCoordinatorState: async (state, workDir = options.cwd) => {
       const resolvedDir = path.resolve(workDir);

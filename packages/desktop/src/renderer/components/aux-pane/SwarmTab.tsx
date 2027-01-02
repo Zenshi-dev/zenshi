@@ -27,14 +27,17 @@ import {
 } from "lucide-react";
 import type {
   ModelEndpointConfig,
+  RoutingGroupConfig,
   SwarmBoardMessageItem,
   SwarmMemberItem,
+  SwarmMemberModelUpdate,
   SwarmMemberState,
   SwarmOverviewSnapshot,
   SwarmPlanThreadItem,
   SwarmScreenshotItem,
 } from "../../../shared/contracts.js";
 import { useI18n } from "../../lib/i18n.js";
+import { eligibleGroups, swarmDefaultGroups } from "../../lib/delegation.js";
 import { formatModelDisplayName } from "../../lib/model-display.js";
 import {
   buildOrderedProviderGroups,
@@ -42,19 +45,17 @@ import {
 } from "../../lib/model-grouping.js";
 import { ModelBrandIcon } from "../common/ModelBrandIcon.js";
 
-export type SwarmEffortOption = "default" | "low" | "medium" | "high" | "xhigh" | "max";
-
-export interface SwarmMemberModelUpdate {
-  readonly name: string;
-  readonly model: string | null;
-  readonly reasoningEffort?: SwarmEffortOption;
-}
+export type SwarmEffortOption = "default" | "none" | "low" | "medium" | "high" | "xhigh" | "max";
+export type { SwarmMemberModelUpdate };
 
 export interface SwarmTabProps {
   readonly swarm: SwarmOverviewSnapshot;
   readonly endpoints?: readonly ModelEndpointConfig[];
+  readonly routingGroups?: readonly RoutingGroupConfig[];
   readonly providerOrder?: readonly string[];
   readonly activeSwarmModel?: string;
+  readonly mainModel?: string;
+  readonly defaultModel?: string;
   readonly onUpdateSwarmModel?: (model: string | null) => void;
   readonly onUpdateMemberModels?: (
     updates: readonly SwarmMemberModelUpdate[],
@@ -83,6 +84,7 @@ const SWARM_EFFORT_OPTIONS: readonly {
   readonly en: string;
 }[] = [
   { value: "default", zh: "默认", en: "Default" },
+  { value: "none", zh: "关闭", en: "None" },
   { value: "low", zh: "低 (low)", en: "low" },
   { value: "medium", zh: "中 (medium)", en: "medium" },
   { value: "high", zh: "高 (high)", en: "high" },
@@ -105,21 +107,24 @@ export function resolveSwarmMemberEffectiveModel(
   activeSwarmModel: string | undefined,
   endpoints: readonly ModelEndpointConfig[] = [],
   isZh = false,
+  routingGroups: readonly RoutingGroupConfig[] = [],
 ): ResolvedSwarmMemberModel {
   const memberRaw = memberModel?.trim() ?? "";
   const swarmRaw = activeSwarmModel?.trim() ?? "";
   const memberIsFallback =
     !memberRaw || memberRaw === "inherit" || memberRaw === "default";
-  const memberIsInternal = isInternalRoutingGroupId(memberRaw);
+  const memberGroup = routingGroups.find((g) => g.id === memberRaw);
+  const swarmGroup = routingGroups.find((g) => g.id === swarmRaw);
+  const memberIsInternal = !memberGroup && isInternalRoutingGroupId(memberRaw);
   const swarmIsExplicit =
     swarmRaw.length > 0 &&
     swarmRaw !== "inherit" &&
     swarmRaw !== "default" &&
-    !isInternalRoutingGroupId(swarmRaw);
+    (Boolean(swarmGroup) || !isInternalRoutingGroupId(swarmRaw));
 
   if (!memberIsFallback && !memberIsInternal) {
     return {
-      label: formatModelDisplayName(memberRaw, endpoints),
+      label: memberGroup?.label ?? formatModelDisplayName(memberRaw, endpoints),
       raw: memberRaw,
       isInherited: false,
       isInternalGroup: false,
@@ -128,7 +133,7 @@ export function resolveSwarmMemberEffectiveModel(
 
   if (swarmIsExplicit) {
     return {
-      label: formatModelDisplayName(swarmRaw, endpoints),
+      label: swarmGroup?.label ?? formatModelDisplayName(swarmRaw, endpoints),
       raw: swarmRaw,
       isInherited: true,
       isInternalGroup: memberIsInternal,
@@ -331,6 +336,7 @@ export function SwarmConcurrencyBadge({
 
 export function SwarmModelPicker({
   endpoints,
+  routingGroups = [],
   providerOrder,
   activeSwarmModel,
   onSelect,
@@ -338,6 +344,7 @@ export function SwarmModelPicker({
   ariaLabel,
 }: {
   readonly endpoints: readonly ModelEndpointConfig[];
+  readonly routingGroups?: readonly RoutingGroupConfig[];
   readonly providerOrder?: readonly string[];
   readonly activeSwarmModel?: string;
   readonly onSelect: (model: string | null) => void;
@@ -345,6 +352,10 @@ export function SwarmModelPicker({
   readonly ariaLabel: string;
 }) {
   const [open, setOpen] = useState(false);
+  const { locale } = useI18n();
+  const zh = locale.startsWith("zh");
+  const globalLabel = zh ? "全局设置" : "Global default";
+  const activeRoute = routingGroups.find((g) => g.id === activeSwarmModel);
   const [focusedLevel, setFocusedLevel] = useState<"providers" | "models">("providers");
   const containerRef = useRef<HTMLDivElement | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
@@ -425,7 +436,7 @@ export function SwarmModelPicker({
       triggerRef.current?.focus();
       return;
     }
-    if (groups.length === 0) return;
+    if (e.target !== triggerRef.current || groups.length === 0) return;
 
     const currentGroupIdx = Math.max(
       0,
@@ -495,7 +506,7 @@ export function SwarmModelPicker({
           />
         ) : null}
         <span className="min-w-0 truncate">
-          {triggerDisplay ? triggerDisplay.combined : followMainLabel}
+          {triggerDisplay?.combined ?? activeRoute?.label ?? (!activeSwarmModel ? globalLabel : activeSwarmModel === "inherit" ? followMainLabel : zh ? "不可用" : "Unavailable")}
         </span>
         <ChevronDown className="h-3 w-3 shrink-0 text-zenshi-muted" aria-hidden="true" />
       </button>
@@ -508,25 +519,37 @@ export function SwarmModelPicker({
           className="absolute right-0 z-40 mt-1 w-[304px] max-w-[90vw] overflow-hidden rounded-xl border border-zenshi-border-strong bg-zenshi-card text-[11px]"
           style={{ boxShadow: "var(--zenshi-shadow-md)" }}
         >
-          {/* Top option: Follow main conversation */}
+          <button
+            type="button"
+            onClick={() => { onSelect(null); setOpen(false); triggerRef.current?.focus(); }}
+            className="flex w-full items-center justify-between px-2.5 py-2 text-left outline-none hover:bg-[var(--zenshi-hover)] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset"
+          >
+            {globalLabel}
+            {!activeSwarmModel ? <Check className="h-3.5 w-3.5" aria-hidden="true" /> : null}
+          </button>
           <button
             type="button"
             data-testid="swarm-model-follow-main"
             onClick={() => {
-              onSelect(null);
+              onSelect("inherit");
               setOpen(false);
               triggerRef.current?.focus();
             }}
             className={`flex w-full items-center justify-between gap-2 border-b border-zenshi-border px-2.5 py-2 text-left transition-colors duration-150 hover:bg-[var(--zenshi-hover)] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none ${
-              !activeSwarmModel ? "font-medium text-zenshi-fg" : "text-zenshi-fg-secondary"
+              activeSwarmModel === "inherit" ? "font-medium text-zenshi-fg" : "text-zenshi-fg-secondary"
             }`}
           >
             <span className="truncate">{followMainLabel}</span>
-            {!activeSwarmModel ? (
+            {activeSwarmModel === "inherit" ? (
               <Check className="h-3.5 w-3.5 shrink-0 text-zenshi-primary" aria-hidden="true" />
             ) : null}
           </button>
 
+          <RouteOptions groups={routingGroups} value={activeSwarmModel} onPick={(id) => {
+            onSelect(id);
+            setOpen(false);
+            triggerRef.current?.focus();
+          }} />
           {/* 2-level Provider -> Model selector */}
           <div className="grid max-h-60 grid-cols-[minmax(112px,1fr)_minmax(140px,1.25fr)] divide-x divide-zenshi-border">
             <div
@@ -634,8 +657,31 @@ export function SwarmModelPicker({
   );
 }
 
+function RouteOptions({ groups, value, onPick }: {
+  groups: readonly RoutingGroupConfig[];
+  value?: string | null;
+  onPick: (id: string) => void;
+}) {
+  const { locale } = useI18n();
+  if (!groups.length) return null;
+  return (
+    <div className="max-h-32 overflow-y-auto border-b border-zenshi-border px-1.5 py-1">
+      <div className="px-2 py-1 text-[11px] text-zenshi-muted">{locale.startsWith("zh") ? "路由组" : "Routing groups"}</div>
+      {groups.map((group) => (
+        <button key={group.id} type="button" role="option" aria-selected={value === group.id}
+          onClick={() => onPick(group.id)}
+          className="flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left outline-none hover:bg-[var(--zenshi-hover)] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset">
+          <span className="truncate">{group.label}</span>
+          {value === group.id ? <Check className="h-3.5 w-3.5" aria-hidden="true" /> : null}
+        </button>
+      ))}
+    </div>
+  );
+}
+
 function SearchableGroupedModelDropdown({
   endpoints,
+  routingGroups = [],
   providerOrder,
   value,
   onChange,
@@ -647,6 +693,7 @@ function SearchableGroupedModelDropdown({
   searchTestId,
 }: {
   readonly endpoints: readonly ModelEndpointConfig[];
+  readonly routingGroups?: readonly RoutingGroupConfig[];
   readonly providerOrder?: readonly string[];
   readonly value: string | null;
   readonly onChange: (next: string | null) => void;
@@ -711,6 +758,7 @@ function SearchableGroupedModelDropdown({
     return () => window.removeEventListener("pointerdown", onPointerDown);
   }, [open]);
 
+  const routeLabel = routingGroups.find((g) => g.id === value)?.label;
   const displayLabel = matchedEndpoint
     ? formatEndpointWithProvider(matchedEndpoint).combined
     : value && !isInternalRoutingGroupId(value) && value !== "inherit" && value !== "default"
@@ -750,7 +798,7 @@ function SearchableGroupedModelDropdown({
               className="h-3.5 w-3.5 shrink-0"
             />
           ) : null}
-          <span className="truncate">{displayLabel}</span>
+          <span className="truncate">{routeLabel ?? displayLabel}</span>
         </span>
         <ChevronDown className="h-3.5 w-3.5 shrink-0 text-zenshi-muted" aria-hidden="true" />
       </button>
@@ -796,6 +844,9 @@ function SearchableGroupedModelDropdown({
               ) : null}
             </button>
 
+            <RouteOptions groups={routingGroups.filter((g) =>
+              `${g.label} ${g.id}`.toLowerCase().includes(search.trim().toLowerCase()))}
+              value={value} onPick={(id) => { onChange(id); setOpen(false); }} />
             {filteredGroups.map((grp) => (
               <div key={grp.key} className="mt-1.5 first:mt-1">
                 <div className="px-2 py-1 text-[11px] font-medium text-zenshi-muted">
@@ -942,9 +993,31 @@ function SwarmEffortDropdown({
   );
 }
 
+export function buildSwarmMemberUpdates(
+  members: readonly SwarmMemberItem[],
+  selected: ReadonlySet<string>,
+  models: Readonly<Record<string, string | null>>,
+  efforts: Readonly<Record<string, SwarmEffortOption>>,
+): SwarmMemberModelUpdate[] {
+  const updates: SwarmMemberModelUpdate[] = [];
+  for (const { name } of members) {
+    if (!selected.has(name)) continue;
+    const model = Object.hasOwn(models, name) ? models[name] : undefined;
+    const effort = Object.hasOwn(efforts, name) ? efforts[name] : undefined;
+    if (model === undefined && effort === undefined) continue;
+    updates.push({
+      name,
+      ...(model !== undefined ? { model } : {}),
+      ...(effort !== undefined ? { reasoningEffort: effort === "default" ? null : effort } : {}),
+    });
+  }
+  return updates;
+}
+
 export function SwarmEditModelsModal({
   members,
   endpoints,
+  routingGroups = [],
   providerOrder,
   activeSwarmModel,
   isPaused,
@@ -955,6 +1028,7 @@ export function SwarmEditModelsModal({
 }: {
   readonly members: readonly SwarmMemberItem[];
   readonly endpoints: readonly ModelEndpointConfig[];
+  readonly routingGroups?: readonly RoutingGroupConfig[];
   readonly providerOrder?: readonly string[];
   readonly activeSwarmModel?: string;
   readonly isPaused: boolean;
@@ -971,12 +1045,9 @@ export function SwarmEditModelsModal({
 
   const normalizeInitialModel = (m: SwarmMemberItem): string | null => {
     const raw = m.model?.trim() ?? "";
-    if (!raw || raw === "inherit" || raw === "default" || isInternalRoutingGroupId(raw)) {
-      const swarmRaw = activeSwarmModel?.trim() ?? "";
-      if (swarmRaw && swarmRaw !== "inherit" && swarmRaw !== "default" && !isInternalRoutingGroupId(swarmRaw)) {
-        return swarmRaw;
-      }
-      return null;
+    if (m.modelSource === "main") return null;
+    if (m.modelSource === "default" || !raw || raw === "inherit" || raw === "default") {
+      return activeSwarmModel || null;
     }
     return raw;
   };
@@ -984,22 +1055,10 @@ export function SwarmEditModelsModal({
   const [selectedNames, setSelectedNames] = useState<ReadonlySet<string>>(
     () => new Set(editableRoster.filter(canEditMember).map((m) => m.name)),
   );
-  const [draftModels, setDraftModels] = useState<Record<string, string | null>>(() => {
-    const map: Record<string, string | null> = {};
-    for (const m of editableRoster) {
-      map[m.name] = normalizeInitialModel(m);
-    }
-    return map;
-  });
-  const [draftEfforts, setDraftEfforts] = useState<Record<string, SwarmEffortOption>>(() => {
-    const map: Record<string, SwarmEffortOption> = {};
-    for (const m of editableRoster) {
-      map[m.name] = "default";
-    }
-    return map;
-  });
+  const [draftModels, setDraftModels] = useState<Record<string, string | null>>({});
+  const [draftEfforts, setDraftEfforts] = useState<Record<string, SwarmEffortOption>>({});
   const [bulkModel, setBulkModel] = useState<string | null>(
-    activeSwarmModel && !isInternalRoutingGroupId(activeSwarmModel) ? activeSwarmModel : null,
+    activeSwarmModel && activeSwarmModel !== "inherit" ? activeSwarmModel : null,
   );
   const [bulkEffort, setBulkEffort] = useState<SwarmEffortOption>("default");
   const [saving, setSaving] = useState(false);
@@ -1057,13 +1116,7 @@ export function SwarmEditModelsModal({
   };
 
   const handleSave = async () => {
-    const updates: SwarmMemberModelUpdate[] = editableSelectable
-      .filter((m) => selectedNames.has(m.name))
-      .map((m) => ({
-        name: m.name,
-        model: draftModels[m.name] ?? null,
-        reasoningEffort: draftEfforts[m.name] ?? "default",
-      }));
+    const updates = buildSwarmMemberUpdates(editableSelectable, selectedNames, draftModels, draftEfforts);
     if (updates.length === 0) {
       onClose();
       return;
@@ -1087,6 +1140,11 @@ export function SwarmEditModelsModal({
   };
 
   const followMainLabel = isZh ? "跟随主对话" : "Follow main";
+  const workers = eligibleGroups(routingGroups, endpoints, "worker");
+  const coordinators = eligibleGroups(routingGroups, endpoints, "coordinator");
+  const bulkGroups = routingGroups.filter((group) => editableSelectable.every((member) =>
+    !selectedNames.has(member.name) || (member.name.toLowerCase() === "coordinator" || member.role.toLowerCase().includes("coordinator")
+      ? coordinators : workers).includes(group)));
 
   return (
     <div
@@ -1169,6 +1227,7 @@ export function SwarmEditModelsModal({
               <SearchableGroupedModelDropdown
                 endpoints={endpoints}
                 {...(providerOrder ? { providerOrder } : {})}
+                routingGroups={bulkGroups}
                 value={bulkModel}
                 onChange={applyBulkModel}
                 disabled={selectedNames.size === 0}
@@ -1236,17 +1295,20 @@ export function SwarmEditModelsModal({
                       <SearchableGroupedModelDropdown
                         endpoints={endpoints}
                         {...(providerOrder ? { providerOrder } : {})}
-                        value={draftModels[member.name] ?? null}
+                        value={Object.hasOwn(draftModels, member.name)
+                          ? draftModels[member.name] ?? null : normalizeInitialModel(member)}
                         onChange={(next) =>
                           setDraftModels((prev) => ({ ...prev, [member.name]: next }))
                         }
                         disabled={!editable}
                         followMainLabel={followMainLabel}
-                        ariaLabel={`${member.name} model`}
+                        ariaLabel={isZh ? `${member.name} 模型` : `${member.name} model`}
+                        routingGroups={isCoord ? coordinators : workers}
                         testId={`swarm-edit-model-${member.name}`}
                       />
                       <SwarmEffortDropdown
-                        value={draftEfforts[member.name] ?? "default"}
+                        value={Object.hasOwn(draftEfforts, member.name)
+                          ? draftEfforts[member.name] ?? "default" : member.reasoningEffort ?? "default"}
                         onChange={(next) =>
                           setDraftEfforts((prev) => ({ ...prev, [member.name]: next }))
                         }
@@ -2216,8 +2278,11 @@ type RawFileId = "members.json" | "board.jsonl" | "plan.json";
 export function SwarmTab({
   swarm,
   endpoints = [],
+  routingGroups = [],
   providerOrder,
   activeSwarmModel,
+  mainModel,
+  defaultModel,
   onUpdateSwarmModel,
   onUpdateMemberModels,
   swarmPaused,
@@ -2394,16 +2459,10 @@ export function SwarmTab({
   };
 
   const handleSaveMemberModels = async (updates: readonly SwarmMemberModelUpdate[]) => {
-    if (onUpdateMemberModels) {
-      await onUpdateMemberModels(updates);
-      return;
+    if (!onUpdateMemberModels) {
+      throw new Error(isZh ? "蜂群会话不可用" : "Swarm session unavailable");
     }
-    if (onUpdateSwarmModel && updates.length > 0) {
-      const uniqueModels = new Set(updates.map((u) => u.model));
-      if (uniqueModels.size === 1) {
-        onUpdateSwarmModel(updates[0]!.model);
-      }
-    }
+    await onUpdateMemberModels(updates);
   };
 
   const rawContent = useMemo(() => {
@@ -2440,6 +2499,18 @@ export function SwarmTab({
       )
     );
   }, [activeRawFile, swarm]);
+
+  const sessionPicker = onUpdateSwarmModel && (activeSwarmModel || endpoints.some((ep) => ep.enabled)) ? (
+    <SwarmModelPicker
+      endpoints={endpoints}
+      providerOrder={providerOrder}
+      activeSwarmModel={activeSwarmModel}
+      routingGroups={swarmDefaultGroups(routingGroups, endpoints)}
+      onSelect={onUpdateSwarmModel}
+      followMainLabel={t("swarm.followMain")}
+      ariaLabel={t("swarm.sessionModel")}
+    />
+  ) : null;
 
   return (
     <div className="flex h-full flex-col overflow-hidden text-zenshi-fg" data-testid="aux-swarm-tab">
@@ -2596,7 +2667,8 @@ export function SwarmTab({
               {visibleMembers.length === 0 ? (
                 <div className="flex items-center gap-3 py-2">
                   <ZenshiSwarmUnitSprite state="stopped" isCoordinator frameless />
-                  <p className="text-xs text-zenshi-muted">{t("swarm.noMembers")}</p>
+                  <p className="flex-1 text-xs text-zenshi-muted">{t("swarm.noMembers")}</p>
+                  {sessionPicker}
                 </div>
               ) : (
                 <div className="space-y-2">
@@ -2672,16 +2744,7 @@ export function SwarmTab({
                       </button>
                     </div>
 
-                    {onUpdateSwarmModel && endpoints.some((ep) => ep.enabled) ? (
-                      <SwarmModelPicker
-                        endpoints={endpoints}
-                        {...(providerOrder ? { providerOrder } : {})}
-                        {...(activeSwarmModel ? { activeSwarmModel } : {})}
-                        onSelect={onUpdateSwarmModel}
-                        followMainLabel={t("swarm.followMain")}
-                        ariaLabel={t("swarm.sessionModel")}
-                      />
-                    ) : null}
+                    {sessionPicker}
                   </div>
                   <div className="divide-y divide-zenshi-border overflow-hidden rounded-md border border-zenshi-border bg-[var(--zenshi-fill-subtle)]">
                     {visibleMembers.map((member) => {
@@ -2690,10 +2753,11 @@ export function SwarmTab({
                         member.name.toLowerCase() === "coordinator" ||
                         member.role.toLowerCase().includes("coordinator");
                       const effectiveModel = resolveSwarmMemberEffectiveModel(
-                        member.model,
-                        activeSwarmModel,
+                        member.modelSource === "main" || member.modelSource === "default" ? undefined : member.model,
+                        member.modelSource === "main" ? mainModel : defaultModel ?? activeSwarmModel ?? mainModel,
                         endpoints,
                         isZh,
+                        routingGroups,
                       );
                       return (
                         <button
@@ -3623,7 +3687,8 @@ export function SwarmTab({
           members={swarm.members}
           endpoints={endpoints}
           {...(providerOrder ? { providerOrder } : {})}
-          {...(activeSwarmModel ? { activeSwarmModel } : {})}
+          routingGroups={routingGroups}
+          activeSwarmModel={defaultModel ?? activeSwarmModel}
           isPaused={effectivePaused}
           isZh={isZh}
           stateLabel={stateLabel}

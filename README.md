@@ -69,7 +69,7 @@ For project-specific tools, put a TypeScript extension in `.zenshi/extensions/` 
 
 ## Build from source
 
-Use Node.js 22 or newer and pnpm 9 or newer. Rebuilding the native helper requires Rust 1.85 or newer.
+Use Node.js 22.12 or newer and pnpm 9 or newer. Rebuilding the native helper requires Rust 1.85 or newer.
 
 ```sh
 pnpm install --frozen-lockfile

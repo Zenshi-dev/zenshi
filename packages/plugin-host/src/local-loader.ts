@@ -19,10 +19,10 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   normalizePluginExport,
-  validatePluginManifest,
   type ZenshiPluginManifest,
   type PluginModuleExport,
 } from "@zenshi/plugin-sdk";
+import { findPluginManifest, PluginDirectoryError, readPluginDirectory } from "./plugin-directory.js";
 
 export type LocalDiscoverySource =
   | "cli-dir"
@@ -38,6 +38,7 @@ export interface DiscoveredPluginCandidate {
   readonly directory: string;
   readonly realDirectory: string;
   readonly manifestPath?: string;
+  readonly legacyIds?: readonly string[];
   readonly entryPath?: string;
   readonly manifest?: ZenshiPluginManifest;
   readonly isExtensionFile: boolean;
@@ -353,72 +354,37 @@ function inspectPluginDirectory(
   trusted: boolean,
   issues: DiscoveryIssue[],
 ): DiscoveredPluginCandidate | null {
-  const manifestPath = path.join(dirPath, "zenshi-plugin.json");
-  if (!fs.existsSync(manifestPath)) {
-    return null;
-  }
-
-  let parsedRaw: unknown;
   try {
-    parsedRaw = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
-  } catch (err: unknown) {
-    issues.push({
-      path: manifestPath,
-      code: "INVALID_MANIFEST",
-      message: `Failed to parse JSON in ${manifestPath}: ${err instanceof Error ? err.message : String(err)}`,
-    });
-    return null;
-  }
-
-  const validation = validatePluginManifest(parsedRaw);
-  if (!validation.ok) {
-    issues.push({
-      path: manifestPath,
-      code: "INVALID_MANIFEST",
-      message: `Invalid manifest in ${manifestPath}: ${validation.errors.map((e) => `${e.path}: ${e.message}`).join("; ")}`,
-    });
-    return null;
-  }
-
-  const manifest = validation.manifest;
-  const realDir = safeRealpath(dirPath);
-  let entryPath: string | undefined;
-
-  if (manifest.entry) {
-    const resolvedEntry = path.resolve(dirPath, manifest.entry);
-    const realEntry = safeRealpath(resolvedEntry);
-    const relative = path.relative(realDir, realEntry);
-    if (relative.startsWith("..") || path.isAbsolute(relative) || !fs.existsSync(resolvedEntry)) {
+    const info = readPluginDirectory(dirPath);
+    if (!info || (!info.manifest && !info.entryPath)) return null;
+    if (!trusted && info.manifest?.kind !== "declarative") {
       issues.push({
-        path: resolvedEntry,
-        code: "MISSING_ENTRY",
-        message: `Plugin "${manifest.id}" entry "${manifest.entry}" is missing or escapes plugin directory.`,
+        path: dirPath,
+        code: "UNTRUSTED_WORKSPACE_CODE",
+        message: `Workspace code plugin "${info.id}" skipped because workspace is not trusted.`,
       });
       return null;
     }
-    entryPath = resolvedEntry;
-  }
-
-  if (!trusted && (manifest.kind === "code" || manifest.kind === "hybrid")) {
+    return {
+      id: info.id,
+      source,
+      directory: path.resolve(dirPath),
+      realDirectory: safeRealpath(dirPath),
+      manifestPath: info.manifestPath,
+      legacyIds: info.legacyIds,
+      ...(info.entryPath ? { entryPath: info.entryPath } : {}),
+      ...(info.manifest ? { manifest: info.manifest } : {}),
+      isExtensionFile: false,
+      trusted,
+    };
+  } catch (error) {
     issues.push({
-      path: dirPath,
-      code: "UNTRUSTED_WORKSPACE_CODE",
-      message: `Workspace code plugin "${manifest.id}" skipped because workspace is not trusted.`,
+      path: error instanceof PluginDirectoryError ? error.path : dirPath,
+      code: error instanceof PluginDirectoryError ? error.code : "INVALID_MANIFEST",
+      message: error instanceof Error ? error.message : String(error),
     });
     return null;
   }
-
-  return {
-    id: manifest.id,
-    source,
-    directory: path.resolve(dirPath),
-    realDirectory: realDir,
-    manifestPath,
-    ...(entryPath ? { entryPath } : {}),
-    manifest,
-    isExtensionFile: false,
-    trusted,
-  };
 }
 
 function scanPluginContainerDir(
@@ -451,6 +417,9 @@ function scanPluginContainerDir(
     if (!stats.isDirectory()) {
       continue;
     }
+    // The default mixed roots also contain ordinary packages with a main export.
+    if (source === "cli-dir" && ["bundles", "skills"].includes(path.basename(containerDir)) &&
+        findPluginManifest(childPath) === path.join(childPath, "package.json")) continue;
     const candidate = inspectPluginDirectory(childPath, source, trusted, issues);
     if (candidate) {
       out.push(candidate);
@@ -514,11 +483,11 @@ export function discoverLocalPlugins(options: LocalDiscoveryOptions = {}): Local
 
   // 1. CLI explicit plugin directories (highest precedence, trusted).
   for (const dir of options.cliPluginDirs ?? []) {
-    if (!fs.existsSync(dir)) continue;
+    if (!fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) continue;
     const direct = inspectPluginDirectory(dir, "cli-dir", true, issues);
     if (direct) {
       rawCandidates.push(direct);
-    } else {
+    } else if (!findPluginManifest(dir)) {
       scanPluginContainerDir(dir, "cli-dir", true, rawCandidates, issues);
     }
   }

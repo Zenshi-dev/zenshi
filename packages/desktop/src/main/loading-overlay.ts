@@ -181,6 +181,7 @@ function buildLoadingOverlayHtml(
     width: 28px;
     height: 28px;
     border-radius: 6px;
+    corner-shape: superellipse(1.5);
     display: inline-flex;
     align-items: center;
     justify-content: center;

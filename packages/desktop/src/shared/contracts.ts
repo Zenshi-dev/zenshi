@@ -198,7 +198,15 @@ export interface DesktopTokenUsage {
   readonly estimatedCostUsd?: number;
 }
 
-export interface ProviderKeyEntry {
+export interface ProviderConnectionSettings {
+  readonly headers?: Readonly<Record<string, string>>;
+  readonly proxyUrl?: string;
+  readonly maxConcurrency?: number;
+  readonly requestsPerMinute?: number;
+  readonly minIntervalMs?: number;
+}
+
+export interface ProviderKeyEntry extends ProviderConnectionSettings {
   readonly id: string;
   readonly key?: string;
   readonly keyMasked?: string;
@@ -207,7 +215,7 @@ export interface ProviderKeyEntry {
   readonly isPrimary?: boolean;
 }
 
-export interface ModelEndpointConfig {
+export interface ModelEndpointConfig extends ProviderConnectionSettings {
   readonly id: string;
   readonly label: string;
   readonly providerLabel?: string;
@@ -219,14 +227,12 @@ export interface ModelEndpointConfig {
   readonly apiKeyEntries?: readonly ProviderKeyEntry[];
   readonly keySelectionMode?: "round-robin" | "sticky-primary";
   readonly authMode?: "auto" | "api-key" | "bearer" | "oauth";
-  readonly maxConcurrency?: number;
-  readonly requestsPerMinute?: number;
-  readonly minIntervalMs?: number;
+  /** Provider default and optional model override. maxConcurrency holds their effective value. */
+  readonly providerMaxConcurrency?: number;
+  readonly modelMaxConcurrency?: number;
   readonly apiKeyMasked?: string;
   readonly hasApiKey?: boolean;
   readonly wireModel?: string;
-  readonly proxyUrl?: string;
-  readonly headers?: Readonly<Record<string, string>>;
   readonly dailyBudgetUsd?: number;
   readonly monthlyBudgetUsd?: number;
   readonly tier: EndpointTier;
@@ -247,7 +253,11 @@ export interface ModelEndpointConfig {
   readonly maxOutputTokens?: number;
 }
 
+export type RoutingRole = "main" | "subagent" | "coordinator" | "worker";
+
 export interface RoutingGroupConfig {
+  readonly allowedRoles?: readonly RoutingRole[];
+  readonly memberRoles?: Readonly<Record<string, readonly RoutingRole[]>>;
   readonly id: string;
   readonly label: string;
   readonly description?: string;
@@ -341,11 +351,25 @@ export interface RoutingPoolConfig {
   readonly localGatewayPort?: number;
   readonly auxiliaryEndpointId?: string;
   readonly delegationEndpointId?: string;
+  readonly defaultSubagentModel?: string;
+  readonly defaultSwarmModel?: string;
   readonly cacheAffinityEnabled?: boolean;
   readonly cacheAffinityTtlSec?: number;
   readonly maxParallelWorkers?: number;
   readonly retryPolicy?: RetryPolicyConfig;
   readonly rules?: readonly RoutingConditionRule[];
+}
+
+/** Ephemeral snapshots. Key values and error messages never belong in these events. */
+export interface RouteKeyActivity {
+  readonly endpointId: string;
+  readonly endpointInflight?: number;
+  readonly keyId: string;
+  readonly inflight: number;
+  readonly status: "active" | "idle" | "cooldown" | "error";
+  readonly cooldownUntil: number;
+  readonly lastErrorCode?: number | string;
+  readonly timestamp: number;
 }
 
 export interface RouteDispatchPayload {
@@ -1340,10 +1364,19 @@ export interface WorkspaceGitStatus {
 export type SwarmMemberState = "working" | "waiting" | "stopped" | "killed";
 export type SwarmWorkspaceMode = "inherit" | "share" | "branch";
 
+export interface SwarmMemberModelUpdate {
+  readonly name: string;
+  /** null follows the main conversation, omission leaves this setting alone. */
+  readonly model?: string | null;
+  readonly reasoningEffort?: ReasoningEffort | null;
+}
+
 export interface SwarmMemberItem {
   readonly name: string;
   readonly role: string;
   readonly model: string;
+  readonly modelSource?: "main" | "default" | "fixed";
+  readonly reasoningEffort?: ReasoningEffort;
   readonly state: SwarmMemberState;
   readonly workspaceMode: SwarmWorkspaceMode;
   readonly branch?: string;
@@ -1566,6 +1599,7 @@ export type PluginMarketplaceShelf =
 export interface PluginProviderSummaryContract {
   readonly id: string;
   readonly name: string;
+  readonly providerLabel?: string;
   readonly model: string;
   readonly protocol: string;
   readonly baseUrl?: string;
@@ -1613,6 +1647,9 @@ export interface PluginSettingsPageContract {
 
 export interface PluginCatalogItem {
   readonly id: string;
+  readonly skillOrigin?: "workspace-agents" | "global-agents" | "workspace-declared" | "global-declared";
+  readonly skillReadOnly?: boolean;
+  readonly skillSlash?: string | null;
   readonly name: string;
   readonly version: string;
   readonly description: string;
@@ -2395,7 +2432,7 @@ export interface DesktopRpcMap {
     readonly result: { readonly ok: boolean };
   };
   "session.goalCommand": {
-    readonly params: { readonly sessionId: string; readonly command: string };
+    readonly params: { readonly sessionId: string; readonly command: string; readonly attachments?: readonly ConversationAttachment[] };
     readonly result: {
       readonly ok: boolean;
       readonly handled: boolean;
@@ -2726,6 +2763,7 @@ export interface DesktopRpcMap {
       readonly baseUrl: string;
       readonly keyId?: string;
       readonly all?: boolean;
+      readonly format?: "json";
     };
     readonly result: { readonly ok: boolean; readonly count: number };
   };
@@ -2810,6 +2848,13 @@ export interface DesktopRpcMap {
     readonly params: { readonly projectId: string };
     readonly result: DesktopSettings;
   };
+  "swarm.updateMemberModels": {
+    readonly params: {
+      readonly sessionId: string;
+      readonly updates: readonly SwarmMemberModelUpdate[];
+    };
+    readonly result: SwarmOverviewSnapshot;
+  };
   "swarm.getOverview": {
     readonly params: { readonly cwd?: string };
     readonly result: SwarmOverviewSnapshot;
@@ -2866,7 +2911,7 @@ export interface DesktopRpcMap {
     readonly result: { readonly ok: boolean };
   };
   "plugins.list": {
-    readonly params: Record<string, never>;
+    readonly params: { readonly cwd?: string };
     readonly result: readonly PluginCatalogItem[];
   };
   "plugins.syncMarketplace": {
@@ -2893,11 +2938,11 @@ export interface DesktopRpcMap {
     };
   };
   "plugins.toggle": {
-    readonly params: { readonly id: string; readonly enabled: boolean };
+    readonly params: { readonly id: string; readonly enabled: boolean; readonly cwd?: string };
     readonly result: PluginCatalogItem;
   };
   "plugins.uninstall": {
-    readonly params: { readonly id: string };
+    readonly params: { readonly id: string; readonly cwd?: string };
     readonly result: PluginCatalogItem | null;
   };
   "plugins.installLocal": {
@@ -2931,6 +2976,7 @@ export interface DesktopRpcMap {
   "plugins.listComposerActions": {
     readonly params: { readonly sessionId?: string };
     readonly result: {
+      readonly revision?: number;
       readonly actions: readonly {
         readonly id: string;
         readonly pluginId: string;
@@ -2954,6 +3000,7 @@ export interface DesktopRpcMap {
   "plugins.invokeComposerAction": {
     readonly params: {
       readonly sessionId?: string;
+      readonly revision?: number;
       readonly actionId: string;
       readonly draft: {
         readonly text: string;
@@ -3201,6 +3248,7 @@ export interface DesktopEventMap {
   };
   readonly "subagent:updated": SubagentItem;
   readonly "browser:updated": BrowserSnapshotState;
+  readonly "route:key-activity": RouteKeyActivity;
   readonly "route:dispatch": RouteDispatchPayload;
   readonly "route:hop": RouteHopPayload;
   readonly "route:failover": RouteFailoverPayload;
@@ -3223,6 +3271,7 @@ export interface DesktopEventMap {
     readonly checkpoints: readonly DesktopCheckpointItem[];
   };
   readonly "scheduled:updated": ScheduledTaskItem;
+  readonly "plugins:updated": readonly PluginCatalogItem[];
   readonly "slashCommands:updated": readonly SlashCommandItem[];
   readonly "pluginView:message": PluginViewMessageEvent;
   readonly "settings:updated": DesktopSettings;

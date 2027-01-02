@@ -1,8 +1,10 @@
+import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { defineConfig, externalizeDepsPlugin } from "electron-vite";
 import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
+import { buildReleaseNotes } from "./scripts/release-notes.js";
 
 const rootDir = path.dirname(fileURLToPath(import.meta.url));
 
@@ -39,6 +41,12 @@ export default defineConfig({
   renderer: {
     root: path.resolve(rootDir, "src/renderer"),
     plugins: [react(), tailwindcss()],
+    define: {
+      __ZENSHI_RELEASE_NOTES__: JSON.stringify(buildReleaseNotes(
+        readFileSync(path.resolve(rootDir, "../../CHANGELOG.md"), "utf8"),
+        JSON.parse(readFileSync(path.resolve(rootDir, "package.json"), "utf8")).version,
+      )),
+    },
     build: {
       outDir: path.resolve(rootDir, "out/renderer"),
       minify: true,

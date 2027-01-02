@@ -17,6 +17,7 @@ import {
   type SessionSummary,
 } from "../../../shared/contracts.js";
 import type { ZenshiDesktopClient } from "../../lib/client.js";
+import { RouteKeyRows } from "./RouteKeyRows.js";
 import { useI18n } from "../../lib/i18n.js";
 import {
   createDefaultStageLayout,
@@ -896,11 +897,12 @@ export const RouteGraphCanvas = React.memo(function RouteGraphCanvas({
     engineRef.current?.setLayout(nextLayout);
 
     const scrollEl = endpointScrollRef.current;
-    const band: ViewportBand = scrollEl
+    const scrollRect = scrollEl?.getBoundingClientRect();
+    const band: ViewportBand = scrollRect
       ? {
-          top: scrollEl.scrollTop,
-          bottom: scrollEl.scrollTop + scrollEl.clientHeight,
-          height: Math.max(120, scrollEl.clientHeight),
+          top: scrollRect.top - stageRect.top,
+          bottom: scrollRect.bottom - stageRect.top,
+          height: Math.max(120, scrollRect.height),
         }
       : {
           top: 0,
@@ -920,6 +922,10 @@ export const RouteGraphCanvas = React.memo(function RouteGraphCanvas({
     if (typeof ResizeObserver === "undefined" || !stageRef.current) return;
     const ro = new ResizeObserver(() => measureStage());
     ro.observe(stageRef.current);
+    // Expansion can move an endpoint without changing the stage dimensions.
+    if (endpointScrollRef.current) {
+      for (const card of endpointScrollRef.current.children) ro.observe(card);
+    }
     return () => ro.disconnect();
   }, [measureStage]);
 
@@ -1023,7 +1029,7 @@ export const RouteGraphCanvas = React.memo(function RouteGraphCanvas({
     <div
       className={`zenshi-route-graph flex flex-col ${
         compact
-          ? "gap-2"
+          ? "h-full min-h-[244px] min-w-[376px] gap-2"
           : "gap-3 rounded-xl border border-[var(--zenshi-border)] bg-[var(--zenshi-surface)] px-4 py-4"
       } ${effectiveReducedMotion ? "zenshi-calm" : ""}`}
       data-reduced-motion={effectiveReducedMotion ? "true" : "false"}
@@ -1073,7 +1079,7 @@ export const RouteGraphCanvas = React.memo(function RouteGraphCanvas({
         ref={stageRef}
         className={`zenshi-rt-stage relative grid items-center overflow-hidden rounded-md border border-[var(--zenshi-border)] bg-[var(--zenshi-bg)] ${
           compact
-            ? "min-h-[188px] grid-cols-[minmax(92px,22%)_minmax(108px,26%)_minmax(0,1fr)] gap-3 px-2.5 py-3"
+            ? "min-h-0 flex-1 grid-cols-[minmax(72px,21%)_minmax(92px,24%)_minmax(0,1fr)] grid-rows-[minmax(0,1fr)] gap-[clamp(8px,3%,28px)] px-2.5 py-3"
             : "min-h-[268px] grid-cols-[minmax(128px,18%)_minmax(148px,24%)_minmax(0,1fr)] gap-6 px-4 py-5"
         }`}
       >
@@ -1087,7 +1093,7 @@ export const RouteGraphCanvas = React.memo(function RouteGraphCanvas({
         />
 
         {/* LEFT COLUMN: Active Clients / Sessions / Loopback Gateway */}
-        <div className="relative z-[1] flex flex-col gap-3">
+        <div className="relative z-[1] flex min-w-0 flex-col gap-3">
           <div className="text-[11px] font-medium uppercase tracking-wider text-[var(--zenshi-muted)]">
             {t("route.sources")}
           </div>
@@ -1114,18 +1120,18 @@ export const RouteGraphCanvas = React.memo(function RouteGraphCanvas({
                   {src.label}
                 </span>
               </div>
-              <div className="mt-0.5 text-[11px] text-[var(--zenshi-muted)]">{src.subtitle}</div>
+              <div className="mt-0.5 truncate text-[11px] text-[var(--zenshi-muted)]">{src.subtitle}</div>
             </div>
           ))}
         </div>
 
         {/* CENTER COLUMN: Smart Router Hub + Perched 16x16 Pixel Mascot Zenshi */}
-        <div className="relative z-[1] flex flex-col items-center justify-center">
+        <div className="relative z-[1] flex min-w-0 flex-col items-center justify-center">
           <div
             ref={hubRef}
             onMouseEnter={() => engineRef.current?.triggerHubHover()}
             style={{ willChange: "transform" }}
-            className="relative flex w-full min-w-[136px] max-w-[192px] flex-col items-center rounded-lg border border-[var(--zenshi-border-strong)] bg-[var(--zenshi-card)] px-3 py-3 text-center transition-colors duration-150"
+            className="relative flex w-full min-w-0 max-w-[192px] flex-col items-center rounded-lg border border-[var(--zenshi-border-strong)] bg-[var(--zenshi-card)] px-3 py-3 text-center transition-colors duration-150"
           >
             <div
               ref={hubBobRef}
@@ -1148,9 +1154,9 @@ export const RouteGraphCanvas = React.memo(function RouteGraphCanvas({
             <div className="text-[12px] font-semibold text-[var(--zenshi-fg)]">
               {t("route.hub")}
             </div>
-            <div className="mt-1 inline-flex items-center gap-1 rounded-md bg-[var(--zenshi-fill-subtle)] px-2 py-0.5 font-mono text-[11px] font-medium text-[var(--zenshi-fg-secondary)]">
+            <div className="mt-1 inline-flex max-w-full items-center gap-1 rounded-md bg-[var(--zenshi-fill-subtle)] px-2 py-0.5 font-mono text-[11px] font-medium text-[var(--zenshi-fg-secondary)]">
               <Layers className="h-3 w-3" aria-hidden="true" />
-              <span>{activeGroup.strategy}</span>
+              <span className="truncate">{activeGroup.strategy}</span>
             </div>
             <div
               className="mt-1.5 w-full truncate text-[11px] text-[var(--zenshi-muted)]"
@@ -1167,7 +1173,7 @@ export const RouteGraphCanvas = React.memo(function RouteGraphCanvas({
         <div
           ref={endpointScrollRef}
           onScroll={onEndpointListScroll}
-          className="relative z-[1] flex max-h-[300px] flex-col gap-2 overflow-y-auto pr-1"
+          className={`relative z-[1] flex min-h-0 min-w-0 flex-col gap-2 overflow-y-auto overscroll-contain pr-1 ${compact ? "max-h-full" : "max-h-[300px]"}`}
         >
           <div className="flex items-center justify-between gap-3 text-[11px] font-medium uppercase tracking-wider text-[var(--zenshi-muted)]">
             <span className="shrink-0">{t("route.endpoints", { count: groupEndpoints.length })}</span>
@@ -1186,103 +1192,79 @@ export const RouteGraphCanvas = React.memo(function RouteGraphCanvas({
                   : "var(--zenshi-success)";
 
             return (
-              <button
-                key={ep.id}
-                type="button"
-                ref={(el) => {
-                  if (el) endpointNodeRefs.current.set(ep.id, el);
-                  else endpointNodeRefs.current.delete(ep.id);
-                }}
-                onClick={() => onSelectEndpoint?.(ep.id)}
-                style={{
-                  opacity: isDisabled ? 0.55 : 1,
-                  willChange: "transform",
-                }}
-                className="relative flex w-full flex-col gap-1 rounded-md border border-[var(--zenshi-border-strong)] bg-[var(--zenshi-card)] px-3 py-2 text-left transition-colors duration-150 hover:bg-[var(--zenshi-hover)]"
-              >
-                <span
+              <div key={ep.id} className="min-w-0 shrink-0">
+                <button
+                  type="button"
                   ref={(el) => {
-                    if (el) endpointBadgeRefs.current.set(ep.id, el);
-                    else endpointBadgeRefs.current.delete(ep.id);
+                    if (el) endpointNodeRefs.current.set(ep.id, el);
+                    else endpointNodeRefs.current.delete(ep.id);
                   }}
-                  style={{ opacity: 0 }}
-                  className="pointer-events-none absolute -top-2.5 right-2 rounded-md bg-[var(--zenshi-danger)] px-1.5 py-0.5 font-mono text-[11px] font-medium text-[var(--zenshi-primary-fg)]"
-                />
+                  onClick={() => onSelectEndpoint?.(ep.id)}
+                  style={{
+                    opacity: isDisabled ? 0.55 : 1,
+                    willChange: "transform",
+                  }}
+                  className="relative flex w-full flex-col gap-1 rounded-md border border-[var(--zenshi-border-strong)] bg-[var(--zenshi-card)] px-3 py-2 text-left transition-colors duration-150 hover:bg-[var(--zenshi-hover)]"
+                >
+                  <span
+                    ref={(el) => {
+                      if (el) endpointBadgeRefs.current.set(ep.id, el);
+                      else endpointBadgeRefs.current.delete(ep.id);
+                    }}
+                    style={{ opacity: 0 }}
+                    className="pointer-events-none absolute -top-2.5 right-2 rounded-md bg-[var(--zenshi-danger)] px-1.5 py-0.5 font-mono text-[11px] font-medium text-[var(--zenshi-primary-fg)]"
+                  />
 
-                <div className="min-w-0 space-y-0.5">
-                  <div className="flex min-w-0 items-center justify-between gap-1.5">
-                    <div className="flex min-w-0 items-center gap-1.5">
-                      <span
-                        className="h-2 w-2 shrink-0 rounded-full"
-                        style={{ backgroundColor: healthColor }}
-                      />
-                      <span className="truncate text-[12px] font-medium text-[var(--zenshi-fg)]">
-                        {maskEndpointLabel(ep.label, maskSecrets)}
-                      </span>
-                    </div>
-                    {(() => {
-                      const entryCount = Array.isArray(ep.apiKeyEntries)
-                        ? ep.apiKeyEntries.filter((e) => e.enabled !== false).length
-                        : Array.isArray(ep.apiKeys)
-                          ? ep.apiKeys.length
-                          : ep.hasApiKey
-                            ? 1
-                            : 0;
-                      if (entryCount <= 1) return null;
-                      const modeText =
-                        ep.keySelectionMode === "sticky-primary"
-                          ? isZh
-                            ? "首选优先"
-                            : "primary"
-                          : isZh
-                            ? "轮询"
-                            : "RR";
-                      return (
+                  <div className="w-full min-w-0 space-y-0.5">
+                    <div className="flex min-w-0 items-center justify-between gap-1.5">
+                      <div className="flex min-w-0 items-center gap-1.5">
                         <span
-                          data-testid="route-node-keypool-badge"
-                          className="shrink-0 rounded bg-[var(--zenshi-fill-subtle)] px-1.5 py-0.5 font-mono text-[11px] tabular-nums text-[var(--zenshi-fg-secondary)]"
-                        >
-                          {`${entryCount} Keys · ${modeText}`}
+                          className="h-2 w-2 shrink-0 rounded-full"
+                          style={{ backgroundColor: healthColor }}
+                        />
+                        <span className="truncate text-[12px] font-medium text-[var(--zenshi-fg)]">
+                          {maskEndpointLabel(ep.providerLabel?.trim() || ep.label, maskSecrets)}
                         </span>
-                      );
-                    })()}
+                      </div>
+                    </div>
+                    <div className="truncate pl-3.5 font-mono text-[11px] text-[var(--zenshi-fg-secondary)]">
+                      {ep.model}
+                    </div>
                   </div>
-                  <div className="truncate pl-3.5 font-mono text-[11px] text-[var(--zenshi-fg-secondary)]">
-                    {ep.model}
-                  </div>
-                </div>
 
-                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--zenshi-muted)]">
-                  <div className="flex items-center gap-2 font-mono">
-                    <span>{ep.dialect}</span>
-                    <span>·</span>
-                    <span className="zenshi-tabular">{`P${ep.priority}`}</span>
-                    <span>·</span>
-                    <span className="zenshi-tabular">{`W${ep.weight}`}</span>
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--zenshi-muted)]">
+                    <div className="flex min-w-0 flex-wrap items-center gap-x-1.5 font-mono">
+                      <span className="truncate">{ep.dialect}</span>
+                      <span>·</span>
+                      <span className="zenshi-tabular">{`P${ep.priority}`}</span>
+                      <span>·</span>
+                      <span className="zenshi-tabular">{`W${ep.weight}`}</span>
+                    </div>
+                    <div className="flex items-center gap-2 font-mono zenshi-tabular">
+                      {ep.avgTtftMs !== undefined ? <span>{`${ep.avgTtftMs}ms`}</span> : null}
+                      <span className="capitalize">{ep.billing}</span>
+                    </div>
                   </div>
-                  <div className="flex items-center gap-2 font-mono zenshi-tabular">
-                    {ep.avgTtftMs !== undefined ? <span>{`${ep.avgTtftMs}ms`}</span> : null}
-                    <span className="capitalize">{ep.billing}</span>
-                  </div>
-                </div>
 
-                {ep.quotaUsedPct !== undefined ? (
-                  <div className="mt-0.5 h-1 w-full overflow-hidden rounded-full bg-[var(--zenshi-fill-muted)]">
-                    <div
-                      className="h-full rounded-full"
-                      style={{
-                        width: `${Math.min(100, Math.max(0, ep.quotaUsedPct))}%`,
-                        backgroundColor:
-                          ep.quotaUsedPct >= 85
-                            ? "var(--zenshi-danger)"
-                            : ep.quotaUsedPct >= 65
-                              ? "var(--zenshi-warning)"
-                              : "var(--zenshi-primary)",
-                      }}
-                    />
-                  </div>
-                ) : null}
-              </button>
+                  {ep.quotaUsedPct !== undefined ? (
+                    <div className="mt-0.5 h-1 w-full overflow-hidden rounded-full bg-[var(--zenshi-fill-muted)]">
+                      <div
+                        className="h-full rounded-full"
+                        style={{
+                          width: `${Math.min(100, Math.max(0, ep.quotaUsedPct))}%`,
+                          backgroundColor:
+                            ep.quotaUsedPct >= 85
+                              ? "var(--zenshi-danger)"
+                              : ep.quotaUsedPct >= 65
+                                ? "var(--zenshi-warning)"
+                                : "var(--zenshi-primary)",
+                        }}
+                      />
+                    </div>
+                  ) : null}
+                </button>
+                <RouteKeyRows endpoint={ep} client={client} />
+              </div>
             );
           })}
         </div>

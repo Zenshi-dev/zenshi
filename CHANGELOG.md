@@ -3,6 +3,28 @@
 All notable changes to Zenshi are documented in this file.
 Full release downloads and platform installers are published on [GitHub Releases](https://github.com/Zenshi-dev/zenshi/releases).
 
+## [0.1.45] - 2027-01-02
+
+### Added
+- Drag providers and models into order. The arrow controls still work (#134).
+- Choose routing groups for subagents and swarm members, and limit groups to specific roles (#141).
+- Set connection headers, proxy, request rates and concurrency for individual keys (#144). Each model can override its provider’s default concurrency. New models inherit connection settings (#145).
+- Resize the live routing window (#140) and expand a model to see which keys are active, cooling down or returning errors (#142).
+- Find shared skills in `~/.agents/skills` and project `.agents/skills` (#136). The bundled `zenshi-development` guide covers plugin development and troubleshooting (#137).
+- View recent releases offline in About Zenshi (#138).
+
+### Changed
+- Swarm workers can take another assignment after completing a task (#135).
+- Computer Use: the screen border adapts to display size. Distinct icons show when Zenshi is looking, waiting for approval, thinking or acting. Stop remains available throughout.
+- Desktop layout: rectangular controls use continuous corners. Context compaction progress appears in the conversation and no longer takes up space above the input.
+
+### Fixed
+- Disabling a plugin removes its actions across sessions. Re-enabling it restores them without a restart (#130).
+- Copying a chat selection preserves the full text, including indentation and trailing lines (#131).
+- Plugin settings, popouts and the SDK receive the provider display name (#132). Local installation recognizes `zenshi-plugin.json` (#133).
+- Starting a goal in a new conversation displays the first turn and any errors (#139).
+- Choosing Follow main conversation clears a swarm member’s previous fixed model (#143).
+
 ## [0.1.44] - 2027-01-02
 
 ### Added

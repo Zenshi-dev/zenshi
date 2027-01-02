@@ -22,56 +22,20 @@ function formatShortTok(tokens: number): string {
   return String(tokens);
 }
 
-function formatCompactWholeTok(tokens: number): string {
-  if (tokens >= 1_000_000) {
-    const m = tokens / 1_000_000;
-    return `${Number.isInteger(m) ? m : m.toFixed(1)}M`;
-  }
-  if (tokens >= 1_000) {
-    const k = tokens / 1_000;
-    return `${Math.round(k) === k ? k : k >= 10 ? Math.round(k) : k.toFixed(1)}k`;
-  }
-  return String(tokens);
-}
-
-export function getCompactionBlockReason(params: {
+export function getCompactionGuard(params: {
   readonly isStreaming: boolean;
   readonly hasPendingApproval: boolean;
   readonly compactionPhase?: SessionCompactionPhase | undefined;
   readonly isZh: boolean;
-}): string | null {
-  if (params.compactionPhase === "running") {
-    return params.isZh ? "正在压缩上下文…" : "Compacting context…";
-  }
+}): { blocked: boolean; hint: string | null } {
+  if (params.compactionPhase === "running") return { blocked: true, hint: null };
   if (params.isStreaming) {
-    return params.isZh
-      ? "本轮回复结束后可用"
-      : "Available after this reply finishes";
+    return { blocked: true, hint: params.isZh ? "本轮回复结束后可用" : "Available after this reply finishes" };
   }
   if (params.hasPendingApproval) {
-    return params.isZh
-      ? "请先处理待审批项"
-      : "Resolve pending approvals first";
+    return { blocked: true, hint: params.isZh ? "请先处理待审批项" : "Resolve pending approvals first" };
   }
-  return null;
-}
-
-export function formatCompactionDoneLabel(
-  status: Pick<SessionCompactionStatus, "tokensBefore" | "tokensAfter">,
-  isZh: boolean,
-): string {
-  const base = isZh ? "已压缩上下文" : "Context compacted";
-  if (
-    typeof status.tokensBefore === "number" &&
-    typeof status.tokensAfter === "number" &&
-    status.tokensBefore > 0
-  ) {
-    return `${base} · ${formatCompactWholeTok(status.tokensBefore)} → ${formatCompactWholeTok(status.tokensAfter)} tokens`;
-  }
-  if (typeof status.tokensAfter === "number" && status.tokensAfter > 0) {
-    return `${base} · ${formatCompactWholeTok(status.tokensAfter)} tokens`;
-  }
-  return base;
+  return { blocked: false, hint: null };
 }
 
 /**
@@ -631,23 +595,13 @@ export function QuotaVialPopover({
               </div>
             ) : null}
 
-            {compactionStatus?.recentlyCompacted ? (
-              <div
-                data-testid="context-recently-compacted"
-                className="border-t border-zenshi-border pt-2 text-center text-[11px] text-zenshi-muted"
-              >
-                {isZh ? "自上次回复后已压缩" : "Compacted since last response"}
-              </div>
-            ) : null}
-
             {onCompactSession && messageCount > 0 ? (() => {
-              const blockReason = getCompactionBlockReason({
+              const { blocked: isDisabled, hint: blockReason } = getCompactionGuard({
                 isStreaming,
                 hasPendingApproval,
                 compactionPhase: compactionStatus?.phase,
                 isZh,
               });
-              const isDisabled = Boolean(blockReason);
               return (
                 <div className="space-y-1">
                   <button

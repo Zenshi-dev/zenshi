@@ -20,7 +20,13 @@ Zenshi supports two first-class plugin workflows on top of one frozen public ABI
 
 ### 2. Write `zenshi-plugin.json`
 
-Every directory plugin declares its ABI contract, compatibility range, capabilities, permissions, and isolation policy in `zenshi-plugin.json` (validated strictly by `validatePluginManifest()`):
+Use `zenshi-plugin.json` for a new directory plugin. The desktop installer, development links, CLI imports and runtime use it directly. You only need this manifest and the files it references. Keep `id` stable across updates. It identifies the plugin in the catalog, settings and runtime, even when the display `name` changes.
+
+The host checks `zenshi-plugin.json` with `validatePluginManifest()`. If it is absent, the host checks `plugin.json` and then `package.json` for legacy plugins. An invalid higher-priority manifest stops discovery for that directory. Legacy plugins can specify `id`, `name`, `version` and `entry` or `main`. Without an explicit entry the host looks for an `index` file (`.ts`, `.mts`, `.mjs`, `.js`, `.cjs`). Legacy directories without executable code remain catalog entries. Entry files must resolve inside the plugin directory, including through symlinks. The same workspace trust gate applies to legacy code.
+
+For legacy manifests without `id`, Zenshi derives `local.<slug>` from the name or directory. The default mixed `bundles` and `skills` folders skip ordinary package-only children. Install or link a package-only plugin directly to run it. A desktop development link replaces the active copy for the same ID. The previous managed copy is moved to `extensions/replaced-plugins`.
+
+Example SDK manifest
 
 ```json
 {
@@ -247,13 +253,15 @@ Plugins targeting Zenshi `v0.1.9+` have first-class access to 5 host APIs on `Pl
 
 | API | Purpose |
 | --- | --- |
-| `ctx.providers` | Read all configured model providers with stable `id`, display `name`, `model`, `protocol`, `baseUrl`, `enabled`, and `groupIds` (never exposes API keys), plus live `ctx.providers.onChange(cb)`. |
+| `ctx.providers` | `list()`, `get(id)` and `onChange(cb)` expose endpoint `id`, `name`, optional `providerLabel`, `model`, `protocol`, `baseUrl`, `enabled` and optional routing metadata such as `groupIds`. |
 | `ctx.storage` | Disk-backed per-plugin KV storage (`~/.zenshi/plugin-storage/kv/<pluginId>.json`) surviving app restarts and `/reload`. |
 | `ctx.config` | Disk-backed live plugin configuration (`~/.zenshi/plugin-storage/config/<pluginId>.json`) with `get()`, `set()`, and real-time `ctx.config.onChange((next, prev) => ...)` notifications (plus `config:changed` hook). |
 | `ctx.registerSettingsPage(page)` | Register a standalone plugin settings page rendered inside **Plugins → [Plugin] → Settings**. Supports declarative fields (`boolean`, `string`, `number`, `select`, `multi-select`, and searchable per-provider `provider-table`) or a custom sandboxed `html` page with `window.zenshiPlugin`. |
 | `ctx.registerHook("request:beforeSend", fn)` | Inspect or rewrite final wire `body`, `headers`, or `url` (or return `{ cancel: true, reason }`) after provider selection and protocol encoding on every request attempt and failover hop. |
 | `ctx.registerHook("request:afterError", fn)` | Inspect upstream request failures and return `{ action: "retry" \| "abort" \| "default", delayMs?, compactFirst?, reason? }` under host retry safety caps. |
 | `ctx.session.compact(opts?)` | Trigger host-guarded session compaction with re-entrancy locking, 5s manual cooldown, 30s timeout, and fault quarantine so plugins cannot hang or crash the host. |
+
+In settings pages and standalone panels, `await window.zenshiPlugin.getProviders()` returns the same endpoint and provider display fields. `name` is the endpoint label or its ID. `providerLabel` is the trimmed user-defined provider name and is omitted when blank. Use `providerLabel ?? name` for display and `id` for saved rules. Provider snapshots exclude API keys, custom headers and proxy settings.
 
 ### Complete Example: Per-Provider Request Customization
 

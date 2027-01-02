@@ -69,7 +69,7 @@ Zenshi 支持 OpenAI Chat、OpenAI Responses、Anthropic Messages、Gemini 及�
 
 ## 从源码运行
 
-需要 Node.js 22+ 和 pnpm 9+。重新编译原生程序时还需要 Rust 1.85+。
+需要 Node.js 22.12+ 和 pnpm 9+。重新编译原生程序时还需要 Rust 1.85+。
 
 ```sh
 pnpm install --frozen-lockfile

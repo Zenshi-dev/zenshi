@@ -98,6 +98,16 @@ import {
 } from "../../../shared/contracts.js";
 import { APP_ICON_CATALOG } from "../../lib/app-icons.js";
 import type { ZenshiDesktopClient } from "../../lib/client.js";
+import { ModelConcurrencyInput, ProviderConnectionEditor } from "./ProviderConnectionEditor.js";
+import {
+  maskApiKey,
+  patchConnection,
+  patchProvider,
+  providerDefaults,
+  providerKeyPool,
+  withConcurrency,
+  type ProviderDefaults,
+} from "./provider-connection.js";
 import { SUPPORTED_LOCALES, useI18n } from "../../lib/i18n.js";
 import { formatShortcut, formatShortcutDisplay, isMacPlatform } from "../../lib/shortcuts.js";
 import { detectCurrentLiquidVariant, sweepThemeWithLiquid } from "../../lib/liquid-fx.js";
@@ -117,6 +127,7 @@ import { ModelBrandIcon } from "../common/ModelBrandIcon.js";
 import { StudioSelect } from "../common/StudioSelect.js";
 import { RouteGraphCanvas } from "../route-graph/RouteGraphCanvas.js";
 import { RoutingGroupsCard } from "./RoutingGroupsCard.js";
+import { delegationDefault, delegationOptions, eligibleGroups } from "../../lib/delegation.js";
 import { SkillsSettingsTab } from "./SkillsSettingsTab.js";
 import { McpSettingsTab } from "./McpSettingsTab.js";
 import { ProjectSettingsTab } from "./ProjectSettingsTab.js";
@@ -127,7 +138,9 @@ import type {
   ComputerUseSettings,
 } from "../../../shared/computer-types.js";
 import { parseCurlProviderSnippet } from "../../lib/curl-import.js";
-import { buildOrderedProviderGroups, reorderIds } from "../../lib/model-grouping.js";
+import { buildOrderedProviderGroups } from "../../lib/model-grouping.js";
+import { providerModelRows, reorderRoutingRows } from "../../lib/routing-order.js";
+import { RoutingOrderHandle, routingRowFeedback } from "./RoutingOrderHandle.js";
 
 export interface SettingsViewProps {
   readonly open?: boolean;
@@ -242,13 +255,6 @@ const PROVIDER_PRESETS: readonly {
   { id: "custom-relay", group: "local", label: "Custom Endpoint", dialect: "openai-chat", baseUrl: "https://", model: "", billing: "payg", tier: "flagship" },
 ];
 
-function maskApiKey(raw: string): string {
-  const trimmed = raw.trim();
-  if (!trimmed) return "";
-  if (trimmed.length <= 8) return "••••••••";
-  return `${trimmed.slice(0, 4)}••••••${trimmed.slice(-4)}`;
-}
-
 function normalizeProviderUrl(url: string): string {
   return url.trim().replace(/\/+$/, "").toLowerCase();
 }
@@ -326,6 +332,7 @@ interface ProviderGroupView {
   readonly dialect: ProtocolDialect;
   readonly baseUrl: string;
   readonly endpoints: readonly ModelEndpointConfig[];
+  readonly defaults: ProviderDefaults;
   readonly keyEntries: readonly ProviderKeyEntry[];
   readonly keySelectionMode: "round-robin" | "sticky-primary";
   readonly hasApiKey: boolean;
@@ -389,63 +396,10 @@ function buildProviderGroups(
       : explicitProviderLabel || legacyCustomLabel || hostTitle;
 
     // Deduplicate model rows inside the provider card (1 row per unique model ID)
-    const modelMap = new Map<string, ModelEndpointConfig>();
-    for (const ep of entry.list) {
-      const mKey = ep.model.trim().toLowerCase();
-      if (!modelMap.has(mKey)) {
-        modelMap.set(mKey, ep);
-      }
-    }
-    const dedupedEndpoints = Array.from(modelMap.values());
+    const dedupedEndpoints = providerModelRows(entry.list).map((row) => row[0]!);
 
-    // Merge key entries across all endpoints in this provider group
-    const keyEntries: ProviderKeyEntry[] = [];
-    const seenKeyIds = new Set<string>();
-    const seenKeyMasks = new Set<string>();
-    for (const ep of entry.list) {
-      if (Array.isArray(ep.apiKeyEntries) && ep.apiKeyEntries.length > 0) {
-        for (const ke of ep.apiKeyEntries) {
-          const mask = ke.keyMasked || (ke.key ? maskApiKey(ke.key) : "");
-          if (!mask) continue;
-          if (seenKeyIds.has(ke.id) || seenKeyMasks.has(mask)) continue;
-          seenKeyIds.add(ke.id);
-          seenKeyMasks.add(mask);
-          keyEntries.push({
-            id: ke.id,
-            key: ke.key ?? mask,
-            keyMasked: mask,
-            ...(ke.note ? { note: ke.note } : {}),
-            enabled: ke.enabled !== false,
-            ...(ke.isPrimary ? { isPrimary: true } : {}),
-          });
-        }
-      } else {
-        const fallbackRaw = [
-          ...(ep.apiKey && ep.apiKey.trim() ? [ep.apiKey.trim()] : []),
-          ...(ep.apiKeyMasked && ep.apiKeyMasked.trim() ? [ep.apiKeyMasked.trim()] : []),
-          ...(Array.isArray(ep.apiKeys) ? ep.apiKeys.map((k) => k.trim()).filter(Boolean) : []),
-        ];
-        fallbackRaw.forEach((raw, idx) => {
-          const mask = raw.includes("••••") ? raw : maskApiKey(raw);
-          if (!mask || seenKeyMasks.has(mask)) return;
-          seenKeyMasks.add(mask);
-          const id = `k-legacy-${keyEntries.length}-${idx}`;
-          keyEntries.push({
-            id,
-            key: raw,
-            keyMasked: mask,
-            enabled: true,
-            ...(keyEntries.length === 0 ? { isPrimary: true } : {}),
-          });
-        });
-      }
-    }
-    if (keyEntries.length > 0 && !keyEntries.some((k) => k.isPrimary)) {
-      const firstEnabled = keyEntries.findIndex((k) => k.enabled !== false);
-      const targetIdx = firstEnabled !== -1 ? firstEnabled : 0;
-      keyEntries[targetIdx] = { ...keyEntries[targetIdx]!, isPrimary: true };
-    }
-
+    const keyEntries = providerKeyPool(entry.list);
+    const defaults = providerDefaults(entry.list);
     const isLocal =
       normUrl.includes("127.0.0.1") ||
       normUrl.includes("localhost") ||
@@ -458,11 +412,6 @@ function buildProviderGroups(
       isLocal ||
       keyEntries.some((k) => k.enabled !== false) ||
       entry.list.some((e) => Boolean(e.hasApiKey));
-    const keySelectionMode: "round-robin" | "sticky-primary" = entry.list.some(
-      (e) => e.keySelectionMode === "sticky-primary",
-    )
-      ? "sticky-primary"
-      : "round-robin";
     groups.push({
       key,
       ...(matchedPreset ? { presetId: matchedPreset.id } : {}),
@@ -471,8 +420,9 @@ function buildProviderGroups(
       dialect: entry.dialect,
       baseUrl: entry.baseUrl,
       endpoints: dedupedEndpoints,
+      defaults,
       keyEntries,
-      keySelectionMode,
+      keySelectionMode: defaults.keySelectionMode ?? "round-robin",
       hasApiKey,
       ...(masked ? { apiKeyMasked: masked } : {}),
       allEnabled: entry.list.every((e) => e.enabled),
@@ -892,10 +842,6 @@ export function SettingsView({
   const [editingApiKey, setEditingApiKey] = useState("");
   const [showApiKeyInput, setShowApiKeyInput] = useState(false);
   const [newEndpointOpen, setNewEndpointOpen] = useState(false);
-  const [providerAdvancedOpen, setProviderAdvancedOpen] = useState<Readonly<Record<string, boolean>>>({});
-  const [providerHeaderDrafts, setProviderHeaderDrafts] = useState<
-    Readonly<Record<string, { readonly key: string; readonly value: string }>>
-  >({});
   const [draftEndpoint, setDraftEndpoint] = useState<{
     label: string;
     dialect: ProtocolDialect;
@@ -1229,6 +1175,7 @@ export function SettingsView({
       if (client) {
         try {
           const persisted = await client.updateRouting(nextRouting);
+          if (latestSettingsRef.current.routing !== nextRouting) return;
           const synced: DesktopSettings = { ...latestSettingsRef.current, routing: persisted };
           latestSettingsRef.current = synced;
           onSettingsChange?.(synced);
@@ -1488,7 +1435,8 @@ export function SettingsView({
         });
         if (res.ok) {
           const matchedLimits = res.discoveredModelLimits?.[ep.model];
-          const nextEndpoints = settings.routing.endpoints.map((item) =>
+          const routing = latestSettingsRef.current.routing;
+          const nextEndpoints = routing.endpoints.map((item) =>
             item.id === ep.id
               ? {
                   ...item,
@@ -1503,7 +1451,7 @@ export function SettingsView({
                 }
               : item,
           );
-          void commitRouting({ ...settings.routing, endpoints: nextEndpoints });
+          void commitRouting({ ...routing, endpoints: nextEndpoints });
         }
       } catch (err) {
         setEpTestNotice({
@@ -1514,7 +1462,7 @@ export function SettingsView({
         setTestingEpId(null);
       }
     },
-    [client, editingApiKey, settings.routing, commitRouting],
+    [client, editingApiKey, commitRouting],
   );
 
   const handleProbeDraftEndpoint = useCallback(async (): Promise<void> => {
@@ -1588,56 +1536,12 @@ export function SettingsView({
       customName ||
       undefined;
 
-    const buildMergedEntries = (ep: ModelEndpointConfig | undefined): ProviderKeyEntry[] => {
-      const base: ProviderKeyEntry[] = [];
-      const seen = new Set<string>();
-      const pushExisting = (source: ModelEndpointConfig) => {
-        if (Array.isArray(source.apiKeyEntries)) {
-          for (const e of source.apiKeyEntries) {
-            const mask = e.keyMasked || (e.key ? maskApiKey(e.key) : "");
-            if (!mask || seen.has(mask)) continue;
-            seen.add(mask);
-            base.push({ ...e });
-          }
-        } else if (source.apiKeyMasked || source.apiKey) {
-          const raw = source.apiKeyMasked || source.apiKey!;
-          const mask = raw.includes("••••") ? raw : maskApiKey(raw);
-          if (mask && !seen.has(mask)) {
-            seen.add(mask);
-            base.push({
-              id: `k-${Math.random().toString(36).slice(2, 10)}`,
-              key: source.apiKey || mask,
-              keyMasked: mask,
-              enabled: true,
-              isPrimary: base.length === 0,
-            });
-          }
-        }
-      };
-      if (ep) pushExisting(ep);
-      for (const peer of existingGroupEps) {
-        if (!ep || peer.id !== ep.id) pushExisting(peer);
-      }
-      if (cleanKey) {
-        const cleanMask = maskApiKey(cleanKey);
-        if (!seen.has(cleanMask)) {
-          base.push({
-            id: `k-${Math.random().toString(36).slice(2, 10)}`,
-            key: cleanKey,
-            keyMasked: cleanMask,
-            enabled: true,
-            ...(base.length === 0 ? { isPrimary: true } : {}),
-          });
-        }
-      }
-      return base;
-    };
-
+    const nextEntries = providerKeyPool(existingGroupEps, cleanKey);
+    const defaults = providerDefaults(existingGroupEps);
     const discoveredLimits = draftProbeNotice?.discoveredModelLimits;
     const updatedExisting = settings.routing.endpoints.map((ep) => {
       if (`${ep.dialect}::${normalizeProviderUrl(ep.baseUrl)}` === targetNorm) {
         const lim = discoveredLimits?.[ep.model];
-        const nextEntries = buildMergedEntries(ep);
         const matchesImported = selectedDiscoveredModels.includes(ep.model);
         const nextCtx =
           matchesImported && parsedDraftCtx !== undefined
@@ -1678,7 +1582,6 @@ export function SettingsView({
       existingKeys.add(dedupKey);
       const id = `ep-${Math.random().toString(36).slice(2, 9)}`;
       const lim = discoveredLimits?.[modelId];
-      const nextEntries = buildMergedEntries(undefined);
       const ctxVal = parsedDraftCtx ?? lim?.contextWindow;
       createdList.push({
         id,
@@ -1687,6 +1590,7 @@ export function SettingsView({
         dialect: draftEndpoint.dialect,
         baseUrl: urlTrimmed,
         model: modelId,
+        ...defaults,
         ...(cleanKey ? { apiKey: cleanKey, apiKeyMasked: maskApiKey(cleanKey) } : {}),
         ...(nextEntries.length > 0 ? { apiKeyEntries: nextEntries } : {}),
         ...(draftEndpoint.authMode && draftEndpoint.authMode !== "auto"
@@ -1770,43 +1674,8 @@ export function SettingsView({
       customName ||
       undefined;
 
-    const mergedPool: ProviderKeyEntry[] = [];
-    const seenMasks = new Set<string>();
-    for (const peer of existingGroupEps) {
-      if (Array.isArray(peer.apiKeyEntries)) {
-        for (const entry of peer.apiKeyEntries) {
-          const mask = entry.keyMasked || (entry.key ? maskApiKey(entry.key) : "");
-          if (!mask || seenMasks.has(mask)) continue;
-          seenMasks.add(mask);
-          mergedPool.push({ ...entry });
-        }
-      } else if (peer.apiKeyMasked || peer.apiKey) {
-        const raw = peer.apiKeyMasked || peer.apiKey!;
-        const mask = raw.includes("••••") ? raw : maskApiKey(raw);
-        if (mask && !seenMasks.has(mask)) {
-          seenMasks.add(mask);
-          mergedPool.push({
-            id: `k-${Math.random().toString(36).slice(2, 10)}`,
-            key: peer.apiKey || mask,
-            keyMasked: mask,
-            enabled: true,
-            ...(mergedPool.length === 0 ? { isPrimary: true } : {}),
-          });
-        }
-      }
-    }
-    if (cleanKey) {
-      const cleanMask = maskApiKey(cleanKey);
-      if (!seenMasks.has(cleanMask)) {
-        mergedPool.push({
-          id: `k-${Math.random().toString(36).slice(2, 10)}`,
-          key: cleanKey,
-          keyMasked: cleanMask,
-          enabled: true,
-          ...(mergedPool.length === 0 ? { isPrimary: true } : {}),
-        });
-      }
-    }
+    const mergedPool = providerKeyPool(existingGroupEps, cleanKey);
+    const defaults = providerDefaults(existingGroupEps);
 
     let nextEndpoints: ModelEndpointConfig[];
     let focusId: string;
@@ -1841,6 +1710,13 @@ export function SettingsView({
         dialect: draftEndpoint.dialect,
         baseUrl: urlTrimmed,
         model: modelTrimmed,
+        ...defaults,
+        ...(draftEndpoint.authMode && draftEndpoint.authMode !== "auto"
+          ? { authMode: draftEndpoint.authMode }
+          : {}),
+        ...(draftEndpoint.headers && Object.keys(draftEndpoint.headers).length
+          ? { headers: draftEndpoint.headers }
+          : {}),
         ...(cleanKey ? { apiKey: cleanKey, apiKeyMasked: maskApiKey(cleanKey) } : {}),
         ...(mergedPool.length > 0 ? { apiKeyEntries: mergedPool } : {}),
         hasApiKey: Boolean(cleanKey || mergedPool.some((k) => k.enabled !== false)),
@@ -2414,7 +2290,7 @@ export function SettingsView({
           {
             id: "about-app" as SettingsTabId,
             label: locale.startsWith("zh") ? "关于 Zenshi" : "About Zenshi",
-            keywords: "about github star open source apache license version 关于 我们 开源 仓库",
+            keywords: "about github star open source apache license version updates release notes changelog what's new 关于 我们 开源 仓库 更新日志 版本记录 新功能",
             Icon: Info,
           },
         ],
@@ -2660,7 +2536,7 @@ export function SettingsView({
         </div>
 
         {/* Scrollable Active Section Content */}
-        <div className="min-h-0 flex-1 overflow-y-auto px-6 pb-8 md:px-8">
+        <div data-routing-scroll className="min-h-0 flex-1 overflow-y-auto px-6 pb-8 md:px-8">
           {/* 0. ACCOUNT (`账号`) */}
           {currentTab === "account" ? (
             <div className="space-y-6">
@@ -3975,49 +3851,15 @@ export function SettingsView({
                   (a, b) => a.priority - b.priority,
                 );
 
-                const moveProviderGroup = (groupKey: string, delta: -1 | 1) => {
-                  const keys = providerGroups.map((g) => g.key);
-                  const idx = keys.indexOf(groupKey);
-                  const target = idx + delta;
-                  if (idx < 0 || target < 0 || target >= keys.length) return;
-                  const nextOrder = reorderIds(keys, idx, target);
-                  void commitRouting({
-                    ...latestSettingsRef.current.routing,
-                    providerOrder: nextOrder,
-                  });
-                };
-
-                const moveProviderModel = (
-                  groupEndpoints: readonly ModelEndpointConfig[],
-                  epId: string,
-                  delta: -1 | 1,
-                ) => {
-                  const localIdx = groupEndpoints.findIndex((e) => e.id === epId);
-                  const targetLocalIdx = localIdx + delta;
-                  if (
-                    localIdx < 0 ||
-                    targetLocalIdx < 0 ||
-                    targetLocalIdx >= groupEndpoints.length
-                  ) {
-                    return;
-                  }
-                  const targetEpId = groupEndpoints[targetLocalIdx]!.id;
-                  const all = [...latestSettingsRef.current.routing.endpoints];
-                  const fromIdx = all.findIndex((e) => e.id === epId);
-                  const toIdx = all.findIndex((e) => e.id === targetEpId);
-                  if (fromIdx < 0 || toIdx < 0) return;
-                  const swapped = [...all];
-                  const tmp = swapped[fromIdx]!;
-                  swapped[fromIdx] = swapped[toIdx]!;
-                  swapped[toIdx] = tmp;
-                  const renumbered = swapped.map((ep, i) => ({
-                    ...ep,
-                    priority: i + 1,
-                  }));
-                  void commitRouting({
-                    ...latestSettingsRef.current.routing,
-                    endpoints: renumbered,
-                  });
+                const moveRow = (group: ProviderGroupView | null, from: number, to: number) => {
+                  const next = reorderRoutingRows(
+                    latestSettingsRef.current.routing,
+                    group?.key ?? null,
+                    group ? group.endpoints.map((ep) => ep.id) : providerGroups.map((g) => g.key),
+                    from,
+                    to,
+                  );
+                  if (next) void commitRouting(next);
                 };
 
                 const applyProviderKeyEntries = (
@@ -4052,7 +3894,7 @@ export function SettingsView({
                   const cleanKey = rawKey.trim();
                   if (!cleanKey) return false;
                   const newMask = maskApiKey(cleanKey);
-                  if (grp.keyEntries.some((e) => e.keyMasked === newMask)) {
+                  if (grp.keyEntries.some((e) => e.key === cleanKey)) {
                     setProviderKeyDrafts((prev) => ({ ...prev, [grp.key]: "" }));
                     setProviderKeyNoteDraft((prev) => ({ ...prev, [grp.key]: "" }));
                     setProviderNewKeyOpen((prev) => ({ ...prev, [grp.key]: false }));
@@ -4080,15 +3922,14 @@ export function SettingsView({
                 const copyProviderKeys = async (
                   grp: ProviderGroupView,
                   token: string,
-                  opts: { readonly keyId?: string; readonly all?: boolean },
+                  opts: { readonly keyId?: string; readonly all?: boolean; readonly format?: "json" },
                 ) => {
                   if (!client) return;
                   try {
                     const res = await client.invoke("router.copyKeys", {
                       dialect: grp.dialect,
                       baseUrl: grp.baseUrl,
-                      ...(opts.keyId ? { keyId: opts.keyId } : {}),
-                      ...(opts.all ? { all: true } : {}),
+                      ...opts,
                     });
                     if (res.ok) {
                       setCopiedKeyToken(token);
@@ -4124,7 +3965,7 @@ export function SettingsView({
                   if (cleanKey || effectiveUrl !== grp.baseUrl) {
                     const newMask = cleanKey ? maskApiKey(cleanKey) : "";
                     const nextEntries: readonly ProviderKeyEntry[] = cleanKey
-                      ? grp.keyEntries.some((e) => e.keyMasked === newMask)
+                      ? grp.keyEntries.some((e) => e.key === cleanKey)
                         ? grp.keyEntries
                         : [
                             ...grp.keyEntries,
@@ -4182,10 +4023,10 @@ export function SettingsView({
                       dialect: grp.dialect,
                       baseUrl: effectiveUrl,
                       model: firstEp.model || "",
-                      ...(firstEp.authMode ? { authMode: firstEp.authMode } : {}),
-                      ...(firstEp.headers ? { headers: firstEp.headers } : {}),
+                      ...(grp.defaults.authMode ? { authMode: grp.defaults.authMode } : {}),
+                      ...(grp.defaults.headers ? { headers: grp.defaults.headers } : {}),
                       billing: firstEp.billing,
-                      ...(firstEp.proxyUrl ? { proxyUrl: firstEp.proxyUrl } : {}),
+                      ...(grp.defaults.proxyUrl ? { proxyUrl: grp.defaults.proxyUrl } : {}),
                       ...(apiKeyToTest ? { apiKey: apiKeyToTest } : {}),
                     });
                     const remoteModels = res.discoveredModels ?? [];
@@ -4232,6 +4073,7 @@ export function SettingsView({
                       dialect: grp.dialect,
                       baseUrl: grp.baseUrl,
                       model: modelId,
+                      ...grp.defaults,
                       ...(grp.keyEntries.length > 0 ? { apiKeyEntries: grp.keyEntries } : {}),
                       ...(grp.apiKeyMasked ? { apiKeyMasked: grp.apiKeyMasked } : {}),
                       hasApiKey: grp.hasApiKey,
@@ -4288,6 +4130,7 @@ export function SettingsView({
                     dialect: grp.dialect,
                     baseUrl: grp.baseUrl,
                     model: modelId,
+                    ...grp.defaults,
                     ...(grp.keyEntries.length > 0 ? { apiKeyEntries: grp.keyEntries } : {}),
                     ...(grp.apiKeyMasked ? { apiKeyMasked: grp.apiKeyMasked } : {}),
                     hasApiKey: grp.hasApiKey,
@@ -4805,11 +4648,20 @@ export function SettingsView({
                                 <div
                                   key={grp.key}
                                   data-testid="provider-card"
+                                  data-routing-row
                                   data-expanded={isExpanded ? "true" : "false"}
-                                  className="rounded-xl border border-zenshi-border bg-zenshi-card"
+                                  className={`rounded-xl border border-zenshi-border bg-zenshi-card ${routingRowFeedback}`}
                                 >
                                   {/* Single-Row Header (Always Visible — Clean Default Collapsed Layout) */}
                                   <div className="flex items-center justify-between gap-3 px-4 py-3">
+                                    {providerGroups.length > 1 ? (
+                                      <RoutingOrderHandle
+                                        kind="provider"
+                                        name={grp.title}
+                                        index={grpIdx}
+                                        onMove={(to) => moveRow(null, grpIdx, to)}
+                                      />
+                                    ) : null}
                                     <button
                                       type="button"
                                       onClick={() => toggleProviderExpanded(grp.key)}
@@ -4879,7 +4731,7 @@ export function SettingsView({
                                           disabled={grpIdx === 0}
                                           aria-label={`${t("settings.models.moveUp")} ${grp.title}`}
                                           title={t("settings.models.moveUp")}
-                                          onClick={() => moveProviderGroup(grp.key, -1)}
+                                          onClick={() => moveRow(null, grpIdx, grpIdx - 1)}
                                           className="inline-flex h-7 w-6 items-center justify-center rounded-md text-zenshi-muted transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg disabled:opacity-35 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none"
                                         >
                                           <ArrowUp className="h-3.5 w-3.5" aria-hidden="true" />
@@ -4890,7 +4742,7 @@ export function SettingsView({
                                           disabled={grpIdx === providerGroups.length - 1}
                                           aria-label={`${t("settings.models.moveDown")} ${grp.title}`}
                                           title={t("settings.models.moveDown")}
-                                          onClick={() => moveProviderGroup(grp.key, 1)}
+                                          onClick={() => moveRow(null, grpIdx, grpIdx + 1)}
                                           className="inline-flex h-7 w-6 items-center justify-center rounded-md text-zenshi-muted transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg disabled:opacity-35 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none"
                                         >
                                           <ArrowDown className="h-3.5 w-3.5" aria-hidden="true" />
@@ -5332,6 +5184,24 @@ export function SettingsView({
                                                       {t("settings.models.setPrimaryKey")}
                                                     </button>
                                                   )}
+                                                  <ProviderConnectionEditor
+                                                    dialect={grp.dialect}
+                                                    defaults={grp.defaults}
+                                                    entry={entry}
+                                                    onPatch={(patch) => {
+                                                      const routing = latestSettingsRef.current.routing;
+                                                      const endpoints = routing.endpoints.map((ep) => {
+                                                        const key = `${ep.dialect}::${normalizeProviderUrl(ep.baseUrl)}`;
+                                                        if (key !== grp.key) return ep;
+                                                        const pool = ep.apiKeyEntries?.length ? ep.apiKeyEntries : grp.keyEntries;
+                                                        const apiKeyEntries = pool.map((item) =>
+                                                          item.id === entry.id ? patchConnection(item, patch) : item,
+                                                        );
+                                                        return { ...ep, apiKeyEntries };
+                                                      });
+                                                      void commitRouting({ ...routing, endpoints });
+                                                    }}
+                                                  />
                                                 </div>
                                               );
                                             })}
@@ -5512,285 +5382,35 @@ export function SettingsView({
                                                     })}
                                                   </span>
                                                 </button>
+                                                <button
+                                                  type="button"
+                                                  data-testid="provider-copy-settings-btn"
+                                                  title={locale.startsWith("zh") ? "包含完整密钥及连接设置" : "Includes unmasked keys and connection settings"}
+                                                  onClick={() => void copyProviderKeys(grp, `${grp.key}::json`, { all: true, format: "json" })}
+                                                  className="inline-flex h-7 items-center gap-1 rounded-md px-1.5 text-xs text-zenshi-muted outline-none hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg focus-visible:ring-1 focus-visible:ring-[var(--zenshi-focus-ring)]"
+                                                >
+                                                  {copiedKeyToken === `${grp.key}::json` ? <Check className="h-3.5 w-3.5" aria-hidden="true" /> : null}
+                                                  {locale.startsWith("zh") ? "复制密钥与设置 (JSON)" : "Copy keys with settings (JSON)"}
+                                                </button>
                                               </div>
                                             ) : null}
                                           </div>
                                         ) : null}
 
-                                        {/* Collapsible Advanced Connection: Auth Header, Proxy, Custom Headers, Concurrency & RPM */}
-                                        {(() => {
-                                          const sampleEp = grp.endpoints[0];
-                                          if (!sampleEp) return null;
-                                          const advOpen = Boolean(providerAdvancedOpen[grp.key]);
-                                          const updateGrpField = (
-                                            patch: Partial<
-                                              Pick<
-                                                ModelEndpointConfig,
-                                                | "authMode"
-                                                | "proxyUrl"
-                                                | "headers"
-                                                | "maxConcurrency"
-                                                | "requestsPerMinute"
-                                              >
-                                            >,
-                                          ) => {
-                                            const nextEndpoints =
-                                              latestSettingsRef.current.routing.endpoints.map(
-                                                (ep) => {
-                                                  const k = `${ep.dialect}::${normalizeProviderUrl(ep.baseUrl)}`;
-                                                  if (k !== grp.key) return ep;
-                                                  const merged: Record<string, unknown> = {
-                                                    ...ep,
-                                                    ...patch,
-                                                  };
-                                                  if ("proxyUrl" in patch && !patch.proxyUrl) {
-                                                    delete merged["proxyUrl"];
-                                                  }
-                                                  if (
-                                                    "maxConcurrency" in patch &&
-                                                    patch.maxConcurrency === undefined
-                                                  ) {
-                                                    delete merged["maxConcurrency"];
-                                                  }
-                                                  if (
-                                                    "requestsPerMinute" in patch &&
-                                                    patch.requestsPerMinute === undefined
-                                                  ) {
-                                                    delete merged["requestsPerMinute"];
-                                                  }
-                                                  if (
-                                                    "headers" in patch &&
-                                                    (!patch.headers ||
-                                                      Object.keys(patch.headers).length === 0)
-                                                  ) {
-                                                    delete merged["headers"];
-                                                  }
-                                                  return merged as unknown as ModelEndpointConfig;
-                                                },
-                                              );
-                                            void commitRouting({
-                                              ...latestSettingsRef.current.routing,
-                                              endpoints: nextEndpoints,
-                                            });
-                                          };
-                                          const currentHeaders = sampleEp.headers ?? {};
-                                          const headerEntries = Object.entries(currentHeaders);
-                                          const hdrDraft = providerHeaderDrafts[grp.key] ?? {
-                                            key: "",
-                                            value: "",
-                                          };
-                                          return (
-                                            <div
-                                              className="border-t border-zenshi-border pt-2"
-                                              data-testid="provider-advanced-conn"
-                                            >
-                                              <button
-                                                type="button"
-                                                aria-expanded={advOpen}
-                                                onClick={() =>
-                                                  setProviderAdvancedOpen((p) => ({
-                                                    ...p,
-                                                    [grp.key]: !p[grp.key],
-                                                  }))
-                                                }
-                                                className="inline-flex items-center gap-1 text-[11px] font-medium text-zenshi-muted transition-colors hover:text-zenshi-fg"
-                                              >
-                                                {advOpen ? (
-                                                  <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
-                                                ) : (
-                                                  <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
-                                                )}
-                                                <span>{t("settings.models.advancedConn")}</span>
-                                              </button>
-
-                                              {advOpen ? (
-                                                <div className="mt-2.5 space-y-3 rounded-md border border-zenshi-border bg-zenshi-bg p-3 text-xs">
-                                                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                                                    {grp.dialect === "anthropic-messages" ||
-                                                    grp.dialect === "gemini" ? (
-                                                      <label className="block text-[11px] text-zenshi-fg-secondary">
-                                                        <span className="mb-1 block font-medium">
-                                                          {t("settings.models.authMode")}
-                                                        </span>
-                                                        <select
-                                                          value={sampleEp.authMode ?? "auto"}
-                                                          onChange={(e) =>
-                                                            updateGrpField({
-                                                              authMode: e.target.value as
-                                                                | "auto"
-                                                                | "api-key"
-                                                                | "bearer"
-                                                                | "oauth",
-                                                            })
-                                                          }
-                                                          className="h-8 w-full rounded-md border border-zenshi-border-strong bg-zenshi-card px-2 font-mono text-xs text-zenshi-fg"
-                                                        >
-                                                          <option value="auto">auto</option>
-                                                          <option value="api-key">x-api-key</option>
-                                                          <option value="bearer">Bearer</option>
-                                                          <option value="oauth">OAuth</option>
-                                                        </select>
-                                                      </label>
-                                                    ) : null}
-
-                                                    <label className="block text-[11px] text-zenshi-fg-secondary">
-                                                      <span className="mb-1 block font-medium">
-                                                        {t("settings.models.proxyUrl")}
-                                                      </span>
-                                                      <input
-                                                        type="text"
-                                                        data-privacy="sensitive"
-                                                        defaultValue={sampleEp.proxyUrl ?? ""}
-                                                        onBlur={(e) =>
-                                                          updateGrpField({
-                                                            proxyUrl: e.target.value.trim() || undefined,
-                                                          })
-                                                        }
-                                                        placeholder={t("settings.models.proxyPlaceholder")}
-                                                        className="h-8 w-full rounded-md border border-zenshi-border-strong bg-zenshi-card px-2.5 font-mono text-xs text-zenshi-fg"
-                                                      />
-                                                    </label>
-
-                                                    <label className="block text-[11px] text-zenshi-fg-secondary">
-                                                      <span className="mb-1 block font-medium">
-                                                        {t("settings.models.maxConcurrency")}
-                                                      </span>
-                                                      <input
-                                                        type="number"
-                                                        min={1}
-                                                        max={100}
-                                                        defaultValue={sampleEp.maxConcurrency ?? ""}
-                                                        onBlur={(e) => {
-                                                          const v = Number(e.target.value.trim());
-                                                          updateGrpField({
-                                                            maxConcurrency:
-                                                              Number.isFinite(v) && v >= 1
-                                                                ? Math.min(100, Math.floor(v))
-                                                                : undefined,
-                                                          });
-                                                        }}
-                                                        placeholder={t("settings.models.unlimitedPlaceholder")}
-                                                        className="h-8 w-full rounded-md border border-zenshi-border-strong bg-zenshi-card px-2.5 font-mono text-xs tabular-nums text-zenshi-fg"
-                                                      />
-                                                    </label>
-
-                                                    <label className="block text-[11px] text-zenshi-fg-secondary">
-                                                      <span className="mb-1 block font-medium">
-                                                        {t("settings.models.rpmLimit")}
-                                                      </span>
-                                                      <input
-                                                        type="number"
-                                                        min={1}
-                                                        max={10000}
-                                                        defaultValue={sampleEp.requestsPerMinute ?? ""}
-                                                        onBlur={(e) => {
-                                                          const v = Number(e.target.value.trim());
-                                                          updateGrpField({
-                                                            requestsPerMinute:
-                                                              Number.isFinite(v) && v >= 1
-                                                                ? Math.floor(v)
-                                                                : undefined,
-                                                          });
-                                                        }}
-                                                        placeholder={t("settings.models.unlimitedPlaceholder")}
-                                                        className="h-8 w-full rounded-md border border-zenshi-border-strong bg-zenshi-card px-2.5 font-mono text-xs tabular-nums text-zenshi-fg"
-                                                      />
-                                                    </label>
-                                                  </div>
-
-                                                  <div className="space-y-1.5 border-t border-zenshi-border pt-2.5">
-                                                    <div className="text-[11px] font-medium text-zenshi-fg-secondary">
-                                                      {t("settings.models.customHeaders")}
-                                                    </div>
-                                                    {headerEntries.map(([hk, hv]) => (
-                                                      <div
-                                                        key={hk}
-                                                        className="flex items-center gap-2 border-b border-zenshi-border py-1 font-mono text-[11px]"
-                                                      >
-                                                        <span className="min-w-0 truncate font-medium text-zenshi-fg">
-                                                          {hk}
-                                                        </span>
-                                                        <span className="text-zenshi-muted">:</span>
-                                                        <span
-                                                          data-privacy="sensitive"
-                                                          className="min-w-0 flex-1 truncate text-zenshi-muted"
-                                                        >
-                                                          {hv}
-                                                        </span>
-                                                        <button
-                                                          type="button"
-                                                          aria-label={t("chat.removeQueued")}
-                                                          onClick={() => {
-                                                            const nextHdr = { ...currentHeaders };
-                                                            delete nextHdr[hk];
-                                                            updateGrpField({ headers: nextHdr });
-                                                          }}
-                                                          className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded text-zenshi-muted hover:bg-[var(--zenshi-danger-soft)] hover:text-zenshi-danger"
-                                                        >
-                                                          <X className="h-3 w-3" aria-hidden="true" />
-                                                        </button>
-                                                      </div>
-                                                    ))}
-                                                    <div className="flex flex-wrap items-center gap-1.5 pt-1">
-                                                      <input
-                                                        type="text"
-                                                        value={hdrDraft.key}
-                                                        onChange={(e) =>
-                                                          setProviderHeaderDrafts((p) => ({
-                                                            ...p,
-                                                            [grp.key]: {
-                                                              ...hdrDraft,
-                                                              key: e.target.value,
-                                                            },
-                                                          }))
-                                                        }
-                                                        placeholder={t("settings.models.headerKeyPlaceholder")}
-                                                        className="h-7 w-36 rounded-md border border-zenshi-border-strong bg-zenshi-card px-2 font-mono text-[11px] text-zenshi-fg"
-                                                      />
-                                                      <input
-                                                        type="text"
-                                                        value={hdrDraft.value}
-                                                        onChange={(e) =>
-                                                          setProviderHeaderDrafts((p) => ({
-                                                            ...p,
-                                                            [grp.key]: {
-                                                              ...hdrDraft,
-                                                              value: e.target.value,
-                                                            },
-                                                          }))
-                                                        }
-                                                        placeholder={t("settings.models.headerValuePlaceholder")}
-                                                        className="h-7 min-w-32 flex-1 rounded-md border border-zenshi-border-strong bg-zenshi-card px-2 font-mono text-[11px] text-zenshi-fg"
-                                                      />
-                                                      <button
-                                                        type="button"
-                                                        disabled={!hdrDraft.key.trim()}
-                                                        onClick={() => {
-                                                          const hk = hdrDraft.key.trim();
-                                                          if (!hk) return;
-                                                          updateGrpField({
-                                                            headers: {
-                                                              ...currentHeaders,
-                                                              [hk]: hdrDraft.value.trim(),
-                                                            },
-                                                          });
-                                                          setProviderHeaderDrafts((p) => ({
-                                                            ...p,
-                                                            [grp.key]: { key: "", value: "" },
-                                                          }));
-                                                        }}
-                                                        className="inline-flex h-7 items-center gap-1 rounded-md border border-zenshi-border-strong bg-zenshi-card px-2 text-[11px] font-medium text-zenshi-fg hover:bg-[var(--zenshi-hover)] disabled:opacity-45"
-                                                      >
-                                                        <Plus className="h-3 w-3" aria-hidden="true" />
-                                                        <span>{t("settings.models.addHeader")}</span>
-                                                      </button>
-                                                    </div>
-                                                  </div>
-                                                </div>
-                                              ) : null}
-                                            </div>
-                                          );
-                                        })()}
+                                        <div className="border-t border-zenshi-border pt-2">
+                                          <ProviderConnectionEditor
+                                            dialect={grp.dialect}
+                                            defaults={grp.defaults}
+                                            onPatch={(patch) => {
+                                              const routing = latestSettingsRef.current.routing;
+                                              const endpoints = routing.endpoints.map((ep) => {
+                                                const key = `${ep.dialect}::${normalizeProviderUrl(ep.baseUrl)}`;
+                                                return key === grp.key ? patchProvider(ep, grp.defaults, patch) : ep;
+                                              });
+                                              void commitRouting({ ...routing, endpoints });
+                                            }}
+                                          />
+                                        </div>
 
                                         {/* Inline Discovered Models Picker for this Provider */}
                                         {activeDiscovery ? (
@@ -5947,8 +5567,16 @@ export function SettingsView({
                                           };
 
                                           return (
-                                            <div key={ep.id} className="px-4 py-2.5">
+                                            <div key={ep.id} data-routing-row className={`px-4 py-2.5 ${routingRowFeedback}`}>
                                               <div className="flex flex-wrap items-center justify-between gap-2">
+                                                {grp.endpoints.length > 1 ? (
+                                                  <RoutingOrderHandle
+                                                    kind="provider-model"
+                                                    name={ep.model}
+                                                    index={epIdx}
+                                                    onMove={(to) => moveRow(grp, epIdx, to)}
+                                                  />
+                                                ) : null}
                                                 <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
                                                   <ModelBrandIcon
                                                     model={ep.model}
@@ -5989,6 +5617,19 @@ export function SettingsView({
                                                       aria-hidden="true"
                                                     />
                                                   </button>
+                                                  <ModelConcurrencyInput
+                                                    endpoint={ep}
+                                                    defaults={grp.defaults}
+                                                    onCommit={(limit) => {
+                                                      const routing = latestSettingsRef.current.routing;
+                                                      const endpoints = routing.endpoints.map((item) =>
+                                                        item.id === ep.id
+                                                          ? withConcurrency(item, grp.defaults.maxConcurrency, limit)
+                                                          : item,
+                                                      );
+                                                      void commitRouting({ ...routing, endpoints });
+                                                    }}
+                                                  />
                                                   {caps.reasoning ? (
                                                     <span className="rounded-full bg-[var(--zenshi-fill-subtle)] px-2 py-0.5 text-[11px] text-zenshi-fg-secondary">
                                                       {t("settings.models.capReasoning")}
@@ -6021,7 +5662,7 @@ export function SettingsView({
                                                         aria-label={`${t("settings.models.moveUp")} ${ep.model}`}
                                                         title={t("settings.models.moveUp")}
                                                         onClick={() =>
-                                                          moveProviderModel(grp.endpoints, ep.id, -1)
+                                                          moveRow(grp, epIdx, epIdx - 1)
                                                         }
                                                         className="inline-flex h-6 w-6 items-center justify-center rounded-md text-zenshi-muted transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg disabled:opacity-35 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none"
                                                       >
@@ -6034,7 +5675,7 @@ export function SettingsView({
                                                         aria-label={`${t("settings.models.moveDown")} ${ep.model}`}
                                                         title={t("settings.models.moveDown")}
                                                         onClick={() =>
-                                                          moveProviderModel(grp.endpoints, ep.id, 1)
+                                                          moveRow(grp, epIdx, epIdx + 1)
                                                         }
                                                         className="inline-flex h-6 w-6 items-center justify-center rounded-md text-zenshi-muted transition-colors duration-150 hover:bg-[var(--zenshi-hover)] hover:text-zenshi-fg disabled:opacity-35 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--zenshi-focus-ring)] motion-reduce:transition-none"
                                                       >
@@ -6720,7 +6361,7 @@ export function SettingsView({
                               ariaLabel={t("settings.models.mainModelTitle")}
                               value={settings.routing.activeGroupId}
                               options={[
-                                ...settings.routing.groups.map((grp) => ({
+                                ...eligibleGroups(settings.routing.groups, sortedEndpoints, "main").map((grp) => ({
                                   value: grp.id,
                                   label: grp.label,
                                 })),
@@ -6778,41 +6419,31 @@ export function SettingsView({
                             />
                           </div>
 
-                          {/* Subagent & Swarm Delegation Model */}
-                          <div className="flex flex-wrap items-center justify-between gap-4 px-4 py-4">
-                            <div className="min-w-0 flex-1">
-                              <div className="text-sm font-medium text-zenshi-fg">
-                                {t("settings.models.delegationModelTitle")}
+                          {(["subagent", "worker"] as const).map((role) => {
+                            const zh = locale.startsWith("zh");
+                            const label = role === "subagent"
+                              ? (zh ? "子代理模型" : "Subagent model")
+                              : (zh ? "蜂群模型" : "Swarm model");
+                            const value = delegationDefault(settings.routing, role);
+                            return (
+                              <div key={role} className="flex flex-wrap items-center justify-between gap-4 px-4 py-4">
+                                <span className="text-sm font-medium text-zenshi-fg">{label}</span>
+                                <StudioSelect<string>
+                                  ariaLabel={label}
+                                  value={value}
+                                  options={[
+                                    { value: "inherit", label: t("settings.models.inheritMain") },
+                                    ...delegationOptions(settings.routing.groups, sortedEndpoints, role === "worker" ? "swarm" : role, zh, value),
+                                  ]}
+                                  onChange={(val) => void commitRouting({
+                                    ...settings.routing,
+                                    [role === "subagent" ? "defaultSubagentModel" : "defaultSwarmModel"]: val,
+                                  })}
+                                  className="w-56"
+                                />
                               </div>
-                              <div className="mt-0.5 text-xs text-zenshi-muted">
-                                {t("settings.models.delegationModelDesc")}
-                              </div>
-                            </div>
-                            <StudioSelect<string>
-                              ariaLabel={t("settings.models.delegationModelTitle")}
-                              value={settings.routing.delegationEndpointId ?? ""}
-                              options={[
-                                { value: "", label: t("settings.models.inheritMain") },
-                                ...sortedEndpoints.map((ep) => ({
-                                  value: ep.id,
-                                  label: ep.model,
-                                })),
-                              ]}
-                              onChange={(val) => {
-                                const nextRouting: RoutingPoolConfig = {
-                                  ...settings.routing,
-                                  ...(val ? { delegationEndpointId: val } : {}),
-                                };
-                                if (!val) {
-                                  delete (
-                                    nextRouting as { delegationEndpointId?: string }
-                                  ).delegationEndpointId;
-                                }
-                                void commitRouting(nextRouting);
-                              }}
-                              className="w-56"
-                            />
-                          </div>
+                            );
+                          })}
                         </div>
 
                         {/* Reorderable Failover Priority Chain */}
@@ -9326,9 +8957,18 @@ export function SettingsView({
               <div className="divide-y divide-zenshi-border rounded-xl border border-zenshi-border bg-zenshi-card">
                 <div className="flex items-center justify-between px-4 py-3 text-[13px]">
                   <span className="text-zenshi-fg">{t("settings.version")}</span>
-                  <span className="font-mono text-xs tabular-nums text-zenshi-muted">
-                    v{updaterState.currentVersion} ({updaterState.channel})
-                  </span>
+                  <div className="flex flex-wrap items-center justify-end gap-2">
+                    <span className="font-mono text-xs tabular-nums text-zenshi-muted">
+                      v{updaterState.currentVersion} ({updaterState.channel})
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setTab("about-app")}
+                      className="rounded-md px-2 py-1 text-xs text-zenshi-primary outline-none hover:bg-[var(--zenshi-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--zenshi-focus-ring)]"
+                    >
+                      {locale.startsWith("zh") ? "更新日志" : "Release notes"}
+                    </button>
+                  </div>
                 </div>
                 <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
                   <span className="text-[13px] text-zenshi-fg">{t("settings.about.channel")}</span>

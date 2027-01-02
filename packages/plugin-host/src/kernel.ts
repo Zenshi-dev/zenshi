@@ -1014,7 +1014,7 @@ export class MicroSeamKernel {
     draft: PluginComposerDraftSnapshot,
   ): Promise<PluginComposerEditDirective> {
     const entry = this.composerActions.get(qualifiedId);
-    if (!entry) {
+    if (!entry || !this.mounted.has(entry.pluginId)) {
       return { action: "noop", notice: `Composer action "${qualifiedId}" not found.` };
     }
     const guarded = await executeGuarded(
@@ -1031,6 +1031,9 @@ export class MicroSeamKernel {
         quarantine: this.quarantine,
       },
     );
+    if (this.composerActions.get(qualifiedId) !== entry || !this.mounted.has(entry.pluginId)) {
+      return { action: "noop" };
+    }
     if (!guarded.ok) {
       return { action: "noop", notice: guarded.error.message };
     }
@@ -1062,7 +1065,7 @@ export class MicroSeamKernel {
     }
     const key = `${cleanPluginId}:${cleanMethod}`;
     const entry = this.rpcHandlers.get(key);
-    if (!entry) {
+    if (!entry || !this.mounted.has(entry.pluginId)) {
       return {
         ok: false,
         error: `Plugin RPC method "${cleanMethod}" is not registered on plugin "${cleanPluginId}".`,
@@ -1078,6 +1081,9 @@ export class MicroSeamKernel {
         quarantine: this.quarantine,
       },
     );
+    if (this.rpcHandlers.get(key) !== entry || !this.mounted.has(entry.pluginId)) {
+      return { ok: false, error: "Plugin unavailable." };
+    }
     if (!guarded.ok) {
       return { ok: false, error: guarded.error.message };
     }
@@ -1464,9 +1470,12 @@ export class MicroSeamKernel {
         listGroups: (): readonly PluginRoutingGroupInfo[] => [...this.routingGroups],
         onChange: (listener: PluginProvidersChangeListener): Disposable => {
           assertActive();
-          this.providerListeners.add(listener);
+          const wrapped: PluginProvidersChangeListener = (...args) => {
+            if (!pluginScope.invalidated) return listener(...args);
+          };
+          this.providerListeners.add(wrapped);
           return pluginScope.onDispose(() => {
-            this.providerListeners.delete(listener);
+            this.providerListeners.delete(wrapped);
           });
         },
       }),
@@ -1496,7 +1505,9 @@ export class MicroSeamKernel {
             bucket = new Set();
             this.configListeners.set(pluginId, bucket);
           }
-          const wrapped = listener as PluginConfigChangeListener<Record<string, unknown>>;
+          const wrapped: PluginConfigChangeListener<Record<string, unknown>> = (next, previous) => {
+            if (!pluginScope.invalidated) return listener(next as T, previous as T);
+          };
           bucket.add(wrapped);
           return pluginScope.onDispose(() => {
             bucket?.delete(wrapped);
@@ -1589,9 +1600,12 @@ export class MicroSeamKernel {
           },
           watch: (listener: PluginUiDraftChangeListener): Disposable => {
             assertActive();
-            this.draftWatchers.add(listener);
+            const wrapped: PluginUiDraftChangeListener = (snapshot) => {
+              if (!pluginScope.invalidated) return listener(snapshot);
+            };
+            this.draftWatchers.add(wrapped);
             return pluginScope.onDispose(() => {
-              this.draftWatchers.delete(listener);
+              this.draftWatchers.delete(wrapped);
             });
           },
           undo: (sessionId?: string): PluginUiDraftApplyResult => {
@@ -1868,6 +1882,15 @@ export class MicroSeamKernel {
       return false;
     }
     this.mounted.delete(pluginId);
+    // Disposers may await I/O. Revoke callable entries before yielding to them.
+    for (const registry of [this.tools, this.commands, this.composerActions, this.rpcHandlers,
+      this.settingsPages, this.uiSlots, this.mascots]) {
+      for (const [key, entry] of registry) {
+        if (entry.pluginId === pluginId) registry.delete(key);
+      }
+    }
+    this.dismissPluginToast(pluginId);
+    this.closePluginPanel(pluginId);
     record.scope.invalidate();
     await record.scope.dispose();
     await this.seams.whenIdle();
@@ -1949,6 +1972,7 @@ export class MicroSeamKernel {
       },
     );
 
+    if (this.tools.get(name) !== entry) return { content: "Plugin unavailable.", isError: true };
     if (!guarded.ok) {
       return {
         content: `Plugin tool "${name}" failed: ${guarded.error.message}`,
@@ -1997,6 +2021,7 @@ export class MicroSeamKernel {
       },
     );
 
+    if (this.commands.get(name) !== entry) return { handled: false };
     if (!guarded.ok) {
       return {
         handled: true,
@@ -2048,7 +2073,10 @@ export class MicroSeamKernel {
 
     let currentData: Record<string, unknown> = { ...data };
 
+    const isRegistered = (reg: HookRegistration) => this.mounted.has(reg.pluginId) &&
+      (this.hooks.get(event)?.includes(reg) || (alt && this.hooks.get(alt)?.includes(reg)));
     for (const reg of registrations) {
+      if (!isRegistered(reg)) continue;
       const snapshotData: Readonly<Record<string, unknown>> = { ...currentData };
       const guarded = await executeGuarded(
         reg.pluginId,
@@ -2062,6 +2090,7 @@ export class MicroSeamKernel {
         },
       );
 
+      if (!isRegistered(reg)) continue;
       if (!guarded.ok) {
         faults.push({ pluginId: reg.pluginId, error: guarded.error.message });
         if (reg.failurePolicy === "fail-closed") {

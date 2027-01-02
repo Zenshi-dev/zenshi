@@ -9,6 +9,7 @@
   "references": [
     { "path": "../ai" },
     { "path": "../session" },
-    { "path": "../core" }
+    { "path": "../core" },
+    { "path": "../plugin-host" }
   ]
 }

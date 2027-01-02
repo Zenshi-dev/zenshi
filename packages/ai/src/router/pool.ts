@@ -6,9 +6,12 @@
  */
 
 import type { GenerationRequest } from "../ir.js";
+import { DispatchScheduler } from "./dispatch.js";
 import { StrategyPlanner } from "./strategies.js";
 import type { QuotaWindowTelemetry } from "./subscription-auth.js";
 import type {
+  ApiKeyActivity,
+  ApiKeyEntry,
   EndpointHealthSnapshot,
   EndpointHealthStatus,
   ModelEndpoint,
@@ -21,6 +24,9 @@ import type {
 const MAX_EXPLICIT_RETRY_AFTER_MS = 24 * 3_600_000; // 24 hours
 
 export interface AccountPoolOptions {
+  /** Inject the same scheduler to share quotas across sessions and router reloads. */
+  readonly scheduler?: DispatchScheduler;
+  readonly onApiKeyActivity?: (event: ApiKeyActivity) => void;
   readonly endpoints?: readonly ModelEndpoint[];
   readonly groups?: readonly RoutingGroup[];
   /** Base cooldown applied on first transient failure when no Retry-After is present. Default: 1000ms. */
@@ -74,9 +80,6 @@ interface MutableKeyHealthState {
 
 interface MutableEndpointState {
   activeRequests: number;
-  dispatchInflight: number;
-  dispatchWaiters: Array<() => void>;
-  recentDispatchTimes: number[];
   totalRequests: number;
   totalSuccesses: number;
   totalFailures: number;
@@ -116,6 +119,10 @@ export function getEndpointApiKeys(endpoint: ModelEndpoint): readonly string[] {
     result.push(trimmed);
   };
 
+  if (endpoint.apiKeyEntries?.length) {
+    for (const entry of endpoint.apiKeyEntries) addKey(entry.key);
+    return result;
+  }
   addKey(endpoint.apiKey);
   if (endpoint.apiKeys) {
     for (const k of endpoint.apiKeys) {
@@ -205,8 +212,16 @@ export class AccountPool {
   private readonly maxCooldownMs: number;
   private readonly authFailureCooldownMs: number;
   private readonly clock: () => number;
+  private readonly scheduler: DispatchScheduler;
+  private readonly onApiKeyActivity?: (event: ApiKeyActivity) => void;
 
-  constructor(options?: AccountPoolOptions) {
+  constructor(config: AccountPoolOptions | readonly ModelEndpoint[] = {}) {
+    // Direct failover callers also construct pools with an endpoint array.
+    const options: AccountPoolOptions = Array.isArray(config)
+      ? { endpoints: config }
+      : config as AccountPoolOptions;
+    this.scheduler = options?.scheduler ?? new DispatchScheduler();
+    this.onApiKeyActivity = options?.onApiKeyActivity;
     this.baseCooldownMs = Math.max(10, options?.baseCooldownMs ?? 1_000);
     this.maxCooldownMs = Math.max(this.baseCooldownMs, options?.maxCooldownMs ?? 60_000);
     this.authFailureCooldownMs = Math.max(
@@ -236,9 +251,6 @@ export class AccountPool {
       const now = this.clock();
       this.states.set(endpoint.id, {
         activeRequests: 0,
-        dispatchInflight: 0,
-        dispatchWaiters: [],
-        recentDispatchTimes: [],
         totalRequests: 0,
         totalSuccesses: 0,
         totalFailures: 0,
@@ -366,8 +378,8 @@ export class AccountPool {
       if (visited.has(childGroup.id)) {
         return [];
       }
+      // resolveGroupEndpoints adds the child after checking its ancestors.
       const nextVisited = new Set(visited);
-      nextVisited.add(childGroup.id);
       const planner = context?.planner ?? this.internalPlanner;
       const now = context?.now ?? this.clock();
       const synthReq: GenerationRequest = context?.request ?? {
@@ -411,6 +423,8 @@ export class AccountPool {
     if (!group) {
       return [];
     }
+    const role = context?.request?.routingRole ?? "main";
+    if (group.allowedRoles && !group.allowedRoles.includes(role)) return [];
     if (visited.has(group.id)) {
       return [];
     }
@@ -422,8 +436,10 @@ export class AccountPool {
     const seenEndpointIds = new Set<string>();
 
     for (const memberId of group.endpointIds) {
+      if (group.memberRoles?.[memberId]?.includes(role) === false) continue;
       const expanded = this.resolveTargetReference(memberId, rootVisited, context);
       for (const ep of expanded) {
+        if (group.memberRoles?.[ep.id]?.includes(role) === false) continue;
         if (!seenEndpointIds.has(ep.id)) {
           seenEndpointIds.add(ep.id);
           resolved.push(ep);
@@ -480,117 +496,73 @@ export class AccountPool {
     return !this.isEndpointCoolingDown(ep, now);
   }
 
-  /**
-   * Rotate across healthy keys for an endpoint, skipping keys in `excludedKeys`
-   * and keys currently in per-key cooldown.
-   */
-  acquireApiKey(
-    endpointId: string,
-    now: number = this.clock(),
-    excludedKeys?: ReadonlySet<string>,
-  ): string | undefined {
-    const ep = this.endpoints.get(endpointId);
-    if (!ep) {
-      return undefined;
-    }
+  private keyCooldown(ep: ModelEndpoint, key: string, state: MutableEndpointState): number {
+    const entry = ep.apiKeyEntries?.find((item) => item.key.trim() === key);
+    return entry ? this.scheduler.keyCooldown(entry.id) : state.keyStates.get(key)?.cooldownUntil ?? 0;
+  }
+
+  /** Evaluate again on every wake. Only a successful reservation advances the cursor. */
+  private keyChoices(
+    ep: ModelEndpoint,
+    now: number,
+    excluded?: ReadonlySet<string>,
+    pinned?: string,
+  ): Array<{ apiKey?: string; entry?: ApiKeyEntry; availableAt?: number }> {
     const keys = getEndpointApiKeys(ep);
-    if (keys.length === 0) {
-      return undefined;
+    if (!keys.length) return ep.apiKeyEntries?.length || pinned ? [] : [{}];
+    const state = this.getOrCreateState(ep.id, now);
+    const start = ep.keySelectionMode === "sticky-primary" ? 0 : state.nextKeySlot % keys.length;
+    const accounts = new Map<string, ApiKeyEntry>();
+    for (const entry of ep.apiKeyEntries ?? []) {
+      const key = entry.key.trim();
+      if (!accounts.has(key)) accounts.set(key, entry);
     }
-    if (keys.length === 1) {
-      const onlyKey = keys[0]!;
-      if (excludedKeys?.has(onlyKey)) {
-        return undefined;
-      }
-      return onlyKey;
+    const ordered = [...keys.slice(start), ...keys.slice(0, start)];
+    const choices = ordered.flatMap((apiKey) => {
+      if (pinned !== undefined ? apiKey !== pinned : excluded?.has(apiKey)) return [];
+      const entry = accounts.get(apiKey);
+      const availableAt = pinned ? 0 : entry
+        ? this.scheduler.keyCooldown(entry.id)
+        : state.keyStates.get(apiKey)?.cooldownUntil ?? 0;
+      return [{ apiKey, entry, availableAt }];
+    });
+    const healthy = choices.filter((choice) => choice.availableAt <= now);
+    if (healthy.length) {
+      // If healthy accounts are saturated, also wake as soon as a sibling recovers.
+      return [...healthy, ...choices.filter((choice) => choice.entry && choice.availableAt > now)];
     }
+    if (excluded?.size || !choices.length) return [];
+    // Preserve last-resort routing for a direct model or group with no healthy members.
+    const first = choices.reduce((best, choice) => choice.availableAt < best.availableAt ? choice : best);
+    return [{ ...first, availableAt: 0 }];
+  }
 
-    const state = this.getOrCreateState(endpointId, now);
-    const total = keys.length;
-    const isStickyPrimary = ep.keySelectionMode === "sticky-primary";
-    const startSlot = isStickyPrimary ? 0 : state.nextKeySlot % total;
+  private advanceKey(ep: ModelEndpoint, apiKey?: string): void {
+    if (!apiKey || ep.keySelectionMode === "sticky-primary") return;
+    const keys = getEndpointApiKeys(ep);
+    this.getOrCreateState(ep.id).nextKeySlot = (keys.indexOf(apiKey) + 1) % keys.length;
+  }
 
-    // 1. Scan in sticky-primary (slot 0 first) or round-robin order for a healthy key not in excludedKeys.
-    for (let offset = 0; offset < total; offset += 1) {
-      const idx = (startSlot + offset) % total;
-      const candidateKey = keys[idx]!;
-      if (excludedKeys?.has(candidateKey)) {
-        continue;
-      }
-      const keyState = state.keyStates.get(candidateKey);
-      if (!keyState || now >= keyState.cooldownUntil) {
-        if (!isStickyPrimary) {
-          state.nextKeySlot = (idx + 1) % total;
-        }
-        return candidateKey;
-      }
-    }
-
-    // 2. If excludedKeys was passed (intra-request key rotation), no healthy untried key remains.
-    if (excludedKeys && excludedKeys.size > 0) {
-      return undefined;
-    }
-
-    // 3. All keys are cooling down on initial attempt: pick the soonest-recovering key.
-    let bestIdx = startSlot;
-    let bestUntil = Number.POSITIVE_INFINITY;
-    for (let idx = 0; idx < total; idx += 1) {
-      const k = keys[idx]!;
-      const until = state.keyStates.get(k)?.cooldownUntil ?? 0;
-      if (until < bestUntil) {
-        bestUntil = until;
-        bestIdx = idx;
-      }
-    }
-    state.nextKeySlot = (bestIdx + 1) % total;
-    return keys[bestIdx];
+  acquireApiKey(endpointId: string, now: number = this.clock(), excludedKeys?: ReadonlySet<string>): string | undefined {
+    const ep = this.endpoints.get(endpointId);
+    if (!ep) return undefined;
+    const key = this.keyChoices(ep, now, excludedKeys)[0]?.apiKey;
+    this.advanceKey(ep, key);
+    return key;
   }
 
   /** Side-effect-free preview of the next API key that `acquireApiKey` would pick. */
   peekApiKey(endpointId: string, now: number = this.clock()): string | undefined {
     const ep = this.endpoints.get(endpointId);
-    if (!ep) return undefined;
-    const keys = getEndpointApiKeys(ep);
-    if (keys.length === 0) return undefined;
-    if (keys.length === 1) return keys[0];
-
-    const state = this.getOrCreateState(endpointId, now);
-    const total = keys.length;
-    const isStickyPrimary = ep.keySelectionMode === "sticky-primary";
-    const startSlot = isStickyPrimary ? 0 : state.nextKeySlot % total;
-    for (let offset = 0; offset < total; offset += 1) {
-      const idx = (startSlot + offset) % total;
-      const candidateKey = keys[idx]!;
-      const keyState = state.keyStates.get(candidateKey);
-      if (!keyState || now >= keyState.cooldownUntil) {
-        return candidateKey;
-      }
-    }
-    return keys[startSlot];
+    return ep && this.keyChoices(ep, now)[0]?.apiKey;
   }
 
-  /** Return true when an endpoint has at least one healthy key not present in `triedKeys`. */
-  hasHealthyUntriedKey(
-    endpointId: string,
-    triedKeys: ReadonlySet<string>,
-    now: number = this.clock(),
-  ): boolean {
+  hasHealthyUntriedKey(endpointId: string, triedKeys: ReadonlySet<string>, now: number = this.clock()): boolean {
     const ep = this.endpoints.get(endpointId);
-    if (!ep || ep.enabled === false) return false;
-    const keys = getEndpointApiKeys(ep);
-    if (keys.length <= 1) return false;
-
+    if (!ep || ep.enabled === false || getEndpointApiKeys(ep).length <= 1) return false;
     const state = this.getOrCreateState(endpointId, now);
-    if (now < state.cooldownUntil) return false;
-
-    for (const k of keys) {
-      if (triedKeys.has(k)) continue;
-      const ks = state.keyStates.get(k);
-      if (!ks || now >= ks.cooldownUntil) {
-        return true;
-      }
-    }
-    return false;
+    return now >= this.effectiveCooldownUntil(ep, now) && getEndpointApiKeys(ep).some((key) =>
+      !triedKeys.has(key) && now >= this.keyCooldown(ep, key, state));
   }
 
   /** Mark the start of an inflight request on an endpoint. */
@@ -627,6 +599,8 @@ export class AccountPool {
     state.lastUsedAt = now;
 
     if (metrics?.apiKey && keys.length > 0) {
+      const entry = ep?.apiKeyEntries?.find((item) => item.key.trim() === metrics.apiKey);
+      if (entry) this.scheduler.setKeyHealth(entry.id, now, 0);
       const ks = state.keyStates.get(metrics.apiKey);
       if (ks) {
         ks.errorStreak = 0;
@@ -680,12 +654,12 @@ export class AccountPool {
     state.lastErrorCode = input.statusCode ?? input.code;
     state.lastErrorMessage = input.reason;
 
-    const isKeyScopedMultiPool =
-      keys.length > 1 && input.apiKey !== undefined && keys.includes(input.apiKey);
+    const entry = ep?.apiKeyEntries?.find((item) => item.key.trim() === input.apiKey);
+    const isKeyScoped = Boolean(entry) || (keys.length > 1 && input.apiKey !== undefined && keys.includes(input.apiKey));
 
     let streakForBackoff: number;
     let targetKeyState: MutableKeyHealthState | undefined;
-    if (isKeyScopedMultiPool && input.apiKey) {
+    if (isKeyScoped && input.apiKey) {
       targetKeyState = state.keyStates.get(input.apiKey);
       if (!targetKeyState) {
         targetKeyState = {
@@ -721,6 +695,14 @@ export class AccountPool {
 
     const isQuotaExhaustion = input.code === "QUOTA_EXHAUSTED" || input.statusCode === 402;
 
+    if (entry) {
+      // Provider-supplied stream error codes can contain arbitrary text. Forward known codes only.
+      const code = input.statusCode ?? (input.code &&
+        /^(?:RATE_LIMITED|AUTH_ERROR|QUOTA_EXHAUSTED|NETWORK_ERROR|REQUEST_TIMEOUT|TTFT_TIMEOUT|STREAM_TRUNCATED|UPSTREAM_SERVER_ERROR|BAD_REQUEST)$/.test(input.code)
+        ? input.code : "UPSTREAM_ERROR");
+      this.scheduler.setKeyHealth(entry.id, now, now + cooldownMs, code);
+    }
+
     if (targetKeyState) {
       targetKeyState.cooldownUntil = now + cooldownMs;
       if (isQuotaExhaustion) {
@@ -734,7 +716,7 @@ export class AccountPool {
 
       for (const k of keys) {
         const ks = state.keyStates.get(k);
-        const until = ks?.cooldownUntil ?? 0;
+        const until = this.keyCooldown(ep!, k, state);
         if (now >= until) {
           anyHealthyKey = true;
           allQuotaExhausted = false;
@@ -969,6 +951,10 @@ export class AccountPool {
     state.errorStreak = 0;
     state.cooldownUntil = 0;
     state.quotaExhaustedUntil = 0;
+    for (const entry of this.endpoints.get(endpointId)?.apiKeyEntries ?? []) {
+      this.scheduler.setKeyHealth(entry.id, this.clock(), 0);
+      this.emitKeyActivity(endpointId, entry);
+    }
     for (const ks of state.keyStates.values()) {
       ks.errorStreak = 0;
       ks.cooldownUntil = 0;
@@ -1001,13 +987,18 @@ export class AccountPool {
       code === 401 || code === 403 || code === "AUTH_ERROR";
 
     let cleared = 0;
-    for (const state of this.states.values()) {
+    for (const [endpointId, state] of this.states) {
       const endpointHardAuth = isHardAuthFailure(state.lastErrorCode);
       let clearedAnyKey = false;
-      for (const ks of state.keyStates.values()) {
+      for (const [key, ks] of state.keyStates) {
         if (isHardAuthFailure(ks.lastErrorCode)) continue;
         if (ks.errorStreak > 0 || ks.cooldownUntil > 0) {
           ks.errorStreak = 0;
+          const entry = this.endpoints.get(endpointId)?.apiKeyEntries?.find((item) => item.key.trim() === key);
+          if (entry && this.scheduler.keyCooldown(entry.id) === ks.cooldownUntil) {
+            this.scheduler.setKeyHealth(entry.id, this.clock(), 0);
+            this.emitKeyActivity(endpointId, entry);
+          }
           ks.cooldownUntil = 0;
           clearedAnyKey = true;
         }
@@ -1042,10 +1033,14 @@ export class AccountPool {
       const keys = getEndpointApiKeys(ep);
       const keyStatesByIndex: Record<string, PersistedKeyHealthState> = {};
       for (let idx = 0; idx < keys.length; idx += 1) {
-        const ks = state.keyStates.get(keys[idx]!);
-        if (ks && (ks.cooldownUntil > now || ks.errorStreak > 0)) {
+        const key = keys[idx]!;
+        const ks = state.keyStates.get(key);
+        const entry = ep.apiKeyEntries?.find((item) => item.key.trim() === key);
+        const until = this.keyCooldown(ep, key, state);
+        if (ks && (until > now || ks.errorStreak > 0)) {
           keyStatesByIndex[String(idx)] = {
-            cooldownUntil: ks.cooldownUntil > now ? ks.cooldownUntil : 0,
+            ...(entry && !entry.id.includes(key) ? { keyId: entry.id } : {}),
+            cooldownUntil: until > now ? until : 0,
             ...(ks.quotaExhaustedUntil > now
               ? { quotaExhaustedUntil: ks.quotaExhaustedUntil }
               : {}),
@@ -1208,8 +1203,10 @@ export class AccountPool {
         const keys = getEndpointApiKeys(ep);
         for (const [idxStr, persistedKs] of Object.entries(item.keyStatesByIndex)) {
           const idx = Number.parseInt(idxStr, 10);
-          if (!Number.isInteger(idx) || idx < 0 || idx >= keys.length) continue;
-          const rawKey = keys[idx]!;
+          const rawKey = persistedKs.keyId
+            ? ep.apiKeyEntries?.find((entry) => entry.id === persistedKs.keyId)?.key.trim()
+            : keys[idx];
+          if (!rawKey) continue;
           const until = persistedKs.cooldownUntil > now ? persistedKs.cooldownUntil : 0;
           const qUntil =
             persistedKs.quotaExhaustedUntil && persistedKs.quotaExhaustedUntil > now
@@ -1217,6 +1214,10 @@ export class AccountPool {
               : 0;
           const streak = until > 0 ? Math.max(1, persistedKs.errorStreak ?? 1) : 0;
           if (until > 0 || streak > 0) {
+            const entry = ep.apiKeyEntries?.find((item) => item.key.trim() === rawKey);
+            if (entry && this.scheduler.keyCooldown(entry.id) < until) {
+              this.scheduler.setKeyHealth(entry.id, now, until);
+            }
             state.keyStates.set(rawKey, {
               cooldownUntil: until,
               quotaExhaustedUntil: qUntil,
@@ -1240,8 +1241,7 @@ export class AccountPool {
     const keys = getEndpointApiKeys(ep);
     let healthyKeyCount = 0;
     for (const k of keys) {
-      const ks = state.keyStates.get(k);
-      if (!ks || now >= ks.cooldownUntil) {
+      if (now >= this.keyCooldown(ep, k, state)) {
         healthyKeyCount += 1;
       }
     }
@@ -1317,17 +1317,16 @@ export class AccountPool {
 
   private effectiveCooldownUntil(ep: ModelEndpoint, now: number): number {
     const state = this.getOrCreateState(ep.id, now);
-    if (now < state.cooldownUntil) {
+    if (now < state.cooldownUntil && !(ep.apiKeyEntries?.length && state.keyStates.size)) {
       return state.cooldownUntil;
     }
     const keys = getEndpointApiKeys(ep);
-    if (keys.length <= 1) {
+    if (keys.length === 0) {
       return state.cooldownUntil;
     }
     let earliest = Number.POSITIVE_INFINITY;
     for (const k of keys) {
-      const ks = state.keyStates.get(k);
-      const until = ks?.cooldownUntil ?? 0;
+      const until = this.keyCooldown(ep, k, state);
       if (now >= until) {
         // At least one key is healthy, so the endpoint as a whole is not cooling down.
         return 0;
@@ -1356,110 +1355,51 @@ export class AccountPool {
     }
   }
 
-  /**
-   * Acquire an abort-aware per-endpoint concurrency / RPM pacing slot before
-   * dispatching an upstream HTTP request. Returns a release callback, or `null`
-   * when aborted while waiting. Zero overhead when no limits are configured.
-   */
-  async acquireDispatchSlot(
+  private emitKeyActivity(endpointId: string, entry?: ApiKeyEntry): void {
+    if (!entry || !this.onApiKeyActivity || entry.id.includes(entry.key)) return;
+    try {
+      this.onApiKeyActivity(this.scheduler.activity(endpointId, entry.id, this.clock()));
+    } catch {
+      // Diagnostics must never interrupt routing or strand a lease.
+    }
+  }
+
+  /** Reserve an account and its model slot together, including time-based limits. */
+  async acquireDispatch(
     endpointId: string,
     signal?: AbortSignal,
-  ): Promise<(() => void) | null> {
+    excluded?: ReadonlySet<string>,
+    pinned?: string,
+  ): Promise<{ apiKey?: string; entry?: ApiKeyEntry; release: () => void } | null> {
     const ep = this.endpoints.get(endpointId);
-    const maxConcurrency =
-      ep?.maxConcurrency !== undefined && ep.maxConcurrency > 0
-        ? Math.floor(ep.maxConcurrency)
-        : 0;
-    const rpmLimit =
-      ep?.requestsPerMinute !== undefined && ep.requestsPerMinute > 0
-        ? Math.floor(ep.requestsPerMinute)
-        : 0;
-    const minIntervalMs =
-      ep?.minIntervalMs !== undefined && ep.minIntervalMs > 0
-        ? Math.floor(ep.minIntervalMs)
-        : rpmLimit > 0
-          ? Math.ceil(60_000 / rpmLimit)
-          : 0;
-
-    if (maxConcurrency === 0 && rpmLimit === 0 && minIntervalMs === 0) {
-      return () => undefined;
-    }
-
-    const state = this.getOrCreateState(endpointId);
-    const waitAbortable = (ms: number): Promise<boolean> => {
-      if (ms <= 0) return Promise.resolve(!signal?.aborted);
-      if (signal?.aborted) return Promise.resolve(false);
-      return new Promise<boolean>((resolve) => {
-        const onAbort = (): void => {
-          clearTimeout(timer);
-          resolve(false);
-        };
-        const timer = setTimeout(() => {
-          signal?.removeEventListener("abort", onAbort);
-          resolve(true);
-        }, ms);
-        signal?.addEventListener("abort", onAbort, { once: true });
-      });
-    };
-
-    while (true) {
-      if (signal?.aborted) return null;
-
-      if (maxConcurrency > 0 && state.dispatchInflight >= maxConcurrency) {
-        const gotSlot = await new Promise<boolean>((resolve) => {
-          const wake = (): void => {
-            signal?.removeEventListener("abort", onAbort);
-            resolve(true);
-          };
-          const onAbort = (): void => {
-            const idx = state.dispatchWaiters.indexOf(wake);
-            if (idx >= 0) state.dispatchWaiters.splice(idx, 1);
-            resolve(false);
-          };
-          state.dispatchWaiters.push(wake);
-          signal?.addEventListener("abort", onAbort, { once: true });
-        });
-        if (!gotSlot) return null;
-        continue;
-      }
-
-      const now = this.clock();
-      let delayMs = 0;
-      if (rpmLimit > 0) {
-        const cutoff = now - 60_000;
-        while (state.recentDispatchTimes.length > 0 && state.recentDispatchTimes[0]! <= cutoff) {
-          state.recentDispatchTimes.shift();
-        }
-        if (state.recentDispatchTimes.length >= rpmLimit) {
-          delayMs = Math.max(delayMs, state.recentDispatchTimes[0]! + 60_000 - now + 15);
-        }
-      }
-      if (minIntervalMs > 0 && state.recentDispatchTimes.length > 0) {
-        const lastAt = state.recentDispatchTimes[state.recentDispatchTimes.length - 1]!;
-        if (now - lastAt < minIntervalMs) {
-          delayMs = Math.max(delayMs, lastAt + minIntervalMs - now);
-        }
-      }
-
-      if (delayMs > 0) {
-        const ok = await waitAbortable(delayMs);
-        if (!ok) return null;
-        continue;
-      }
-
-      state.dispatchInflight += 1;
-      if (rpmLimit > 0 || minIntervalMs > 0) {
-        state.recentDispatchTimes.push(this.clock());
-      }
-      let released = false;
-      return () => {
+    if (!ep) return null;
+    const lease = await this.scheduler.acquire(
+      ep,
+      (now) => this.keyChoices(ep, now, excluded, pinned),
+      this.clock,
+      signal,
+      (choice) => {
+        if (!pinned) this.advanceKey(ep, choice.apiKey);
+        this.emitKeyActivity(endpointId, choice.entry);
+      },
+    );
+    if (!lease) return null;
+    let released = false;
+    return {
+      apiKey: lease.choice.apiKey,
+      entry: lease.choice.entry,
+      release: () => {
         if (released) return;
         released = true;
-        state.dispatchInflight = Math.max(0, state.dispatchInflight - 1);
-        const nextWaiter = state.dispatchWaiters.shift();
-        if (nextWaiter) nextWaiter();
-      };
-    }
+        lease.release();
+        this.emitKeyActivity(endpointId, lease.choice.entry);
+      },
+    };
+  }
+
+  /** Compatibility API for callers that only need the release callback. */
+  async acquireDispatchSlot(endpointId: string, signal?: AbortSignal): Promise<(() => void) | null> {
+    return (await this.acquireDispatch(endpointId, signal))?.release ?? null;
   }
 
   private getOrCreateState(endpointId: string, now: number = this.clock()): MutableEndpointState {
@@ -1467,9 +1407,6 @@ export class AccountPool {
     if (!state) {
       state = {
         activeRequests: 0,
-        dispatchInflight: 0,
-        dispatchWaiters: [],
-        recentDispatchTimes: [],
         totalRequests: 0,
         totalSuccesses: 0,
         totalFailures: 0,

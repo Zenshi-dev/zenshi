@@ -6,7 +6,7 @@ Thank you for contributing to Zenshi. Every change in this repository is held to
 
 ## Prerequisites
 
-- **Node.js:** `>= 22.0.0` (Node 24 LTS recommended)
+- **Node.js:** `>= 22.12.0` (Node 24 LTS recommended)
 - **pnpm:** `>= 9.0.0`
 - **Git:** `>= 2.40`
 

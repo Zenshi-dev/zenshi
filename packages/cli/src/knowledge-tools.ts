@@ -839,6 +839,12 @@ export interface CreateKnowledgeToolsetOptions {
   readonly sessionSearchDirs?: readonly string[];
   readonly todoStore?: SessionTodoStore;
   readonly onTodoUpdate?: (snapshot: TodoSnapshot) => void;
+  readonly listDiscoveredSkills?: () => Promise<readonly {
+    readonly name: string;
+    readonly filePath?: string;
+    readonly sourceLayer?: string;
+    readonly invoke?: string;
+  }[] | undefined>;
   readonly onSkillsChanged?: () => Promise<void> | void;
   readonly cronBridge?: CronjobManagementBridge;
 }
@@ -1619,7 +1625,7 @@ export function createKnowledgeToolset(
           action: {
             type: "string",
             enum: ["list", "view", "create", "patch", "delete"],
-            description: "Skill management action.",
+            description: "Skill management action. Shared skills support list and view only.",
           },
           name: {
             type: "string",
@@ -1660,7 +1666,15 @@ export function createKnowledgeToolset(
           ? path.join(cwd, ".zenshi", "skills")
           : path.join(homeDir, ".zenshi", "skills");
 
+      const available = action === "list" || action === "view"
+        ? await options.listDiscoveredSkills?.()
+        : undefined;
       if (action === "list") {
+        const custom = available?.filter((skill) => skill.filePath && skill.sourceLayer !== "builtin");
+        if (custom) {
+          const lines = custom.map((skill) => `- [${skill.sourceLayer}] ${skill.name} (${skill.filePath})`);
+          return { content: `Custom skills (${lines.length}):\n${lines.join("\n")}`, isError: false };
+        }
         const roots = [
           { label: "workspace", dir: path.join(cwd, ".zenshi", "skills") },
           { label: "user", dir: path.join(homeDir, ".zenshi", "skills") },
@@ -1697,10 +1711,20 @@ export function createKnowledgeToolset(
       const skillFile = path.join(skillDir, "SKILL.md");
 
       if (action === "view") {
+        const selected = available?.find((s) => s.name === name &&
+          (args["scope"] === undefined || s.sourceLayer?.startsWith(scope === "workspace" ? "workspace" : "global")));
+        if (selected?.filePath && selected.invoke === "auto") {
+          return { content: fs.readFileSync(selected.filePath, "utf8"), isError: false };
+        }
         if (!fs.existsSync(skillFile)) {
           return { content: `Skill "${name}" does not exist at ${skillFile}.`, isError: true };
         }
         return { content: fs.readFileSync(skillFile, "utf8"), isError: false };
+      }
+
+      if ([path.dirname(baseRoot), baseRoot, skillDir, skillFile].some((entry) =>
+        fs.lstatSync(entry, { throwIfNoEntry: false })?.isSymbolicLink())) {
+        return { content: `Linked skill paths are read-only: ${skillDir}`, isError: true };
       }
 
       if (action === "delete") {

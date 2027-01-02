@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -18,7 +19,7 @@ import type {
 } from "./types.js";
 
 /**
- * Canonical list of all 16 built-in Zenshi skills.
+ * Canonical list of built-in Zenshi skills.
  * Built-ins are explicitly mounted by name and NEVER blind-scanned.
  */
 export const BUILTIN_SKILL_NAMES = [
@@ -30,6 +31,7 @@ export const BUILTIN_SKILL_NAMES = [
   "workflow",
   "theme",
   "plugin-dev",
+  "zenshi-development",
   "generative-ui",
   "learn-memory",
   "docx",
@@ -92,10 +94,12 @@ export function resolveDefaultBuiltinSkillsDir(): string {
   const currentFile = fileURLToPath(import.meta.url);
   const currentDir = path.dirname(currentFile);
   const repoDefault = path.resolve(currentDir, "..", "..", "..", "skills");
-  if (directoryExists(repoDefault)) {
-    return repoDefault;
+  // The desktop main bundle lives one directory deeper than the skills package.
+  for (const root of [repoDefault, path.resolve(currentDir, "../../../../skills")]) {
+    if (fileExists(path.join(root, "plugin-dev", "SKILL.md"))) return root;
   }
-  const resourcesPath = (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath;
+  const resourcesPath = process.env["ZENSHI_RESOURCES_PATH"] ||
+    (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath;
   if (resourcesPath) {
     const candidates = [
       path.resolve(resourcesPath, "skills"),
@@ -191,7 +195,21 @@ function deriveSlashTriggers(frontmatter: SkillFrontmatter): {
   };
 }
 
+function skillCatalogId(skill: DiscoveredSkill, sourcePath: string, fileKey: string): string {
+  const { name, sourceLayer } = skill;
+  if (sourceLayer === "builtin") return `zenshi.skill.${name === "zenshi-ui-craft" ? "ui-craft" : name}`;
+  // Preserve native IDs for existing installations. Follow links by canonical file identity.
+  if (!path.relative(sourcePath, skill.filePath)) {
+    const dirName = path.basename(skill.dirPath);
+    if (sourceLayer === "workspace-hierarchical") return `local.skill.workspace.${dirName}`;
+    if (sourceLayer === "global-discovery") return `local.skill.user.${dirName}`;
+  }
+  const key = createHash("sha256").update(fileKey).digest("hex");
+  return `local.skill.file.${key}`;
+}
+
 interface DiscoveryState {
+  readonly options: DiscoveryOptions;
   readonly skillsByName: Map<string, DiscoveredSkill>;
   readonly seenSkillFileKeys: Set<string>;
   readonly overriddenSkills: OverriddenSkillRecord[];
@@ -224,7 +242,8 @@ function registerSkillFile(
 
   let frontmatter: SkillFrontmatter;
   try {
-    frontmatter = readSkillFrontmatterFromFile(realFile);
+    const shared = sourceLayer === "workspace-agents" || sourceLayer === "global-agents";
+    frontmatter = readSkillFrontmatterFromFile(realFile, undefined, shared);
   } catch (err) {
     state.diagnostics.push({
       level: "error",
@@ -249,20 +268,6 @@ function registerSkillFile(
 
   state.seenSkillFileKeys.add(fileKey);
 
-  const existing = state.skillsByName.get(frontmatter.name);
-  if (existing) {
-    state.overriddenSkills.push({
-      name: frontmatter.name,
-      shadowedFilePath: realFile,
-      shadowedLayer: sourceLayer,
-      shadowedPriority: priority,
-      winnerFilePath: existing.filePath,
-      winnerLayer: existing.sourceLayer,
-      winnerPriority: existing.priority,
-    });
-    return;
-  }
-
   const { slashCommand, slashTriggers } = deriveSlashTriggers(frontmatter);
 
   const discovered: DiscoveredSkill = {
@@ -283,6 +288,23 @@ function registerSkillFile(
     slashTriggers,
   };
 
+  const id = skillCatalogId(discovered, skillFilePath, fileKey);
+  state.options.onSkillCandidate?.(discovered, id, skillFilePath);
+  if (state.options.disabledSkillIds?.has(id)) return;
+
+  const existing = state.skillsByName.get(frontmatter.name);
+  if (existing) {
+    state.overriddenSkills.push({
+      name: frontmatter.name,
+      shadowedFilePath: realFile,
+      shadowedLayer: sourceLayer,
+      shadowedPriority: priority,
+      winnerFilePath: existing.filePath,
+      winnerLayer: existing.sourceLayer,
+      winnerPriority: existing.priority,
+    });
+    return;
+  }
   state.skillsByName.set(frontmatter.name, discovered);
 }
 
@@ -605,9 +627,9 @@ function loadDeclaredConfigRecursive(
 
 /**
  * Execute the 5-level priority discovery engine for skills and rules:
- * 1. Workspace hierarchical discovery (walk from `cwd` up to `.git` root: `.zenshi/skills/`, `.zenshi/rules/`)
+ * 1. Workspace discovery (walk from `cwd` to Git root, `.zenshi/skills/` then `.agents/skills/` at each level)
  * 2. Workspace declared config (`.zenshi/skills.json` with `inherits` & literal `include_only`/`exclude`, 1-level scan)
- * 3. Global discovery (`~/.zenshi/skills/`, `~/.zenshi/rules/`)
+ * 3. Global discovery (`~/.zenshi/skills/`, `~/.agents/skills/`, `~/.zenshi/rules/`)
  * 4. Built-in skills (explicitly mounted by name, never blind-scanned)
  * 5. Global declared configs (`~/.zenshi/skills.json`)
  *
@@ -615,13 +637,16 @@ function loadDeclaredConfigRecursive(
  */
 export function discoverSkillsAndRules(options: DiscoveryOptions = {}): DiscoveryResult {
   const cwd = options.cwd ?? process.cwd();
-  const homeDir = os.homedir();
+  const homeDir = options.homeDir ?? (options.globalDir
+    ? path.dirname(path.resolve(options.globalDir))
+    : os.homedir());
   const globalDir = options.globalDir ?? path.join(homeDir, ".zenshi");
   const resolvedRepoRoot = options.repoRoot
     ? safeRealpath(options.repoRoot)
     : findGitRoot(cwd);
 
   const state: DiscoveryState = {
+    options,
     skillsByName: new Map(),
     seenSkillFileKeys: new Set(),
     overriddenSkills: [],
@@ -631,6 +656,7 @@ export function discoverSkillsAndRules(options: DiscoveryOptions = {}): Discover
   };
 
   const walkDirs = buildWorkspaceWalkDirs(cwd, resolvedRepoRoot);
+  const homeKey = normalizeDedupKey(homeDir);
 
   // Level 1: Workspace hierarchical discovery (closest to cwd wins over parent dirs)
   for (const dir of walkDirs) {
@@ -640,6 +666,9 @@ export function discoverSkillsAndRules(options: DiscoveryOptions = {}): Discover
       "workspace-hierarchical",
       1,
     );
+    if (normalizeDedupKey(dir) !== homeKey) {
+      scanSkillsDirOneLevel(state, path.join(dir, ".agents", "skills"), "workspace-agents", 1);
+    }
     for (const rootFile of ROOT_INSTRUCTION_FILENAMES) {
       registerSingleRuleFile(state, path.join(dir, rootFile), "workspace-hierarchical", 1);
     }
@@ -661,6 +690,7 @@ export function discoverSkillsAndRules(options: DiscoveryOptions = {}): Discover
 
   // Level 3: Global discovery (~/.zenshi/skills/, ~/.zenshi/rules/, ~/.zenshi/AGENTS.md)
   scanSkillsDirOneLevel(state, path.join(globalDir, "skills"), "global-discovery", 3);
+  scanSkillsDirOneLevel(state, path.join(homeDir, ".agents", "skills"), "global-agents", 3);
   for (const rootFile of ROOT_INSTRUCTION_FILENAMES) {
     registerSingleRuleFile(state, path.join(globalDir, rootFile), "global-discovery", 3);
   }

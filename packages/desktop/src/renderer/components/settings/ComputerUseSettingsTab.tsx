@@ -5,6 +5,7 @@ import {
   Check,
   Lock,
   Monitor,
+  MousePointer2,
   RefreshCw,
   Shield,
   ShieldAlert,
@@ -327,7 +328,7 @@ export function ComputerUseSettingsTab({
   ];
 
   const previewUsingLabel =
-    settings.strings?.usingComputer ?? (isZh ? "Zenshi 正在使用电脑" : "Zenshi is using your computer");
+    settings.strings?.usingComputer || `Zenshi · ${computerPhaseLabel("operating", isZh)}`;
   const phase = snapshot?.overlay?.phase ?? (isActive ? "operating" : "idle");
   const escAvailable = isActive && snapshot?.overlay?.escapeRegistered === true;
 
@@ -572,18 +573,19 @@ export function ComputerUseSettingsTab({
             </span>
             <div
               data-testid="computer-pip-preview"
-              className="inline-flex items-center gap-2 rounded-md border border-zenshi-border-strong bg-zenshi-bg px-3 py-1.5 text-xs text-zenshi-fg"
+              className="inline-flex min-w-0 max-w-full items-center gap-2 rounded-2xl border border-zenshi-border-strong bg-zenshi-card py-1.5 pr-4 pl-2.5 text-xs text-zenshi-fg shadow-sm"
             >
               <span
-                className="inline-block h-2 w-2 rounded-full bg-[var(--zenshi-primary)]"
-                style={
-                  /^#[0-9a-fA-F]{6}$/.test(settings.accentColor)
-                    ? { backgroundColor: settings.accentColor }
-                    : undefined
-                }
+                className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[var(--zenshi-accent-soft)] text-zenshi-primary"
+                style={/^#[0-9a-fA-F]{6}$/.test(settings.accentColor) ? { color: `color-mix(in srgb, ${settings.accentColor} 65%, var(--zenshi-fg))`, backgroundColor: `color-mix(in srgb, ${settings.accentColor} 12%, transparent)` } : undefined}
                 aria-hidden="true"
-              />
-              <span className="font-medium">{previewUsingLabel}</span>
+              >
+                <MousePointer2 className="h-4 w-4" />
+              </span>
+              <span className="flex min-w-0 flex-col gap-0.5">
+                <span className="truncate text-[13px] font-medium">{previewUsingLabel}</span>
+                <span className="text-zenshi-muted">{isZh ? "点击 · 桌面" : "Click · Desktop"}</span>
+              </span>
             </div>
           </div>
         </div>

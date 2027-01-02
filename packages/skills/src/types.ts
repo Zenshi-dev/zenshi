@@ -41,6 +41,8 @@ export interface ParsedSkillDocument {
 
 export type SkillSourceLayer =
   | "workspace-hierarchical"
+  | "workspace-agents"
+  | "global-agents"
   | "workspace-declared"
   | "global-discovery"
   | "builtin"
@@ -110,6 +112,12 @@ export interface DiscoveryOptions {
   readonly cwd?: string;
   /** Optional explicit repository root boundary (overrides `.git` auto-detection). */
   readonly repoRoot?: string;
+  /** Home for `~` and shared skills. Defaults to the parent of globalDir, or the OS home. */
+  readonly homeDir?: string;
+  /** Filter canonical files before resolving same-name conflicts. */
+  readonly disabledSkillIds?: ReadonlySet<string>;
+  /** Collect all unique candidates, including disabled and shadowed entries, for management. */
+  readonly onSkillCandidate?: (skill: DiscoveredSkill, id: string, sourcePath: string) => void;
   /** Global `.zenshi` directory (defaults to `~/.zenshi`). */
   readonly globalDir?: string;
   /** Directory containing built-in skills (defaults to repository `skills/`). */

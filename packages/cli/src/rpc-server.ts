@@ -96,7 +96,7 @@ interface ManagedSession {
 
 function resolveDelegationModelRef(raw?: string): string | undefined {
   const trimmed = raw?.trim();
-  if (!trimmed) return undefined;
+  if (!trimmed || trimmed === "inherit") return undefined;
   if (trimmed.startsWith("model/") || trimmed.startsWith("group/")) return trimmed;
   return `model/${trimmed}`;
 }
@@ -119,7 +119,7 @@ interface PendingClientCall {
  *   `skills.list`, `skills.reload`
  * - Server -> Client push notifications:
  *   `session.event` (stream deltas, tool calls, diffs, compaction, usage, lifecycle)
- *   `route:dispatch`, `route:hop`, `route:failover`, `route:complete`, `route:error`
+ *   `route:dispatch`, `route:hop`, `route:failover`, `route:complete`, `route:error`, `route:key-activity`
  * - Server -> Client bidirectional requests:
  *   `approval.request` (pauses tool execution until client responds with `{ decision }`)
  */
@@ -144,11 +144,24 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
   let sharedAuxiliaryEndpointId: string | undefined =
     options.defaultSessionOptions?.auxiliaryEndpointId;
   let sharedDelegationEndpointId: string | undefined;
+  let defaultSubagentModel: string | undefined;
+  let defaultSwarmModel: string | undefined;
+  const delegationDefault = (value: unknown, fallback?: string) =>
+    typeof value === "string" ? value.trim() || undefined : fallback;
+  const sessionModel = (override: string | undefined, fallback: string | undefined) =>
+    override === "inherit" ? undefined : override ?? resolveDelegationModelRef(fallback);
   let sharedRetryPolicy: RetryPolicyConfig | undefined =
     options.defaultSessionOptions?.retryPolicy;
   let sharedSecretMasker: SecretMasker | undefined = options.defaultSessionOptions?.secretMasker;
   let sharedLocalPluginDirs: readonly string[] | undefined =
     options.defaultSessionOptions?.localPluginDirs;
+  let sharedDisabled = options.defaultSessionOptions?.disabledCapabilities;
+  let pluginRevision = 0;
+  let pendingReloads = 0;
+  const pluginOptions = () => ({
+    ...(sharedDisabled !== undefined ? { disabledCapabilities: sharedDisabled } : {}),
+    ...(sharedLocalPluginDirs !== undefined ? { localPluginDirs: sharedLocalPluginDirs } : {}),
+  });
 
   const inFlight = new Set<Promise<void>>();
   const pendingClientCalls = new Map<string, PendingClientCall>();
@@ -483,11 +496,11 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
           params["delegationEndpointId"].trim().length > 0
             ? params["delegationEndpointId"].trim()
             : undefined;
-        const fallbackDelegationModel = resolveDelegationModelRef(
-          paramDelegationEndpointId ?? sharedDelegationEndpointId,
-        );
-        const effectiveSubagentModel = subagentModel ?? fallbackDelegationModel;
-        const effectiveSwarmModel = swarmModel ?? fallbackDelegationModel;
+        const legacyDefault = paramDelegationEndpointId ?? sharedDelegationEndpointId;
+        const effectiveSubagentModel = sessionModel(subagentModel,
+          delegationDefault(params["defaultSubagentModel"], defaultSubagentModel) ?? legacyDefault);
+        const effectiveSwarmModel = sessionModel(swarmModel,
+          delegationDefault(params["defaultSwarmModel"], defaultSwarmModel) ?? legacyDefault);
         const maxParallelWorkers =
           typeof params["maxParallelWorkers"] === "number" &&
           Number.isFinite(params["maxParallelWorkers"]) &&
@@ -505,6 +518,7 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
         const sessionDefaults = { ...options.defaultSessionOptions };
         // An explicit model must outrank the server's group, even on initial creation.
         if (model) delete sessionDefaults.group;
+        const initialCatalog = sharedEndpoints;
         const paramEndpoints = Array.isArray(params["endpoints"])
           ? (params["endpoints"] as readonly ModelEndpoint[])
           : sharedEndpoints;
@@ -518,7 +532,7 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
             : undefined;
         const disabledCapabilities = Array.isArray(params["disabledCapabilities"])
           ? params["disabledCapabilities"].filter((x): x is string => typeof x === "string")
-          : undefined;
+          : sharedDisabled;
         const localPluginDirs = Array.isArray(params["localPluginDirs"])
           ? params["localPluginDirs"].filter((x): x is string => typeof x === "string")
           : sharedLocalPluginDirs;
@@ -648,6 +662,21 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
               }
             : {}),
           ...sessionDefaults,
+          onApiKeyActivity: (activity) => {
+            // Explicit projection: never serialize a provider entry or an upstream error.
+            const { endpointId, keyId, inflight, status, cooldownUntil, timestamp, lastErrorCode } = activity;
+            const catalog = initialCatalog === sharedEndpoints ? paramEndpoints : sharedEndpoints;
+            const endpoint = catalog?.find((ep) => ep.id === endpointId);
+            const entry = endpoint?.apiKeyEntries?.find((item) => item.id === keyId);
+            if (entry && /^[\w.-]{1,128}$/.test(keyId) && !keyId.includes(entry.key)) {
+              sendNotification("route:key-activity", {
+                endpointId, keyId, inflight, status, cooldownUntil, timestamp,
+                ...(typeof activity.endpointInflight === "number" ? { endpointInflight: activity.endpointInflight } : {}),
+                ...(/^[45]\d\d$/.test(String(lastErrorCode)) ? { lastErrorCode: Number(lastErrorCode) } : {}),
+              });
+            }
+            sessionDefaults.onApiKeyActivity?.(activity);
+          },
           peerMessaging: params["enablePeerMessaging"] === true && !params["parentSessionId"] && params["isSubagent"] !== true
             ? {
                 request: async (req, signal) => {
@@ -718,6 +747,7 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
             : {}),
         };
         let catalogAtCreation = sharedEndpoints;
+        let pluginsAtCreation = pluginRevision;
         const handle = await createSession(merged);
         // A configuration update can arrive while this session is loading,
         // before router.configure can see it in the registered session list.
@@ -731,6 +761,10 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
             retryPolicy: sharedRetryPolicy ?? null,
             secretMasker: sharedSecretMasker ?? null,
           });
+        }
+        while (pluginsAtCreation !== pluginRevision) {
+          pluginsAtCreation = pluginRevision;
+          await handle.reloadSkills({ ...pluginOptions(), preserveMounted: true });
         }
         // A legacy copy may have the same header ID in a different file. Check
         // immediately before registration so concurrent opens cannot steal a handle.
@@ -862,6 +896,8 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
           });
         }
         const handle = resolveUserInputSession(params);
+        const goalContext = typeof params["goalContext"] === "string" && /^\/goal\s/i.test(promptText?.trim() ?? "")
+          ? params["goalContext"] : undefined;
         const turn = {
           sessionId: handle.sessionId,
           turnId: typeof params["computerTurnId"] === "string" ? params["computerTurnId"] : randomUUID(),
@@ -870,7 +906,7 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
         try {
           return await computerTurns.run(turn, () => handle.prompt(
             promptText ?? "",
-            images.length > 0 ? { images } : undefined,
+            goalContext !== undefined ? { goalContext, images } : images.length > 0 ? { images } : undefined,
           ));
         } finally {
           turn.closed = true;
@@ -1392,28 +1428,55 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
         };
       }
 
+      case "swarm.updateMemberModels": {
+        const handle = resolveSession(params);
+        const raw = params["updates"];
+        const invalid = () => Object.assign(new Error("Invalid swarm member model update."), {
+          rpcCode: ERR_INVALID_PARAMS,
+        });
+        if (!Array.isArray(raw) || !raw.length) throw invalid();
+        const names = new Set<string>();
+        const updates = raw.map((item: unknown) => {
+          if (!item || typeof item !== "object" || Array.isArray(item)) throw invalid();
+          const { name, model, reasoningEffort } = item as Record<string, unknown>;
+          if (typeof name !== "string" || !name.trim() || names.has(name.trim())) throw invalid();
+          names.add(name.trim());
+          if (model === undefined && reasoningEffort === undefined) throw invalid();
+          if (model !== undefined && model !== null && (typeof model !== "string" || !model.trim())) throw invalid();
+          if (reasoningEffort !== undefined && reasoningEffort !== null &&
+              reasoningEffort !== "none" && reasoningEffort !== "low" && reasoningEffort !== "medium" &&
+              reasoningEffort !== "high" && reasoningEffort !== "xhigh" && reasoningEffort !== "max") throw invalid();
+          return {
+            name: name.trim(),
+            ...(model !== undefined ? { model: model === null ? null : model.trim() } : {}),
+            ...(reasoningEffort !== undefined ? { reasoningEffort: reasoningEffort as ReasoningEffort | null } : {}),
+          };
+        });
+        await handle.updateSwarmMemberModels(updates);
+        return { ok: true, sessionId: handle.sessionId };
+      }
+
       case "session.setAgentModels": {
         const handle = resolveSession(params);
         const managed = sessions.get(handle.sessionId);
-        const fallbackDelegation = resolveDelegationModelRef(sharedDelegationEndpointId);
         if ("subagentModel" in params) {
           const val = typeof params["subagentModel"] === "string" ? params["subagentModel"].trim() : "";
           if (val) {
             if (managed) managed.explicitSubagentModel = true;
-            handle.setSubagentModel(val);
+            handle.setSubagentModel(sessionModel(val, undefined));
           } else {
             if (managed) managed.explicitSubagentModel = false;
-            handle.setSubagentModel(fallbackDelegation);
+            handle.setSubagentModel(resolveDelegationModelRef(defaultSubagentModel ?? sharedDelegationEndpointId));
           }
         }
         if ("swarmModel" in params) {
           const val = typeof params["swarmModel"] === "string" ? params["swarmModel"].trim() : "";
           if (val) {
             if (managed) managed.explicitSwarmModel = true;
-            handle.setSwarmModel(val);
+            handle.setSwarmModel(sessionModel(val, undefined));
           } else {
             if (managed) managed.explicitSwarmModel = false;
-            handle.setSwarmModel(fallbackDelegation);
+            handle.setSwarmModel(resolveDelegationModelRef(defaultSwarmModel ?? sharedDelegationEndpointId));
           }
         }
         if ("subagentReasoningEffort" in params) {
@@ -1472,7 +1535,8 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
           sharedSecretMasker = params["secretMaskingEnabled"] ? new SecretMasker() : undefined;
         }
 
-        const resolvedDelegationModel = resolveDelegationModelRef(sharedDelegationEndpointId);
+        defaultSubagentModel = delegationDefault(params["defaultSubagentModel"], defaultSubagentModel);
+        defaultSwarmModel = delegationDefault(params["defaultSwarmModel"], defaultSwarmModel);
         for (const managed of sessions.values()) {
           await managed.handle.reconfigureRouter({
             endpoints,
@@ -1482,13 +1546,11 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
             ...(retryPolicyUpdated ? { retryPolicy: sharedRetryPolicy ?? null } : {}),
             ...(secretMaskingUpdated ? { secretMasker: sharedSecretMasker ?? null } : {}),
           });
-          if (delegationUpdated) {
-            if (!managed.explicitSubagentModel) {
-              managed.handle.setSubagentModel(resolvedDelegationModel);
-            }
-            if (!managed.explicitSwarmModel) {
-              managed.handle.setSwarmModel(resolvedDelegationModel);
-            }
+          if ((delegationUpdated || "defaultSubagentModel" in params) && !managed.explicitSubagentModel) {
+            managed.handle.setSubagentModel(resolveDelegationModelRef(defaultSubagentModel ?? sharedDelegationEndpointId));
+          }
+          if ((delegationUpdated || "defaultSwarmModel" in params) && !managed.explicitSwarmModel) {
+            managed.handle.setSwarmModel(resolveDelegationModelRef(defaultSwarmModel ?? sharedDelegationEndpointId));
           }
           bindTelemetry(managed);
         }
@@ -1526,12 +1588,17 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
       }
 
       case "skills.list": {
-        if (activeSessionId && sessions.has(activeSessionId)) {
-          const skills = await sessions.get(activeSessionId)!.handle.listSkills();
-          return { skills };
+        const active = activeSessionId ? sessions.get(activeSessionId)?.handle : undefined;
+        if (active && (typeof params["cwd"] !== "string" || active.cwd === params["cwd"])) {
+          return { skills: await active.listSkills() };
         }
         const temp = await createSession({
           ...options.defaultSessionOptions,
+          ...pluginOptions(),
+          ...(typeof params["extensionsDir"] === "string" ? { extensionsDir: params["extensionsDir"] } : {}),
+          ...(Array.isArray(params["disabledCapabilities"]) ? {
+            disabledCapabilities: params["disabledCapabilities"].filter((id): id is string => typeof id === "string"),
+          } : {}),
           ...(typeof params["cwd"] === "string" ? { cwd: params["cwd"] } : {}),
         });
         try {
@@ -1542,13 +1609,32 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
         }
       }
 
+      case "plugins.reload":
       case "skills.reload": {
-        if (sessions.size > 0) {
-          let latestList: Awaited<ReturnType<AgentSessionHandle["reloadSkills"]>> = [];
-          for (const managed of sessions.values()) {
-            latestList = await managed.handle.reloadSkills();
+        if (Array.isArray(params["disabledCapabilities"])) {
+          sharedDisabled = params["disabledCapabilities"].filter((id): id is string => typeof id === "string");
+        }
+        if (Array.isArray(params["localPluginDirs"])) {
+          sharedLocalPluginDirs = params["localPluginDirs"].filter((dir): dir is string => typeof dir === "string");
+        }
+        pluginRevision++;
+        if (sessions.size > 0 || method === "plugins.reload") {
+          const update = {
+            ...pluginOptions(), preserveMounted: params["preserveMounted"] === true,
+            refreshMcp: params["refreshMcp"] === true,
+          };
+          pendingReloads++;
+          try {
+            const results = await Promise.allSettled(Array.from(sessions.values(), ({ handle }) =>
+              handle.reloadSkills(update)));
+            const failed = results.find((result) => result.status === "rejected");
+            if (failed?.status === "rejected") throw failed.reason;
+            const latest = results.at(-1);
+            const skills = latest?.status === "fulfilled" ? latest.value : [];
+            return { ok: true, count: skills.length, skills };
+          } finally {
+            pendingReloads--;
           }
-          return { ok: true, count: latestList.length, skills: latestList };
         }
         const temp = await createSession({
           ...options.defaultSessionOptions,
@@ -1564,6 +1650,8 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
       }
 
       case "plugins.listSettingsPages": {
+        const revision = pluginRevision;
+        if (pendingReloads) return { pages: [] };
         if (activeSessionId && sessions.has(activeSessionId)) {
           const pages = sessions.get(activeSessionId)!.handle.listPluginSettingsPages();
           return { pages };
@@ -1571,6 +1659,10 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
         const temp = await createSession({
           ...options.defaultSessionOptions,
           enableLocalPlugins: true,
+          ...pluginOptions(),
+          ...(Array.isArray(params["disabledCapabilities"])
+            ? { disabledCapabilities: params["disabledCapabilities"].filter((id): id is string => typeof id === "string") }
+            : {}),
           ...(typeof params["cwd"] === "string" ? { cwd: params["cwd"] } : {}),
           ...(typeof params["extensionsDir"] === "string"
             ? { extensionsDir: params["extensionsDir"] }
@@ -1588,15 +1680,17 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
           ...(sharedGroups !== undefined ? { groups: sharedGroups } : {}),
         });
         try {
-          return { pages: temp.listPluginSettingsPages() };
+          return { pages: pluginRevision === revision ? temp.listPluginSettingsPages() : [] };
         } finally {
           await temp.close();
         }
       }
 
       case "plugins.listComposerActions": {
+        if (pendingReloads) return { actions: [], slots: [], mascots: [] };
         const handle = findPluginSession(params["sessionId"]);
         return {
+          ...(pluginRevision ? { revision: pluginRevision } : {}),
           actions: handle?.listPluginComposerActions() ?? [],
           slots: handle?.listPluginUiSlots() ?? [],
           mascots: handle?.listPluginMascots() ?? [],
@@ -1604,6 +1698,10 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
       }
 
       case "plugins.invokeComposerAction": {
+        const revision = pluginRevision;
+        if (pendingReloads || (params["revision"] !== undefined && params["revision"] !== revision)) {
+          return { action: "noop" };
+        }
         const actionId = typeof params["actionId"] === "string" ? params["actionId"].trim() : "";
         const rawDraft =
           params["draft"] && typeof params["draft"] === "object"
@@ -1627,7 +1725,7 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
         if (version !== undefined && typeof version !== "number") {
           return { action: "noop", notice: "Invalid draft version." };
         }
-        return await handle.invokePluginComposerAction(actionId, {
+        const result = await handle.invokePluginComposerAction(actionId, {
           text,
           selectionStart,
           selectionEnd,
@@ -1635,6 +1733,8 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
           sessionId: handle.sessionId,
           ...(version !== undefined ? { version } : {}),
         });
+        return revision === pluginRevision && sessions.get(handle.sessionId)?.handle === handle
+          ? result : { action: "noop" };
       }
 
       case "plugin.rpcCall":
@@ -1649,7 +1749,11 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
         }
         const handle = findPluginSession(params["sessionId"]);
         if (!handle) return { ok: false, error: "No matching session." };
-        return await handle.callPluginRpc(pluginId, rpcMethod, params["payload"]);
+        const revision = pluginRevision;
+        if (pendingReloads) return { ok: false };
+        const result = await handle.callPluginRpc(pluginId, rpcMethod, params["payload"]);
+        return revision === pluginRevision && sessions.get(handle.sessionId)?.handle === handle
+          ? result : { ok: false };
       }
 
       case "plugins.getConfig": {

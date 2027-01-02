@@ -57,6 +57,7 @@ export interface PluginsPanelProps {
   readonly onOpenMcpSettings?: () => void;
   readonly onPluginUpserted?: (plugin: PluginCatalogItem) => void;
   readonly onTogglePlugin: (id: string, enabled: boolean) => Promise<void>;
+  readonly pendingPluginIds?: ReadonlySet<string>;
   readonly onUninstallPlugin?: (id: string) => Promise<void>;
   readonly onInstallLocal: (
     path: string,
@@ -135,6 +136,7 @@ export function PluginsView({
   onOpenMcpSettings,
   onPluginUpserted,
   onTogglePlugin,
+  pendingPluginIds,
   onUninstallPlugin,
   onInstallLocal,
   onSyncMarketplace,
@@ -442,18 +444,16 @@ export function PluginsView({
   );
 
   const matchedSettingsPage = useMemo(() => {
-    if (!selectedPlugin) return null;
-    const stripPrefix = (id: string) => id.replace(/^local\.(?:plugin|extension)\./, "");
-    const targetStripped = stripPrefix(selectedPlugin.id);
-    return (
-      pluginSettingsPages.find(
-        (p) => p.pluginId === selectedPlugin.id || stripPrefix(p.pluginId) === targetStripped,
-      ) ?? null
-    );
-  }, [pluginSettingsPages, selectedPlugin]);
+    if (!selectedPlugin?.enabled || pendingPluginIds?.has(selectedPlugin.id)) return null;
+    const exact = pluginSettingsPages.find((p) => p.pluginId === selectedPlugin.id);
+    if (exact) return exact;
+    const stripPrefix = (id: string) => id.replace(/^(?:local\.(?:(?:plugin|extension|pkg)\.)?|dev\.plugin\.)/, "");
+    const target = stripPrefix(selectedPlugin.id);
+    return pluginSettingsPages.find((p) => stripPrefix(p.pluginId) === target) ?? null;
+  }, [pluginSettingsPages, selectedPlugin, pendingPluginIds]);
 
   useEffect(() => {
-    if (!client || !selectedPlugin) {
+    if (!client || !selectedPlugin?.enabled || pendingPluginIds?.has(selectedPlugin.id)) {
       setPluginSettingsPages([]);
       return;
     }
@@ -476,7 +476,7 @@ export function PluginsView({
     return () => {
       cancelled = true;
     };
-  }, [activeCwd, client, selectedPlugin, settingsRefreshSeq]);
+  }, [activeCwd, client, selectedPlugin, settingsRefreshSeq, pendingPluginIds]);
 
   useEffect(() => {
     setDetailMcpResult(null);
@@ -618,7 +618,7 @@ export function PluginsView({
 
   // Drill-down Plugin Detail Page (`/customizations/plugins/$pluginId`)
   if (selectedPlugin) {
-    const canRemove = selectedPlugin.installed && selectedPlugin.source !== "builtin";
+    const canRemove = selectedPlugin.installed && selectedPlugin.source !== "builtin" && !selectedPlugin.skillReadOnly;
     return (
       <section
         aria-label={selectedPlugin.name}
@@ -695,6 +695,8 @@ export function PluginsView({
                     type="button"
                     role="switch"
                     aria-checked={selectedPlugin.enabled}
+                    disabled={pendingPluginIds?.has(selectedPlugin.id)}
+                    aria-busy={pendingPluginIds?.has(selectedPlugin.id)}
                     aria-label={`Toggle ${selectedPlugin.name}`}
                     onClick={() => {
                       void onTogglePlugin(selectedPlugin.id, !selectedPlugin.enabled);
@@ -715,6 +717,7 @@ export function PluginsView({
                   {canRemove && onUninstallPlugin ? (
                     <button
                       type="button"
+                      disabled={pendingPluginIds?.has(selectedPlugin.id)}
                       onClick={() => {
                         void onUninstallPlugin(selectedPlugin.id);
                       }}
@@ -729,6 +732,7 @@ export function PluginsView({
                 <button
                   type="button"
                   data-testid="plugin-detail-install"
+                  disabled={pendingPluginIds?.has(selectedPlugin.id)}
                   onClick={() => {
                     void onTogglePlugin(selectedPlugin.id, true);
                   }}
@@ -973,7 +977,11 @@ export function PluginsView({
             ? t("plugins.builtinBadge")
             : item.source === "registry"
               ? "Registry"
-              : "Local";
+              : item.skillOrigin === "workspace-agents"
+                ? (isZh ? "项目 · .agents" : "Project · .agents")
+                : item.skillOrigin === "global-agents"
+                  ? (isZh ? "全局 · .agents" : "Global · .agents")
+                  : "Local";
 
     return (
       <div
@@ -1108,6 +1116,8 @@ export function PluginsView({
               type="button"
               role="switch"
               aria-checked={item.enabled}
+              disabled={pendingPluginIds?.has(item.id)}
+              aria-busy={pendingPluginIds?.has(item.id)}
               aria-label={`Toggle ${item.name}`}
               onClick={() => {
                 void onTogglePlugin(item.id, !item.enabled);
@@ -1125,6 +1135,7 @@ export function PluginsView({
           ) : (
             <button
               type="button"
+              disabled={pendingPluginIds?.has(item.id)}
               aria-label={`${t("plugins.install")} ${item.name}`}
               onClick={() => {
                 if (item.installSpec) {
@@ -2130,7 +2141,7 @@ export function PluginsView({
                 </div>
                 <div className="mt-0.5 text-zenshi-muted">
                   {isZh
-                    ? "直接指向本地源码目录而不拷贝副本，修改 plugin.json、TS/JS 或 SKILL.md 后点击卡片上的刷新按钮即可秒级热重载。"
+                    ? "直接链接本地源码目录。修改插件清单、TS/JS 或 SKILL.md 后可刷新加载。"
                     : "Zero-copy links to local extension source folders with one-click hot reload."}
                 </div>
               </div>

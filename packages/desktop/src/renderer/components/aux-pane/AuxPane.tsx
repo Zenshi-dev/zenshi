@@ -35,6 +35,7 @@ import type {
   ExtensionSourceSnapshot,
   McpConnectionTestResult,
   ModelEndpointConfig,
+  RoutingGroupConfig,
   PluginCatalogItem,
   ReasoningEffort,
   ResolvedTheme,
@@ -50,7 +51,7 @@ import { BrowserTab, type BrowserAnnotationSubmission } from "./BrowserTab.js";
 import { CodeEditorTab } from "./CodeEditorTab.js";
 import { FilesChangedTab } from "./FilesChangedTab.js";
 import { SubagentsTab } from "./SubagentsTab.js";
-import { SwarmTab } from "./SwarmTab.js";
+import { SwarmTab, type SwarmTabProps } from "./SwarmTab.js";
 import { TasksTab } from "./TasksTab.js";
 import { TerminalsTab } from "./TerminalsTab.js";
 
@@ -79,6 +80,7 @@ export interface AuxPaneProps {
   readonly shareAgentsAcrossSessions?: boolean;
   readonly endpoints?: readonly ModelEndpointConfig[];
   readonly streamerMode?: boolean;
+  readonly routingGroups?: readonly RoutingGroupConfig[];
   readonly activeSubagentModel?: string;
   readonly activeSwarmModel?: string;
   readonly activeSubagentEffort?: ReasoningEffort;
@@ -102,6 +104,9 @@ export interface AuxPaneProps {
   readonly onSelectAuxPlugin?: (pluginId: string) => void;
   readonly onOpenPluginDetail?: (pluginId: string) => void;
   readonly onRefreshSwarm?: () => void;
+  readonly onUpdateMemberModels?: SwarmTabProps["onUpdateMemberModels"];
+  readonly swarmMainModel?: string;
+  readonly swarmDefaultModel?: string;
   readonly maxParallelWorkers?: number;
   readonly onUpdateMaxParallelWorkers?: (next: number | undefined) => void;
   readonly onOpenConcurrencySettings?: () => void;
@@ -237,6 +242,7 @@ export function AuxPane(props: AuxPaneProps) {
     shareAgentsAcrossSessions = false,
     endpoints = [],
     streamerMode = false,
+    routingGroups,
     activeSubagentModel,
     activeSwarmModel,
     activeSubagentEffort,
@@ -256,6 +262,9 @@ export function AuxPane(props: AuxPaneProps) {
     onSelectAuxPlugin,
     onOpenPluginDetail,
     onRefreshSwarm,
+    onUpdateMemberModels,
+    swarmMainModel,
+    swarmDefaultModel,
   maxParallelWorkers,
   onUpdateMaxParallelWorkers,
   onOpenConcurrencySettings,
@@ -1364,6 +1373,7 @@ export function AuxPane(props: AuxPaneProps) {
                   key={activeSessionId ?? "none"}
                   swarm={swarm}
                   endpoints={endpoints}
+                  routingGroups={routingGroups}
                   activeSwarmModel={activeSwarmModel}
                   onUpdateSwarmModel={
                     onUpdateAgentModels
@@ -1374,6 +1384,9 @@ export function AuxPane(props: AuxPaneProps) {
                   onUpdateMaxParallelWorkers={onUpdateMaxParallelWorkers}
                   onOpenConcurrencySettings={onOpenConcurrencySettings}
                   onRefresh={onRefreshSwarm}
+                  onUpdateMemberModels={onUpdateMemberModels}
+                  mainModel={swarmMainModel}
+                  defaultModel={swarmDefaultModel}
                 />
               ) : null}
               {activeTab === "subagents" ? (
@@ -1384,6 +1397,7 @@ export function AuxPane(props: AuxPaneProps) {
                   shareAgentsAcrossSessions={shareAgentsAcrossSessions}
                   endpoints={endpoints}
                   streamerMode={streamerMode}
+                  routingGroups={routingGroups}
                   activeSubagentModel={activeSubagentModel}
                   activeSubagentEffort={activeSubagentEffort}
                   onUpdateAgentModels={onUpdateAgentModels}

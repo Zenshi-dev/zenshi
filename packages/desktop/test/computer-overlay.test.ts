@@ -6,17 +6,9 @@ import { ComputerDesktopOverlay } from "../src/main/computer-overlay.js";
 import { ComputerController } from "../src/main/computer-controller.js";
 import { normalizeComputerUseSettings } from "../src/main/computer-policy.js";
 
-// Keep both Electron and desktop input out of this test process. The controller
-// lazily loads Electron via createRequire rather than a static module import.
+// Exercise the desktop path with in-memory windows and no native input.
 const runtime = vi.hoisted(() => ({ electron: {} }));
-vi.mock("node:module", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("node:module")>();
-  return {
-    ...actual,
-    createRequire: (url: string) => (id: string) => id === "electron"
-      ? runtime.electron : actual.createRequire(url)(id),
-  };
-});
+vi.mock("../src/main/computer-electron.js", () => ({ getElectronRuntime: () => runtime.electron }));
 
 const initial: ComputerOverlayState = {
   active: true, phase: "operating", action: "click", animate: true,

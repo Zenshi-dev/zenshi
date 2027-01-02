@@ -9,7 +9,7 @@
 
 import { execFile, spawn } from "node:child_process";
 import crypto from "node:crypto";
-import { createRequire } from "node:module";
+import { getElectronRuntime } from "./computer-electron.js";
 import { ComputerDesktopOverlay } from "./computer-overlay.js";
 import { computerActionLabel, computerStatusText } from "../shared/computer-overlay.js";
 import {
@@ -52,63 +52,6 @@ import {
   validComputerText,
   WIN32_TYPE_TEXT_PS,
 } from "./computer-text-input.js";
-
-// ---------------------------------------------------------------------------
-// Lazy Electron Runtime Loader (safe in headless / unit test contexts)
-// ---------------------------------------------------------------------------
-
-interface ElectronDesktopCapturerSource {
-  readonly id: string;
-  readonly name: string;
-  readonly display_id?: string;
-  readonly thumbnail: {
-    toDataURL(): string;
-    getSize(): { readonly width: number; readonly height: number };
-    isEmpty(): boolean;
-  };
-}
-
-interface ElectronRuntime {
-  readonly BrowserWindow?: typeof Electron.BrowserWindow;
-  readonly desktopCapturer?: {
-    getSources(opts: {
-      types: ("window" | "screen")[];
-      thumbnailSize?: { width: number; height: number };
-    }): Promise<ElectronDesktopCapturerSource[]>;
-  };
-  readonly globalShortcut?: {
-    register(accelerator: string, callback: () => void): boolean;
-    unregister(accelerator: string): void;
-    isRegistered(accelerator: string): boolean;
-  };
-  readonly screen?: Electron.Screen;
-  readonly systemPreferences?: {
-    getMediaAccessStatus?(mediaType: string): string;
-    isTrustedAccessibilityClient?(prompt: boolean): boolean;
-  };
-  readonly app?: {
-    isReady?(): boolean;
-    getLocale?(): string;
-  };
-}
-
-let cachedElectron: ElectronRuntime | null | undefined;
-const runtimeRequire = createRequire(import.meta.url);
-
-function getElectronRuntime(): ElectronRuntime | null {
-  if (cachedElectron !== undefined) return cachedElectron;
-  try {
-    const mod = runtimeRequire("electron") as unknown;
-    if (mod && typeof mod === "object") {
-      cachedElectron = mod as ElectronRuntime;
-      return cachedElectron;
-    }
-  } catch {
-    // Running outside Electron (e.g. Node unit tests)
-  }
-  cachedElectron = null;
-  return null;
-}
 
 // ---------------------------------------------------------------------------
 // Safe Subprocess Helpers

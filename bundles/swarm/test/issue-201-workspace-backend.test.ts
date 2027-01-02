@@ -128,6 +128,19 @@ describe("workspace provisioning backends", () => {
     await expect(empty.provision({ name: "missing", mode: "share" })).rejects.toThrow(/did not create/);
   }, 30_000);
 
+  it.runIf(process.platform === "win32")("matches a short repository name with the native desktop registration during cleanup", async () => {
+    const { repoRoot, worktreesDir } = await fixture();
+    const alias = (await exec("cmd.exe", ["/d", "/c", "for %I in (.) do @echo %~fsI"], {
+      cwd: repoRoot, windowsHide: true, encoding: "utf8",
+    })).stdout.trim();
+    const desktop = await createProjectWorktree({ cwd: await fs.realpath(repoRoot) }, { worktreesDir });
+    const isolator = new GitWorktreeIsolator({ repoRoot: alias, worktreesDir });
+    const result = await isolator.cleanup(desktop.handle);
+    expect(result.worktreeRemoved).toBe(true);
+    expect(existsSync(desktop.worktreePath)).toBe(false);
+    expect(existsSync(path.join(repoRoot, "local.dat"))).toBe(true);
+  }, 20000);
+
   it("uses the native probe for desktop opt-in and keeps unsupported volumes on ordinary Git", async () => {
     const { repoRoot, worktreesDir } = await fixture();
     vi.stubEnv("ZENSHI_WORKSPACE_BACKEND", "reflink");

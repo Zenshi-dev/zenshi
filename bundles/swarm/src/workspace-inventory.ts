@@ -266,6 +266,22 @@ async function hashFile(file: string, s: BigIntStats) {
   }
 }
 
+// Modern Git rewrites both directions of a linked worktree on move. Resolve
+// the pointer from the checkout itself, including when it is relative.
+async function linkedTarget(file: string, s: BigIntStats) {
+  check(s.isFile() && s.nlink === 1n && s.size <= 65536n);
+  const handle = await fs.open(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+  try {
+    check(stamp(await handle.stat({ bigint: true })) === stamp(s));
+    const pointer = /^gitdir: ([^\r\n\0]+)\r?\n?$/.exec(await handle.readFile("utf8"))?.[1];
+    check(pointer && !pointer.includes("\uFFFD"));
+    check(stamp(await handle.stat({ bigint: true })) === stamp(s));
+    return key(local(path.resolve(path.dirname(file), pointer)));
+  } finally {
+    await handle.close();
+  }
+}
+
 interface FileEntry { relative: string; stamp: string; directory: boolean }
 interface Scan {
   allowed?: (relative: string, directory: boolean) => boolean;
@@ -307,14 +323,17 @@ async function scan(root: string, snapshot?: Scan) {
               const target = await fs.realpath(file);
               check(within(root, target) && !within(path.join(root, ".git"), target));
             }
-          } else if (!s.isDirectory()) content = await hashFile(file, s);
+          } else if (relative === ".git" && s.isFile()) content = await linkedTarget(file, s);
+          else if (!s.isDirectory()) content = await hashFile(file, s);
         }
         return { file, s, relative, content };
       }));
       for (const { file, s, relative, content } of batch) {
-        // Git rewrites the backlink on a move. Verify its exact destination separately.
+        // The two link destinations are also validated against Git's worktree
+        // registry. A rewrite can change .git size and timestamps, not its target.
         if (snapshot && !(snapshot.gitAdmin && relative === "gitdir")) {
-          hash.update(JSON.stringify([relative, stamp(s), content]));
+          const state = relative === ".git" && s.isFile() ? `${identity(s)}:${s.mode}` : stamp(s);
+          hash.update(JSON.stringify([relative, state, content]));
         }
         if (s.isDirectory()) await visit(file);
         else if (s.isFile()) {
@@ -350,7 +369,7 @@ async function checkoutIdentity(o: WorkspaceInventoryOptions, item: Location) {
   const repoInfo = await stat(repository);
   check(repoInfo && (repoInfo.isDirectory() || repoInfo.isFile()));
   const rootInfo = await fs.lstat(root, { bigint: true });
-  const pointer = markerInfo.isFile() ? await hashFile(dotGit, markerInfo) : "";
+  const pointer = markerInfo.isFile() ? await linkedTarget(dotGit, markerInfo) : "";
   return digest([rootInfo, markerInfo, repoInfo].map(identity).join("/") + pointer);
 }
 
@@ -366,6 +385,8 @@ async function binding(o: WorkspaceInventoryOptions, r: Registration, list: Map<
     check(w && w.branch === r.branch && w.head === head, "unmerged");
     const source = await git(o.repoRoot, "rev-parse", "--path-format=absolute", "--git-common-dir");
     check(same(common, source) && same(path.dirname(gitDir), path.join(source, "worktrees")));
+    const forward = await stat(dotGit);
+    check(forward && await linkedTarget(dotGit, forward) === key(gitDir));
     const back = path.join(gitDir, "gitdir");
     const info = await stat(back);
     check(info?.isFile() && info.nlink === 1n && info.size <= 65536n);

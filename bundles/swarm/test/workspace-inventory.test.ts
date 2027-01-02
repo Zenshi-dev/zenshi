@@ -65,6 +65,27 @@ afterEach(async () => {
 });
 
 describe("workspace storage", () => {
+  it("allows Git to refresh a link timestamp but rejects a different link target", async () => {
+    const { o } = await fixture();
+    const first = await desktop(o, "feature/link-a");
+    const second = await desktop(o, "feature/link-b");
+    const [a, b] = [first, second].map((handle) => path.join(handle.workspacePath, ".git"));
+    const rows = await listWorkspaceStorage(o);
+    const id = rows.find((row) => row.branch === first.branchName)!.id;
+    const pointer = await fs.readFile(a!);
+    // A git worktree move rewrites the pointer, even in absolute-path mode.
+    await fs.utimes(a!, new Date(1000), new Date(1000));
+    expect((await listWorkspaceStorage(o)).find((row) => row.id === id)?.blocked).toBeUndefined();
+    await fs.rename(a!, `${a}.saved`);
+    await fs.copyFile(b!, a!);
+    expect((await cleanupWorkspaceStorage(o, [id])).skipped).toEqual([id]);
+    expect(existsSync(second.workspacePath)).toBe(true);
+    await fs.unlink(a!);
+    await fs.rename(`${a}.saved`, a!);
+    expect(await fs.readFile(a!)).toEqual(pointer);
+    expect((await cleanupWorkspaceStorage(o, [id])).removed).toEqual([id]);
+  }, 30000);
+
   it("keeps desktop cleanup explicit, rechecks active paths, and retains the Git branch", async () => {
     const { o } = await fixture();
     const handle = await desktop(o);

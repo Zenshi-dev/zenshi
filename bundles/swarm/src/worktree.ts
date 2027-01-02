@@ -557,7 +557,9 @@ export async function createProjectWorktree(
   { cwd, branchName }: { readonly cwd: string; readonly branchName?: string },
   host: { readonly worktreesDir?: string; readonly backend?: WorkspaceBackend; readonly manageStorage?: boolean; readonly baseCommit?: string } = {},
 ) {
-  const repoRoot = await fsp.realpath(cwd);
+  // Preserve the caller's path spelling for host-managed handles. Inventory
+  // registration separately requires the canonical project and workspace roots.
+  const repoRoot = host.manageStorage ? await fsp.realpath(cwd) : path.resolve(cwd);
   const stamp = `${Date.now().toString(36).slice(-5)}-${randomUUID().slice(0, 6)}`;
   const branch = branchName?.trim() || `zenshi/wt-${stamp}`;
   const name = `${path.basename(repoRoot)}-${stamp}`;
@@ -744,9 +746,11 @@ export class GitWorktreeIsolator {
     }
 
     const root = handle.mode === "share" ? this.worktreesDir : this.branchesDir;
+    const sameRepository = !path.relative(this.repoRoot, handle.repoRoot) || (process.platform === "win32" &&
+      !path.relative(await fsp.realpath(this.repoRoot), await fsp.realpath(handle.repoRoot)));
     if (
       !handle.workspacePath ||
-      path.relative(this.repoRoot, handle.repoRoot) !== "" ||
+      !sameRepository ||
       path.relative(root, handle.workspacePath) !== handle.name ||
       !isPathWithinRoot(root, handle.workspacePath) ||
       isPathWithinRoot(handle.workspacePath, this.repoRoot, true)

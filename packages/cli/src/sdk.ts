@@ -1859,7 +1859,7 @@ export interface AgentSessionHandle {
     readonly followUp?: readonly string[];
   }): QueuedTurnsSnapshot;
   abort(swarm?: "pause" | "discard"): void;
-  resumeSwarm(): Promise<void>;
+  resumeSwarm(startCoordinator?: (run: () => Promise<AgentRunSummary>) => void): Promise<void>;
   discardPausedSwarm(): Promise<void>;
   captureSwarmSnapshot(sourceOwnerId: string): Promise<{ readonly ok: true; readonly scope?: string }>;
   waitForIdle(timeoutMs?: number): Promise<boolean>;
@@ -4609,7 +4609,13 @@ export async function createAgentSession(
         yield* dynamicStreamFn(req, opts);
         return;
       }
-      const main = peers ? peers.modelRequest(req) : req;
+      let main = peers ? peers.modelRequest(req) : req;
+      if (resumedCoordinator && !resumedCoordinator.signal.aborted && !peerMessaging?.blocksInput) {
+        // Transient runtime context, never a new user message or an approval.
+        const note = "The swarm was resumed. Continue the interrupted assignment as @coordinator. Check the board and active work before dispatch. Workers resume automatically. Do not duplicate their tasks or redo completed actions. Respect existing permissions.";
+        main = { ...main, system: typeof main.system === "string" ? `${main.system}\n${note}`
+          : [...(main.system ?? []), { type: "text", text: note }] };
+      }
       const coordinator = await orchestrationHandle?.coordinatorRoute();
       yield* dynamicStreamFn(coordinator
         ? { ...main, ...coordinator, routingRole: "coordinator" }
@@ -5704,6 +5710,10 @@ export async function createAgentSession(
   const localListeners = new Set<AgentEventListener>();
   let abortedSinceLastPrompt = false;
   let swarmStopRevision = 0;
+  let activePromptLeaf: Promise<string | null> | undefined;
+  let pausedCoordinator: Promise<string | null> | undefined;
+  let resumedCoordinator: AbortController | undefined;
+  let resumingSwarm = false;
   const emitLocalEvent = async (ev: AgentEvent): Promise<void> => {
     for (const listener of [...localListeners]) {
       await listener(ev);
@@ -5747,6 +5757,8 @@ export async function createAgentSession(
     opts?: Parameters<AgentSessionHandle["prompt"]>[1],
   ): AsyncGenerator<AgentEvent, AgentRunSummary, void> {
     if (peerMessaging?.blocksInput) throw new Error(PEER_BUSY);
+    if (resumingSwarm && (!resumedCoordinator || opts?.signal !== resumedCoordinator.signal)) throw new Error("Swarm is resuming.");
+    pausedCoordinator = undefined;
     resetMemoryConsolidationFailures?.();
     const prepared = await prepareSlashOrPrompt(text, opts?.signal, opts?.goalContext, opts?.fileMentions);
     const queuedOrigin = opts?.queuedTurnIds?.length ? { queuedTurnIds: opts.queuedTurnIds } : {};
@@ -5835,10 +5847,15 @@ export async function createAgentSession(
     goalManager.resetPerPromptCounters();
     checkpointLabel = text;
     let turnCompletedCleanly = false;
+    let finishPrompt!: (leaf: string | null) => void;
+    const currentPrompt = new Promise<string | null>((resolve) => { finishPrompt = resolve; });
+    activePromptLeaf = currentPrompt;
+    let interruptedLeaf: string | null = null;
     try {
       const stopRevision = swarmStopRevision;
       if (opts?.queuedTurnIds?.length) opts.signal?.throwIfAborted();
       const result = yield* agent.promptStream(effectiveAgentPrompt, opts);
+      if (result.stopReason === "cancelled") interruptedLeaf = session.getLeafId();
       // An explicit stop has already applied its queue policy. Independent
       // cancellations (safety limits, external signals) remain hard stops.
       if (result.stopReason === "cancelled" && stopRevision === swarmStopRevision) {
@@ -5856,6 +5873,8 @@ export async function createAgentSession(
       if (orchestrationHandle) {
         await orchestrationHandle.setCoordinatorState("waiting", cwd).catch(() => undefined);
       }
+      if (activePromptLeaf === currentPrompt) activePromptLeaf = undefined;
+      finishPrompt(interruptedLeaf);
       // Detached post-turn background memory review (never mutates user prompt or blocks replies).
       if (
         turnCompletedCleanly &&
@@ -6051,6 +6070,13 @@ export async function createAgentSession(
     replaceQueuedTurns: (next) => interactiveAgent().replaceQueuedTurns(next),
     abort: (swarm = "discard") => {
       swarmStopRevision++;
+      if (swarm === "discard") pausedCoordinator = undefined;
+      else if (agent.isRunning && orchestrationHandle?.isCoordinating() && !turnReadOnlyActive &&
+          !peerMessaging?.blocksInput && !desktopGoalAbort && goalManager.getSnapshot().status !== "active") {
+        // Rejoin only this interrupted interactive turn. Never infer authority from a board or a copied snapshot.
+        pausedCoordinator = activePromptLeaf;
+      }
+      resumedCoordinator?.abort();
       if (swarm === "pause") {
         void orchestrationHandle?.pauseSwarmWorkers().catch(() => undefined);
       } else {
@@ -6250,13 +6276,44 @@ export async function createAgentSession(
       if (closing || !orchestrationHandle || disabledSet.has("zenshi.bundle.swarm")) {
         throw new Error("Swarm unavailable.");
       }
+      swarmStopRevision++;
+      pausedCoordinator = undefined;
       await orchestrationHandle.discardPausedSwarm();
     },
-    resumeSwarm: async () => {
+    resumeSwarm: async (startCoordinator) => {
       if (closing || !orchestrationHandle || disabledSet.has("zenshi.bundle.swarm")) {
         throw new Error("Swarm unavailable.");
       }
-      await orchestrationHandle.resumeSwarmWorkers();
+      if (resumingSwarm || peerMessaging?.blocksInput || desktopGoalAbort ||
+          (agent.isRunning && !pausedCoordinator)) throw new Error("Session is busy.");
+      const revision = swarmStopRevision;
+      resumingSwarm = true;
+      try {
+        const paused = pausedCoordinator;
+        const leaf = await paused;
+        const current = () => !closing && revision === swarmStopRevision && !agent.isRunning &&
+          !peerMessaging?.blocksInput && !desktopGoalAbort && !disabledSet.has("zenshi.bundle.swarm");
+        if (!current()) throw new Error("Swarm resume was interrupted.");
+        const wake = !!leaf && leaf === session.getLeafId() && paused === pausedCoordinator &&
+          !agent.pendingSteeringCount && !agent.pendingFollowUpCount && goalManager.getSnapshot().status !== "active";
+        await orchestrationHandle.resumeSwarmWorkers(wake);
+        if (!wake) return;
+        if (!current() || paused !== pausedCoordinator || session.getLeafId() !== leaf) {
+          orchestrationHandle.endCoordinatorTurn();
+          await orchestrationHandle.setCoordinatorState("waiting", cwd);
+          throw new Error("Swarm resume was interrupted.");
+        }
+        pausedCoordinator = undefined;
+        const controller = resumedCoordinator = new AbortController();
+        agent.activateTools([...swarmToolNames]);
+        const run = () => runPromptToCompletion("", { signal: controller.signal }).finally(() => {
+          if (resumedCoordinator === controller) resumedCoordinator = undefined;
+        });
+        if (startCoordinator) startCoordinator(run);
+        else void run().catch(() => undefined);
+      } finally {
+        resumingSwarm = false;
+      }
     },
     updateSwarmMemberModels: async (updates) => {
       if (closing || !orchestrationHandle || disabledSet.has("zenshi.bundle.swarm")) {
@@ -6289,6 +6346,8 @@ export async function createAgentSession(
       closing = true;
       // Closing a host freezes its swarm. Only an explicit stop discards queued work.
       swarmStopRevision++;
+      pausedCoordinator = undefined;
+      resumedCoordinator?.abort();
       desktopGoalAbort?.abort();
       agent.abort();
       mcpDiscovery.abort();

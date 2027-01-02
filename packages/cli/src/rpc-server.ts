@@ -1543,10 +1543,24 @@ export function startRpcServer(options: RpcServerOptions = {}): RpcServerHandle 
         if (typeof params["sessionId"] !== "string" || !params["sessionId"].trim()) {
           throw Object.assign(new Error(`${method} requires a sessionId.`), { rpcCode: ERR_INVALID_PARAMS });
         }
-        const handle = resolveSession(params);
+        const handle = resolveUserInputSession(params);
+        const sessionId = handle.sessionId;
+        if (sessions.get(sessionId)?.scheduledRunId) throw new Error("Scheduled sessions cannot resume an interactive swarm.");
         if (method === "swarm.discard") await handle.discardPausedSwarm();
-        else await handle.resumeSwarm();
-        return { ok: true, sessionId: handle.sessionId };
+        else await handle.resumeSwarm((run) => {
+          const turn = { sessionId, turnId: `msg-${randomUUID()}`, closed: false };
+          const notify = (event: Record<string, unknown>) => {
+            if (sessions.get(sessionId)?.handle === handle) {
+              sendNotification("swarm.coordinator", { sessionId, turnId: turn.turnId, ...event });
+            }
+          };
+          notify({ phase: "start" });
+          void computerTurns.run(turn, run).then(
+            (summary) => notify({ phase: "end", stopReason: summary.stopReason, leafId: summary.leafId, finalText: summary.finalText }),
+            (error: unknown) => notify({ phase: "end", stopReason: "error", error: error instanceof Error ? error.message : String(error) }),
+          ).finally(() => { turn.closed = true; });
+        });
+        return { ok: true, sessionId };
       }
 
       case "swarm.updateMemberModels": {

@@ -3783,7 +3783,9 @@ export class WorkspaceService {
     return {
       active,
       ...(frozen || ownedRuntime?.paused === true ? { paused: true,
-        pendingCount: typeof ownedRuntime?.pendingCount === "number" ? Math.max(0, ownedRuntime.pendingCount) : 0 } : {}),
+        pendingCount: typeof ownedRuntime?.pendingCount === "number" ? Math.max(0, ownedRuntime.pendingCount) : 0 }
+        : !active && ownedRuntime?.discarded === true && ownedRuntime.pendingCount === 0
+          ? { discarded: true, paused: false, pendingCount: 0 } : {}),
       goal,
       cwd: root,
       ...(typeof planRaw?.["sessionId"] === "string" && planRaw["sessionId"].trim().length > 0

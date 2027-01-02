@@ -281,10 +281,11 @@ export interface OrchestrationToolsetHandle {
   }>;
   getSwarmStatus(workDir?: string): Promise<string>;
   coordinatorRoute(): Promise<{ model: string; reasoningEffort?: ReasoningEffort } | undefined>;
+  isCoordinating(): boolean;
   endCoordinatorTurn(): void;
   setCoordinatorState(state: "working" | "waiting" | "stopped", workDir?: string): Promise<void>;
   pauseSwarmWorkers(): Promise<void>;
-  resumeSwarmWorkers(): Promise<void>;
+  resumeSwarmWorkers(resumeCoordinator?: boolean): Promise<void>;
   discardPausedSwarm(): Promise<void>;
   captureSwarmSnapshot(): Promise<string>;
   cancelSwarmWorkers(): void;
@@ -399,6 +400,8 @@ interface LazySwarmModule {
       readonly model?: string;
       readonly reasoningEffort?: ReasoningEffort;
       readonly signal: AbortSignal;
+      readonly resuming?: boolean;
+      isPaused?(): boolean;
       postMessage(text: string): Promise<unknown>;
     }) => Promise<void>;
   }) => {
@@ -435,7 +438,7 @@ interface LazySwarmModule {
 }
 
 // Keep private history separate from the roster, board and all host notifications.
-// A worker starts with a fresh session identity and only its last completed branch.
+// Only a matching resume can load an interrupted branch beyond the last completed turn.
 function workerHistoryPath(stateDir: string, name: string): string {
   const dir = path.join(stateDir, "workers");
   const file = path.join(dir, `${swarmKey(name)}.json`);
@@ -447,24 +450,39 @@ function workerHistoryPath(stateDir: string, name: string): string {
   return file;
 }
 
-async function restoreWorkerHistory(file: string, session: SessionStore): Promise<void> {
+interface WorkerPause {
+  readonly brief: string;
+  readonly completedCount: number;
+  readonly completedSummary?: string;
+}
+
+async function restoreWorkerHistory(file: string, session: SessionStore, resumeBrief?: string): Promise<WorkerPause | undefined> {
   if (!fs.existsSync(file)) return;
   try {
-    const entries: unknown = JSON.parse(await fs.promises.readFile(file, "utf8"));
+    const data = JSON.parse(await fs.promises.readFile(file, "utf8"));
+    const entries: unknown = Array.isArray(data) ? data : data.entries;
     if (!Array.isArray(entries)) throw new Error();
-    for (const entry of entries) session.getSessionTree().commitPreparedEntry(validateSessionEntry(entry));
+    const pause: WorkerPause | undefined = Array.isArray(data) ? undefined : data.pause;
+    if (!Array.isArray(data) && (!pause || typeof pause.brief !== "string" || !Number.isInteger(pause.completedCount) ||
+        pause.completedCount < 0 || pause.completedCount >= entries.length ||
+        (pause.completedSummary !== undefined && typeof pause.completedSummary !== "string"))) throw new Error();
+    const interrupted = pause && pause.brief === resumeBrief ? pause : undefined;
+    const branch = pause && !interrupted ? entries.slice(0, pause.completedCount) : entries;
+    for (const entry of branch) session.getSessionTree().commitPreparedEntry(validateSessionEntry(entry));
+    return interrupted;
   } catch {
     // Parser diagnostics may contain private fragments, including tool output.
-    throw new Error("Could not restore the completed swarm worker history.");
+    throw new Error("Could not restore the swarm worker history.");
   }
 }
 
-async function saveWorkerHistory(file: string, session: SessionStore, signal: AbortSignal): Promise<void> {
+async function saveWorkerHistory(file: string, session: SessionStore, canPublish: () => boolean, pause?: WorkerPause): Promise<void> {
   const temporary = `${file}.${crypto.randomUUID()}.tmp`;
   try {
     await fs.promises.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
-    await fs.promises.writeFile(temporary, JSON.stringify(session.getBranch()), { flag: "wx", mode: 0o600 });
-    signal.throwIfAborted();
+    const entries = session.getBranch();
+    await fs.promises.writeFile(temporary, JSON.stringify(pause ? { entries, pause } : entries), { flag: "wx", mode: 0o600 });
+    if (!canPublish()) throw new Error("Worker history is no longer current.");
     await fs.promises.rename(temporary, file);
   } catch (error) {
     await fs.promises.rm(temporary, { force: true }).catch(() => undefined);
@@ -1250,6 +1268,17 @@ export function createOrchestrationToolset(
           rawModel && rawModel !== "inherit" && rawModel !== "default"
             ? rawModel
             : (options.getSwarmModel?.() || options.getModel());
+        const finishSkipped = (name: string) => {
+          const queued = enqueuedWorkers.get(name);
+          if (!queued) return;
+          enqueuedWorkers.delete(name);
+          options.onSubagentUpdate?.({
+            id: queued.id, parentSessionId: options.parentSessionId, name: `@${name}`,
+            role: `Swarm Worker (@${name})`, status: "error", model: queued.model,
+            tokenUsage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, totalTokens: 0 },
+            startedAt: queued.startedAt, completedAt: Date.now(), summary: queued.brief.slice(0, 160),
+          });
+        };
         const runtime = new mod.SwarmRuntime({
           repoRoot: resolvedDir,
           manageStorage: true,
@@ -1259,24 +1288,9 @@ export function createOrchestrationToolset(
           getDefaultModel: () => options.getSwarmModel?.() || options.getModel(),
           getMainModel: options.getModel,
           maxConcurrentWorkers,
-          onWorkerSkipped: (name) => {
-            const queued = enqueuedWorkers.get(name);
-            if (!queued) return;
-            enqueuedWorkers.delete(name);
-            options.onSubagentUpdate?.({
-              id: queued.id,
-              parentSessionId: options.parentSessionId,
-              name: `@${name}`,
-              role: `Swarm Worker (@${name})`,
-              status: "error",
-              model: queued.model,
-              tokenUsage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, totalTokens: 0 },
-              startedAt: queued.startedAt,
-              completedAt: Date.now(),
-              summary: queued.brief.slice(0, 160),
-            });
-          },
+          onWorkerSkipped: finishSkipped,
           onWorkerRetired: (name, reason) => {
+            if (reason === "kill") finishSkipped(name);
             enqueuedWorkers.delete(name);
             if (reason === "kill") fs.rmSync(workerHistoryPath(stateDir, name), { force: true });
           },
@@ -1380,7 +1394,8 @@ export function createOrchestrationToolset(
               extraTools: [contextStatusTool, ...options.searchTools],
               resolveStatusWindow: options.resolveStatusWindow,
               toolGuard: options.baseGuard ?? createLocalTrustGuard(),
-              staticInstructions: `You are Swarm worker "@${wctx.name}" operating inside workspace "${wctx.workspacePath}". Complete your assigned brief cleanly and verify your changes.`,
+              staticInstructions: `You are Swarm worker "@${wctx.name}" operating inside workspace "${wctx.workspacePath}". Complete your assigned brief cleanly and verify your changes.` +
+                (wctx.resuming ? " Resume the interrupted assignment. Check existing results and workspace changes before acting. Do not repeat completed work." : ""),
               maxTurns: 24,
             });
             const readWorkerUsage = (): SubagentUsageSnapshot => {
@@ -1444,27 +1459,44 @@ export function createOrchestrationToolset(
                 notify();
               }
             });
+            let checkpoint: WorkerPause | undefined;
             try {
               const history = workerHistoryPath(stateDir, wctx.name);
-              await restoreWorkerHistory(history, workerSession);
+              const interrupted = await restoreWorkerHistory(history, workerSession, wctx.resuming ? wctx.brief : undefined);
               wctx.signal.throwIfAborted();
-              const res = await workerAgent.prompt(wctx.brief, { signal: wctx.signal });
-              wctx.signal.throwIfAborted();
-              if (res.stopReason !== "end_turn" && res.stopReason !== "stop_sequence") {
-                throw new Error(workerError || res.finalText || `Worker stopped: ${res.stopReason}`);
+              checkpoint = interrupted ?? { brief: wctx.brief, completedCount: workerSession.getBranch().length };
+              let summary = interrupted?.completedSummary;
+              if (!summary) {
+                // The interrupted branch already contains the assignment and any committed tool results.
+                const res = await workerAgent.prompt(interrupted ? "" : wctx.brief, { signal: wctx.signal });
+                if (res.stopReason !== "end_turn" && res.stopReason !== "stop_sequence") {
+                  throw new Error(workerError || res.finalText || `Worker stopped: ${res.stopReason}`);
+                }
+                summary = res.finalText.trim().slice(0, 500) || "Completed assigned slice.";
+                checkpoint = { ...checkpoint, completedSummary: summary };
               }
-              await saveWorkerHistory(history, workerSession, wctx.signal);
-              const summary = res.finalText.trim().slice(0, 500) || "Completed assigned slice.";
+              wctx.signal.throwIfAborted();
+              await saveWorkerHistory(history, workerSession, () => !wctx.signal.aborted);
+              wctx.signal.throwIfAborted();
               await wctx.postMessage(`@coordinator [done] ${summary}`);
               emitWorkerSubagent("done", summary.slice(0, 200), readWorkerUsage(), Date.now());
             } catch (err) {
+              if (wctx.isPaused?.() && checkpoint && workerSession.getBranch().length > checkpoint.completedCount) {
+                await saveWorkerHistory(workerHistoryPath(stateDir, wctx.name), workerSession,
+                  () => wctx.isPaused?.() === true, checkpoint);
+              }
               const msg = err instanceof Error ? err.message : String(err);
               if (!wctx.signal.aborted) {
                 await wctx.postMessage(`@coordinator [stall] Worker encountered error: ${msg}`);
               }
-              emitWorkerSubagent("error", msg.slice(0, 200), readWorkerUsage(), Date.now());
+              if (wctx.isPaused?.()) {
+                emitWorkerSubagent("waiting", wctx.brief.slice(0, 160), readWorkerUsage());
+              } else {
+                emitWorkerSubagent("error", msg.slice(0, 200), readWorkerUsage(), Date.now());
+              }
             } finally {
-              enqueuedWorkers.delete(wctx.name);
+              // Reuse the same row on resume instead of leaving a failed worker behind.
+              if (!wctx.isPaused?.()) enqueuedWorkers.delete(wctx.name);
               unsubWorker();
               await workerSession.close();
               notify();
@@ -2001,6 +2033,7 @@ export function createOrchestrationToolset(
       return { ok: true, summary: statusRes.content };
     },
     coordinatorRoute: async () => coordinatorRuntime?.getCoordinatorModel(),
+    isCoordinating: () => coordinatorRuntime !== undefined,
     endCoordinatorTurn: () => { coordinatorRuntime = undefined; },
     getSwarmStatus: async (workDir = options.cwd) => {
       const initialized = await ensureSwarmInitialized(workDir);
@@ -2017,10 +2050,15 @@ export function createOrchestrationToolset(
       return res.content;
     },
     pauseSwarmWorkers: async () => {
-      await Promise.all([...swarmByDir.values()].map(async (pending) => {
-        const sw = await pending;
-        if (sw) await sw.runtime.pauseAll();
-      }));
+      // Close live dispatch before the parent abort releases a worker slot.
+      const live = new Set(swarmRuntimes);
+      await Promise.all([
+        ...[...live].map((runtime) => runtime.pauseAll()),
+        ...[...swarmByDir.values()].map(async (pending) => {
+          const sw = await pending;
+          if (sw && !live.has(sw.runtime)) await sw.runtime.pauseAll();
+        }),
+      ]);
     },
     captureSwarmSnapshot: async () => {
       const dir = path.resolve(options.cwd);
@@ -2029,7 +2067,15 @@ export function createOrchestrationToolset(
       await sw?.runtime.captureSnapshot();
       return scope;
     },
-    resumeSwarmWorkers: async () => { await (await pausedSwarm()).resumeAll(); },
+    resumeSwarmWorkers: async (resumeCoordinator) => {
+      const runtime = await pausedSwarm();
+      await runtime.resumeAll();
+      if (runtime.isPaused()) throw new Error("Swarm resume was interrupted.");
+      if (resumeCoordinator) {
+        coordinatorRuntime = runtime;
+        await runtime.setCoordinatorState?.("working");
+      }
+    },
     discardPausedSwarm: async () => { await (await pausedSwarm()).discardPaused(); },
     cancelSwarmWorkers: () => {
       for (const pending of swarmByDir.values()) {

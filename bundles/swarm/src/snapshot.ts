@@ -19,6 +19,8 @@ export interface SavedWorker {
   readonly brief: string;
   /** Absent when the brief has already been posted to the board. */
   readonly assignment?: Assignment;
+  /** A previously frozen brief waiting to reacquire a worker slot. */
+  readonly resuming?: boolean;
 }
 
 /** Dispatch state only. The roster, plan, board and worker histories remain separate files. */
@@ -26,6 +28,8 @@ export interface SwarmRuntimeSnapshot {
   readonly schemaVersion: 1;
   readonly sessionId: string;
   readonly paused: boolean;
+  /** The queue was explicitly abandoned. Keep the roster for history and new assignments. */
+  readonly discarded?: boolean;
   readonly pausedWorkers: readonly string[];
   readonly blocked: readonly string[];
   readonly frozen: readonly SavedWorker[];
@@ -57,6 +61,7 @@ function validTask(task: Assignment): boolean {
 
 function validWorker(worker: SavedWorker): boolean {
   return !!worker && typeof worker.name === "string" && typeof worker.brief === "string" &&
+    (worker.resuming === undefined || typeof worker.resuming === "boolean") &&
     (worker.assignment === undefined || (validTask(worker.assignment) && worker.assignment.brief === worker.brief &&
       worker.assignment.candidates.includes(worker.name)));
 }
@@ -111,6 +116,7 @@ export async function loadRuntimeSnapshot(
   return {
     schemaVersion: 1, sessionId, frozen, reservations, pending, pendingCount,
     paused: !!saved?.paused || frozen.length > 0 || pendingCount > 0,
+    ...(saved?.discarded === true && !saved.paused && !frozen.length && !pendingCount ? { discarded: true } : {}),
     pausedWorkers: saved?.pausedWorkers.filter(live) ?? [],
     blocked: saved?.blocked.filter(live) ?? [],
     nextAssignmentOrder: saved?.nextAssignmentOrder ?? 0,

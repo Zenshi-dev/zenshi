@@ -529,6 +529,8 @@ interface MainSessionRecord {
     readonly updatedAt: number;
   }[];
   remoteSessionId?: string;
+  swarmResume?: { readonly remoteId: string; token?: string };
+  stoppingTurn?: Promise<unknown>;
   swarmDispatch?: {
     readonly remoteId: string;
     readonly paused: boolean;
@@ -766,6 +768,13 @@ export class DesktopMainRuntime {
         if (status.state !== "ready") {
           this.routerConfigured = false;
           for (const rec of this.sessions.values()) {
+            if (rec.swarmResume?.token && rec.remoteSessionId === rec.swarmResume.remoteId) {
+              this.handleSidecarNotification("swarm.coordinator", {
+                sessionId: rec.remoteSessionId, turnId: rec.swarmResume.token,
+                phase: "end", stopReason: "error", error: status.lastError || "Swarm runtime disconnected.",
+              });
+            }
+            delete rec.swarmResume;
             delete rec.remoteSessionId;
             delete rec.peerMessaging;
           }
@@ -1790,6 +1799,60 @@ export class DesktopMainRuntime {
       (s) => s.remoteSessionId === rawObj["sessionId"],
     );
     const localSid = mappedSession?.summary.id;
+
+    if (method === "swarm.coordinator") {
+      const pending = mappedSession?.swarmResume;
+      const token = rawObj["turnId"];
+      if (!mappedSession || !localSid || !pending || pending.remoteId !== rawObj["sessionId"] ||
+          typeof token !== "string" || !token) return;
+      if (rawObj["phase"] === "start" && !pending.token && !mappedSession.activeRunToken) {
+        const now = Date.now();
+        // A resume continues the same transcript. No synthetic user message or replay of attachments.
+        const message: ChatMessageItem = {
+          id: token, parentId: mappedSession.messages.at(-1)?.id ?? null, role: "assistant",
+          model: mappedSession.summary.model, content: "", createdAt: now,
+        };
+        pending.token = token;
+        mappedSession.activeRunToken = mappedSession.activeAssistantMsgId = token;
+        mappedSession.needsParagraphBreak = false;
+        mappedSession.messages.push(message);
+        mappedSession.summary = { ...mappedSession.summary, status: "working", updatedAt: now,
+          messageCount: mappedSession.messages.length, leafId: token };
+        this.computerController.beginTurn(localSid, token);
+        this.emitEvent({ type: "session:message", payload: { sessionId: localSid, message } });
+      } else if (rawObj["phase"] === "end" && pending.token === token && mappedSession.activeRunToken === token) {
+        this.computerController.endTurn(localSid);
+        const messageId = mappedSession.activeAssistantMsgId ?? token;
+        const index = mappedSession.messages.findIndex((msg) => msg.id === messageId);
+        const current = mappedSession.messages[index];
+        const reason = rawObj["stopReason"];
+        const failed = reason === "error" || reason === "content_filter";
+        if (current) {
+          const message: ChatMessageItem = {
+            ...current,
+            content: current.content || (typeof rawObj["finalText"] === "string" ? rawObj["finalText"] : ""),
+            segments: freezeTrailingThinkingSegment(current.segments),
+            ...(failed && !current.turnError && typeof rawObj["error"] === "string"
+              ? { turnError: classifyTurnError({ message: rawObj["error"] }) } : {}),
+          };
+          mappedSession.messages[index] = message;
+          this.emitEvent({ type: "session:message", payload: { sessionId: localSid, message } });
+        }
+        if (typeof rawObj["leafId"] === "string") {
+          (mappedSession.remoteLeafByMsgId ??= new Map()).set(messageId, rawObj["leafId"]);
+        }
+        delete mappedSession.swarmResume;
+        delete mappedSession.activeRunToken;
+        delete mappedSession.activeAssistantMsgId;
+        mappedSession.activeAttemptToolIds?.clear();
+        mappedSession.summary = { ...mappedSession.summary, leafId: messageId, updatedAt: Date.now(),
+          status: failed ? "error" : reason === "cancelled" ? "idle" : "done" };
+        this.emitEvent({ type: "session:done", payload: { sessionId: localSid, messageId } });
+      } else return;
+      this.schedulePersistSessions();
+      this.emitEvent({ type: "session:updated", payload: { session: mappedSession.summary } });
+      return;
+    }
 
     if (method === "question.expired") {
       const requestId = rawObj["requestId"];
@@ -4486,6 +4549,7 @@ export class DesktopMainRuntime {
 
       "session.prompt": async ({ sessionId, prompt, attachments }, peer) => {
         const rec = this.getSessionOrThrow(sessionId);
+        if (rec.swarmResume && !rec.swarmResume.token) throw new Error("Swarm is resuming.");
         const routerState = buildEngineRouterPayload(this.workspace.getSettings().routing);
         if (peer && (!rec.remoteSessionId || !rec.peerMessaging || !routerState.hasLiveEndpoint ||
             this.sidecar.getStatus().state !== "ready" || this.peers.active(sessionId)?.id !== peer.id)) {
@@ -5140,6 +5204,8 @@ export class DesktopMainRuntime {
         const rec = this.getSessionOrThrow(sessionId);
         this.emitEvent({ type: "route:cancel", payload: { sessionId } });
         this.peers.stop(sessionId);
+        const interruptedResume = rec.swarmResume?.token;
+        delete rec.swarmResume;
         delete rec.queuedRun;
         rec.localQueueIds?.clear();
         this.computerController.endTurn(sessionId);
@@ -5149,7 +5215,7 @@ export class DesktopMainRuntime {
           if (!rec.abortedAssistantMsgIds) {
             rec.abortedAssistantMsgIds = new Set();
           }
-          rec.abortedAssistantMsgIds.add(rec.activeAssistantMsgId);
+          if (!interruptedResume) rec.abortedAssistantMsgIds.add(rec.activeAssistantMsgId);
           delete rec.activeAssistantMsgId;
         }
         if (rec.queuedTurns.length > 0) {
@@ -5165,7 +5231,7 @@ export class DesktopMainRuntime {
           const targetRemoteId = rec.remoteSessionId;
           let abortTimer: ReturnType<typeof setTimeout> | undefined;
           let abortTimedOut = false;
-          const abortResult = await Promise.race([
+          const stopping = Promise.race([
             this.sidecar
               .request<{ readonly ok?: boolean; readonly idle?: boolean }>("session.abort", {
                 sessionId: targetRemoteId,
@@ -5180,6 +5246,9 @@ export class DesktopMainRuntime {
               if (typeof abortTimer.unref === "function") abortTimer.unref();
             }),
           ]);
+          rec.stoppingTurn = stopping;
+          const abortResult = await stopping;
+          if (rec.stoppingTurn === stopping) delete rec.stoppingTurn;
           if (abortTimer !== undefined) clearTimeout(abortTimer);
           if (
             (abortTimedOut || abortResult?.idle === false) &&
@@ -5223,6 +5292,7 @@ export class DesktopMainRuntime {
         }
         rec.summary = { ...rec.summary, status: "idle", updatedAt: Date.now() };
         this.schedulePersistSessions();
+        if (interruptedResume) this.emitEvent({ type: "session:done", payload: { sessionId, messageId: interruptedResume } });
         this.emitEvent({ type: "session:updated", payload: { session: rec.summary } });
         return { ok: true };
       },
@@ -6136,15 +6206,29 @@ export class DesktopMainRuntime {
       },
       "swarm.resume": async ({ sessionId }) => {
         const rec = this.getSessionOrThrow(sessionId);
+        // The paused notification can reach the UI before session.abort settles.
+        if (rec.stoppingTurn) await rec.stoppingTurn;
+        if (this.sessions.get(sessionId) !== rec) throw new Error("Swarm session changed.");
         const saved = this.resolveSwarmOverviewForCwd(rec.summary.cwd, sessionId);
         if (saved.sessionId !== sessionId || !saved.paused) throw new Error("No paused swarm in this session.");
         const remoteId = rec.remoteSessionId ?? await this.ensureRemoteSession(rec);
         if (!remoteId || rec.remoteSessionId !== remoteId) throw new Error("Swarm session unavailable.");
-        const ack = await this.sidecar.request<{ ok: boolean; sessionId?: string }>("swarm.resume", { sessionId: remoteId });
-        if (!ack?.ok || (ack.sessionId !== undefined && ack.sessionId !== remoteId) || rec.remoteSessionId !== remoteId) {
-          throw new Error("Could not resume this swarm.");
+        requireInteractiveTurn(sessionId);
+        if (rec.swarmResume || rec.activeAssistantMsgId || rec.activeRunToken || rec.compacting ||
+            rec.summary.archived || rec.summary.status === "working" || rec.summary.status === "waiting") {
+          throw new Error("Session is busy.");
         }
-        return this.resolveSwarmOverviewForCwd(rec.summary.cwd, sessionId);
+        const pending: NonNullable<MainSessionRecord["swarmResume"]> = { remoteId };
+        rec.swarmResume = pending;
+        try {
+          const ack = await this.sidecar.request<{ ok: boolean; sessionId?: string }>("swarm.resume", { sessionId: remoteId });
+          if (!ack?.ok || (ack.sessionId !== undefined && ack.sessionId !== remoteId) || rec.remoteSessionId !== remoteId) {
+            throw new Error("Could not resume this swarm.");
+          }
+          return this.resolveSwarmOverviewForCwd(rec.summary.cwd, sessionId);
+        } finally {
+          if (!pending.token && rec.swarmResume === pending) delete rec.swarmResume;
+        }
       },
       "swarm.discard": async ({ sessionId }) => {
         const rec = this.getSessionOrThrow(sessionId);

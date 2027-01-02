@@ -1529,6 +1529,8 @@ export interface SwarmOverviewSnapshot {
   readonly active: boolean;
   /** True for paused runtimes and saved snapshots awaiting an explicit start. */
   readonly paused?: boolean;
+  /** Offline after discard, without permanently retiring the roster. */
+  readonly discarded?: boolean;
   readonly pendingCount?: number;
   readonly boardTotal?: number;
   readonly boardBefore?: number;

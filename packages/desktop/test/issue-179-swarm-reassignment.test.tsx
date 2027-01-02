@@ -49,6 +49,57 @@ it.each(["done", "stall"])("preserves the working roster and model lock after an
   }
 });
 
+it("#225 shows discarded members offline, keeps the roster reusable and disables idle controls", async () => {
+  const repoRoot = await fs.mkdtemp(path.join(os.tmpdir(), "swarm-offline-"));
+  const stateDir = path.join(repoRoot, ".zenshi", "swarm");
+  const workspace = new WorkspaceService({ dataDir: path.join(repoRoot, "data"), defaultWorkspacePath: repoRoot });
+  const runs: string[] = [];
+  const create = () => new SwarmRuntime({ repoRoot, stateDir, sessionId: "local",
+    workerExecutor: async (worker) => { runs.push(worker.brief); } });
+  const render = (swarm: ReturnType<typeof workspace.getSwarmOverview>, mode: "zh-CN" | "en-US" = "zh-CN") =>
+    renderToStaticMarkup(<I18nProvider mode={mode}><SwarmTab swarm={swarm} onPauseSwarm={() => {}}
+      onDiscardSwarm={() => {}} onResumeSwarm={() => {}} /></I18nProvider>);
+  let runtime = create();
+  try {
+    await runtime.addMember({ name: "worker", brief: "initial" });
+    await runtime.waitForAllWorkers();
+    await runtime.setCoordinatorState("waiting");
+    const idle = workspace.getSwarmOverview(repoRoot);
+    expect(render(idle)).toMatch(/swarm-pause-button"[^>]*\sdisabled=/);
+    expect(render({ ...idle, pendingCount: 1 })).not.toMatch(/swarm-pause-button"[^>]*\sdisabled=/);
+    await runtime.pauseAll();
+    await runtime.queueWork("worker", ["discard this"]);
+    expect(render(workspace.getSwarmOverview(repoRoot))).not.toMatch(/swarm-resume-button"[^>]*\sdisabled=/);
+    await runtime.discardPaused();
+    const checkOffline = () => {
+      const snap = workspace.getSwarmOverview(repoRoot);
+      expect(snap).toMatchObject({ discarded: true, paused: false, active: false, pendingCount: 0 });
+      expect(snap.members.map((m) => m.state)).toEqual(["waiting", "waiting"]);
+      for (const mode of ["zh-CN", "en-US"] as const) {
+        const html = render(snap, mode);
+        expect(html.match(mode === "zh-CN" ? />已离线</g : />Offline</g)?.length).toBeGreaterThanOrEqual(3);
+        expect(html).toMatch(/swarm-pause-button"[^>]*\sdisabled=/);
+        expect(html).toMatch(/swarm-resume-button"[^>]*\sdisabled=/);
+        expect(html).not.toContain("swarm-discard-button");
+        expect(html).not.toContain("background-color:var(--zenshi-danger)");
+      }
+    };
+    checkOffline();
+    await runtime.dispose();
+    runtime = create();
+    await runtime.init();
+    await runtime.pauseAll();
+    checkOffline();
+    await runtime.queueWork("worker", ["new work"]);
+    await runtime.waitForAllWorkers();
+    expect(workspace.getSwarmOverview(repoRoot).discarded).toBeUndefined();
+    expect(runs).toEqual(["initial", "new work"]);
+  } finally {
+    await runtime.dispose();
+    await fs.rm(repoRoot, { recursive: true, force: true, maxRetries: 3 });
+  }
+});
+
 it("exposes the actual board count, historical search, Raw pages and paused controls in both locales", async () => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "swarm-overview-"));
   try {

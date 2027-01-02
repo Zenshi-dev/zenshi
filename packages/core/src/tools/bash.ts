@@ -244,20 +244,19 @@ function formatShellOutcome(
 // Persistent Warm Shell Session Pool (Zero directory locking, ~1.5ms dispatch)
 // ---------------------------------------------------------------------------
 
+type WarmStopReason = "timeout" | "abort" | Error;
+
 interface ActiveWarmJob {
-  readonly id: string;
   readonly outMarkerPrefix: string;
   readonly errMarker: string;
-  readonly startedAt: number;
   readonly onOutputDelta?: (chunk: string, stream: "stdout" | "stderr") => void;
   outBuffer: string;
   errBuffer: string;
   outDone: boolean;
   errDone: boolean;
   exitCode: number;
-  timedOut: boolean;
-  aborted: boolean;
-  readonly resolve: (outcome: RawShellOutcome) => void;
+  readonly stop: (reason: WarmStopReason) => void;
+  readonly finish: (code: number | null, signal: NodeJS.Signals | null, spawnError?: Error) => void;
 }
 
 class WarmShellWorker {
@@ -293,18 +292,8 @@ class WarmShellWorker {
       stdio: ["pipe", "pipe", "pipe"],
     });
 
-    if (this.child.stdin) {
-      if (this.isWin) {
-        this.child.stdin.write(
-          "[Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false); " +
-            "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); " +
-            "$OutputEncoding = [System.Text.UTF8Encoding]::new($false); " +
-            `[Console]::Out.WriteLine("${WARM_BOOT_MARKER}"); [Console]::Out.Flush()\n\n`,
-        );
-      } else {
-        this.child.stdin.write(`printf '${WARM_BOOT_MARKER}\\n'\n`);
-      }
-    }
+    // A failed write can invoke its callback and emit a separate error, even after close.
+    this.child.stdin?.on("error", (err) => this.onInputError(err));
 
     this.child.stdout?.on("data", (chunk: Buffer) => {
       this.onStreamData(this.stdoutDecoder.write(chunk), "stdout");
@@ -313,61 +302,29 @@ class WarmShellWorker {
       this.onStreamData(this.stderrDecoder.write(chunk), "stderr");
     });
 
-    this.child.on("error", (err) => {
+    const onEnd = (code: number | null, signal: NodeJS.Signals | null, error?: Error): void => {
       this.dead = true;
       this.childClosed = true;
       this.resolveReady();
-      const job = this.activeJob;
-      this.activeJob = null;
-      if (job) {
-        job.resolve({
-          stdout: job.outBuffer,
-          stderr: job.errBuffer,
-          exitCode: -1,
-          signalName: null,
-          timedOut: job.timedOut,
-          aborted: job.aborted,
-          durationMs: Date.now() - job.startedAt,
-          spawnError: err,
-        });
-      }
-    });
-
-    this.child.on("close", (code, sig) => {
-      this.dead = true;
-      this.childClosed = true;
-      this.resolveReady();
-      const job = this.activeJob;
-      this.activeJob = null;
-      if (job) {
-        const finalizeClose = (): void => {
-          const tailOut = this.stdoutDecoder.end();
-          if (tailOut) job.outBuffer += tailOut;
-          const tailErr = this.stderrDecoder.end();
-          if (tailErr) job.errBuffer += tailErr;
-          job.resolve({
-            stdout: this.stripMarkers(job.outBuffer, job.outMarkerPrefix).trimEnd(),
-            stderr: job.errBuffer.replace(job.errMarker, "").trimEnd(),
-            exitCode: code,
-            signalName: sig,
-            timedOut: job.timedOut,
-            aborted: job.aborted,
-            durationMs: Date.now() - job.startedAt,
-          });
-        };
-        if (this.killInFlight) {
-          void this.killInFlight.finally(finalizeClose);
-        } else {
-          finalizeClose();
-        }
-      }
-    });
+      this.activeJob?.finish(code, signal, error);
+    };
+    this.child.on("error", (err) => onEnd(-1, null, err));
+    this.child.on("close", onEnd);
 
     this.setIdleUnref(true);
   }
 
+  get isRetired(): boolean {
+    return this.dead || this.child.exitCode !== null || this.child.signalCode != null || this.child.killed;
+  }
+
   get isUsable(): boolean {
-    return !this.dead && this.activeJob === null && this.child.exitCode === null && !this.child.killed;
+    return !this.isRetired && this.activeJob === null;
+  }
+
+  private onInputError(error: Error, owner = this.activeJob): void {
+    if (!this.activeJob) void this.dispose();
+    else if (this.activeJob === owner) owner.stop(error);
   }
 
   private setIdleUnref(idle: boolean): void {
@@ -460,19 +417,7 @@ class WarmShellWorker {
       }
     }
 
-    if (job.outDone && job.errDone) {
-      this.activeJob = null;
-      this.setIdleUnref(true);
-      job.resolve({
-        stdout: job.outBuffer,
-        stderr: job.errBuffer,
-        exitCode: job.exitCode,
-        signalName: null,
-        timedOut: false,
-        aborted: false,
-        durationMs: Date.now() - job.startedAt,
-      });
-    }
+    if (!this.dead && job.outDone && job.errDone) job.finish(job.exitCode, null);
   }
 
   run(
@@ -480,10 +425,8 @@ class WarmShellWorker {
     workDir: string,
     timeoutMs: number,
     ctx: ToolExecutionContext,
-  ): Promise<RawShellOutcome> {
-    if (!this.isUsable || !this.child.stdin) {
-      return Promise.reject(new Error("Warm shell unavailable"));
-    }
+  ): Promise<RawShellOutcome> | null {
+    if (!this.isUsable) return null;
 
     this.setIdleUnref(false);
     const id = crypto.randomBytes(10).toString("hex");
@@ -492,81 +435,75 @@ class WarmShellWorker {
     const startedAt = Date.now();
 
     return new Promise<RawShellOutcome>((resolve) => {
-      let finished = false;
+      let stopped: WarmStopReason | undefined;
       let postKillTimer: ReturnType<typeof setTimeout> | undefined;
 
-      const settle = (outcome: RawShellOutcome): void => {
-        if (finished) return;
-        finished = true;
+      const finish: ActiveWarmJob["finish"] = (code, signal, spawnError) => {
+        if (this.activeJob !== job) return;
+        this.activeJob = null;
         clearTimeout(timeoutTimer);
         if (postKillTimer) clearTimeout(postKillTimer);
-        if (ctx.signal) ctx.signal.removeEventListener("abort", onAbort);
-        resolve(outcome);
+        ctx.signal?.removeEventListener("abort", onAbort);
+        if (this.dead) {
+          const startup = this.stripMarkers(this.bootOutBuffer, WARM_BOOT_MARKER);
+          job.outBuffer = this.stripMarkers(startup + job.outBuffer + this.stdoutDecoder.end(), outMarkerPrefix).trimEnd();
+          job.errBuffer = (job.errBuffer + this.stderrDecoder.end()).replace(errMarker, "").trimEnd();
+        } else {
+          this.setIdleUnref(true);
+        }
+
+        // A zero process exit alone does not acknowledge an interrupted command.
+        const earlyClose = this.dead && !stopped && !spawnError && !signal && !code;
+        const failure = stopped instanceof Error
+          ? `Shell stdin write failed: ${stopped.message}`
+          : earlyClose ? "Shell closed before confirming command completion." : undefined;
+        const complete = (): void => {
+          resolve({
+            stdout: job.outBuffer,
+            stderr: [job.errBuffer, failure].filter(Boolean).join("\n"),
+            exitCode: failure ? -1 : code,
+            signalName: failure ? null : signal,
+            timedOut: stopped === "timeout",
+            aborted: stopped === "abort",
+            durationMs: Date.now() - startedAt,
+            ...(spawnError && !stopped ? { spawnError } : {}),
+          });
+        };
+        if (this.killInFlight) void this.killInFlight.then(complete);
+        else complete();
+      };
+
+      const killAndEvict: ActiveWarmJob["stop"] = (reason) => {
+        if (this.dead || this.activeJob !== job) return;
+        stopped = reason;
+        const terminated = this.dispose();
+        const forceSettle = (): void => {
+          if (this.activeJob !== job) return;
+          this.child.stdout?.destroy();
+          this.child.stderr?.destroy();
+          finish(-1, "SIGKILL");
+        };
+        if (reason instanceof Error) {
+          void terminated.then(forceSettle);
+        } else {
+          postKillTimer = setTimeout(forceSettle, KILL_GRACE_MS);
+          postKillTimer.unref();
+        }
       };
 
       const job: ActiveWarmJob = {
-        id,
         outMarkerPrefix,
         errMarker,
-        startedAt,
         onOutputDelta: ctx.onOutputDelta,
         outBuffer: "",
         errBuffer: "",
         outDone: false,
         errDone: false,
         exitCode: 0,
-        timedOut: false,
-        aborted: false,
-        resolve: settle,
+        stop: killAndEvict,
+        finish,
       };
       this.activeJob = job;
-
-      const killAndEvict = (reason: "timeout" | "abort"): void => {
-        if (reason === "timeout") job.timedOut = true;
-        else job.aborted = true;
-        this.dead = true;
-
-        try {
-          this.child.stdin?.destroy();
-        } catch {
-          // Ignore
-        }
-
-        if (!this.killInFlight) {
-          this.killInFlight = terminateProcessTree(this.child.pid, () => this.childClosed).finally(() => {
-            try {
-              this.child.kill("SIGKILL");
-            } catch {
-              // Already dead
-            }
-          });
-        }
-
-        if (!postKillTimer) {
-          postKillTimer = setTimeout(() => {
-            const forceSettle = (): void => {
-              this.activeJob = null;
-              this.child.stdout?.destroy();
-              this.child.stderr?.destroy();
-              settle({
-                stdout: this.stripMarkers(job.outBuffer, outMarkerPrefix),
-                stderr: job.errBuffer.replace(errMarker, ""),
-                exitCode: -1,
-                signalName: "SIGKILL",
-                timedOut: job.timedOut,
-                aborted: job.aborted,
-                durationMs: Date.now() - startedAt,
-              });
-            };
-            if (this.killInFlight) {
-              void this.killInFlight.finally(forceSettle);
-            } else {
-              forceSettle();
-            }
-          }, KILL_GRACE_MS);
-          postKillTimer.unref();
-        }
-      };
 
       const onAbort = (): void => killAndEvict("abort");
       const timeoutTimer = setTimeout(() => killAndEvict("timeout"), timeoutMs);
@@ -579,10 +516,23 @@ class WarmShellWorker {
         ctx.signal.addEventListener("abort", onAbort, { once: true });
       }
 
-      const dispatchPayload = (): void => {
-        if (finished || this.dead || !this.child.stdin || this.child.stdin.destroyed) {
+      const writeInput = (payload: string): void => {
+        const stdin = this.child.stdin;
+        if (!stdin?.writable || stdin.destroyed) {
+          killAndEvict(new Error("pipe is closed"));
           return;
         }
+        try {
+          stdin.write(payload, "utf8", (err) => {
+            if (err) this.onInputError(err, job);
+          });
+        } catch (err) {
+          killAndEvict(err instanceof Error ? err : new Error(String(err)));
+        }
+      };
+
+      const dispatchPayload = (): void => {
+        if (this.dead || this.activeJob !== job) return;
         const remainingMs = timeoutMs - (Date.now() - startedAt);
         if (remainingMs <= 20) {
           killAndEvict("timeout");
@@ -599,7 +549,7 @@ class WarmShellWorker {
             `$__latEc=0`,
             `try { Set-Location -LiteralPath $__latCwd; $global:LASTEXITCODE=0; & ([ScriptBlock]::Create($__latCmd)); if (-not $?) { if ($global:LASTEXITCODE -is [int] -and $global:LASTEXITCODE -ne 0) { $__latEc=$global:LASTEXITCODE } else { $__latEc=1 } } elseif ($global:LASTEXITCODE -is [int] -and $global:LASTEXITCODE -ne 0) { $__latEc=$global:LASTEXITCODE } } catch { [Console]::Error.WriteLine($_.ToString()); $__latEc=1 } finally { try { Set-Location -LiteralPath $__latAnchor } catch {}; [Console]::Out.WriteLine("${outMarkerPrefix}$__latEc"); [Console]::Out.Flush(); [Console]::Error.WriteLine("${errMarker}"); [Console]::Error.Flush() }`,
           ].join("; ");
-          this.child.stdin.write(`${oneLine}\n\n`, "utf8");
+          writeInput(`${oneLine}\n\n`);
         } else {
           const escapedCwd = `'${workDir.replace(/'/g, `'\\''`)}'`;
           const escapedAnchor = `'${this.anchorDir.replace(/'/g, `'\\''`)}'`;
@@ -613,7 +563,7 @@ class WarmShellWorker {
             `printf '\\n${errMarker}\\n' >&2`,
             ``,
           ].join("\n");
-          this.child.stdin.write(payload, "utf8");
+          writeInput(payload);
         }
       };
 
@@ -621,19 +571,34 @@ class WarmShellWorker {
         dispatchPayload();
       } else {
         void this.readyPromise.then(dispatchPayload);
+        const boot = this.isWin
+          ? "[Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false); " +
+            "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); " +
+            "$OutputEncoding = [System.Text.UTF8Encoding]::new($false); " +
+            `[Console]::Out.WriteLine("${WARM_BOOT_MARKER}"); [Console]::Out.Flush()\n\n`
+          : `printf '${WARM_BOOT_MARKER}\\n'\n`;
+        writeInput(boot);
       }
     });
   }
 
-  async dispose(): Promise<void> {
-    if (this.dead) return;
+  dispose(): Promise<void> {
+    if (this.dead) return this.killInFlight ?? Promise.resolve();
     this.dead = true;
+    this.resolveReady();
     try {
       this.child.stdin?.destroy();
     } catch {
-      // Ignore
+      // Already closed
     }
-    await terminateProcessTree(this.child.pid, () => this.childClosed);
+    this.killInFlight = terminateProcessTree(this.child.pid, () => this.childClosed).finally(() => {
+      try {
+        if (!this.childClosed) this.child.kill("SIGKILL");
+      } catch {
+        // Already exited
+      }
+    });
+    return this.killInFlight;
   }
 }
 
@@ -641,10 +606,7 @@ const warmPool: WarmShellWorker[] = [];
 
 function acquireWarmShell(): WarmShellWorker | null {
   for (let i = warmPool.length - 1; i >= 0; i -= 1) {
-    const w = warmPool[i]!;
-    if (!w.isUsable && w["dead" as keyof WarmShellWorker]) {
-      warmPool.splice(i, 1);
-    }
+    if (warmPool[i]!.isRetired) warmPool.splice(i, 1);
   }
   const idle = warmPool.find((w) => w.isUsable);
   if (idle) return idle;
@@ -1061,16 +1023,9 @@ export const bashTool: CoreTool<BashArgs> = {
       WARM_SHELL_MUTATING_RE.test(args.command);
     const warm = !bypassWarmShell ? acquireWarmShell() : null;
 
-    if (warm) {
-      try {
-        const outcome = await warm.run(args.command, workDir, timeoutMs, ctx);
-        return formatShellOutcome(outcome, workDir, timeoutMs, shellLabel, ctx);
-      } catch {
-        // Transparently fall back to cold shell spawn if warm worker was unavailable
-      }
-    }
-
-    const coldOutcome = await runColdShellFallback(args.command, workDir, timeoutMs, ctx);
-    return formatShellOutcome(coldOutcome, workDir, timeoutMs, shellLabel, ctx);
+    // Only fall back before dispatch. A failed write may already have executed part of the command.
+    const outcome = await (warm?.run(args.command, workDir, timeoutMs, ctx) ??
+      runColdShellFallback(args.command, workDir, timeoutMs, ctx));
+    return formatShellOutcome(outcome, workDir, timeoutMs, shellLabel, ctx);
   },
 };

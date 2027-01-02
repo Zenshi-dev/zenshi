@@ -2304,8 +2304,8 @@ function createBrowserPreviewBridge(): ZenshiDesktopBridge {
             const current = forkedSwarms.get(sessionId) ?? swarmSnapshot;
             if (sessionId !== current.sessionId || !current.paused) throw new Error("No paused swarm.");
             const resume = method === "swarm.resume";
-            const changed: SwarmOverviewSnapshot = { ...current, paused: false, updatedAt: Date.now(),
-              active: resume, pendingCount: 0, members: current.members.map((m) => m.state === "frozen"
+            const changed: SwarmOverviewSnapshot = { ...current, paused: false, discarded: !resume, updatedAt: Date.now(),
+              active: resume, pendingCount: 0, members: current.members.map((m) => m.state === "frozen" || m.state === "stopped" || m.state === "working"
                 ? { ...m, state: resume ? "working" : "waiting" } : m) };
             if (forkedSwarms.has(sessionId)) forkedSwarms.set(sessionId, changed);
             else swarmSnapshot = changed;

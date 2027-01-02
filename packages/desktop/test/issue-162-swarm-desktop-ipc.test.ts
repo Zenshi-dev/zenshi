@@ -2,7 +2,13 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { expect, it, vi } from "vitest";
+import { PassThrough } from "node:stream";
+import { createTokenUsage, type GenerationRequest } from "@zenshi/ai";
+import { startRpcServer } from "../../cli/src/rpc-server.js";
+import { createAgentSession } from "../../cli/src/sdk.js";
 import { DesktopMainRuntime } from "../src/main/index.js";
+import { createDefaultSettings, WorkspaceService } from "../src/main/workspace-service.js";
+import { encodeJsonRpcRequest, JsonRpcLineBuffer } from "../src/main/sidecar.js";
 import { MemberRosterStore } from "../../../bundles/swarm/src/members.js";
 import { PlanStateStore } from "../../../bundles/swarm/src/plan-state.js";
 import { saveRuntimeSnapshot } from "../../../bundles/swarm/src/snapshot.js";
@@ -12,6 +18,7 @@ import type { SidecarSupervisorOptions } from "../src/main/sidecar.js";
 import type { DesktopIpcBus } from "../src/main/ipc-bus.js";
 import type { DesktopEvent, SwarmOverviewSnapshot } from "../src/shared/contracts.js";
 
+vi.mock("../../../bundles/swarm/dist/index.js", () => import("../../../bundles/swarm/src/index.js"));
 const engine = vi.hoisted(() => ({
   dir: "", options: undefined as SidecarSupervisorOptions | undefined, request: vi.fn(),
 }));
@@ -113,6 +120,133 @@ it.each([true, false])("#202 keeps forked histories, settings and queues isolate
   }
 });
 
+it("#224 resumes the interrupted coordinator and worker in one action without replaying user input or tools", async () => {
+  const dir = engine.dir = fs.mkdtempSync(path.join(os.tmpdir(), "desktop-swarm-resume-"));
+  vi.spyOn(os, "homedir").mockReturnValue(dir);
+  vi.spyOn(WorkspaceService.prototype, "getGitStatus").mockRejectedValue(new Error("No repository"));
+  const defaults = createDefaultSettings();
+  fs.mkdirSync(path.join(dir, "zenshi-state"));
+  fs.writeFileSync(path.join(dir, "zenshi-state", "settings.json"), JSON.stringify({
+    ...defaults, appearance: { ...defaults.appearance, desktopNotifications: false },
+    routing: { ...defaults.routing, activeGroupId: "group/mock",
+      groups: [{ id: "group/mock", label: "Mock", strategy: "sequential", endpointIds: ["mock"] }],
+      endpoints: [{ id: "mock", model: "mock", label: "Mock", baseUrl: "http://localhost", enabled: true, billing: "local", dialect: "openai-chat" }] },
+  }));
+  const latch = () => {
+    let open!: () => void;
+    const wait = new Promise<void>((resolve) => { open = resolve; });
+    return { open, wait };
+  };
+  const main = latch(), worker = latch(), mainBack = latch(), workerBack = latch(), release = latch(), done = latch();
+  const requests: GenerationRequest[] = [], phases: string[] = [];
+  const workerUpdates: { id: string; status: string }[] = [];
+  const input = new PassThrough(), output = new PassThrough();
+  const server = startRpcServer({ input, output, sessionFactory: (options) => createAgentSession({
+    cwd: options.cwd, homeDir: dir, model: "mock", autoMemory: false, persistGoalState: false,
+    swarmOwnerId: options.swarmOwnerId, onSwarmUpdate: options.onSwarmUpdate,
+    onSubagentUpdate: (update) => { workerUpdates.push({ id: update.id, status: update.status }); },
+    enableLocalPlugins: false, enableLifecycleHooks: false, enableMcpTools: false, enableSkills: false,
+    enableOrchestrationTools: true,
+    streamFn: async function* (request, opts) {
+      requests.push(request);
+      const isWorker = request.routingRole === "worker";
+      const calls = requests.filter((r) => r.routingRole === request.routingRole).length;
+      const usage = createTokenUsage({ input: 4, output: 3 });
+      if (calls === 1) {
+        const args = isWorker ? { path: "sample.txt" } : { action: "add", name: "writer", brief: "resume-worker-marker" };
+        yield { type: "tool_call_end", name: isWorker ? "read" : "swarm", id: isWorker ? "read-1" : "add-1",
+          arguments: args, argumentsJson: JSON.stringify(args) };
+        yield { type: "done", stopReason: "tool_use", usage };
+        return;
+      }
+      if (calls === 2) {
+        const interrupted = latch();
+        opts?.signal?.addEventListener("abort", interrupted.open, { once: true });
+        (isWorker ? worker : main).open();
+        await Promise.race([interrupted.wait, release.wait]);
+      } else {
+        (isWorker ? workerBack : mainBack).open();
+        await release.wait;
+      }
+      yield { type: "text_delta", text: isWorker ? "worker-finished" : "coordinator-finished" };
+      yield { type: "done", stopReason: "end_turn", usage };
+    },
+  }) });
+  const lines = new JsonRpcLineBuffer();
+  const replies = new Map<number, (result: unknown, error?: { message: string }) => void>();
+  let id = 0;
+  output.on("data", (chunk: Buffer) => {
+    for (const msg of lines.push(chunk)) {
+      if (msg.kind === "notification") {
+        engine.options!.onNotification!(msg.frame.method, msg.frame.params);
+        if (msg.frame.method === "swarm.coordinator") {
+          const { phase } = msg.frame.params as { phase: string };
+          phases.push(phase);
+          if (phase === "end") done.open();
+        }
+      } else if (msg.kind === "response") {
+        replies.get(Number(msg.frame.id))?.(msg.frame.result, msg.frame.error);
+        replies.delete(Number(msg.frame.id));
+      }
+    }
+  });
+  engine.request.mockReset().mockImplementation(async (method: string, params: Record<string, unknown>) => {
+    if (!method.startsWith("session.") && !method.startsWith("swarm.")) return {};
+    return new Promise((resolve, reject) => {
+      replies.set(++id, (result, error) => error ? reject(new Error(error.message)) : resolve(result));
+      input.write(encodeJsonRpcRequest(id, method, params));
+    });
+  });
+  const runtime = new DesktopMainRuntime();
+  const { ipcBus } = runtime as unknown as { ipcBus: DesktopIpcBus };
+  const invoke = async <M extends DesktopRpcMethod>(method: M, params: DesktopRpcMap[M]["params"]) => {
+    const reply = await ipcBus.handleRpcInvoke("file:///desktop/index.html", { method, params });
+    if (!reply.ok) throw new Error(reply.message);
+    return reply.data as DesktopRpcMap[M]["result"];
+  };
+  try {
+    const { summary } = await invoke("session.create", { title: "Resume" });
+    const sessionId = summary.id;
+    fs.writeFileSync(path.join(summary.cwd, "sample.txt"), "already-read-marker");
+    const prompt = "/swarm resume-owner-marker";
+    await invoke("session.prompt", { sessionId, prompt });
+    await Promise.all([main.wait, worker.wait]);
+    await invoke("session.abort", { sessionId });
+    expect(await invoke("swarm.getOverview", { sessionId })).toMatchObject({ paused: true, pendingCount: 0 });
+    expect(requests).toHaveLength(4);
+    const resumed = invoke("swarm.resume", { sessionId });
+    await expect(invoke("swarm.resume", { sessionId })).rejects.toThrow(/busy|paused swarm/);
+    expect(await resumed).toMatchObject({ sessionId, paused: false });
+    await Promise.all([mainBack.wait, workerBack.wait]);
+    expect((await invoke("session.get", { sessionId })).summary.status).toBe("working");
+    const last = (role: "worker" | "coordinator") => requests.filter((req) => req.routingRole === role).at(-1)!;
+    expect(JSON.stringify(last("worker").messages)).toContain("already-read-marker");
+    expect(JSON.stringify(last("worker").messages).match(/resume-worker-marker/g)).toHaveLength(1);
+    expect(JSON.stringify(last("coordinator").system)).toContain("swarm was resumed");
+    expect(last("coordinator").messages.filter((message) => message.role === "user")).toHaveLength(1);
+    release.open();
+    await done.wait;
+    const detail = await invoke("session.get", { sessionId });
+    expect(detail.summary.status).toBe("done");
+    expect(detail.messages.filter((msg) => msg.role === "user").map((msg) => msg.content)).toEqual([prompt]);
+    expect(detail.messages.at(-1)?.content).toBe("coordinator-finished");
+    expect(phases).toEqual(["start", "end"]);
+    expect(new Set(workerUpdates.map(({ id }) => id)).size).toBe(1);
+    expect(workerUpdates.some(({ status }) => status === "error")).toBe(false);
+    expect(requests).toHaveLength(6);
+    expect(engine.request.mock.calls.filter(([method]) => method === "session.prompt")).toHaveLength(1);
+    await expect(invoke("swarm.resume", { sessionId })).rejects.toThrow(/paused swarm/);
+  } finally {
+    release.open();
+    input.end();
+    await server.closed;
+    await server.stop();
+    runtime.shutdownSyncCleanup();
+    vi.restoreAllMocks();
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
+  }
+});
+
 it("routes live updates, board history, refresh and explicit controls to the same chat", async () => {
   engine.dir = fs.mkdtempSync(path.join(os.tmpdir(), "desktop-swarm-ipc-"));
   const runtime = new DesktopMainRuntime();
@@ -161,6 +295,33 @@ it("routes live updates, board history, refresh and explicit controls to the sam
     expect(engine.request).toHaveBeenCalledWith("swarm.resume", { sessionId: "remote-left" });
     await invoke("session.abort", { discardSwarm: true });
     expect(engine.request).toHaveBeenCalledWith("session.abort", { sessionId: "remote-left", swarm: "discard" });
+
+    // A quick resume waits for the outstanding pause. Only the current owner can start or settle the turn.
+    let finishStop!: () => void;
+    const stopping = new Promise<void>((resolve) => { finishStop = resolve; });
+    const phase = (turnId: string, event: string) => engine.options!.onNotification!("swarm.coordinator", {
+      sessionId: "remote-left", turnId, phase: event, stopReason: "end_turn",
+    });
+    engine.request.mockClear().mockImplementation(async (method: string) => {
+      if (method === "session.abort") { notify(true, 0); await stopping; }
+      if (method === "swarm.resume") { notify(false, 0); phase("new-turn", "start"); }
+      return { ok: true, idle: true, sessionId: "remote-left" };
+    });
+    const abort = invoke("session.abort");
+    const resume = invoke("swarm.resume");
+    expect(engine.request).not.toHaveBeenCalledWith("swarm.resume", expect.anything());
+    finishStop();
+    await Promise.all([abort, resume]);
+    const left = main.sessions.get("left") as { activeRunToken?: string; summary: { status: string }; messages: unknown[] };
+    expect(left.activeRunToken).toBe("new-turn");
+    phase("old-turn", "end");
+    expect(left.summary.status).toBe("working");
+    engine.options!.onStatusChange!({ state: "stopped", restartCount: 0 });
+    expect(left.summary.status).toBe("error");
+    expect(left.activeRunToken).toBeUndefined();
+    phase("new-turn", "end");
+    expect(left.summary.status).toBe("error");
+    expect(left.messages).toHaveLength(1);
   } finally {
     main.sessions.clear();
     runtime.shutdownSyncCleanup();

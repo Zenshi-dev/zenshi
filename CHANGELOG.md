@@ -27,6 +27,9 @@ Full release downloads and platform installers are published on [GitHub Releases
 - New chats respect the automatic context compaction setting. Manual compaction remains available (#221).
 - Image reads now pass image content to supported model requests. Unsupported image formats are reported explicitly (#222).
 - Clarification cards close when their request expires, and late answers are rejected (#223).
+- Resuming a paused swarm continues the interrupted coordinator and workers before their queued tasks. Completed work stays finished (#224).
+- Discarded swarms show all members offline. Pause is disabled when there is no active or queued work (#225).
+- If a shell closes its input pipe, the command reports the write failure and subsequent commands can use a fresh shell (#226).
 
 ## [0.1.49] - 2027-01-02
 

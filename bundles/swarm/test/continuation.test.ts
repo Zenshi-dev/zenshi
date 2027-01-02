@@ -181,10 +181,10 @@ describe("swarm follow-up assignments", () => {
   it.each(["resume", "discard", "retire group"])("keeps retired waiters' group work paused until %s (#188)", async (decision) => {
     const entered = gate();
     const calls: string[] = [];
-    const { runtime } = await setup(async ({ brief, signal }) => {
+    const { runtime } = await setup(async ({ brief, signal, resuming }) => {
       if (brief === "init") return;
-      calls.push(brief);
-      if (brief === "A") {
+      calls.push(resuming ? `resume ${brief}` : brief);
+      if (brief === "A" && !resuming) {
         entered.release();
         await new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }));
       }
@@ -201,7 +201,7 @@ describe("swarm follow-up assignments", () => {
     if (decision === "retire group") await runtime.killMember("review");
     await runtime.resumeAll();
     await runtime.waitForAllWorkers();
-    expect(calls).toEqual(decision === "resume" ? ["A", "B", "C"] : ["A"]);
+    expect(calls).toEqual(decision === "resume" ? ["A", "resume A", "B", "C"] : ["A"]);
     expect(runtime.getPendingCount()).toBe(0);
   });
 

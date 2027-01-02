@@ -23,9 +23,9 @@ it("retains a slot waiter, its brief and FIFO assignments while interrupting onl
   const runs: string[] = [];
   let started!: () => void;
   const first = new Promise<void>((resolve) => { started = resolve; });
-  const runtime = await create(async ({ name, brief, signal, model }) => {
-    runs.push(`${name}:${brief}:${model}`);
-    if (name === "first") {
+  const runtime = await create(async ({ name, brief, signal, model, resuming }) => {
+    runs.push(`${name}:${brief}:${model}${resuming ? ":resumed" : ""}`);
+    if (name === "first" && !resuming) {
       started();
       await new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }));
     }
@@ -38,7 +38,7 @@ it("retains a slot waiter, its brief and FIFO assignments while interrupting onl
   await runtime.pauseAll();
   await runtime.waitForAllWorkers();
   expect(runtime.isPaused()).toBe(true);
-  expect(runtime.getWorkStatus().active).toEqual([]);
+  expect(runtime.getWorkStatus()).toMatchObject({ active: [], frozen: ["first"] });
   expect(runtime.getPendingCount()).toBe(3);
   expect(runtime.getWorkStatus().pending.map((job) => job.brief)).toEqual(["waiting", "later", "last"]);
   await runtime.updateMemberModels([{ name: "second", model: "updated" }]);
@@ -46,7 +46,9 @@ it("retains a slot waiter, its brief and FIFO assignments while interrupting onl
   expect(runs).toEqual(["first:running:default"]);
   await Promise.all([runtime.resumeAll(), runtime.resumeAll()]);
   await runtime.waitForAllWorkers();
-  expect(runs.slice(1)).toEqual(["second:waiting:updated", "second:later:updated", "second:last:updated", "second:paused:updated"]);
+  expect(runs.slice(1)).toEqual([
+    "first:running:default:resumed", "second:waiting:updated", "second:later:updated", "second:last:updated", "second:paused:updated",
+  ]);
   const board = await runtime.board.readBoard({ limit: 50 });
   expect(board.messages.filter((m) => m.kind === "brief" && m.text.includes("waiting"))).toHaveLength(1);
 });

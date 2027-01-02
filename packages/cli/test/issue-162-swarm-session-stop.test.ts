@@ -31,7 +31,7 @@ it("isolates two swarms sharing a project and keeps the paused worker's next tas
           first.open();
           opts?.signal?.addEventListener("abort", release.open, { once: true });
           await release.wait;
-        } else done.open();
+        } else if (calls.at(-1)?.includes(`${parentSessionId}-second`)) done.open();
         yield { type: "text_delta", text: "Complete" };
         yield { type: "done", stopReason: "end_turn", usage };
       },
@@ -59,7 +59,9 @@ it("isolates two swarms sharing a project and keeps the paused worker's next tas
     expect(a.calls).toHaveLength(1);
     await a.handle.resumeSwarmWorkers();
     await a.done.wait;
-    expect(a.calls[1]).toContain("left-second");
+    expect(a.calls).toHaveLength(3);
+    expect(a.calls[1]).toContain("left-first");
+    expect(a.calls[2]).toContain("left-second");
     expect(a.state()?.paused).toBe(false);
   } finally {
     a.release.open(); b.release.open();
@@ -100,7 +102,7 @@ it.each(["resume", "discard"])("keeps session.abort pause through coordinator ca
           const hold = latch();
           opts?.signal?.addEventListener("abort", hold.open, { once: true });
           await Promise.race([hold.wait, release.wait]);
-        } else second.open();
+        } else if (calls.at(-1)?.includes("queued")) second.open();
       } else if (step < 2) {
         const args = step++ === 0 ? { action: "add", name: "worker", brief: "running" } :
           { action: "queue", name: "worker", tasks: ["queued"] };
@@ -130,7 +132,10 @@ it.each(["resume", "discard"])("keeps session.abort pause through coordinator ca
     if (decision === "resume") {
       expect(await call("swarm.resume", { sessionId })).toMatchObject({ ok: true });
       await second.wait;
-      expect(calls[1]).toContain("queued");
+      expect(calls).toHaveLength(3);
+      expect(calls[1]).toContain("running");
+      expect(calls[2]).toContain("queued");
+      expect(step).toBe(4); // A newer interactive turn superseded the interrupted coordinator.
     } else {
       await call("session.abort", { sessionId, swarm: "discard" });
       expect(await call("swarm.resume", { sessionId })).toHaveProperty("error");

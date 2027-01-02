@@ -1994,7 +1994,6 @@ function getMemberDotColor(state: SwarmMemberState): string {
     case "waiting":
       return "var(--zenshi-warning)";
     case "killed":
-      return "var(--zenshi-danger)";
     case "frozen":
     case "stopped":
       return "var(--zenshi-muted)";
@@ -2349,19 +2348,26 @@ export function SwarmTab({
     return () => ro.disconnect();
   }, [subView]);
 
-  const summary = useMemo(() => groupSwarmThreadsAndMembers(swarm), [swarm]);
+  // Discard ends this dispatch, not the roster. Use the existing offline visuals
+  // for the list and graph without revoking model edits or reuse in a later task.
+  const offline = swarm.discarded && !swarm.active && !swarm.paused && !swarm.pendingCount;
+  const display = useMemo(() => offline
+    ? { ...swarm, members: swarm.members.map((member) => ({ ...member, state: "killed" as const })) }
+    : swarm, [offline, swarm]);
+  const summary = useMemo(() => groupSwarmThreadsAndMembers(display), [display]);
 
   const topology = useMemo(
     () =>
-      buildSwarmTopologyGraph(swarm, {
+      buildSwarmTopologyGraph(display, {
         hideInactive,
         expandBroadcast,
         width: graphWidth,
       }),
-    [swarm, hideInactive, expandBroadcast, graphWidth],
+    [display, hideInactive, expandBroadcast, graphWidth],
   );
 
   const stateLabel = (state: SwarmMemberState): string => {
+    if (offline) return t("swarm.state.killed");
     switch (state) {
       case "working":
         return t("swarm.state.working");
@@ -2450,12 +2456,13 @@ export function SwarmTab({
   const effectivePaused = swarmPaused ?? swarm.paused ?? localPaused;
   const hasFrozen = summary.memberGroups.frozen.length > 0;
   const pausedMemberCount = summary.counts.stopped + summary.memberGroups.frozen.length;
-  const canPause = Boolean(onPauseSwarm) && !effectivePaused && !pauseBusy;
-  const canResume =
-    Boolean(onResumeSwarm) && (effectivePaused || pausedMemberCount > 0) && !pauseBusy;
+  const canPause = Boolean(onPauseSwarm) && !effectivePaused && !pauseBusy && !offline &&
+    (swarm.active || summary.counts.working > 0 || (swarm.pendingCount ?? 0) > 0);
+  const canResume = Boolean(onResumeSwarm) && !offline && !pauseBusy &&
+    (effectivePaused || (swarmPaused === undefined && swarm.paused === undefined && pausedMemberCount > 0));
 
   const handlePauseClick = async () => {
-    if (!onPauseSwarm || pauseBusy) return;
+    if (!onPauseSwarm || !canPause) return;
     setPauseBusy(true);
     try {
       await onPauseSwarm();
@@ -2466,7 +2473,7 @@ export function SwarmTab({
   };
 
   const handleResumeClick = async () => {
-    if (!onResumeSwarm || pauseBusy) return;
+    if (!onResumeSwarm || !canResume) return;
     setPauseBusy(true);
     try {
       await onResumeSwarm();
@@ -2555,7 +2562,7 @@ export function SwarmTab({
                   aria-hidden="true"
                 />
                 <span className="font-medium text-zenshi-fg-secondary">
-                  {hasFrozen ? labels.frozenSwarm : effectivePaused ? labels.paused : swarm.active ? t("swarm.active") : t("swarm.idle")}
+                  {offline ? t("swarm.state.killed") : hasFrozen ? labels.frozenSwarm : effectivePaused ? labels.paused : swarm.active ? t("swarm.active") : t("swarm.idle")}
                 </span>
                 {effectivePaused && <span className="tabular-nums">{labels.queued(swarm.pendingCount ?? 0)}</span>}
                 <span className="tabular-nums">
@@ -2713,11 +2720,13 @@ export function SwarmTab({
                         data-testid="swarm-pause-button"
                         disabled={!canPause}
                         title={
-                          !onPauseSwarm
+                          offline ? t("swarm.state.killed") : !onPauseSwarm
                             ? isZh
                               ? "当前运行时暂未接入暂停蜂群能力"
                               : "Pause control is not wired for this runtime yet"
-                            : effectivePaused
+                            : !effectivePaused && !canPause
+                              ? t("swarm.idle")
+                              : effectivePaused
                               ? isZh
                                 ? "蜂群已暂停"
                                 : "Swarm is already paused"
@@ -2739,7 +2748,7 @@ export function SwarmTab({
                         data-testid="swarm-resume-button"
                         disabled={!canResume}
                         title={
-                          !onResumeSwarm
+                          offline ? t("swarm.state.killed") : !onResumeSwarm
                             ? isZh
                               ? "当前运行时暂未接入恢复蜂群能力"
                               : "Resume control is not wired for this runtime yet"

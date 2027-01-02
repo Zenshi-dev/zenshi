@@ -86,6 +86,10 @@ interface QueuedWorkerWaiter {
 export interface WorkerContext {
   readonly name: string;
   readonly brief: string;
+  /** This brief was interrupted in flight and may have a partial transcript. */
+  readonly resuming?: boolean;
+  /** True only while this interrupted run is retained for an explicit resume. */
+  isPaused?(): boolean;
   readonly workspaceMode: WorkspaceMode;
   readonly workspacePath: string;
   readonly branchName?: string;
@@ -187,7 +191,10 @@ interface MemberSpec {
 }
 
 interface RunningWorkerHandle {
+  readonly starting: boolean;
   readonly started: boolean;
+  readonly resumable: boolean;
+  readonly resuming: boolean;
   readonly reserved: boolean;
   readonly brief: string;
   readonly waitingAssignment?: Assignment;
@@ -251,6 +258,7 @@ export class SwarmRuntime {
   private disposed = false;
   private generation = 0;
   private paused = false;
+  private discarded = false;
   private pauseRevision = 0;
   private resuming?: Promise<readonly SwarmMemberRecord[]>;
   private pauseTransition: Promise<readonly SwarmMemberRecord[]> = Promise.resolve([]);
@@ -329,6 +337,7 @@ export class SwarmRuntime {
     if (this.sessionId) {
       const saved = await loadRuntimeSnapshot(this.stateDir, this.sessionId, members);
       this.paused ||= saved.paused;
+      this.discarded = !this.paused && saved.discarded === true;
       for (const name of saved.pausedWorkers) this.pausedWorkers.add(name);
       for (const name of saved.blocked) this.blockedWorkers.add(name);
       for (const run of saved.frozen) this.frozen.set(run.name, run);
@@ -376,11 +385,18 @@ export class SwarmRuntime {
     const reservations = [...this.reservations.values()];
     for (const [name, worker] of this.runningWorkers) {
       if (worker.controller.signal.aborted || this.reservations.has(name)) continue;
-      if (worker.started) frozen.push({ name, brief: worker.brief });
-      else reservations.push({ name, brief: worker.brief, assignment: worker.waitingAssignment });
+      if (worker.started || (worker.starting && !this.paused)) {
+        if (worker.resumable) frozen.push({ name, brief: worker.brief });
+      } else {
+        reservations.push({
+          name, brief: worker.brief, assignment: worker.waitingAssignment, resuming: worker.resuming || undefined,
+        });
+      }
     }
     return {
       schemaVersion: 1, sessionId, paused: this.paused,
+      ...(this.discarded && !this.paused && !frozen.length && !reservations.length && !this.pending.length
+        ? { discarded: true } : {}),
       pausedWorkers: [...this.pausedWorkers], blocked: [...this.blockedWorkers], frozen, reservations,
       pending: [...this.pending], pendingCount: reservations.length + this.pending.length,
       seenAssignments: [...this.seenAssignments], nextAssignmentOrder: this.nextAssignmentOrder,
@@ -413,6 +429,10 @@ export class SwarmRuntime {
   public async setCoordinatorState(state: "working" | "waiting" | "stopped"): Promise<void> {
     await this.init();
     const coord = await this.roster.getMember("coordinator");
+    if (state === "working" && this.discarded && coord && coord.state !== "killed") {
+      this.discarded = false;
+      await this.persistDispatch();
+    }
     if (coord && coord.state !== "killed" && coord.state !== state) {
       await this.roster.updateState("coordinator", state).catch(() => undefined);
       this.onStateChange?.();
@@ -779,6 +799,7 @@ export class SwarmRuntime {
       accepted++;
     }
     if (accepted) {
+      this.discarded = false;
       for (const member of eligible) this.dispatchNext(member);
       await this.persistDispatch();
       this.onStateChange?.();
@@ -830,14 +851,22 @@ export class SwarmRuntime {
     brief: string,
     executor: WorkerExecutor,
     assignment?: Assignment,
+    resuming = false,
   ): void {
+    this.discarded = false;
     const generation = this.generation;
     const controller = new AbortController();
+    let finished = false;
+    let waitingForMention = false;
     let stalled = false;
     let workspace = this.workspaces.get(record.name);
+    const ownsRun = () => generation === this.generation && this.executors.has(record.name) &&
+      this.runningWorkers.get(record.name)?.controller === controller;
     const ctx: WorkerContext = {
       name: record.name,
       get brief() { return brief; },
+      resuming,
+      isPaused: () => controller.signal.aborted && this.paused && this.frozen.has(record.name) && ownsRun(),
       workspaceMode: record.workspaceMode,
       workspacePath: this.repoRoot,
       ...(record.group !== undefined ? { group: record.group } : {}),
@@ -847,19 +876,33 @@ export class SwarmRuntime {
       signal: controller.signal,
       postMessage: async (text, opts) => {
         const message = await this.postMessage(record.name, text, opts);
-        if (message.kind === "stall") stalled = true;
-        if (message.kind === "done") stalled = false;
+        if (message.kind === "stall" || message.kind === "done") {
+          finished = true;
+          stalled = message.kind === "stall";
+          // A pause or snapshot can race the terminal post and executor cleanup.
+          if (ownsRun()) {
+            this.frozen.delete(record.name);
+            if (stalled) this.blockedWorkers.add(record.name);
+            else this.blockedWorkers.delete(record.name);
+          }
+        }
         return message;
       },
       readBoard: (opts) => this.readBoard(record.name, opts),
-      waitForMention: (since, opts) =>
-        this.waitForMention(record.name, since, {
-          ...opts,
-          ...(record.group !== undefined ? { group: record.group } : {}),
-          signal: opts?.signal
-            ? AbortSignal.any([controller.signal, opts.signal])
-            : controller.signal,
-        }),
+      waitForMention: async (since, opts) => {
+        waitingForMention = true;
+        try {
+          return await this.waitForMention(record.name, since, {
+            ...opts,
+            ...(record.group !== undefined ? { group: record.group } : {}),
+            signal: opts?.signal
+              ? AbortSignal.any([controller.signal, opts.signal])
+              : controller.signal,
+          });
+        } finally {
+          waitingForMention = false;
+        }
+      },
     };
 
     let modelKey = this.resolveMemberModel(record);
@@ -898,6 +941,7 @@ export class SwarmRuntime {
       });
     };
 
+    let starting = false;
     let started = false;
     let committed = !assignment;
     const completion = (async () => {
@@ -939,18 +983,24 @@ export class SwarmRuntime {
               const current = await this.roster.updateState(record.name, "working", { waitSince: null, brief });
               if (controller.signal.aborted) return;
               if (!this.paused) {
-                started = true;
+                // Write ahead for recovery. Until the executor actually enters,
+                // pause must leave this handle and its original reservation intact.
+                starting = true;
                 await this.persistDispatch();
                 this.onStateChange?.();
-                if (!controller.signal.aborted) {
-                  await executor({
-                    ...ctx, model: this.resolveMemberModel(current), reasoningEffort: current.reasoningEffort,
-                    workspacePath: workspace?.workspacePath ?? this.repoRoot,
-                    ...(workspace?.branchName ? { branchName: workspace.branchName } : {}),
-                  });
-                  if (workspace && !controller.signal.aborted) {
-                    await this.worktrees.checkpointOnTurn(workspace).catch(() => undefined);
-                  }
+                starting = false;
+              }
+              if (controller.signal.aborted) return;
+              if (!this.paused) {
+                started = true;
+                await executor({
+                  ...ctx, model: this.resolveMemberModel(current), reasoningEffort: current.reasoningEffort,
+                  workspacePath: workspace?.workspacePath ?? this.repoRoot,
+                  ...(workspace?.branchName ? { branchName: workspace.branchName } : {}),
+                });
+                finished = true;
+                if (workspace && !controller.signal.aborted) {
+                  await this.worktrees.checkpointOnTurn(workspace).catch(() => undefined);
                 }
                 break;
               }
@@ -964,8 +1014,9 @@ export class SwarmRuntime {
           modelKey = latestKey;
         }
       } catch (err) {
-        hitError = true;
+        finished = true;
         if (!controller.signal.aborted) {
+          hitError = true;
           const msg = err instanceof Error ? err.message : String(err);
           hitRateLimit = this.recordModelRateLimit(modelKey, msg);
           await this.board
@@ -996,13 +1047,13 @@ export class SwarmRuntime {
           // Keep the original brief for a retry. Never fall back to the shared project.
           if (!controller.signal.aborted) {
             this.paused = true;
-            this.reservations.set(record.name, { name: record.name, brief, assignment });
+            this.reservations.set(record.name, { name: record.name, brief, assignment, resuming });
           }
           if (acquired) this.releaseSlot(modelKey);
         }
         if (!started) this.onWorkerSkipped?.(record.name);
         if (current && this.executors.has(record.name)) {
-          if (generation === this.generation && !controller.signal.aborted && (hitError || stalled)) {
+          if (generation === this.generation && hitError) {
             this.blockedWorkers.add(record.name);
           }
           if (generation === this.generation) this.dispatchNext(current);
@@ -1025,7 +1076,10 @@ export class SwarmRuntime {
         brief = task.brief;
         notifyWaiting();
       },
+      get starting() { return starting; },
       get started() { return started; },
+      get resumable() { return !finished && !waitingForMention && !controller.signal.aborted; },
+      resuming,
       get reserved() { return reserved; },
     });
     notifyWaiting();
@@ -1226,13 +1280,19 @@ export class SwarmRuntime {
 
   public pauseAll(reason?: string, caller = "coordinator"): Promise<readonly SwarmMemberRecord[]> {
     // Close dispatch synchronously, before an aborted executor can release a slot.
+    // A later stop in an ordinary chat must not turn an abandoned queue into a paused swarm.
+    if (this.discarded) return Promise.resolve([]);
     if (this.paused && !this.resuming) return this.pauseTransition;
     this.paused = true;
+    this.resuming = undefined; // A newer pause supersedes any resume still waiting for the roster.
     const revision = ++this.pauseRevision;
     const active: Promise<void>[] = [];
     for (const [name, worker] of this.runningWorkers) {
       if (!worker.started) continue;
       this.pausedWorkers.add(name);
+      // The brief already belongs to this member. Preserve it before abort
+      // removes the handle, without posting a second assignment on resume.
+      if (worker.resumable) this.frozen.set(name, { name, brief: worker.brief });
       worker.controller.abort();
       active.push(worker.completion);
     }
@@ -1311,10 +1371,11 @@ export class SwarmRuntime {
       const member = updated.find((m) => m.name === run.name);
       const executor = this.executors.get(run.name);
       if (!member || !executor) continue;
+      const resuming = this.frozen.has(run.name) || run.resuming;
       this.frozen.delete(run.name);
       this.reservations.delete(run.name);
       this.blockedWorkers.delete(run.name);
-      this.launchWorker(member, run.brief, executor, run.assignment);
+      this.launchWorker(member, run.brief, executor, run.assignment, resuming);
     }
     this.pumpWaitQueue();
     for (const member of updated) this.dispatchNext(member);
@@ -1557,6 +1618,7 @@ export class SwarmRuntime {
     this.pauseRevision++;
     this.resuming = undefined;
     this.paused = false;
+    this.discarded = true;
     this.pending.length = 0;
     this.seenAssignments.clear();
     const writes: Promise<unknown>[] = [];
@@ -1565,7 +1627,10 @@ export class SwarmRuntime {
       writes.push(worker.completion);
     }
     for (const name of new Set([...this.pausedWorkers, ...this.frozen.keys()])) {
-      if (!this.runningWorkers.has(name)) writes.push(this.roster.updateState(name, "waiting", { waitSince: null }));
+      if (!this.runningWorkers.has(name)) {
+        if (this.frozen.has(name)) this.onWorkerSkipped?.(name);
+        writes.push(this.roster.updateState(name, "waiting", { waitSince: null }));
+      }
     }
     this.pausedWorkers.clear();
     this.frozen.clear();
